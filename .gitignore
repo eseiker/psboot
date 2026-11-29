@@ -1,3 +1,5 @@
 /work/
 *.img
 *.img.xz
+*.elf
+payload/reinstall/deps/
