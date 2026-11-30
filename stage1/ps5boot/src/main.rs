@@ -346,8 +346,13 @@ fn kexec(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
     Err(io::Error::last_os_error())
 }
 
-/// A firmware reboot leaves a PS5 at "no signal": reboots kexec into stage-1.
+/// Reboots kexec into stage-1, so they stay in Linux; `systemctl reboot ps5` is a
+/// firmware reboot, back to the PS5 OS.
 fn load() -> Result<(), String> {
+    if fs::read_to_string("/run/systemd/reboot-param").is_ok_and(|p| p.trim() == "ps5") {
+        log!("reboot ps5: firmware reboot");
+        return Ok(());
+    }
     let b = PathBuf::from(std::env::var("PS5BOOT_EFI").unwrap_or_else(|_| "/boot/efi".into()));
     let (mut kernel, mut initrd) = (b.join("bzImage"), b.join("initrd.img"));
     let fat = fs::read_to_string(b.join("cmdline.txt")).ok();
