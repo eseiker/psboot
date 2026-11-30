@@ -1,0 +1,482 @@
+//! PS5 stage-1: find the bootc root, pick a BLS entry, kexec into it.
+//!   ps5boot.root=SPEC  LABEL=, UUID=, PARTLABEL=, /dev/...; default LABEL=ps5root,
+//!                      after 10 s LABEL=ps5root-m2 (root= is the loader's)
+//!   ps5boot.entry=N    1 = default, 2 = rollback, ...
+//!   ps5boot.wait=SEC   default 30, 10 with the installer
+//!   ps5boot.shell
+//! Other arguments are added to the entry's, unless it has them.
+//! Test hooks: PS5BOOT_CMDLINE, PS5BOOT_PCI (for /sys/bus/pci/devices),
+//! PS5BOOT_KEXEC (a kexec(8) to run instead of the syscalls).
+
+use boot_loader_spec::{BLSEntry, BLSValue};
+use libblkid_rs::{BlkidCache, evaluate_spec};
+use std::cmp::Ordering;
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, exit};
+use std::thread::sleep;
+use std::time::Duration;
+
+const MNT: &str = "/mnt";
+const INSTALLER: &str = "/installer/run";
+const INSTALL_CONF: &str = "/ps5-install.conf";
+const BT_SYNC: &str = "/ps5-bt-sync.json";
+const VIOLA: [&str; 8] = ["ce", "me", "mec", "mec2", "pfp", "rlc", "sdma", "sdma1"];
+const IW620: &str = "nxp/pcieuartiw620_combo_v1.bin";
+
+macro_rules! log {
+    ($($a:tt)*) => { println!("ps5boot: {}", format!($($a)*)) };
+}
+
+/// Back to the shell in init, which says it and opens a shell.
+fn fail(msg: impl std::fmt::Display) -> ! {
+    log!("{msg}");
+    exit(1)
+}
+
+struct Opts {
+    root: Option<String>,
+    entry: usize,
+    wait: Option<u64>,
+    shell: bool,
+    pass: Vec<String>,
+}
+
+fn opts() -> Opts {
+    let cmdline = std::env::var("PS5BOOT_CMDLINE")
+        .unwrap_or_else(|_| fs::read_to_string("/proc/cmdline").unwrap_or_default());
+    let mut o = Opts {
+        root: None,
+        entry: 1,
+        wait: None,
+        shell: false,
+        pass: vec![],
+    };
+    for arg in cmdline.split_whitespace() {
+        match arg
+            .split_once('=')
+            .map_or((arg, None), |(k, v)| (k, Some(v)))
+        {
+            ("ps5boot.root", Some(v)) => o.root = Some(v.into()),
+            ("ps5boot.entry", Some(v)) => o.entry = v.parse().unwrap_or(1),
+            ("ps5boot.wait", Some(v)) => o.wait = v.parse().ok(),
+            ("ps5boot.shell", None) => o.shell = true,
+            // The entry's own. "--" would hand the rest to systemd.
+            ("--" | "rw" | "ro" | "rootwait", None) => {}
+            (
+                "root" | "rootflags" | "rootfstype" | "ostree" | "init" | "rdinit" | "initrd"
+                | "BOOT_IMAGE",
+                Some(_),
+            ) => {}
+            _ => o.pass.push(arg.into()),
+        }
+    }
+    o
+}
+
+fn find(spec: &str) -> Option<PathBuf> {
+    evaluate_spec(spec, None).ok().filter(|d| d.exists())
+}
+
+/// The payload's installer; with no network it reboots after 5 s.
+fn run_installer(root: &str) -> bool {
+    match Command::new(INSTALLER).arg(root).status().map(|s| s.code()) {
+        Ok(Some(0)) => true,
+        Ok(Some(2)) => {
+            log!("rebooting in 5 s");
+            sleep(Duration::from_secs(5));
+            unsafe {
+                libc::sync();
+                libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
+            }
+            fail("reboot failed")
+        }
+        _ => false,
+    }
+}
+
+fn find_root(o: &Opts) -> PathBuf {
+    // No ps5boot.root=: the stick's root, else the M.2 SSD's.
+    let (mut root, mut fallback) = match &o.root {
+        Some(r) => (r.clone(), None),
+        None => (
+            "LABEL=ps5root".to_string(),
+            Some("LABEL=ps5root-m2".to_string()),
+        ),
+    };
+    // From the ps5-bootc payload's initrd. The SSD shows up at once.
+    let mut install = Path::new(INSTALLER).exists() && Path::new(INSTALL_CONF).exists();
+    let wait = o.wait.unwrap_or(if install { 10 } else { 30 });
+    if install {
+        // Only stick-less boots have it: the root is on the M.2 SSD.
+        if let Some(f) = fallback.take() {
+            root = f;
+        }
+        let conf = fs::read_to_string(INSTALL_CONF).unwrap_or_default();
+        // dryrun=1: the installer only tries the network, then this boots on.
+        if conf
+            .lines()
+            .any(|l| l.starts_with("dryrun=") && !l.starts_with("dryrun=0"))
+        {
+            if !run_installer(&root) {
+                log!("the dry run failed");
+            }
+            log!("booting on in 5 s");
+            sleep(Duration::from_secs(5));
+            install = false;
+        }
+    }
+    for i in 0..wait {
+        if let Some(dev) = find(&root) {
+            return dev;
+        }
+        // A stick can take seconds to show up.
+        if let Some(f) = fallback.as_ref().filter(|_| i >= 10)
+            && let Some(dev) = find(f)
+        {
+            log!("no ps5boot.root= and no {root}; booting {f}");
+            return dev;
+        }
+        sleep(Duration::from_secs(1));
+    }
+    if install {
+        log!("root {root} not found after {wait}s; running the installer");
+        if !run_installer(&root) {
+            fail("the installer failed");
+        }
+        if let Some(dev) = find(&root) {
+            return dev;
+        }
+    }
+    fail(format!("root {root} not found after {wait}s"))
+}
+
+fn mount(dev: &Path, flags: libc::c_ulong) -> io::Result<()> {
+    let fstype = BlkidCache::get_cache(None)
+        .and_then(|c| c.get_tag_value("TYPE", dev))
+        .unwrap_or_else(|_| "ext4".into());
+    let c = |s: &str| CString::new(s).unwrap();
+    let dev = c(dev.to_str().unwrap_or_default());
+    let r = unsafe {
+        libc::mount(
+            dev.as_ptr(),
+            c(MNT).as_ptr(),
+            c(&fstype).as_ptr(),
+            flags,
+            std::ptr::null(),
+        )
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn remount_rw() -> bool {
+    let r = unsafe {
+        libc::mount(
+            std::ptr::null(),
+            c"/mnt".as_ptr(),
+            std::ptr::null(),
+            libc::MS_REMOUNT,
+            std::ptr::null(),
+        )
+    };
+    r == 0
+}
+
+fn value(v: &BLSValue) -> &str {
+    match v {
+        BLSValue::Value(s) | BLSValue::ValueWithComment(s, _) => s,
+    }
+}
+
+/// UAPI version order: digit runs numerically, the rest bytewise.
+fn vercmp(a: &str, b: &str) -> Ordering {
+    fn digits(s: &[u8]) -> (&[u8], &[u8]) {
+        let n = s.iter().take_while(|c| c.is_ascii_digit()).count();
+        let z = s[..n].iter().take_while(|&&c| c == b'0').count();
+        (&s[z..n], &s[n..])
+    }
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    loop {
+        match (a.first(), b.first()) {
+            (None, None) => return Ordering::Equal,
+            (None, _) => return Ordering::Less,
+            (_, None) => return Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let ((da, ra), (db, rb)) = (digits(a), digits(b));
+                let o = da.len().cmp(&db.len()).then(da.cmp(db));
+                if o.is_ne() {
+                    return o;
+                }
+                (a, b) = (ra, rb);
+            }
+            (Some(x), Some(y)) if x != y => return x.cmp(y),
+            _ => (a, b) = (&a[1..], &b[1..]),
+        }
+    }
+}
+
+/// The entry with the highest version is the default.
+fn entries(dir: &Path) -> Vec<(PathBuf, BLSEntry)> {
+    let mut v: Vec<_> = fs::read_dir(dir)
+        .map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|x| x == "conf"))
+        .filter_map(|p| match BLSEntry::parse(&fs::read_to_string(&p).ok()?) {
+            Ok(e) => Some((p, e)),
+            Err(err) => {
+                log!("skipping {}: {err}", p.display());
+                None
+            }
+        })
+        .collect();
+    let ver = |e: &BLSEntry| e.version.as_ref().map_or("0", value).to_string();
+    v.sort_by(|(pa, a), (pb, b)| vercmp(&ver(b), &ver(a)).then_with(|| pb.cmp(pa)));
+    v
+}
+
+/// Paths are relative to the /boot filesystem, which may be a directory.
+fn resolve(p: &str) -> Option<PathBuf> {
+    let p = p.trim_start_matches('/');
+    [Path::new(MNT).join("boot").join(p), Path::new(MNT).join(p)]
+        .into_iter()
+        .find(|f| f.is_file())
+}
+
+fn copy(from: &Path, to: &Path, mode: u32) -> io::Result<()> {
+    fs::create_dir_all(to.parent().unwrap())?;
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode)
+        .open(to)?;
+    io::copy(&mut File::open(from)?, &mut out)?;
+    out.set_permissions(fs::Permissions::from_mode(mode))
+}
+
+fn same(a: &Path, b: &Path) -> bool {
+    matches!((fs::read(a), fs::read(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+fn is_pro() -> bool {
+    let dir = std::env::var("PS5BOOT_PCI").unwrap_or_else(|_| "/sys/bus/pci/devices".into());
+    let read = |p: PathBuf| fs::read_to_string(p).unwrap_or_default().trim().to_string();
+    fs::read_dir(dir).into_iter().flatten().flatten().any(|d| {
+        read(d.path().join("vendor")) == "0x1002"
+            && matches!(read(d.path().join("device")).as_str(), "0x13da" | "0x13dc")
+    })
+}
+
+fn has_viola(dir: &Path, like: Option<&Path>) -> bool {
+    VIOLA.iter().all(|n| {
+        let f = dir.join(format!("viola_{n}.bin"));
+        f.metadata().is_ok_and(|m| m.len() > 0)
+            && like.is_none_or(|l| same(&f, &l.join(format!("viola_{n}.bin"))))
+    })
+}
+
+/// The firmware as a cpio, padded to 512 bytes, then the deployment's initramfs.
+fn viola_initrd(fw: &Path, initrd: &Path, out: &Path) -> io::Result<()> {
+    let mut items = vec![];
+    for d in [
+        "usr",
+        "usr/lib",
+        "usr/lib/firmware",
+        "usr/lib/firmware/amdgpu",
+    ] {
+        items.push((
+            cpio::newc::Builder::new(d).mode(0o040755),
+            io::Cursor::new(vec![]),
+        ));
+    }
+    for n in VIOLA {
+        let name = format!("viola_{n}.bin");
+        let b = cpio::newc::Builder::new(&format!("usr/lib/firmware/amdgpu/{name}")).mode(0o100644);
+        items.push((b, io::Cursor::new(fs::read(fw.join(name))?)));
+    }
+    let mut f = cpio::write_cpio(items.into_iter(), File::create(out)?)?;
+    let len = f.metadata()?.len() as usize;
+    f.write_all(&vec![0; (512 - len % 512) % 512])?;
+    io::copy(&mut File::open(initrd)?, &mut f)?;
+    Ok(())
+}
+
+fn kexec(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
+    if let Ok(k) = std::env::var("PS5BOOT_KEXEC") {
+        let st = Command::new(&k)
+            .arg("-l")
+            .arg(kernel)
+            .arg(format!("--initrd={}", initrd.display()))
+            .arg(format!("--command-line={cmdline}"))
+            .status()?;
+        if !st.success() {
+            return Err(io::Error::other("kexec -l failed"));
+        }
+        unsafe { libc::umount(c"/mnt".as_ptr()) };
+        Command::new(&k).arg("-e").status()?;
+        return Err(io::Error::other("kexec -e returned"));
+    }
+    let (k, i) = (File::open(kernel)?, File::open(initrd)?);
+    let c = CString::new(cmdline).map_err(io::Error::other)?;
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_kexec_file_load,
+            k.as_raw_fd(),
+            i.as_raw_fd(),
+            c.as_bytes_with_nul().len(),
+            c.as_ptr(),
+            0 as libc::c_ulong,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    drop((k, i));
+    unsafe {
+        libc::umount(c"/mnt".as_ptr());
+        libc::reboot(libc::LINUX_REBOOT_CMD_KEXEC);
+    }
+    Err(io::Error::last_os_error())
+}
+
+fn main() {
+    let o = opts();
+    let dev = find_root(&o);
+    fs::create_dir_all(MNT).ok();
+    mount(&dev, libc::MS_RDONLY)
+        .unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
+    if o.shell {
+        fail("ps5boot.shell is set; root is mounted on /mnt");
+    }
+
+    let dir = ["boot/loader/entries", "loader/entries"]
+        .iter()
+        .map(|d| Path::new(MNT).join(d))
+        .find(|d| d.is_dir())
+        .unwrap_or_else(|| fail(format!("no loader/entries on {}", dev.display())));
+    let list = entries(&dir);
+    let (conf, e) = list.get(o.entry.wrapping_sub(1)).unwrap_or_else(|| {
+        fail(format!(
+            "no BLS entry number {} in {}",
+            o.entry,
+            dir.display()
+        ))
+    });
+    let kernel = resolve(value(&e.linux))
+        .unwrap_or_else(|| fail(format!("kernel of {} not found", conf.display())));
+    let mut initrd = e
+        .initrd
+        .first()
+        .and_then(|i| resolve(value(i)))
+        .unwrap_or_else(|| fail(format!("initrd of {} not found", conf.display())));
+    let mut options: Vec<String> = e
+        .options
+        .iter()
+        .flat_map(|v| value(v).split_whitespace().map(String::from))
+        .collect();
+    let mut extra = vec![];
+    for a in &o.pass {
+        if !options.contains(a) && !extra.contains(a) {
+            extra.push(a.clone());
+        }
+    }
+    options.extend(extra.iter().cloned());
+
+    let var = options
+        .iter()
+        .find_map(|a| a.strip_prefix("ostree=/ostree/boot."))
+        .and_then(|r| r.split('/').nth(1))
+        .map(|s| Path::new(MNT).join("ostree/deploy").join(s).join("var"))
+        .filter(|v| v.is_dir());
+    let keep = |what: &str, from: &Path, to: &str, mode: u32| {
+        let ok = var
+            .as_ref()
+            .is_some_and(|v| remount_rw() && copy(from, &v.join(to), mode).is_ok());
+        log!(
+            "{} {what} in /var",
+            if ok { "kept" } else { "could not keep" }
+        );
+    };
+
+    // Bluetooth pairings from the loader (from /data, which Linux cannot read),
+    // for ps5-bt-sync-stage1.service.
+    if Path::new(BT_SYNC).exists() {
+        keep(
+            "the Bluetooth pairings",
+            Path::new(BT_SYNC),
+            "lib/ps5-bootc/ps5-bt-sync.json",
+            0o600,
+        );
+        let _ = fs::remove_file(BT_SYNC);
+    }
+
+    // PS5 Pro: amdgpu loads the Viola firmware from the deployment's initramfs,
+    // so put it in front as a cpio. Keep a copy in /var for warm reboots.
+    if is_pro() {
+        let fw = Path::new("/lib/firmware/amdgpu");
+        let kept = var
+            .as_ref()
+            .map(|v| v.join("lib/ps5-bootc/firmware/amdgpu"));
+        let src = if has_viola(fw, None) {
+            if let Some(k) = kept.as_ref().filter(|k| !has_viola(k, Some(fw))) {
+                let ok = remount_rw()
+                    && VIOLA.iter().all(|n| {
+                        copy(
+                            &fw.join(format!("viola_{n}.bin")),
+                            &k.join(format!("viola_{n}.bin")),
+                            0o644,
+                        )
+                        .is_ok()
+                    });
+                log!(
+                    "{} the Viola GPU firmware in /var",
+                    if ok { "kept" } else { "could not keep" }
+                );
+            }
+            Some(fw.to_path_buf())
+        } else {
+            kept.filter(|k| has_viola(k, None))
+        };
+        match src {
+            Some(fw) => match viola_initrd(&fw, &initrd, Path::new("/initrd.img")) {
+                Ok(()) => {
+                    initrd = "/initrd.img".into();
+                    log!("passing the Viola GPU firmware to amdgpu");
+                }
+                Err(e) => log!("could not pass the Viola GPU firmware to amdgpu: {e}"),
+            },
+            None => {
+                log!("PS5 Pro without the Viola GPU firmware; amdgpu uses the Cyan Skillfish one")
+            }
+        }
+    }
+
+    // First PS5's IW620 firmware from /data, for ps5-stage-firmware.service.
+    let iw = Path::new("/lib/firmware").join(IW620);
+    let iw_to = format!("lib/ps5-bootc/firmware/{IW620}");
+    if iw.metadata().is_ok_and(|m| m.len() > 0)
+        && var.as_ref().is_some_and(|v| !same(&iw, &v.join(&iw_to)))
+    {
+        keep("the Wi-Fi firmware", &iw, &iw_to, 0o644);
+    }
+
+    let title = e
+        .title
+        .as_ref()
+        .map_or_else(|| conf.display().to_string(), |t| value(t).to_string());
+    log!("booting {title}");
+    if !extra.is_empty() {
+        log!("extra kernel arguments: {}", extra.join(" "));
+    }
+    let err = kexec(&kernel, &initrd, &options.join(" ")).unwrap_err();
+    fail(format!("kexec failed for {}: {err}", conf.display()))
+}
