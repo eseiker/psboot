@@ -153,7 +153,7 @@ mod tests {
 
     #[test]
     fn colocated() {
-        let img = std::env::temp_dir().join(format!("ps5-common-colocated-{}", std::process::id()));
+        let img = std::env::temp_dir().join(format!("ps5-bootc-common-colocated-{}", std::process::id()));
         fs::File::create(&img).unwrap().set_len(64 << 20).unwrap();
         let mut c = Command::new("sfdisk").arg("--quiet").arg(&img).stdin(Stdio::piped()).spawn().unwrap();
         let table =
