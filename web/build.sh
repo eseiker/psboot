@@ -13,8 +13,9 @@ VERSION="$(node -p "require('$UNKERNEL/package.json').version")"
 W="$(mktemp -d)"
 trap 'rm -rf "$W"' EXIT
 
-mkdir -p "$OUT/unkernel" "$OUT/demo" "$OUT/xterm"
+mkdir -p "$OUT/unkernel" "$OUT/demo" "$OUT/xterm" "$OUT/fzstd"
 cp "$HERE"/node_modules/@xterm/xterm/{lib/xterm.js,css/xterm.css} "$OUT/xterm/"
+cp "$HERE"/node_modules/fzstd/esm/index.mjs "$OUT/fzstd/"
 cp "$HERE"/{index.html,page.mjs,host.mjs} "$OUT/"
 cp "$UNKERNEL"/dist/*.mjs "$UNKERNEL"/dist/*.wasm "$OUT/unkernel/"
 cp -r "$UNKERNEL/dist/_chunks" "$OUT/unkernel/"

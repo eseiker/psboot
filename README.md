@@ -89,10 +89,16 @@ kexec: with `psboot.handoff=vsock:<port>` psboot sends the entry's kernel,
 initrd and command line to the host on that vsock port and restarts, and
 the host boots them. `web/host.mjs` is that host, for a page or Node: it
 starts psboot (`web/psboot-init` and an arm64 psboot over unkernel's base
-initramfs), boots the entry it gets with a runtime that takes its kernel
-(unkernel's, for now), and goes back to psboot when that kernel restarts.
-Entries for it are BLS entries whose `linux` is a WebAssembly kernel.
-`web/test.mjs` boots a test disk this way under Node 24.
+initramfs), boots the entry it gets with a runtime that takes its kernel,
+and goes back to psboot when that kernel restarts. An entry's `linux` can
+be a WebAssembly kernel, booted as it is, or an arm64 Linux kernel:
+unkernel's kernel boots in its place with the entry's initramfs (unpacked to
+cpio on the host) and command line, where psboot has written `root=` as a
+device node, since udev does not name unkernel's disks by UUID. bootc
+installs of fedora-bootc and centos-bootc (ostree backend, ext4) boot to a
+login prompt this way; the composefs backend does not mount its image yet.
+`web/test.mjs` boots a test disk this way under Node 24, and the manual
+workflow `bootc-arm64` a bootc install.
 
 The page (`web/index.html`, on this repository's GitHub Pages from main)
 shows psboot's menu on a canvas and the console in a terminal, and boots a

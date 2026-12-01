@@ -2,18 +2,41 @@
 // hands the entry it picks over vsock (psboot.handoff=vsock:<port>, see
 // kexec::hand_off) instead of kexec; the host boots that with a runtime
 // that takes its kernel, and when that kernel restarts, psboot again.
+import { decompress as unzstd } from "fzstd";
 import { bundledBoot, createKernel } from "unkernel";
 
 export const PORT = 4910;
 
-/** What boots an entry's kernel, picked by its bytes. */
+/**
+ * What boots an entry, picked by its kernel's bytes: `take(entry, host)`
+ * gives a function of createKernel's options that boots it, or nothing; it
+ * throws when it should take the entry but cannot. `host.kernel` is
+ * unkernel's kernel.
+ */
 export const runtimes = [
   {
     name: "unkernel",
-    accepts: (kernel) => WebAssembly.Module.imports(kernel).some((i) => i.module === "unkernel"),
-    boot: (kernel, initrd, cmdline, opts) => createKernel({ ...opts, kernel, initrd, cmdline }),
+    async take({ kernel, initrd, cmdline }) {
+      const m = await WebAssembly.compile(kernel).catch(() => null);
+      if (m && WebAssembly.Module.imports(m).some((i) => i.module === "unkernel"))
+        return (opts) => createKernel({ ...opts, kernel: m, initrd, cmdline });
+    },
+  },
+  {
+    // An arm64 Linux kernel: unkernel's kernel boots in its place, with the
+    // entry's initramfs and command line, and runs its arm64 user space.
+    name: "unkernel, for arm64 Linux",
+    async take({ kernel, initrd, cmdline }, host) {
+      if (!arm64(kernel)) return;
+      const rd = flatten(initrd);
+      return (opts) => createKernel({ ...opts, kernel: host.kernel, initrd: rd, cmdline: `${cmdline} console=hvc0` });
+    },
   },
 ];
+
+const ascii = (b, at, n) => new TextDecoder("latin1").decode(b.subarray(at, at + n));
+// The arm64 Image header's magic, or an EFI zboot image (an Image inside).
+const arm64 = (b) => ascii(b, 0x38, 4) === "ARM\x64" || (ascii(b, 0, 2) === "MZ" && ascii(b, 4, 4) === "zimg");
 
 /**
  * Boots psboot from `stage1` (its cpio, laid over unkernel's base initramfs
@@ -29,35 +52,75 @@ export async function boot({ kernel, stage1, cmdline = "", opts = {}, attach = (
     let next = null;
     const vm = await createKernel({ ...opts, kernel, initrd, cmdline: args });
     attach(vm, "psboot");
-    vm.vsock.listen(PORT, (conn) => take(conn).then((e) => (next = e)));
+    vm.vsock.listen(PORT, (conn) => take(conn, { kernel }).then((e) => (next = e)));
     const end = await vm.exited;
     if (end.code !== 2 || !next) return end;
-    const r = next.runtime.boot(next.kernel, next.initrd, next.cmdline, opts);
-    const os = await r;
-    attach(os, next.runtime.name);
+    const os = await next.boot(opts);
+    attach(os, next.name);
     const done = await os.exited;
     if (done.code !== 2) return done;
   }
 }
 
 /** One handoff: the entry, once the host has said it will boot it. */
-async function take(conn) {
+async function take(conn, host) {
   const r = reader(conn.readable);
   const w = conn.writable.getWriter();
   const answer = (s) => w.write(new TextEncoder().encode(s + "\n")).then(() => w.close());
   try {
     if (new TextDecoder().decode(await r.exact(9)) !== "psboot 1\n") throw new Error("not psboot 1");
-    const kernelBytes = await r.field();
-    const initrd = await r.field();
-    const cmdline = new TextDecoder().decode(await r.field());
-    const kernel = await WebAssembly.compile(kernelBytes).catch(() => null);
-    const runtime = kernel && runtimes.find((rt) => rt.accepts(kernel));
-    if (!runtime) throw new Error("no runtime here boots this kernel");
-    await answer("ok");
-    return { runtime, kernel, initrd, cmdline };
+    const entry = { kernel: await r.field(), initrd: await r.field(), cmdline: new TextDecoder().decode(await r.field()) };
+    for (const rt of runtimes) {
+      const boot = await rt.take(entry, host);
+      if (boot) {
+        await answer("ok");
+        return { name: rt.name, boot };
+      }
+    }
+    throw new Error("no runtime here boots this kernel");
   } catch (e) {
     await answer(String(e.message ?? e));
     return null;
+  }
+}
+
+/**
+ * The initramfs as unkernel's kernel unpacks it, cpio or gzip: dracut's are
+ * zstd, often behind an uncompressed early cpio and before a gzip one.
+ */
+function flatten(b) {
+  const parts = [];
+  let at = 0;
+  while (at < b.length) {
+    if (b[at] === 0) at++;
+    else if (ascii(b, at, 5) === "07070") parts.push(b.subarray(at, (at = cpioEnd(b, at))));
+    else if (b.subarray(at, at + 4).join() === "40,181,47,253") parts.push(unzstd(b.subarray(at, (at = zstdEnd(b, at)))));
+    else if (b[at] === 0x1f && b[at + 1] === 0x8b) return concat(...parts, b.subarray(at));
+    else throw new Error(`an initramfs part this host cannot unpack (${ascii(b, at, 6)})`);
+  }
+  return concat(...parts);
+}
+
+/** Where the zstd frame at `at` ends: its header, blocks and checksum. */
+function zstdEnd(b, at) {
+  const fhd = b[at + 4];
+  const [single, check, dict, size] = [(fhd >> 5) & 1, (fhd >> 2) & 1, fhd & 3, fhd >> 6];
+  at += 5 + (single ? 0 : 1) + [0, 1, 2, 4][dict] + (size ? 1 << size : single);
+  for (;;) {
+    const h = b[at] | (b[at + 1] << 8) | (b[at + 2] << 16);
+    at += 3 + (((h >> 1) & 3) === 1 ? 1 : h >> 3);
+    if (h & 1) return at + (check ? 4 : 0);
+  }
+}
+
+function cpioEnd(b, at) {
+  const pad = (n) => (n + 3) & ~3;
+  for (;;) {
+    const hex = (o) => parseInt(ascii(b, at + o, 8), 16);
+    const [size, nlen] = [hex(54), hex(94)];
+    const name = ascii(b, at + 110, nlen - 1);
+    at = pad(pad(at + 110 + nlen) + size);
+    if (name === "TRAILER!!!" || at >= b.length) return at;
   }
 }
 
