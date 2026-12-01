@@ -1,6 +1,8 @@
 //! PS5 stage-1: finds the root, picks a BLS entry, kexecs into it (README).
 use boot_loader_spec::{BLSEntry, BLSValue};
-use ps5_common::root::{Disks, Fs, Part, Sysfs, probe};
+use ps5_common::probe::{Fs, probe};
+use ps5_common::root::{Disks, M2_ROOT, Part, Sysfs, USB_ROOT};
+use ps5_common::{conf, entries};
 use std::cmp::Ordering;
 use std::ffi::CString;
 use std::fs::{self, File};
@@ -14,11 +16,7 @@ use std::time::Duration;
 
 const MNT: &str = "/mnt";
 const INSTALLER: &str = "/usr/bin/ps5-m2-install";
-/// The payload's installer settings; the second from payloads before 0.2.8.
-const INSTALL_CONF: [&str; 2] = ["/ps5-bootc-install.conf", "/ps5-install.conf"];
 const BT_SYNC: &str = "/ps5-bt-sync.json";
-/// On the FAT with the boot files: every root's entries, for the payload to pick from.
-const ENTRIES: &str = "ps5boot-entries.txt";
 const FAT: &str = "/fat";
 const VIOLA: [&str; 8] = ["ce", "me", "mec", "mec2", "pfp", "rlc", "sdma", "sdma1"];
 const IW620: &str = "nxp/pcieuartiw620_combo_v1.bin";
@@ -121,38 +119,35 @@ fn run_installer(root: &str) -> bool {
     }
 }
 
+/// The payload's settings for the installer, when this initramfs has both.
+fn install_conf() -> Option<String> {
+    let conf = fs::read_to_string(Path::new("/").join(conf::INSTALL)).ok();
+    conf.filter(|_| Path::new(INSTALLER).exists())
+}
+
 fn find_root(o: &Opts) -> PathBuf {
     let (mut root, mut fallback) = match &o.root {
         Some(r) => (r.clone(), None),
         None => (
-            "LABEL=ps5root".to_string(),
-            Some("LABEL=ps5root-m2".to_string()),
+            format!("LABEL={USB_ROOT}"),
+            Some(format!("LABEL={M2_ROOT}")),
         ),
     };
+    let conf = install_conf();
+    let mut install = conf.is_some();
     // The SSD shows up at once.
-    let conf_file = INSTALL_CONF.into_iter().find(|c| Path::new(c).exists());
-    let mut install = Path::new(INSTALLER).exists() && conf_file.is_some();
     let wait = o.wait.unwrap_or(if install { 10 } else { 30 });
-    if install {
-        let conf = conf_file
-            .and_then(|c| fs::read_to_string(c).ok())
-            .unwrap_or_default();
-        let label = conf
-            .lines()
-            .find_map(|l| l.trim_end().strip_prefix("label="))
-            .filter(|l| !l.is_empty());
+    if let Some(conf) = &conf {
+        let label = conf::get(conf, "label");
         // The payload's reinstall of the USB drive, whatever cmdline.txt boots.
-        if conf.lines().any(|l| l.trim_end() == "target=usb") {
-            (root, fallback) = (format!("LABEL={}", label.unwrap_or("ps5root")), None);
+        if conf::get(conf, "target") == Some("usb") {
+            (root, fallback) = (format!("LABEL={}", label.unwrap_or(USB_ROOT)), None);
         } else if let Some(l) = label {
             (root, fallback) = (format!("LABEL={l}"), None);
         } else if let Some(f) = fallback.take() {
             root = f;
         }
-        if conf
-            .lines()
-            .any(|l| l.starts_with("dryrun=") && !l.starts_with("dryrun=0"))
-        {
+        if conf::on(conf, "dryrun") {
             if !run_installer(&root) {
                 log!("the dry run failed");
             }
@@ -415,25 +410,29 @@ fn scan() -> (Vec<Root>, Vec<bt::Key>) {
     (roots, keys)
 }
 
-/// Every root's BLS entries into ps5boot-entries.txt on the FAT, one per
-/// line: root, its name, entry id, title, tab-separated.
+/// Every root's BLS entries into ps5boot-entries.txt on the FAT.
 /// Returns how ps5boot.efi= names the FAT, for Linux to mount it on /boot/efi.
 fn write_entries(roots: &[Root]) -> Option<String> {
     let (fat, efi) = mount_fat()?;
-    let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-    let mut out = String::new();
-    for r in roots {
-        for (id, title) in &r.entries {
-            let line = [r.spec.clone(), clean(&r.name), clean(id), clean(title)];
-            out.push_str(&format!("{}\n", line.join("\t")));
-        }
-    }
-    let path = fat.join(ENTRIES);
+    let list: Vec<_> = roots
+        .iter()
+        .flat_map(|r| {
+            r.entries.iter().map(|(id, title)| entries::Entry {
+                root: r.spec.clone(),
+                name: r.name.clone(),
+                id: id.clone(),
+                title: title.clone(),
+            })
+        })
+        .collect();
+    let out = entries::format(&list);
+    let path = fat.join(entries::FILE);
     if fs::read_to_string(&path).ok().as_deref() != Some(out.as_str()) {
         let ok = remount_rw_at(c"/fat") && fs::write(&path, &out).is_ok();
         log!(
-            "{} the boot entries in {ENTRIES}",
-            if ok { "wrote" } else { "could not write" }
+            "{} the boot entries in {}",
+            if ok { "wrote" } else { "could not write" },
+            entries::FILE
         );
     }
     unsafe {
@@ -643,8 +642,7 @@ fn main() {
 fn boot() {
     let o = opts();
     // An entry picked already (the payload's, for one start), the installer, or a shell: no menu.
-    let installing =
-        Path::new(INSTALLER).exists() && INSTALL_CONF.iter().any(|c| Path::new(c).exists());
+    let installing = install_conf().is_some();
     let screen = (o.menu > 0 && o.entry.is_none() && !o.shell && !installing)
         .then(menu::start)
         .flatten();
