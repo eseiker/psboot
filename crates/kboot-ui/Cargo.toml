@@ -9,3 +9,5 @@ publish.workspace = true
 [dependencies]
 kboot-core.workspace = true
 libc.workspace = true
+drm = "0.15"
+fontdue = "0.9"

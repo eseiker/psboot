@@ -1,0 +1,116 @@
+//! Drawing the menu into memory: filled and rounded boxes, text in Inter.
+use fontdue::{Font, FontSettings, Metrics};
+use std::collections::HashMap;
+
+/// 0x00RRGGBB, as XRGB8888 wants it.
+pub struct Canvas {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<u32>,
+}
+
+fn mix(dst: u32, src: u32, a: f32) -> u32 {
+    let ch = |sh: u32| {
+        let (d, s) = (((dst >> sh) & 0xff) as f32, ((src >> sh) & 0xff) as f32);
+        ((d + (s - d) * a).round() as u32) << sh
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
+impl Canvas {
+    pub fn new(w: usize, h: usize) -> Canvas {
+        Canvas { w, h, px: vec![0; w * h] }
+    }
+
+    pub fn fill(&mut self, color: u32) {
+        self.px.fill(color);
+    }
+
+    fn blend(&mut self, x: i64, y: i64, color: u32, a: f32) {
+        if x < 0 || y < 0 || x as usize >= self.w || y as usize >= self.h || a <= 0.0 {
+            return;
+        }
+        let p = &mut self.px[y as usize * self.w + x as usize];
+        *p = if a >= 1.0 { color } else { mix(*p, color, a) };
+    }
+
+    /// A box with round corners of radius `r`, edges smoothed.
+    pub fn rounded(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32, alpha: f32) {
+        let r = r.min(w / 2.0).min(h / 2.0);
+        for py in y.floor() as i64..(y + h).ceil() as i64 {
+            for px in x.floor() as i64..(x + w).ceil() as i64 {
+                // Distance outside the box, its corners rounded; 0.5 px of smoothing.
+                let (cx, cy) = (px as f32 + 0.5, py as f32 + 0.5);
+                let dx = (x + r - cx).max(cx - (x + w - r)).max(0.0);
+                let dy = (y + r - cy).max(cy - (y + h - r)).max(0.0);
+                let edge = (dx * dx + dy * dy).sqrt() - r;
+                let inside = (x - cx).max(cx - x - w).max(y - cy).max(cy - y - h);
+                let cover = (0.5 - edge.max(inside)).clamp(0.0, 1.0);
+                self.blend(px, py, color, cover * alpha);
+            }
+        }
+    }
+}
+
+const REGULAR: &[u8] = include_bytes!("../fonts/Inter-Regular.otf");
+const SEMIBOLD: &[u8] = include_bytes!("../fonts/Inter-SemiBold.otf");
+
+pub struct Fonts {
+    fonts: [Font; 2],
+    glyphs: HashMap<(bool, char, u32), (Metrics, Vec<u8>)>,
+}
+
+impl Fonts {
+    pub fn new() -> Fonts {
+        let load = |b: &[u8]| Font::from_bytes(b, FontSettings::default()).expect("built-in font");
+        Fonts { fonts: [load(REGULAR), load(SEMIBOLD)], glyphs: HashMap::new() }
+    }
+
+    fn glyph(&mut self, bold: bool, c: char, size: f32) -> &(Metrics, Vec<u8>) {
+        let font = &self.fonts[bold as usize];
+        self.glyphs.entry((bold, c, size.to_bits())).or_insert_with(|| font.rasterize(c, size))
+    }
+
+    pub fn width(&mut self, bold: bool, size: f32, s: &str) -> f32 {
+        s.chars().map(|c| self.glyph(bold, c, size).0.advance_width).sum()
+    }
+
+    /// `s`, cut with an ellipsis to fit `max`.
+    pub fn fit(&mut self, bold: bool, size: f32, s: &str, max: f32) -> String {
+        if self.width(bold, size, s) <= max {
+            return s.to_string();
+        }
+        let room = max - self.width(bold, size, "…");
+        let (mut w, mut out) = (0.0, String::new());
+        for c in s.chars() {
+            w += self.glyph(bold, c, size).0.advance_width;
+            if w > room {
+                break;
+            }
+            out.push(c);
+        }
+        out.trim_end().to_string() + "…"
+    }
+
+    /// Draws `s` with its baseline at `y`; returns its width.
+    pub fn text(&mut self, c: &mut Canvas, bold: bool, size: f32, x: f32, y: f32, color: u32, s: &str) -> f32 {
+        let mut pen = x;
+        for ch in s.chars() {
+            let (m, bitmap) = self.glyph(bold, ch, size);
+            let (gx, gy) = (pen.round() as i64 + m.xmin as i64, y.round() as i64 - m.height as i64 - m.ymin as i64);
+            for (i, a) in bitmap.iter().enumerate() {
+                if *a > 0 {
+                    c.blend(gx + (i % m.width) as i64, gy + (i / m.width) as i64, color, *a as f32 / 255.0);
+                }
+            }
+            pen += m.advance_width;
+        }
+        pen - x
+    }
+}
+
+impl Default for Fonts {
+    fn default() -> Fonts {
+        Fonts::new()
+    }
+}

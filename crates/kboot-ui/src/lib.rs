@@ -1,14 +1,20 @@
-//! The boot menu on the console: text on the framebuffer console, input
-//! from evdev (keyboards, game pads by cable or Bluetooth).
-use kboot_core::log;
+//! The boot menu: a picture on the framebuffer or through KMS, else text
+//! on the console; input from evdev (keyboards, game pads by cable or Bluetooth).
+#![allow(clippy::too_many_arguments)]
+use kboot_core::{cmdline, log, name};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
+
+mod fb;
+mod gfx;
+mod kms;
+mod look;
 
 const TTY: &str = "/dev/tty0";
 const KDFONTOP: libc::Ioctl = 0x4b72;
@@ -206,33 +212,113 @@ fn draw(tty: &mut File, title: &str, items: &[Item], sel: usize, left: Option<u6
     let _ = tty.write_all(s.as_bytes());
 }
 
+/// A picture's way to the screen.
+enum Pixels {
+    Fb(fb::Fb),
+    Kms(kms::Kms),
+}
+
+impl Pixels {
+    fn open(how: &str, tty: &File) -> io::Result<Pixels> {
+        match how {
+            "fb" => fb::Fb::open(tty).map(Pixels::Fb),
+            _ => kms::Kms::open().map(Pixels::Kms),
+        }
+    }
+
+    fn size(&self) -> (usize, usize) {
+        match self {
+            Pixels::Fb(f) => (f.w, f.h),
+            Pixels::Kms(k) => (k.w, k.h),
+        }
+    }
+
+    fn show(&mut self, c: &gfx::Canvas) {
+        match self {
+            Pixels::Fb(f) => f.show(c),
+            Pixels::Kms(k) => {
+                if let Err(e) = k.show(c) {
+                    log!("KMS menu: {e}");
+                }
+            }
+        }
+    }
+}
+
+/// Where the menu goes: a picture on /dev/fb0, else through KMS, else text
+/// on the console; <name>.ui=kms tries KMS first, <name>.ui=text only text.
+struct Out {
+    tty: File,
+    pic: Option<(Pixels, gfx::Canvas, gfx::Fonts)>,
+}
+
+impl Out {
+    fn open(mut tty: File) -> Out {
+        let key = format!("{}.ui=", name());
+        let ui = cmdline().split_whitespace().find_map(|a| a.strip_prefix(&key).map(String::from));
+        let order: &[&str] = match ui.as_deref() {
+            Some("text") => &[],
+            Some("kms") => &["kms", "fb"],
+            _ => &["fb", "kms"],
+        };
+        for how in order {
+            match Pixels::open(how, &tty) {
+                Ok(p) => {
+                    let (w, h) = p.size();
+                    return Out { tty, pic: Some((p, gfx::Canvas::new(w, h), gfx::Fonts::new())) };
+                }
+                Err(e) => log!("no {how} menu: {e}"),
+            }
+        }
+        big_font(&tty);
+        let _ = tty.write_all(b"\x1b[2J");
+        Out { tty, pic: None }
+    }
+
+    fn draw(&mut self, title: &str, items: &[Item], sel: usize, left: Option<u64>, notes: &[String]) {
+        match &mut self.pic {
+            Some((p, c, f)) => {
+                look::frame(c, f, title, items, sel, left, notes);
+                p.show(c);
+            }
+            None => draw(&mut self.tty, title, items, sel, left, notes),
+        }
+    }
+
+    /// The console back, empty.
+    fn done(mut self) {
+        self.pic = None;
+        let _ = self.tty.write_all(b"\x1b[2J\x1b[H\x1b[?25h");
+    }
+}
+
 /// Shows the entries until one is picked, or `secs` go by without input.
 /// `notes` gives the lines under them, asked again each second.
 pub fn choose(title: &str, items: &[Item], default: usize, secs: u64, notes: &dyn Fn() -> Vec<String>) -> Choice {
-    let Ok(mut tty) = OpenOptions::new().write(true).open(TTY) else {
+    let Ok(tty) = OpenOptions::new().write(true).open(TTY) else {
         return Choice::Boot(default);
     };
-    big_font(&tty);
-    let _ = tty.write_all(b"\x1b[2J");
+    let mut out = Out::open(tty);
     let mut inputs = Inputs(vec![]);
     inputs.scan();
     let (start, mut sel, mut counting) = (Instant::now(), default, true);
     let mut shown = None;
-    loop {
+    let pick = loop {
         let left = counting.then(|| secs.saturating_sub(start.elapsed().as_secs()));
         if left == Some(0) {
-            break;
+            break Choice::Boot(sel);
         }
         // Each second too, for the notes.
         let now = (sel, left, start.elapsed().as_secs());
         if shown != Some(now) {
-            draw(&mut tty, title, items, sel, left, &notes());
+            out.draw(title, items, sel, left, &notes());
             shown = Some(now);
         }
         // A pad that just connected counts as input.
         if inputs.scan() {
             counting = false;
         }
+        let mut pick = None;
         for k in inputs.keys(Duration::from_millis(100)) {
             counting = false;
             match k {
@@ -240,19 +326,18 @@ pub fn choose(title: &str, items: &[Item], default: usize, secs: u64, notes: &dy
                 Key::Down => sel = (sel + 1).min(items.len() - 1),
                 Key::First => sel = 0,
                 Key::Last => sel = items.len() - 1,
-                Key::Boot => return done(&mut tty, Choice::Boot(sel)),
-                Key::Shell => return done(&mut tty, Choice::Shell),
+                Key::Boot => pick = Some(Choice::Boot(sel)),
+                Key::Shell => pick = Some(Choice::Shell),
                 Key::Other => {}
             }
         }
-    }
-    done(&mut tty, Choice::Boot(sel))
-}
-
-fn done(tty: &mut File, c: Choice) -> Choice {
-    let _ = tty.write_all(b"\x1b[2J\x1b[H\x1b[?25h");
+        if let Some(p) = pick {
+            break p;
+        }
+    };
+    out.done();
     quiet(false);
-    c
+    pick
 }
 
 #[cfg(test)]
