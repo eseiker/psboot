@@ -17,6 +17,9 @@ const INSTALLER: &str = "/usr/bin/ps5-m2-install";
 /// The payload's installer settings; the second from payloads before 0.2.8.
 const INSTALL_CONF: [&str; 2] = ["/ps5-bootc-install.conf", "/ps5-install.conf"];
 const BT_SYNC: &str = "/ps5-bt-sync.json";
+/// On the FAT with the boot files: every root's entries, for the payload to pick from.
+const ENTRIES: &str = "ps5boot-entries.txt";
+const FAT: &str = "/fat";
 const VIOLA: [&str; 8] = ["ce", "me", "mec", "mec2", "pfp", "rlc", "sdma", "sdma1"];
 const IW620: &str = "nxp/pcieuartiw620_combo_v1.bin";
 
@@ -31,7 +34,7 @@ fn fail(msg: impl std::fmt::Display) -> ! {
 
 struct Opts {
     root: Option<String>,
-    entry: usize,
+    entry: String,
     wait: Option<u64>,
     shell: bool,
     pass: Vec<String>,
@@ -46,7 +49,7 @@ fn opts() -> Opts {
     let cmdline = cmdline();
     let mut o = Opts {
         root: None,
-        entry: 1,
+        entry: "1".into(),
         wait: None,
         shell: false,
         pass: vec![],
@@ -57,7 +60,7 @@ fn opts() -> Opts {
             .map_or((arg, None), |(k, v)| (k, Some(v)))
         {
             ("ps5boot.root", Some(v)) => o.root = Some(v.into()),
-            ("ps5boot.entry", Some(v)) => o.entry = v.parse().unwrap_or(1),
+            ("ps5boot.entry", Some(v)) => o.entry = v.into(),
             ("ps5boot.wait", Some(v)) => o.wait = v.parse().ok(),
             ("ps5boot.shell", None) => o.shell = true,
             // "--" would hand the rest to systemd.
@@ -180,13 +183,17 @@ fn find_root(o: &Opts) -> PathBuf {
 }
 
 fn mount(dev: &Path, flags: libc::c_ulong) -> io::Result<()> {
+    mount_at(dev, MNT, flags)
+}
+
+fn mount_at(dev: &Path, at: &str, flags: libc::c_ulong) -> io::Result<()> {
     let fstype = probe(dev).map_or("ext4", |f| f.kind);
     let c = |s: &str| CString::new(s).unwrap();
     let dev = c(dev.to_str().unwrap_or_default());
     let r = unsafe {
         libc::mount(
             dev.as_ptr(),
-            c(MNT).as_ptr(),
+            c(at).as_ptr(),
             c(fstype).as_ptr(),
             flags,
             std::ptr::null(),
@@ -200,10 +207,14 @@ fn mount(dev: &Path, flags: libc::c_ulong) -> io::Result<()> {
 }
 
 fn remount_rw() -> bool {
+    remount_rw_at(c"/mnt")
+}
+
+fn remount_rw_at(at: &std::ffi::CStr) -> bool {
     let r = unsafe {
         libc::mount(
             std::ptr::null(),
-            c"/mnt".as_ptr(),
+            at.as_ptr(),
             std::ptr::null(),
             libc::MS_REMOUNT,
             std::ptr::null(),
@@ -262,6 +273,134 @@ fn entries(dir: &Path) -> Vec<(PathBuf, BLSEntry)> {
     let ver = |e: &BLSEntry| e.version.as_ref().map_or("0", value).to_string();
     v.sort_by(|(pa, a), (pb, b)| vercmp(&ver(b), &ver(a)).then_with(|| pb.cmp(pa)));
     v
+}
+
+fn entries_dir() -> Option<PathBuf> {
+    ["boot/loader/entries", "loader/entries"]
+        .iter()
+        .map(|d| Path::new(MNT).join(d))
+        .find(|d| d.is_dir())
+}
+
+fn options(e: &BLSEntry) -> Vec<String> {
+    e.options
+        .iter()
+        .flat_map(|v| value(v).split_whitespace().map(String::from))
+        .collect()
+}
+
+/// The same entry after updates: ostree's deployment, composefs' image, else the file name.
+fn entry_id(conf: &Path, e: &BLSEntry) -> String {
+    let opts = options(e);
+    let arg = |k: &str| opts.iter().find_map(|a| a.strip_prefix(k));
+    let deployment = arg("ostree=")
+        .and_then(|p| fs::read_link(Path::new(MNT).join(p.trim_start_matches('/'))).ok())
+        .and_then(|l| Some(l.file_name()?.to_string_lossy().into_owned()));
+    deployment
+        .or_else(|| arg("composefs=").map(String::from))
+        .unwrap_or_else(|| {
+            conf.file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        })
+}
+
+fn title(conf: &Path, e: &BLSEntry) -> String {
+    e.title
+        .as_ref()
+        .map_or_else(|| conf.display().to_string(), |t| value(t).to_string())
+}
+
+/// ps5boot.entry=: a number from 1, or an id from ps5boot-entries.txt.
+fn pick<'a>(list: &'a [(PathBuf, BLSEntry)], want: &str, dir: &Path) -> &'a (PathBuf, BLSEntry) {
+    if let Ok(n) = want.parse::<usize>() {
+        return list
+            .get(n.wrapping_sub(1))
+            .unwrap_or_else(|| fail(format!("no BLS entry number {n} in {}", dir.display())));
+    }
+    match list.iter().find(|(p, e)| entry_id(p, e) == want) {
+        Some(x) => x,
+        None => {
+            log!("no BLS entry {want}; booting the default one");
+            list.first()
+                .unwrap_or_else(|| fail(format!("no BLS entries in {}", dir.display())))
+        }
+    }
+}
+
+/// The FAT with the boot files, mounted on /fat: their folder, as the loader looks.
+fn mount_fat() -> Option<PathBuf> {
+    fs::create_dir_all(FAT).ok();
+    for dev in Sysfs.devices() {
+        if probe(&dev).is_none_or(|f| f.kind != "vfat")
+            || mount_at(&dev, FAT, libc::MS_RDONLY).is_err()
+        {
+            continue;
+        }
+        let dir = ["", "PS5/Linux"]
+            .iter()
+            .map(|d| Path::new(FAT).join(d))
+            .find(|d| {
+                ["bzImage", "initrd.img"]
+                    .iter()
+                    .all(|f| d.join(f).is_file())
+            });
+        if dir.is_some() {
+            return dir;
+        }
+        unsafe { libc::umount(c"/fat".as_ptr()) };
+    }
+    None
+}
+
+/// Every root's BLS entries into ps5boot-entries.txt on the FAT, one per
+/// line: root, its name, entry id, title, tab-separated.
+fn write_entries() {
+    let Some(fat) = mount_fat() else { return };
+    let parts = Sysfs.partitions();
+    let mut out = String::new();
+    for dev in Sysfs.devices() {
+        let Some(f) = probe(&dev) else { continue };
+        if mount(&dev, libc::MS_RDONLY).is_err() {
+            continue;
+        }
+        if let Some(dir) = entries_dir() {
+            let part = parts.iter().find(|p| p.dev == dev);
+            let spec = match part.filter(|p| !p.entry.uuid.is_empty()) {
+                Some(p) => format!("PARTUUID={}", p.entry.uuid),
+                None if !f.uuid.is_empty() => format!("UUID={}", f.uuid),
+                None => dev.display().to_string(),
+            };
+            let name = [f.label.as_str(), part.map_or("", |p| p.entry.name.as_str())]
+                .into_iter()
+                .find(|n| !n.is_empty())
+                .map_or_else(|| dev.display().to_string(), String::from);
+            let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+            for (conf, e) in entries(&dir) {
+                let line = [
+                    spec.clone(),
+                    clean(&name),
+                    clean(&entry_id(&conf, &e)),
+                    clean(&title(&conf, &e)),
+                ];
+                out.push_str(&format!("{}\n", line.join("\t")));
+            }
+        }
+        unsafe { libc::umount(c"/mnt".as_ptr()) };
+    }
+    let path = fat.join(ENTRIES);
+    if fs::read_to_string(&path).ok().as_deref() != Some(out.as_str()) {
+        let ok = remount_rw_at(c"/fat") && fs::write(&path, &out).is_ok();
+        log!(
+            "{} the boot entries in {ENTRIES}",
+            if ok { "wrote" } else { "could not write" }
+        );
+    }
+    unsafe {
+        libc::sync();
+        libc::umount(c"/fat".as_ptr());
+    }
 }
 
 /// Relative to /boot, which may be a directory of the root.
@@ -422,25 +561,17 @@ fn boot() {
     let o = opts();
     let dev = find_root(&o);
     fs::create_dir_all(MNT).ok();
+    write_entries();
     mount(&dev, libc::MS_RDONLY)
         .unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
     if o.shell {
         fail("ps5boot.shell is set; root is mounted on /mnt");
     }
 
-    let dir = ["boot/loader/entries", "loader/entries"]
-        .iter()
-        .map(|d| Path::new(MNT).join(d))
-        .find(|d| d.is_dir())
-        .unwrap_or_else(|| fail(format!("no loader/entries on {}", dev.display())));
+    let dir =
+        entries_dir().unwrap_or_else(|| fail(format!("no loader/entries on {}", dev.display())));
     let list = entries(&dir);
-    let (conf, e) = list.get(o.entry.wrapping_sub(1)).unwrap_or_else(|| {
-        fail(format!(
-            "no BLS entry number {} in {}",
-            o.entry,
-            dir.display()
-        ))
-    });
+    let (conf, e) = pick(&list, &o.entry, &dir);
     let kernel = resolve(value(&e.linux))
         .unwrap_or_else(|| fail(format!("kernel of {} not found", conf.display())));
     let mut initrd = e
@@ -448,11 +579,7 @@ fn boot() {
         .first()
         .and_then(|i| resolve(value(i)))
         .unwrap_or_else(|| fail(format!("initrd of {} not found", conf.display())));
-    let mut options: Vec<String> = e
-        .options
-        .iter()
-        .flat_map(|v| value(v).split_whitespace().map(String::from))
-        .collect();
+    let mut options = options(e);
     let mut extra = vec![];
     for a in &o.pass {
         if !options.contains(a) && !extra.contains(a) {
@@ -536,11 +663,7 @@ fn boot() {
         keep("the Wi-Fi firmware", &iw, &iw_to, 0o644);
     }
 
-    let title = e
-        .title
-        .as_ref()
-        .map_or_else(|| conf.display().to_string(), |t| value(t).to_string());
-    log!("booting {title}");
+    log!("booting {}", title(conf, e));
     if !extra.is_empty() {
         log!("extra kernel arguments: {}", extra.join(" "));
     }
