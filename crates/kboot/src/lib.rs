@@ -16,6 +16,8 @@ use std::time::Duration;
 pub fn fail(msg: impl std::fmt::Display) -> ! {
     ui::quiet(false);
     log!("{msg}");
+    // When it is init, its end panics the kernel, which does not wait for the console.
+    unsafe { libc::tcdrain(1) };
     exit(1)
 }
 
