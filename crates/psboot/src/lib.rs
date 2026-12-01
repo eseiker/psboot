@@ -22,7 +22,8 @@ pub fn fail(msg: impl std::fmt::Display) -> ! {
 }
 
 /// What the kernel command line asks of the boot loader: <prefix>.root=,
-/// .entry=, .menu=, .wait=, .shell; `pass` is for the entry's kernel.
+/// .entry=, .menu=, .wait=, .shell, .handoff=vsock:<port>; `pass` is for
+/// the entry's kernel.
 pub struct Opts {
     pub root: Option<String>,
     pub entry: Option<String>,
@@ -30,11 +31,13 @@ pub struct Opts {
     pub menu: u64,
     pub wait: Option<u64>,
     pub shell: bool,
+    /// The host's vsock port that boots the entry instead of kexec ([`kexec::hand_off`]).
+    pub handoff: Option<u32>,
     pub pass: Vec<String>,
 }
 
 pub fn opts(prefix: &str) -> Opts {
-    let mut o = Opts { root: None, entry: None, menu: 8, wait: None, shell: false, pass: vec![] };
+    let mut o = Opts { root: None, entry: None, menu: 8, wait: None, shell: false, handoff: None, pass: vec![] };
     for arg in cmdline().split_whitespace() {
         let (k, v) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
         match (k.strip_prefix(prefix).and_then(|k| k.strip_prefix('.')), v) {
@@ -43,6 +46,7 @@ pub fn opts(prefix: &str) -> Opts {
             (Some("menu"), Some(v)) => o.menu = v.parse().unwrap_or(o.menu),
             (Some("wait"), Some(v)) => o.wait = v.parse().ok(),
             (Some("shell"), None) => o.shell = true,
+            (Some("handoff"), Some(v)) => o.handoff = v.strip_prefix("vsock:").and_then(|p| p.parse().ok()),
             _ => match (k, v) {
                 // "--" would hand the rest to systemd.
                 ("--" | "rw" | "ro" | "rootwait", None) => {}
@@ -344,7 +348,12 @@ pub fn run(p: &'static dyn Platform) -> ! {
         log!("extra kernel arguments: {}", b.extra.join(" "));
     }
     let initrd = luks::with_keys(&b.initrd).unwrap_or_else(|e| fail(format!("cannot add the passphrases: {e}")));
-    let err = kexec::exec(&b.kernel, &initrd, &b.options.join(" "), &bt::stop).unwrap_err();
+    let cmdline = b.options.join(" ");
+    if let Some(port) = o.handoff {
+        let err = kexec::hand_off(port, &b.kernel, &initrd, &cmdline, &bt::stop).unwrap_err();
+        fail(format!("cannot hand {} to the host: {err}", conf.display()))
+    }
+    let err = kexec::exec(&b.kernel, &initrd, &cmdline, &bt::stop).unwrap_err();
     let unsigned = matches!(
         err.raw_os_error(),
         Some(libc::EPERM | libc::EKEYREJECTED | libc::ENOKEY | libc::EBADMSG | libc::ENODATA)

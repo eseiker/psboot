@@ -1,0 +1,82 @@
+// psboot in unkernel under Node: it finds entries on an ext4 disk and hands
+// the one asked for to the host, which boots it; a reboot there comes back
+// to psboot; a kernel no runtime takes is refused. Needs mkfs.ext4, python3.
+// Usage: node test.mjs <psboot for aarch64, static>
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { bundledBoot, openDisk } from "unkernel/node";
+import { boot } from "./host.mjs";
+
+const here = fileURLToPath(new URL(".", import.meta.url));
+const w = mkdtempSync(join(tmpdir(), "psboot-unkernel-"));
+const cpio = (lines) => execFileSync("python3", [join(here, "../tests/cpio.py")], { input: lines.join("\n"), maxBuffer: 1 << 26 });
+const cat = (...parts) => Buffer.concat(parts);
+
+const wasm = readFileSync(fileURLToPath(import.meta.resolve("unkernel/unkernel.wasm")));
+const kernel = await WebAssembly.compile(wasm);
+const stage1 = cpio(["file psboot-init " + join(here, "psboot-init") + " 755", `file bin/psboot ${process.argv[2]} 755`]);
+
+// The entries' system: unkernel's base with an init that says what it got.
+writeFileSync(join(w, "test-init"), `#!/bin/busybox sh
+/bin/busybox mount -t proc proc /proc
+echo "booted: $(/bin/busybox cat /proc/cmdline)"
+case "$(/bin/busybox cat /proc/cmdline)" in *test=again*) /bin/busybox reboot -f ;; esac
+/bin/busybox poweroff -f
+`);
+const root = join(w, "root");
+mkdirSync(join(root, "loader/entries"), { recursive: true });
+writeFileSync(join(root, "unkernel.wasm"), wasm);
+writeFileSync(join(root, "os.cpio"), cat(bundledBoot(kernel).initrd, cpio([`file test-init ${join(w, "test-init")} 755`])));
+writeFileSync(join(root, "vmlinuz"), "MZ not a kernel");
+const entry = (id, linux, test) =>
+  writeFileSync(join(root, `loader/entries/${id}.conf`),
+    `title ${id}\nlinux /${linux}\ninitrd /os.cpio\noptions console=hvc0 rdinit=/test-init test=${test}\n`);
+entry("os", "unkernel.wasm", "os");
+entry("again", "unkernel.wasm", "again");
+entry("native", "vmlinuz", "native");
+execFileSync("mkfs.ext4", ["-q", "-L", "psboot-test", "-d", root, join(w, "disk.img"), "64M"]);
+
+async function run(id, until) {
+  console.log(`\n=== ${id}`);
+  let out = "";
+  const boots = [];
+  const end = await boot({
+    kernel,
+    stage1,
+    cmdline: `psboot.root=LABEL=psboot-test psboot.entry=${id}`,
+    opts: { memoryMiB: 256, disks: [await openDisk(join(w, "disk.img"), { readOnly: true })] },
+    attach(vm, what) {
+      boots.push(what);
+      vm.onOutput((b) => {
+        out += new TextDecoder().decode(b);
+        process.stdout.write(b);
+        if (until?.(out, boots)) vm.stop();
+      });
+      if (until?.(out, boots)) vm.stop();
+    },
+  });
+  return { end, out, boots };
+}
+
+const fails = [];
+const check = (ok, what) => (ok ? console.log(`\nok: ${what}`) : fails.push(what));
+
+let r = await run("os");
+check(r.end.code === 0 && /booted: .*test=os/.test(r.out), "an entry is handed over and boots with its command line");
+check(r.boots.join() === "psboot,unkernel", "psboot, then the entry's kernel");
+
+r = await run("again", (_, boots) => boots.length === 3);
+check(r.boots.join() === "psboot,unkernel,psboot" && /test=again/.test(r.out), "a reboot there comes back to psboot");
+
+r = await run("native", (out) => out.includes("will not boot it"));
+check(/will not boot it: no runtime here boots this kernel/.test(r.out) && r.boots.join() === "psboot",
+  "a kernel no runtime takes is refused, and psboot says so");
+
+rmSync(w, { recursive: true, force: true });
+if (fails.length) {
+  console.log(`\nFAILED: ${fails.join("; ")}`);
+  process.exit(1);
+}

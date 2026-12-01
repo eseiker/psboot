@@ -1,0 +1,9 @@
+{
+  "name": "psboot-web",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "unkernel": "0.3.0-261130-3ef745b"
+  }
+}

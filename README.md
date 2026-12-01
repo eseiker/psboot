@@ -81,6 +81,19 @@ The kernel psboot boots gets the same device tree (kexec passes it on); a
 BLS entry's `devicetree` is not used. The board needs Fedora's kernel to
 support it.
 
+## In a browser
+
+psboot also runs in [unkernel](https://github.com/pithings/unkernel), Linux
+compiled to WebAssembly, which runs arm64 programs as they are. There is no
+kexec: with `psboot.handoff=vsock:<port>` psboot sends the entry's kernel,
+initrd and command line to the host on that vsock port and restarts, and
+the host boots them. `web/host.mjs` is that host, for a page or Node: it
+starts psboot (`web/psboot-init` and an arm64 psboot over unkernel's base
+initramfs), boots the entry it gets with a runtime that takes its kernel
+(unkernel's, for now), and goes back to psboot when that kernel restarts.
+Entries for it are BLS entries whose `linux` is a WebAssembly kernel.
+`web/test.mjs` boots a test disk this way under Node 24.
+
 ## As a library
 
 `crates/psboot` is the binary and a library: a platform implements
@@ -99,7 +112,8 @@ depends on this repository through Cargo's git dependencies.
 ## Test
 
 `tests/qemu.sh` boots psboot in QEMU (UEFI, Secure Boot, BIOS, arm64) and
-takes screenshots of its menu; CI runs it on every pull request
+takes screenshots of its menu, `web/test.mjs` runs it in unkernel; CI runs
+them on every pull request
 (`.github/workflows/tests.yml`).
 
 ## License
@@ -108,4 +122,4 @@ takes screenshots of its menu; CI runs it on every pull request
 by Rasmus Andersson (`crates/psboot-ui/fonts`, OFL-1.1). The images on
 ghcr.io also carry GPL-2.0-only (Fedora's kernel), GPL-2.0 (BusyBox) and
 LGPL-2.1+ (systemd-stub); their sources are Fedora's and Ubuntu's source
-packages.
+packages. unkernel's SDK is MIT and its kernel GPL-2.0.

@@ -1,0 +1,10 @@
+#!/bin/busybox sh
+# psboot as stage 1 in unkernel, on its base initramfs's busybox.
+export PATH=/bin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /run
+psboot
+echo "psboot: dropping to a shell"
+exec sh
