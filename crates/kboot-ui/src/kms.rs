@@ -2,7 +2,7 @@
 //! console uses, in the mode it already has, so the TV does not resync.
 use crate::gfx::Canvas;
 use drm::buffer::DrmFourcc;
-use drm::control::{Device as ControlDevice, Mode, connector, crtc, dumbbuffer::DumbBuffer, framebuffer};
+use drm::control::{ClipRect, Device as ControlDevice, Mode, connector, crtc, dumbbuffer::DumbBuffer, framebuffer};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
@@ -96,6 +96,10 @@ impl Kms {
                 d.copy_from_slice(&s.to_le_bytes());
             }
         }
+        drop(map);
+        // Drivers that copy to the screen (virtio-gpu, USB) need telling; ENOSYS elsewhere.
+        let all = ClipRect::new(0, 0, self.w as u16, self.h as u16);
+        let _ = self.card.dirty_framebuffer(self.fb, &[all]);
         Ok(())
     }
 }

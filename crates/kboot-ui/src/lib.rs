@@ -264,6 +264,7 @@ impl Out {
         for how in order {
             match Pixels::open(how, &tty) {
                 Ok(p) => {
+                    log!("menu through {how}");
                     let (w, h) = p.size();
                     return Out { tty, pic: Some((p, gfx::Canvas::new(w, h), gfx::Fonts::new())) };
                 }
