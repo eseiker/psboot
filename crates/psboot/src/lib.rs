@@ -21,6 +21,21 @@ pub fn fail(msg: impl std::fmt::Display) -> ! {
     exit(1)
 }
 
+/// root= by its node, for a host that boots the entry on this kernel and
+/// these disks: udev names unkernel's (wd*) by neither UUID nor label.
+fn by_node(options: &mut [String]) {
+    for a in options.iter_mut() {
+        let Some(spec) = a.strip_prefix("root=").filter(|s| !s.starts_with("/dev/") || s.starts_with("/dev/disk/"))
+        else {
+            continue;
+        };
+        if let Some(n) = disk::node(spec) {
+            log!("root={spec} is {}", n.display());
+            *a = format!("root={}", n.display());
+        }
+    }
+}
+
 /// What the kernel command line asks of the boot loader: <prefix>.root=,
 /// .entry=, .menu=, .wait=, .shell, .handoff=vsock:<port>; `pass` is for
 /// the entry's kernel.
@@ -348,6 +363,9 @@ pub fn run(p: &'static dyn Platform) -> ! {
         log!("extra kernel arguments: {}", b.extra.join(" "));
     }
     let initrd = luks::with_keys(&b.initrd).unwrap_or_else(|e| fail(format!("cannot add the passphrases: {e}")));
+    if o.handoff.is_some() {
+        by_node(&mut b.options);
+    }
     let cmdline = b.options.join(" ");
     if let Some(port) = o.handoff {
         let err = kexec::hand_off(port, &b.kernel, &initrd, &cmdline, &bt::stop).unwrap_err();

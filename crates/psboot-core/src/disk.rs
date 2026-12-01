@@ -83,7 +83,7 @@ fn peek_at(dev: &Path, at: &str, top: bool) -> io::Result<()> {
 
 /// A root= value's node: LABEL=, UUID=, PARTUUID=, /dev/disk/by-*,
 /// /dev/mapper/<name>, /dev/<vg>/<lv>.
-fn node(spec: &str) -> Option<PathBuf> {
+pub fn node(spec: &str) -> Option<PathBuf> {
     let by =
         [("/dev/disk/by-label/", "LABEL="), ("/dev/disk/by-uuid/", "UUID="), ("/dev/disk/by-partuuid/", "PARTUUID=")];
     if let Some(s) = by.iter().find_map(|(dir, key)| spec.strip_prefix(dir).map(|v| format!("{key}{v}"))) {
