@@ -21,6 +21,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "ps5-bt"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "ps5-image"
 version = "0.1.2"
 
@@ -31,5 +38,6 @@ dependencies = [
  "boot-loader-spec",
  "cpio",
  "libc",
+ "ps5-bt",
  "ps5-image",
 ]

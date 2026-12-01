@@ -1,6 +1,6 @@
 //! PS5 stage-1: finds the root, picks a BLS entry, kexecs into it (README).
 use boot_loader_spec::{BLSEntry, BLSValue};
-use ps5_image::root::{Disks, Sysfs, probe};
+use ps5_image::root::{Disks, Fs, Part, Sysfs, probe};
 use std::cmp::Ordering;
 use std::ffi::CString;
 use std::fs::{self, File};
@@ -27,14 +27,20 @@ macro_rules! log {
     ($($a:tt)*) => { println!("ps5boot: {}", format!($($a)*)) };
 }
 
+use ps5_bt as bt;
+mod menu;
+
 fn fail(msg: impl std::fmt::Display) -> ! {
+    menu::quiet(false);
     log!("{msg}");
     exit(1)
 }
 
 struct Opts {
     root: Option<String>,
-    entry: String,
+    entry: Option<String>,
+    /// Seconds the boot menu waits; 0: no menu.
+    menu: u64,
     wait: Option<u64>,
     shell: bool,
     pass: Vec<String>,
@@ -49,7 +55,8 @@ fn opts() -> Opts {
     let cmdline = cmdline();
     let mut o = Opts {
         root: None,
-        entry: "1".into(),
+        entry: None,
+        menu: 8,
         wait: None,
         shell: false,
         pass: vec![],
@@ -60,7 +67,8 @@ fn opts() -> Opts {
             .map_or((arg, None), |(k, v)| (k, Some(v)))
         {
             ("ps5boot.root", Some(v)) => o.root = Some(v.into()),
-            ("ps5boot.entry", Some(v)) => o.entry = v.into(),
+            ("ps5boot.entry", Some(v)) => o.entry = Some(v.into()),
+            ("ps5boot.menu", Some(v)) => o.menu = v.parse().unwrap_or(o.menu),
             ("ps5boot.wait", Some(v)) => o.wait = v.parse().ok(),
             ("ps5boot.shell", None) => o.shell = true,
             // "--" would hand the rest to systemd.
@@ -330,12 +338,14 @@ fn pick<'a>(list: &'a [(PathBuf, BLSEntry)], want: &str, dir: &Path) -> &'a (Pat
 }
 
 /// The FAT with the boot files, mounted on /fat: their folder, as the loader looks.
-fn mount_fat() -> Option<PathBuf> {
+fn mount_fat() -> Option<(PathBuf, String)> {
     fs::create_dir_all(FAT).ok();
+    let parts = Sysfs.partitions();
     for dev in Sysfs.devices() {
-        if probe(&dev).is_none_or(|f| f.kind != "vfat")
-            || mount_at(&dev, FAT, libc::MS_RDONLY).is_err()
-        {
+        let Some(f) = probe(&dev).filter(|f| f.kind == "vfat") else {
+            continue;
+        };
+        if mount_at(&dev, FAT, libc::MS_RDONLY).is_err() {
             continue;
         }
         let dir = ["", "PS5/Linux"]
@@ -346,20 +356,36 @@ fn mount_fat() -> Option<PathBuf> {
                     .iter()
                     .all(|f| d.join(f).is_file())
             });
-        if dir.is_some() {
-            return dir;
+        if let Some(d) = dir {
+            return Some((d, spec(&dev, parts.iter().find(|p| p.dev == dev), &f)));
         }
         unsafe { libc::umount(c"/fat".as_ptr()) };
     }
     None
 }
 
-/// Every root's BLS entries into ps5boot-entries.txt on the FAT, one per
-/// line: root, its name, entry id, title, tab-separated.
-fn write_entries() {
-    let Some(fat) = mount_fat() else { return };
+struct Root {
+    dev: PathBuf,
+    /// How ps5boot.root= names it.
+    spec: String,
+    name: String,
+    /// Id and title, in ps5boot.entry= order.
+    entries: Vec<(String, String)>,
+}
+
+/// Every root with BLS entries, and the Bluetooth link keys in their /var.
+/// How ps5boot.root= and ps5boot.efi= name a file system.
+fn spec(dev: &Path, part: Option<&Part>, f: &Fs) -> String {
+    match part.filter(|p| !p.entry.uuid.is_empty()) {
+        Some(p) => format!("PARTUUID={}", p.entry.uuid),
+        None if !f.uuid.is_empty() => format!("UUID={}", f.uuid),
+        None => dev.display().to_string(),
+    }
+}
+
+fn scan() -> (Vec<Root>, Vec<bt::Key>) {
     let parts = Sysfs.partitions();
-    let mut out = String::new();
+    let (mut roots, mut keys) = (vec![], vec![]);
     for dev in Sysfs.devices() {
         let Some(f) = probe(&dev) else { continue };
         if mount(&dev, libc::MS_RDONLY).is_err() {
@@ -367,27 +393,40 @@ fn write_entries() {
         }
         if let Some(dir) = entries_dir() {
             let part = parts.iter().find(|p| p.dev == dev);
-            let spec = match part.filter(|p| !p.entry.uuid.is_empty()) {
-                Some(p) => format!("PARTUUID={}", p.entry.uuid),
-                None if !f.uuid.is_empty() => format!("UUID={}", f.uuid),
-                None => dev.display().to_string(),
-            };
+            let spec = spec(&dev, part, &f);
             let name = [f.label.as_str(), part.map_or("", |p| p.entry.name.as_str())]
                 .into_iter()
                 .find(|n| !n.is_empty())
                 .map_or_else(|| dev.display().to_string(), String::from);
-            let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-            for (conf, e) in entries(&dir) {
-                let line = [
-                    spec.clone(),
-                    clean(&name),
-                    clean(&entry_id(&conf, &e)),
-                    clean(&title(&conf, &e)),
-                ];
-                out.push_str(&format!("{}\n", line.join("\t")));
-            }
+            let entries = entries(&dir)
+                .iter()
+                .map(|(c, e)| (entry_id(c, e), title(c, e)))
+                .collect();
+            roots.push(Root {
+                dev: dev.clone(),
+                spec,
+                name,
+                entries,
+            });
+            keys.extend(bt::keys_bluez(Path::new(MNT)));
         }
         unsafe { libc::umount(c"/mnt".as_ptr()) };
+    }
+    (roots, keys)
+}
+
+/// Every root's BLS entries into ps5boot-entries.txt on the FAT, one per
+/// line: root, its name, entry id, title, tab-separated.
+/// Returns how ps5boot.efi= names the FAT, for Linux to mount it on /boot/efi.
+fn write_entries(roots: &[Root]) -> Option<String> {
+    let (fat, efi) = mount_fat()?;
+    let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+    let mut out = String::new();
+    for r in roots {
+        for (id, title) in &r.entries {
+            let line = [r.spec.clone(), clean(&r.name), clean(id), clean(title)];
+            out.push_str(&format!("{}\n", line.join("\t")));
+        }
     }
     let path = fat.join(ENTRIES);
     if fs::read_to_string(&path).ok().as_deref() != Some(out.as_str()) {
@@ -401,6 +440,49 @@ fn write_entries() {
         libc::sync();
         libc::umount(c"/fat".as_ptr());
     }
+    Some(efi)
+}
+
+/// The boot menu, when there is a screen: the root and entry number picked.
+fn menu(screen: menu::Screen, roots: &[Root], dev: &Path, secs: u64) -> Option<(PathBuf, String)> {
+    if !screen.wait() {
+        return None;
+    }
+    let mut items = vec![];
+    let mut at = vec![];
+    for r in roots {
+        for (n, (_, title)) in r.entries.iter().enumerate() {
+            items.push(menu::Item {
+                title: title.clone(),
+                root: r.name.clone(),
+            });
+            at.push((r.dev.clone(), (n + 1).to_string()));
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let default = roots
+        .iter()
+        .take_while(|r| r.dev != dev)
+        .map(|r| r.entries.len())
+        .sum::<usize>();
+    match menu::choose(&items, default.min(items.len() - 1), secs) {
+        menu::Choice::Boot(i) => Some(at[i].clone()),
+        menu::Choice::Shell => fail("shell from the boot menu"),
+    }
+}
+
+/// The stage-1 the entry's deployment carries (ps5-platform), for its kernel.
+fn deployment_stage1(options: &[String]) -> Option<PathBuf> {
+    let root = options
+        .iter()
+        .find_map(|a| a.strip_prefix("ostree="))
+        .map_or_else(
+            || PathBuf::from(MNT),
+            |p| Path::new(MNT).join(p.trim_start_matches('/')),
+        );
+    Some(root.join("usr/lib/ps5-boot/stage1.img")).filter(|f| f.is_file())
 }
 
 /// Relative to /boot, which may be a directory of the root.
@@ -505,6 +587,7 @@ fn kexec_load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
 fn kexec(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
     kexec_load(kernel, initrd, cmdline)?;
     unsafe { libc::umount(c"/mnt".as_ptr()) };
+    bt::stop();
     if let Ok(k) = std::env::var("PS5BOOT_KEXEC") {
         Command::new(&k).arg("-e").status()?;
         return Err(io::Error::other("kexec -e returned"));
@@ -559,9 +642,30 @@ fn main() {
 
 fn boot() {
     let o = opts();
-    let dev = find_root(&o);
+    // An entry picked already (the payload's, for one start), the installer, or a shell: no menu.
+    let installing =
+        Path::new(INSTALLER).exists() && INSTALL_CONF.iter().any(|c| Path::new(c).exists());
+    let screen = (o.menu > 0 && o.entry.is_none() && !o.shell && !installing)
+        .then(menu::start)
+        .flatten();
+    let pairings = fs::read_to_string(BT_SYNC).unwrap_or_default();
+    let mut dev = find_root(&o);
     fs::create_dir_all(MNT).ok();
-    write_entries();
+    let (roots, stored) = scan();
+    let efi = write_entries(&roots).map(|s| format!("ps5boot.efi={s}"));
+    let mut want = o.entry.clone().unwrap_or_else(|| "1".into());
+    if let Some(s) = screen {
+        let mut keys = bt::keys_json(&pairings);
+        for k in stored {
+            if !keys.iter().any(|x| x.peer == k.peer) {
+                keys.push(k);
+            }
+        }
+        bt::start(keys, || ps5_image::kmod::load("bt.list"));
+        if let Some((d, n)) = menu(s, &roots, &dev, o.menu) {
+            (dev, want) = (d, n);
+        }
+    }
     mount(&dev, libc::MS_RDONLY)
         .unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
     if o.shell {
@@ -571,7 +675,7 @@ fn boot() {
     let dir =
         entries_dir().unwrap_or_else(|| fail(format!("no loader/entries on {}", dev.display())));
     let list = entries(&dir);
-    let (conf, e) = pick(&list, &o.entry, &dir);
+    let (conf, e) = pick(&list, &want, &dir);
     let kernel = resolve(value(&e.linux))
         .unwrap_or_else(|| fail(format!("kernel of {} not found", conf.display())));
     let mut initrd = e
@@ -581,7 +685,12 @@ fn boot() {
         .unwrap_or_else(|| fail(format!("initrd of {} not found", conf.display())));
     let mut options = options(e);
     let mut extra = vec![];
-    for a in &o.pass {
+    let has_efi = |l: &[String]| l.iter().any(|a| a.starts_with("ps5boot.efi="));
+    for a in o
+        .pass
+        .iter()
+        .chain(efi.iter().filter(|_| !has_efi(&o.pass)))
+    {
         if !options.contains(a) && !extra.contains(a) {
             extra.push(a.clone());
         }
@@ -663,6 +772,30 @@ fn boot() {
         keep("the Wi-Fi firmware", &iw, &iw_to, 0o644);
     }
 
+    // After amdgpu ran here, the next kernel's console gets no picture; after a
+    // stage-1 without it (as on reboots), it does. So through the deployment's.
+    if Path::new("/sys/module/amdgpu").exists()
+        && let Some(stage1) = deployment_stage1(&options)
+    {
+        let spec = roots
+            .iter()
+            .find(|r| r.dev == dev)
+            .map_or_else(|| dev.display().to_string(), |r| r.spec.clone());
+        let skip = ["ps5boot.root=", "ps5boot.entry=", "ps5boot.menu="];
+        let mut args: Vec<String> = cmdline()
+            .split_whitespace()
+            .filter(|a| !skip.iter().any(|p| a.starts_with(p)))
+            .map(String::from)
+            .collect();
+        args.push(format!("ps5boot.root={spec}"));
+        args.push(format!("ps5boot.entry={}", entry_id(conf, e)));
+        if !has_efi(&args) {
+            args.extend(efi.clone());
+        }
+        log!("booting {} through its stage-1", title(conf, e));
+        let err = kexec(&kernel, &stage1, &args.join(" ")).unwrap_err();
+        log!("kexec into {} failed: {err}", stage1.display());
+    }
     log!("booting {}", title(conf, e));
     if !extra.is_empty() {
         log!("extra kernel arguments: {}", extra.join(" "));
