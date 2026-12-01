@@ -23,6 +23,7 @@
 # U-Boot would), no screen, the menu and keys on the serial console; and
 # "net", the same with entries, kernel and initrd from an HTTP server named
 # by DHCP's boot file, the wired drivers from an addon on the disk.
+# HOSTAP=<build/hostap.sh's out> adds a network boot over Wi-Fi (mac80211_hwsim, hostapd, WPA3).
 # On arm64 (ARCH=aarch64, default: this machine's) OVMF is AAVMF; no BIOS, Secure Boot or LUKS runs.
 # Usage: tests/qemu.sh <psboot, static> <dir with boot/vmlinuz-* or (usr/)lib/modules/*/vmlinuz, and the modules> <out>
 # KVM=1 uses /dev/kvm.
@@ -70,19 +71,51 @@ base() {
         "nod /dev/console 600 c 5 1" "nod /dev/null 666 c 1 3" "file /bin/busybox $BUSYBOX 755" "slink /bin/sh busybox"
 }
 
-mkdir -p "$W/mods"
-i=0
+mods() { # <dir> <module>...: them and what they need, in load order, as <dir>/NN.ko
+    local dir="$1" i=0
+    shift
+    mkdir -p "$dir"
+    for m in "$@"; do modprobe -S "$KVER" -d "$MODS" --show-depends "$m" 2>/dev/null || true; done |
+        awk '$1 == "insmod" && !seen[$2]++' | while read -r _ ko _; do
+        i=$((i + 1))
+        case "$ko" in
+        *.zst) zstd -q -d -c "$ko" > "$dir/$(printf %02d $i).ko" ;;
+        *.xz) xz -d -c "$ko" > "$dir/$(printf %02d $i).ko" ;;
+        *) cp "$ko" "$dir/$(printf %02d $i).ko" ;;
+        esac
+    done
+}
 # vfat and its default iocharset are modules on most distribution kernels.
 # dm-crypt finds its ciphers by name, which needs no modprobe when they are loaded.
-for m in virtio-gpu virtio_input vfat nls_iso8859-1 dm-crypt xts aesni-intel; do modprobe -S "$KVER" -d "$MODS" --show-depends $m 2>/dev/null || true; done |
-    awk '$1 == "insmod" && !seen[$2]++' | while read -r _ ko _; do
-    i=$((i + 1))
-    case "$ko" in
-    *.zst) zstd -q -d -c "$ko" > "$W/mods/$(printf %02d $i).ko" ;;
-    *.xz) xz -d -c "$ko" > "$W/mods/$(printf %02d $i).ko" ;;
-    *) cp "$ko" "$W/mods/$(printf %02d $i).ko" ;;
-    esac
-done
+mods "$W/mods" virtio-gpu virtio_input vfat nls_iso8859-1 dm-crypt xts aesni-intel
+
+# HOSTAP=<dir with static wpa_supplicant and hostapd, from build/hostap.sh>:
+# the wifi run. mac80211_hwsim's two radios: an access point with DHCP and
+# HTTP on wlan1, set up by the initrd; psboot joins it on wlan0 with the
+# network NetworkManager knows on the root.
+WIFI=()
+if [ -n "${HOSTAP:-}" ]; then
+    HOSTAP="$(realpath "$HOSTAP")"
+    # mac80211 asks for its ciphers (CCMP, BIP) by name.
+    mods "$W/wifi" mac80211_hwsim ccm cmac gcm
+    ls "$W"/wifi/*.ko > /dev/null || { echo "HOSTAP: no mac80211_hwsim in $MODS"; exit 1; }
+    mkdir -p "$W/srv/loader/entries"
+    cp "$VMLINUZ" "$W/srv/vmlinuz"
+    for v in 1 2; do
+        printf '%s\n' "title Wi-Fi entry $v" "linux /vmlinuz" "initrd /final.img" "options console=$CON psboot-test=wifi-$v" \
+            > "$W/srv/loader/entries/wifi-$v.conf"
+        echo "loader/entries/wifi-$v.conf" >> "$W/srv/entries.txt"
+    done
+    printf '%s\n' interface=wlan1 driver=nl80211 ssid=psboot-test hw_mode=g channel=6 wpa=2 "wpa_key_mgmt=WPA-PSK SAE" \
+        rsn_pairwise=CCMP ieee80211w=1 "wpa_passphrase=psboot wifi 42" > "$W/hostapd.conf"
+    printf '%s\n' "start 10.9.0.10" "end 10.9.0.20" "interface wlan1" "lease_file /tmp/leases" \
+        "boot_file http://10.9.0.1/entries.txt" > "$W/udhcpd.conf"
+    WIFI=("dir /usr 755" "dir /usr/sbin 755" "dir /etc 755" "dir /etc/psboot 755" "dir /etc/psboot/features 755"
+        "dir /tmp 755" "dir /lib/wifi 755" "file /usr/sbin/wpa_supplicant $HOSTAP/wpa_supplicant 755"
+        "file /usr/sbin/hostapd $HOSTAP/hostapd 755" "file /etc/hostapd.conf $W/hostapd.conf 644"
+        "file /etc/udhcpd.conf $W/udhcpd.conf 644")
+    for m in "$W"/wifi/*.ko; do WIFI+=("file /lib/wifi/${m##*/} $m 644"); done
+fi
 
 cat > "$W/init" <<'INIT'
 #!/bin/sh
@@ -91,14 +124,17 @@ mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
 for m in /lib/*.ko; do insmod "$m"; done
+if grep -q psboot-test.wifi /proc/cmdline; then
+    for m in /lib/wifi/*.ko; do insmod "$m"; done
+    ip link set lo up
+    ip addr add 10.9.0.1/24 dev wlan1
+    hostapd -B /etc/hostapd.conf > /dev/null
+    udhcpd /etc/udhcpd.conf
+    httpd -p 10.9.0.1:80 -h /srv
+    : > /etc/psboot/features/wifi
+fi
 exec /bin/psboot
 INIT
-{
-    base
-    echo "file /init $W/init 755"
-    echo "file /bin/psboot $PSBOOT 755"
-    for m in "$W"/mods/*.ko; do echo "file /lib/${m##*/} $m 644"; done
-} | t cpio > "$W/psboot.img"
 
 cat > "$W/final" <<'INIT'
 #!/bin/sh
@@ -119,6 +155,18 @@ INIT
     echo "file /init $W/final 755"
 } | t cpio > "$W/final.img"
 
+{
+    base
+    echo "file /init $W/init 755"
+    echo "file /bin/psboot $PSBOOT 755"
+    for m in "$W"/mods/*.ko; do echo "file /lib/${m##*/} $m 644"; done
+    if [ -n "${HOSTAP:-}" ]; then
+        printf '%s\n' "${WIFI[@]}" "dir /srv 755" "dir /srv/loader 755" "dir /srv/loader/entries 755" \
+            "file /srv/final.img $W/final.img 644"
+        for f in vmlinuz entries.txt loader/entries/wifi-1.conf loader/entries/wifi-2.conf; do echo "file /srv/$f $W/srv/$f 644"; done
+    fi
+} | t cpio > "$W/psboot.img"
+
 # The root: one BLS entry, kernel and initrd under /boot.
 mkdir -p "$W/root/boot/loader/entries"
 cp "$VMLINUZ" "$W/root/boot/vmlinuz"
@@ -129,6 +177,10 @@ linux /boot/vmlinuz
 initrd /boot/final.img
 options console=$CON psboot-test=final
 CONF
+# The network the wifi run joins, as NetworkManager keeps it.
+mkdir -p "$W/root/etc/NetworkManager/system-connections"
+printf '%s\n' "[connection]" "id=psboot-test" "type=wifi" "[wifi]" "ssid=psboot-test" "[wifi-security]" "key-mgmt=wpa-psk" \
+    "psk=psboot wifi 42" > "$W/root/etc/NetworkManager/system-connections/psboot-test.nmconnection"
 # Under Secure Boot: the same kernel unsigned, and signed with the test's
 # own key. Their names sort after test.conf.
 if [ -n "${OVMF_SB:-}" ]; then
@@ -242,13 +294,13 @@ vars() {
 # psboot on a FAT partition of an MBR disk, started by SYSLINUX.
 bios_disk() { # <kernel arguments>
     rm -f "$W/fat.img" "$W/boot.img"
-    truncate -s 63M "$W/fat.img"
+    truncate -s 127M "$W/fat.img"
     mkfs.vfat -n PSBOOT -h 2048 "$W/fat.img" > /dev/null
     syslinux --install "$W/fat.img"
     printf '%s\n' "DEFAULT psboot" "LABEL psboot" "  LINUX /vmlinuz" "  INITRD /psboot.img" "  APPEND $1" > "$W/syslinux.cfg"
     mcopy -i "$W/fat.img" "$VMLINUZ" ::/vmlinuz
     mcopy -i "$W/fat.img" "$W/psboot.img" "$W/syslinux.cfg" ::/
-    truncate -s 64M "$W/boot.img"
+    truncate -s 128M "$W/boot.img"
     printf 'label: dos\nstart=2048, type=c, bootable\n' | sfdisk -q "$W/boot.img"
     dd if="$W/fat.img" of="$W/boot.img" bs=512 seek=2048 conv=notrunc status=none
     dd if="$SYSLINUX/mbr/mbr.bin" of="$W/boot.img" bs=440 count=1 conv=notrunc status=none
@@ -309,8 +361,9 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
     else
         boot=(-kernel "$KERNEL" -initrd "$W/psboot.img" -append "$cmdline")
     fi
-    # NET=<URL>: a NIC whose DHCP server gives that as the boot file.
+    # NET=<URL>: a NIC whose DHCP server gives that as the boot file; the wifi run has no NIC.
     [ -z "${NET:-}" ] || disks+=(-nic "user,model=virtio-net-pci,bootfile=$NET")
+    [[ "$args" != *psboot-test.wifi* ]] || disks+=(-nic none)
     "${QEMU[@]}" -m 2048 -smp 2 -no-reboot -display none "${gpu[@]}" -device virtio-tablet-pci "${disks[@]}" "${boot[@]}" \
         "${serial[@]}" -qmp "unix:$W/qmp,server,nowait" -pidfile "$W/pid" -daemonize
     # An entry given on the command line skips the menu.
@@ -350,6 +403,11 @@ if [ "$ARCH" != aarch64 ]; then
     POINT=1 run pointer "PSBOOT-QEMU-FINAL.*psboot-test=(own|unsigned|uki-entry|uki-type2)" "psboot.root=LABEL=kroot psboot.theme=classic"
     grep -aq "psboot: themes: classic" "$OUT/pointer.log" || { echo "pointer: no theme from the ESP"; exit 1; }
     run uki-type2 "PSBOOT-QEMU-FINAL.*psboot-test=uki-type2" "psboot.root=LABEL=KESP psboot.entry=2"
+fi
+if [ -n "${HOSTAP:-}" ]; then
+    # Wi-Fi: the entries, kernel and initrd from the access point's HTTP server, named by its DHCP's boot file.
+    run wifi "PSBOOT-QEMU-FINAL.*psboot-test=wifi-2" "psboot.root=net psboot.entry=wifi-2 psboot-test.wifi"
+    grep -aE "psboot: (Wi-Fi|network)" "$OUT/wifi.log"
 fi
 if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ]; then
     # fb0 and KMS both find virtio-gpu's output unlit after it took over from the firmware's.

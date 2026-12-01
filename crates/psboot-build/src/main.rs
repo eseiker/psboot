@@ -8,7 +8,8 @@
 //! Usage: psboot-build <psboot, static> <tree with (usr/)lib/modules/<kver>> <out> [<kernel arguments>]
 //! ARCH=x86_64|aarch64 (default: this machine's); BUSYBOX=<static busybox>; WITH=<features in the
 //! initramfs, comma-separated>; FIRMWARE=1: the features' firmware from the tree's (usr/)lib/firmware,
-//! else psboot reads it from the disk; UKIFY_ARGS: more ukify arguments (signing).
+//! else psboot reads it from the disk; UKIFY_ARGS: more ukify arguments (signing); WPA_SUPPLICANT=<static
+//! wpa_supplicant> (build/hostap.sh) for the wifi addon.
 //! psboot-build kernel <vmlinuz> <out>: arm64's plain Image, which U-Boot's booti and QEMU's -kernel take.
 use psboot_core::cpio::{self, Entry};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +29,8 @@ struct Set {
     name: &'static str,
     dirs: &'static [&'static str],
     always: &'static [&'static str],
+    /// Programs: the variable naming the file, and where it goes.
+    bins: &'static [(&'static str, &'static str)],
 }
 
 const BASE: &[&str] = &[
@@ -73,7 +76,7 @@ const BASE_ARM: &[&str] = &[
     "drivers/usb/phy",
 ];
 const FEATURES: &[Set] = &[
-    Set { name: "bt", dirs: &["drivers/bluetooth", "net/bluetooth"], always: &["hidp"] },
+    Set { name: "bt", dirs: &["drivers/bluetooth", "net/bluetooth"], always: &["hidp"], bins: &[] },
     // Wired: the common PC and board adapters, USB ones and VMs'; all of drivers/net/ethernet is 15 MB.
     Set {
         name: "net",
@@ -94,6 +97,27 @@ const FEATURES: &[Set] = &[
             "net/packet",
         ],
         always: &["af_packet"],
+        bins: &[],
+    },
+    // Wi-Fi: the common PC, USB and board chips' drivers, and wpa_supplicant.
+    Set {
+        name: "wifi",
+        dirs: &[
+            "drivers/net/wireless/ath/ath9k",
+            "drivers/net/wireless/ath/ath10k",
+            "drivers/net/wireless/ath/ath11k",
+            "drivers/net/wireless/broadcom/brcm80211",
+            "drivers/net/wireless/intel/iwlwifi",
+            "drivers/net/wireless/mediatek/mt76",
+            "drivers/net/wireless/realtek/rtl8xxxu",
+            "drivers/net/wireless/realtek/rtw88",
+            "drivers/net/wireless/realtek/rtw89",
+            "drivers/net/wireless/virtual/mac80211_hwsim",
+            "net/mac80211",
+            "net/wireless",
+        ],
+        always: &[],
+        bins: &[("WPA_SUPPLICANT", "usr/sbin/wpa_supplicant")],
     },
 ];
 
@@ -229,6 +253,12 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
         }
         if let Some(s) = set {
             add(&format!("etc/psboot/features/{}", s.name), Some(s.name), (s.always.join("\n") + "\n").as_bytes())?;
+            for (var, to) in s.bins {
+                match env(var) {
+                    f if f.is_empty() => eprintln!("{}: no {var}, no {to}", s.name),
+                    f => add(to, Some(s.name), &fs::read(&f).map_err(|e| format!("{f}: {e}"))?)?,
+                }
+            }
         }
         sizes.push((what.unwrap_or("base"), mods.len()));
     }
@@ -281,7 +311,8 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
                 list.push(x);
             }
         }
-        list.push((rel, cpio::FILE | 0o644, b));
+        let mode = if rel.starts_with("usr/sbin/") { 0o755 } else { 0o644 };
+        list.push((rel, cpio::FILE | mode, b));
     }
     let pack = |list: &Files, to: &Path| -> Result {
         let c = cpio::write(list.iter().map(|(n, m, b)| Entry::new(n, *m, b)));

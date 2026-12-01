@@ -5,6 +5,8 @@
 mod bluetooth;
 #[cfg(feature = "net")]
 mod network;
+#[cfg(feature = "wifi")]
+mod wifi;
 
 #[cfg(feature = "bt")]
 pub use psboot_bt as bt;
@@ -174,6 +176,9 @@ pub trait Feature: Sync {
     /// Each root while they are scanned, mounted on /mnt.
     fn scanning(&self, _root: &Path) {}
 
+    /// The disks are scanned.
+    fn scanned(&self, _p: &'static dyn Platform) {}
+
     /// Roots besides the disks', after the scan.
     fn roots(&self) -> Vec<Root> {
         vec![]
@@ -202,6 +207,8 @@ static FEATURES: &[&dyn Feature] = &[
     &bluetooth::BT,
     #[cfg(feature = "net")]
     &network::NET,
+    #[cfg(feature = "wifi")]
+    &wifi::WIFI,
 ];
 
 pub fn features() -> &'static [&'static dyn Feature] {
@@ -352,6 +359,7 @@ pub fn run(p: &'static dyn Platform) -> ! {
     fs::create_dir_all(MNT).ok();
     lvm::activate();
     let mut roots = disk::scan(&mut |m| features().iter().for_each(|f| f.scanning(m)));
+    features().iter().for_each(|f| f.scanned(p));
     roots.extend(features().iter().flat_map(|f| f.roots()));
     if net {
         dev = roots

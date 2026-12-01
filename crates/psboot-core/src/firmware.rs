@@ -9,9 +9,15 @@ use std::path::{Path, PathBuf};
 
 const AT: &str = "/run/psboot-firmware";
 
+const PATH: &str = "/sys/module/firmware_class/parameters/path";
+
 /// Mounts the first file system with a firmware directory, of `first`
-/// then of the others, and points the kernel at it; true when one has.
+/// then of the others, and points the kernel at it; true when one has,
+/// now or before.
 pub fn from(first: &[PathBuf]) -> bool {
+    if fs::read_to_string(PATH).is_ok_and(|p| !p.trim().is_empty()) {
+        return true;
+    }
     fs::create_dir_all(AT).ok();
     let mut others = Sysfs.devices();
     others.retain(|d| !first.contains(d));
@@ -20,7 +26,7 @@ pub fn from(first: &[PathBuf]) -> bool {
             continue;
         }
         if let Some(dir) = find(Path::new(AT))
-            && fs::write("/sys/module/firmware_class/parameters/path", dir.as_os_str().as_encoded_bytes()).is_ok()
+            && fs::write(PATH, dir.as_os_str().as_encoded_bytes()).is_ok()
         {
             log!("firmware from {}", dev.display());
             return true;
@@ -32,7 +38,7 @@ pub fn from(first: &[PathBuf]) -> bool {
 
 /// Before the root is mounted to boot it.
 pub fn release() {
-    let _ = fs::write("/sys/module/firmware_class/parameters/path", "\n");
+    let _ = fs::write(PATH, "\n");
     umount(c"/run/psboot-firmware");
 }
 

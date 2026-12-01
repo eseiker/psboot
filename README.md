@@ -39,8 +39,9 @@ PS5 stage-1 (`ps5boot`) is psboot with the PS5's part on top.
 fedora-bootc): `psboot-<arch>.efi`, a unified kernel image for UEFI,
 `psboot-<arch>.linux` with `psboot-<arch>.initrd` for anything that starts a
 kernel itself (SYSLINUX, U-Boot), and the addons
-`psboot-<arch>-bt.cpio.zst` (Bluetooth) and `psboot-<arch>-net.cpio.zst`
-(wired network). The initramfs has psboot and the modules for
+`psboot-<arch>-bt.cpio.zst` (Bluetooth), `psboot-<arch>-net.cpio.zst`
+(wired network) and `psboot-<arch>-wifi.cpio.zst` (Wi-Fi, with
+wpa_supplicant). The initramfs has psboot and the modules for
 disks, USB, input and file systems (on arm64 also SoC USB, PHYs, clocks and
 the like), which psboot loads as devices show up. Firmware comes from an OS
 on the disks: with the menu up, psboot points the kernel at the first
@@ -81,16 +82,19 @@ modules to load that no device asks for (`hidp` for `bt`). An addon whose
 Bluetooth pad in the menu, copy `psboot-<arch>-bt.cpio.zst` to
 `psboot/addons/` next to `psboot.efi`. `WITH=bt psboot-build ...` puts it
 in the initramfs instead, and `FIRMWARE=1` puts the firmware its drivers name
-in the addon, for machines with no OS on the disks.
+in the addon, for machines with no OS on the disks. The Wi-Fi addon takes
+`WPA_SUPPLICANT=<static wpa_supplicant>`, which `build/hostap.sh` builds.
 
 With the network addon psboot also boots from an HTTP server, as PXE
-would: it takes an address by DHCP on the first wired link with a cable,
+would: it takes an address by DHCP on the first link with a cable,
 fetches a list of BLS entry files, one a line, from `psboot.url=<URL>` (or
 the DHCP server's boot file when that is an http URL), and shows them as
 one more root. The entries' `linux` and `initrd` are relative to the list
 too, and are fetched when one boots; `psboot.root=net` boots one without
 the disks' menu. Plain HTTP: under Secure Boot kexec still checks the
-kernel's signature.
+kernel's signature. With the Wi-Fi addon too it joins the Wi-Fi networks
+(WPA2, WPA3, open) the OSes on the disks know from NetworkManager or iwd,
+or NetworkManager files in `psboot/wifi/` next to the addons.
 
 ```
 psboot.url=http://10.0.0.1/psboot/entries.txt
@@ -174,7 +178,7 @@ Safari 27+. `web/build.sh` makes it.
 `crates/psboot` is the binary and a library: a platform implements
 `psboot::Platform` (where roots are, extra menu items, what to do before
 the kexec) and calls `psboot::run`. Its cargo features, all on by default:
-`bt` (a Bluetooth pad in the menu), `net` (network boot), `luks`, `lvm`, `svg` (SVG icons, about
+`bt` (a Bluetooth pad in the menu), `net` (network boot), `wifi`, `luks`, `lvm`, `svg` (SVG icons, about
 1 MB of the 3.4 MB binary) and `handoff` (psboot in a browser). ps5-bootc's `ps5boot` does that; it
 depends on this repository through Cargo's git dependencies.
 

@@ -1,5 +1,6 @@
-//! Wired networking for a boot loader: links up, an address by DHCP,
-//! files by HTTP. Plain HTTP for now; the entries' kernels are checked by
+//! Networking for a boot loader: links up, an address by DHCP, files by
+//! HTTP. Wired links, and wireless ones once something (wpa_supplicant)
+//! has associated them. Plain HTTP for now; the entries' kernels are checked by
 //! kexec's signature check under Secure Boot, not by the transport.
 pub mod dhcp;
 pub mod dns;
@@ -33,8 +34,9 @@ pub fn lease() -> Option<(String, Lease)> {
     LEASE.lock().ok()?.clone()
 }
 
-/// Wired interfaces: ethernet, not wireless, not a bridge's or a VM's.
-fn wired() -> Vec<String> {
+/// Ethernet and Wi-Fi interfaces of devices, not bridges or tunnels, that
+/// nothing else has given an address.
+fn links() -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir("/sys/class/net")
         .into_iter()
         .flatten()
@@ -42,21 +44,22 @@ fn wired() -> Vec<String> {
         .filter(|e| {
             let p = e.path();
             let read = |f: &str| fs::read_to_string(p.join(f)).unwrap_or_default();
-            read("type").trim() == "1" && !p.join("wireless").exists() && p.join("device").exists()
+            read("type").trim() == "1" && p.join("device").exists()
         })
         .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|i| !addressed(i))
         .collect();
     v.sort();
     v
 }
 
-/// Brings the wired links up and takes the first lease one gets within
-/// `wait`, waiting for a driver and a cable meanwhile.
+/// Brings the links up and takes the first lease one gets within `wait`,
+/// waiting for a driver and a cable or an association meanwhile.
 pub fn up(wait: Duration) -> Option<(String, Lease)> {
     let end = Instant::now() + wait;
     let mut tried = vec![];
     while Instant::now() < end {
-        for i in wired() {
+        for i in links() {
             if !tried.contains(&i) {
                 let _ = link_up(&i);
                 tried.push(i);
@@ -77,7 +80,7 @@ pub fn up(wait: Duration) -> Option<(String, Lease)> {
                 Err(e) => set(format!("{i}: {e}")),
             }
         } else if !tried.is_empty() {
-            set("no cable".into());
+            set("no link".into());
         }
         sleep(Duration::from_millis(250));
     }
@@ -125,6 +128,12 @@ fn ioctl(req: libc::Ioctl, arg: *mut libc::c_void) -> io::Result<()> {
     let e = io::Error::last_os_error();
     unsafe { libc::close(fd) };
     if r < 0 { Err(e) } else { Ok(()) }
+}
+
+/// Whether `i` has an IPv4 address.
+pub fn addressed(i: &str) -> bool {
+    let mut r = ifreq(i);
+    ioctl(libc::SIOCGIFADDR as _, (&raw mut r).cast()).is_ok()
 }
 
 fn link_up(i: &str) -> io::Result<()> {
