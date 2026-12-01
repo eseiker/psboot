@@ -1,8 +1,6 @@
 //! PS5 stage-1: finds the root, picks a BLS entry, kexecs into it (README).
-mod gpt;
-
 use boot_loader_spec::{BLSEntry, BLSValue};
-use libblkid_rs::{BlkidProbe, evaluate_spec};
+use ps5_image::root::{Disks, Sysfs, probe};
 use std::cmp::Ordering;
 use std::ffi::CString;
 use std::fs::{self, File};
@@ -74,13 +72,6 @@ fn opts() -> Opts {
     o
 }
 
-fn fstype(dev: &Path) -> Option<String> {
-    let mut p = BlkidProbe::new_from_filename(dev).ok()?;
-    p.enable_superblocks(true).ok()?;
-    p.do_safeprobe().ok()?;
-    p.lookup_value("TYPE").ok()
-}
-
 /// A file system with BLS entries on it.
 fn bootable(dev: &Path) -> bool {
     fs::create_dir_all(MNT).ok();
@@ -94,37 +85,8 @@ fn bootable(dev: &Path) -> bool {
     ok
 }
 
-/// LABEL= and UUID= name file systems, PARTLABEL= and PARTUUID= GPT
-/// partitions with one on them. LABEL= and PARTLABEL= stand in for each
-/// other when that finds a root that boots.
 fn find(spec: &str) -> Option<PathBuf> {
-    let blkid = |s: &str| evaluate_spec(s, None).ok().filter(|d| d.exists());
-    let part = |f: &dyn Fn(&gpt::Part) -> bool| {
-        let p = gpt::partitions().into_iter().find(|p| f(p))?;
-        (p.dev.exists() && fstype(&p.dev).is_some()).then_some(p.dev)
-    };
-    match spec.split_once('=') {
-        Some(("PARTUUID", v)) => part(&|p| p.uuid.eq_ignore_ascii_case(v)),
-        Some(("PARTLABEL", v)) => {
-            part(&|p| p.name == v).or_else(|| blkid(&format!("LABEL={v}")).filter(|d| bootable(d)))
-        }
-        Some(("LABEL", v)) => {
-            blkid(spec).or_else(|| part(&|p| p.name == v).filter(|d| bootable(d)))
-        }
-        _ => blkid(spec),
-    }
-}
-
-/// No root by name: the first that boots, root partitions before Linux data ones.
-fn by_type() -> Option<PathBuf> {
-    let parts = gpt::partitions();
-    [gpt::ROOT_X86_64, gpt::LINUX_DATA].iter().find_map(|t| {
-        parts
-            .iter()
-            .filter(|p| p.kind == *t && fstype(&p.dev).is_some())
-            .map(|p| p.dev.clone())
-            .find(|d| bootable(d))
-    })
+    Sysfs.find(spec, &bootable)
 }
 
 fn run_installer(root: &str) -> bool {
@@ -197,7 +159,7 @@ fn find_root(o: &Opts) -> PathBuf {
         sleep(Duration::from_secs(1));
     }
     // The installer, when there is one, puts the root where it was asked to.
-    if !install && let Some(dev) = by_type() {
+    if !install && let Some(dev) = Sysfs.by_type(&bootable) {
         log!("no {root}; booting {} by its partition type", dev.display());
         return dev;
     }
@@ -214,14 +176,14 @@ fn find_root(o: &Opts) -> PathBuf {
 }
 
 fn mount(dev: &Path, flags: libc::c_ulong) -> io::Result<()> {
-    let fstype = fstype(dev).unwrap_or_else(|| "ext4".into());
+    let fstype = probe(dev).map_or("ext4", |f| f.kind);
     let c = |s: &str| CString::new(s).unwrap();
     let dev = c(dev.to_str().unwrap_or_default());
     let r = unsafe {
         libc::mount(
             dev.as_ptr(),
             c(MNT).as_ptr(),
-            c(&fstype).as_ptr(),
+            c(fstype).as_ptr(),
             flags,
             std::ptr::null(),
         )

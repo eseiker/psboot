@@ -8,8 +8,8 @@ publish = false
 [dependencies]
 boot-loader-spec = "0.1.5"
 cpio = "0.4.2"
-libblkid-rs = { version = "0.4.2", features = ["static"] }
 libc = "0.2"
+ps5-image = { path = "../../install", default-features = false }
 
 [profile.release]
 opt-level = "s"
