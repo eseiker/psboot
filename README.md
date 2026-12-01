@@ -1,0 +1,111 @@
+# psboot
+
+psboot is substrate bootloader: a Linux kernel and a small initramfs that
+find the boot entries on every disk, show a menu, and kexec the one picked.
+It came out of [ps5-bootc](https://github.com/eseiker/ps5-bootc), whose
+PS5 stage-1 (`ps5boot`) is psboot with the PS5's part on top.
+
+- BLS entries in `/boot/loader/entries` or `loader/entries` (also ones
+  naming a `uki`) and unified kernel images in `EFI/Linux`, in
+  systemd-boot's order. So it boots Fedora, bootc (ostree, or composefs
+  with systemd-boot's ESP), not Windows or Ubuntu's GRUB menu. A UKI is
+  split into kernel and initrd for the kexec. An entry without `root=` gets
+  the first root partition of its architecture on its disk, as systemd's
+  gpt-auto would find it.
+- File systems are mounted read-only without replaying their journals
+  while it lists entries.
+- Roots on LVM (linear and striped LVs) and in LUKS1 and LUKS2 volumes, all
+  opened read-only. When the root it looks for is not found and a volume is
+  locked, it asks for the passphrase on the screen or the console; the menu
+  has an item to unlock others. The passphrases go on to the entry's initrd
+  as `/etc/cryptsetup-keys.d/luks-<UUID>.key`.
+- Under Secure Boot the kernel is locked down and kexec loads only kernels
+  signed by a key it trusts: built in, in the firmware's db, or in shim's
+  MOK list. Started by a distribution's shim (psboot's UKI as
+  `grubx64.efi` next to it, signed with a key enrolled with `mokutil`), it
+  boots that distribution's signed kernels. psboot says when it refuses one.
+- The menu: every root's entries as icons, the default one highlighted,
+  picked with arrows and Enter, a mouse, a touchpad or a tablet; `c` opens
+  a shell. An entry's icon is `.VolumeIcon.png`, `.svg` or `.icns` at the
+  top of its file system, else its os-release `LOGO`, else a letter in its
+  `ANSI_COLOR`. It draws on `/dev/fb0`, else through KMS; without either,
+  text on the serial console with the terminal's arrow keys and Enter.
+
+## Use it
+
+`ghcr.io/eseiker/psboot:latest` holds, for x86_64 and arm64, what
+`build/psboot.sh` makes from Fedora's kernel (from fedora-bootc):
+`psboot-<arch>.efi`, a unified kernel image for UEFI, and
+`psboot-<arch>.linux` with `psboot-<arch>.initrd` for anything that starts a
+kernel itself (SYSLINUX, U-Boot). The initramfs has psboot and the modules
+for disks, USB, input and file systems (on arm64 also SoC USB, PHYs,
+clocks and the like), which psboot loads as devices show up. No firmware
+files, so no Bluetooth adapter that needs them. Secure Boot has to be off
+for these unsigned images.
+
+```sh
+podman artifact pull ghcr.io/eseiker/psboot:latest
+mkdir psboot && podman artifact extract ghcr.io/eseiker/psboot:latest psboot
+```
+
+To try it on a UEFI machine, copy `psboot-x86_64.efi` to
+`EFI/BOOT/BOOTX64.EFI` (arm64: `psboot-aarch64.efi` to `BOOTAA64.EFI`) on a
+FAT USB drive and start that from the firmware's boot menu. To install it
+next to the boot loader there is, on the ESP (`/boot/efi` on Fedora and
+bootc; `--part` is its partition number):
+
+```sh
+sudo install -D psboot-x86_64.efi /boot/efi/EFI/psboot/psboot.efi
+sudo efibootmgr --create --disk /dev/nvme0n1 --part 1 --label psboot \
+    --loader '\EFI\psboot\psboot.efi' --unicode 'psboot.menu=5'
+```
+
+That puts it first in the boot order; `efibootmgr --bootnum <n>
+--delete-bootnum` takes it out. `--unicode` gives psboot's arguments
+(`psboot.root=`, `psboot.entry=`, `psboot.menu=`, `psboot.shell`; any other
+is added to the entry's). Copy a new `psboot.efi` over the old one to
+update it.
+
+A board whose U-Boot has no UEFI (`bootefi`) starts the other two, for
+example from `extlinux/extlinux.conf` on its boot partition:
+
+```
+LABEL psboot
+    LINUX /psboot-aarch64.linux
+    INITRD /psboot-aarch64.initrd
+    FDTDIR /dtbs
+    APPEND console=ttyS2,1500000
+```
+
+The kernel psboot boots gets the same device tree (kexec passes it on); a
+BLS entry's `devicetree` is not used. The board needs Fedora's kernel to
+support it.
+
+## As a library
+
+`crates/psboot` is the binary and a library: a platform implements
+`psboot::Platform` (where roots are, extra menu items, what to do before
+the kexec) and calls `psboot::run`. ps5-bootc's `ps5boot` does that; it
+depends on this repository through Cargo's git dependencies.
+
+| Crate | |
+|---|---|
+| `psboot-blk` | GPT, file system superblocks, finding a root (no libblkid) |
+| `psboot-core` | roots, BLS entries, UKIs, LVM, LUKS, kexec, modules |
+| `psboot-ui` | the menu: fb0, KMS, text; evdev input and pointer |
+| `psboot-bt` | a Bluetooth game pad without bluetoothd |
+| `psboot` | the boot flow and `Platform` |
+
+## Test
+
+`tests/qemu.sh` boots psboot in QEMU (UEFI, Secure Boot, BIOS, arm64) and
+takes screenshots of its menu; CI runs it on every pull request
+(`.github/workflows/tests.yml`).
+
+## License
+
+[Apache-2.0](LICENSE). The menu's font is [Inter](https://rsms.me/inter/)
+by Rasmus Andersson (`crates/psboot-ui/fonts`, OFL-1.1). The images on
+ghcr.io also carry GPL-2.0-only (Fedora's kernel), GPL-2.0 (BusyBox) and
+LGPL-2.1+ (systemd-stub); their sources are Fedora's and Ubuntu's source
+packages.
