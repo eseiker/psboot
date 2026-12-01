@@ -101,12 +101,10 @@ pub fn split(path: &Path, dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
         return Err(bad("no .linux"));
     }
     if !copy(".initrd", &initrd)? {
-        fs::write(&initrd, EMPTY_CPIO)?;
+        fs::write(&initrd, crate::cpio::EMPTY)?;
     }
     Ok((kernel, initrd))
 }
-
-const EMPTY_CPIO: &[u8] = b"07070100000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000B00000000TRAILER!!!\0\0\0\0";
 
 #[cfg(test)]
 mod tests {
@@ -155,8 +153,8 @@ mod tests {
         assert_eq!(osrel(&i.osrel, "NAME"), Some("Fedora"));
         let (k, r) = split(&p, &dir.join("out")).unwrap();
         assert_eq!(fs::read(k).unwrap(), b"KERNEL");
-        assert_eq!(fs::read(r).unwrap(), EMPTY_CPIO);
-        assert_eq!(EMPTY_CPIO.len() % 4, 0);
+        assert_eq!(fs::read(r).unwrap(), crate::cpio::EMPTY);
+        assert_eq!(crate::cpio::EMPTY.len() % 4, 0);
         assert!(info(&dir.join("out/linux")).is_err());
         fs::remove_dir_all(dir).unwrap();
     }

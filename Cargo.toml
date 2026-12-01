@@ -12,8 +12,8 @@ publish = false
 [workspace.dependencies]
 psboot-blk = { path = "crates/psboot-blk" }
 psboot-bt = { path = "crates/psboot-bt" }
-psboot-core = { path = "crates/psboot-core" }
-psboot-ui = { path = "crates/psboot-ui" }
+psboot-core = { path = "crates/psboot-core", default-features = false }
+psboot-ui = { path = "crates/psboot-ui", default-features = false }
 libc = "0.2"
 serde_json = "1"
 

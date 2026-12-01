@@ -60,6 +60,7 @@ fn icns(b: &[u8], size: usize) -> Option<Sprite> {
     png(best?, size)
 }
 
+#[cfg(feature = "svg")]
 fn svg(b: &[u8], size: usize) -> Option<Sprite> {
     use resvg::{tiny_skia, usvg};
     let tree = usvg::Tree::from_data(b, &usvg::Options::default()).ok()?;
@@ -70,6 +71,11 @@ fn svg(b: &[u8], size: usize) -> Option<Sprite> {
     resvg::render(&tree, tiny_skia::Transform::from_scale(k, k), &mut pm.as_mut());
     let px = pm.data().chunks_exact(4).map(|p| u32::from_be_bytes([p[3], p[0], p[1], p[2]])).collect();
     Some(Sprite { w: w as usize, h: h as usize, px })
+}
+
+#[cfg(not(feature = "svg"))]
+fn svg(_: &[u8], _: usize) -> Option<Sprite> {
+    None
 }
 
 /// Scaled to fit a `size` square: averaged boxes down, then bilinear.
@@ -160,6 +166,7 @@ pub mod tests {
     }
 
     #[test]
+    #[cfg(feature = "svg")]
     fn svgs() {
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 20"><rect width="10" height="20" fill="#0000ff"/></svg>"##;
         let s = decode(svg, 40).unwrap();

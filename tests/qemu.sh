@@ -162,6 +162,12 @@ mmd -i "$W/esp.img" ::/EFI ::/EFI/Linux ::/EFI/bootc ::/loader ::/loader/entries
 mcopy -i "$W/esp.img" "$W/entry.efi" ::/EFI/bootc/entry.efi
 mcopy -i "$W/esp.img" "$W/type2.efi" ::/EFI/Linux/test.efi
 mcopy -i "$W/esp.img" "$W/bootc.conf" ::/loader/entries/bootc_psboottest-1-0.conf
+# Addons: one to unpack, one for another kernel to leave out.
+printf '%s\n' "dir etc 755" "dir etc/psboot 755" "dir etc/psboot/features 755" \
+    "file etc/psboot/features/qemu $W/osrel 644" | t cpio | zstd -q > "$W/test.cpio.zst"
+echo "file lib/modules/0.0-other/x.ko $W/osrel 644" | t cpio > "$W/other.cpio"
+mmd -i "$W/esp.img" ::/psboot ::/psboot/addons
+mcopy -i "$W/esp.img" "$W/test.cpio.zst" "$W/other.cpio" ::/psboot/addons/
 
 # A GPT disk, a LUKS2 volume on it, LVM in that: a root LV of two segments
 # with another LV between them, so that reading it crosses from one to the other.
@@ -326,6 +332,8 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
 # by architecture: a UKI's zboot kernel unpacked for kexec, and the pc and
 # board runs below.
 run uki "PSBOOT-QEMU-FINAL.*psboot-test=uki-entry" "psboot.root=LABEL=KESP"
+grep -aq "psboot: addon test.cpio.zst" "$OUT/uki.log" && grep -aq "psboot: addon other.cpio left out: its modules are for 0.0-other" "$OUT/uki.log" ||
+    { echo "uki: addons"; grep -a "psboot: addon" "$OUT/uki.log"; exit 1; }
 if [ "$ARCH" != aarch64 ]; then
     run fb "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
     run kms "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.ui=kms"

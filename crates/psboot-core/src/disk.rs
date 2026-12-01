@@ -1,5 +1,5 @@
 //! Roots: finding, mounting and listing them.
-use crate::{MNT, bls, dm, icon, log, lvm};
+use crate::{MNT, addon, bls, dm, icon, log, modules};
 use boot_loader_spec::BLSEntry;
 use psboot_blk::gpt;
 use psboot_blk::probe::{Fs, probe};
@@ -92,8 +92,9 @@ pub fn node(spec: &str) -> Option<PathBuf> {
     if let Some(n) = spec.strip_prefix("/dev/mapper/") {
         return dm::find(n);
     }
+    #[cfg(feature = "lvm")]
     if let Some((vg, lv)) = spec.strip_prefix("/dev/").and_then(|r| r.split_once('/'))
-        && let Some(d) = dm::find(&lvm::dm_name(vg, lv))
+        && let Some(d) = dm::find(&crate::lvm::dm_name(vg, lv))
     {
         return Some(d);
     }
@@ -173,14 +174,17 @@ pub fn spec(dev: &Path, part: Option<&Part>, f: &Fs) -> String {
 }
 
 /// Every root with BLS entries; `each` sees each one mounted on /mnt.
+/// Addons on any file system are unpacked on the way.
 pub fn scan(each: &mut dyn FnMut(&Path)) -> Vec<Root> {
     let parts = Sysfs.partitions();
     let mut roots = vec![];
+    let mut addons = false;
     for dev in Sysfs.devices() {
         let Some(f) = probe(&dev) else { continue };
         if peek(&dev).is_err() {
             continue;
         }
+        addons |= !addon::load(Path::new(MNT)).is_empty();
         let list = bls::entries();
         if !list.is_empty() {
             let part = parts.iter().find(|p| p.dev == dev);
@@ -197,6 +201,9 @@ pub fn scan(each: &mut dyn FnMut(&Path)) -> Vec<Root> {
             each(Path::new(MNT));
         }
         umount(c"/mnt");
+    }
+    if addons {
+        modules::coldplug();
     }
     roots
 }

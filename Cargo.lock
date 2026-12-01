@@ -585,6 +585,7 @@ name = "psboot-test"
 version = "0.1.0"
 dependencies = [
  "png",
+ "psboot-core",
  "serde_json",
 ]
 

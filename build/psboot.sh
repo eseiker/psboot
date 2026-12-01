@@ -77,6 +77,9 @@ done
 cp modules.builtin modules.builtin.modinfo modules.order "$M/" 2>/dev/null || true
 cd - > /dev/null
 depmod -b "$R" "$KVER"
+# Features it has modules for (crates/psboot-core/src/addon.rs): Bluetooth, and HID over it, which no device loads.
+mkdir -p "$R/etc/psboot/features"
+echo hidp > "$R/etc/psboot/features/bt"
 echo "psboot: $(find "$M" -name '*.ko' | wc -l) modules, $(du -sh "$M" | cut -f1)"
 (cd "$R" && find . | sort | cpio -o -H newc -R 0:0 --quiet) | zstd -q -19 -T0 > "$OUT/psboot-$ARCH.initrd"
 

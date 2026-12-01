@@ -1,0 +1,116 @@
+//! Addons: cpio archives, zstd or not, in `psboot/addons/` on a file system
+//! psboot looks at (the ESP it came from, the PS5's FAT), unpacked into its
+//! root, or put in the initramfs when it is made. An addon turns features
+//! on: `etc/psboot/features/<name>` names one and lists modules to load that
+//! no device asks for; kernel modules, firmware and other files come along.
+//! One made for another kernel is left out.
+use crate::{cpio, log};
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+pub const DIR: &str = "psboot/addons";
+const FEATURES: &str = "etc/psboot/features";
+
+/// The archives unpacked so far, by file name.
+static DONE: Mutex<Vec<String>> = Mutex::new(vec![]);
+
+/// Unpacks the addons in `top`'s psboot/addons into `/`; returns the ones that were new.
+pub fn load(top: &Path) -> Vec<String> {
+    load_into(top, Path::new("/"), &kernel())
+}
+
+fn kernel() -> String {
+    fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_string()
+}
+
+fn load_into(top: &Path, root: &Path, kver: &str) -> Vec<String> {
+    let mut files: Vec<PathBuf> = fs::read_dir(top.join(DIR))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_str().is_some_and(|s| s.ends_with(".cpio") || s.ends_with(".cpio.zst")))
+        .collect();
+    files.sort();
+    let mut new = vec![];
+    for f in files {
+        let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if DONE.lock().unwrap().contains(&name) {
+            continue;
+        }
+        match unpack(&f, root, kver) {
+            Ok(()) => {
+                log!("addon {name}");
+                DONE.lock().unwrap().push(name.clone());
+                new.push(name);
+            }
+            Err(e) => log!("addon {name} left out: {e}"),
+        }
+    }
+    new
+}
+
+fn unpack(f: &Path, root: &Path, kver: &str) -> io::Result<()> {
+    let b = fs::read(f)?;
+    let b = if b.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) { unzstd(&b)? } else { b };
+    let entries = cpio::read(&b)?;
+    let other = entries.iter().find_map(|e| {
+        let k = e.name.trim_start_matches('/').strip_prefix("lib/modules/")?.split('/').next()?;
+        (!k.is_empty() && k != kver).then_some(k)
+    });
+    if let Some(k) = other {
+        return Err(io::Error::other(format!("its modules are for {k}, this kernel is {kver}")));
+    }
+    cpio::unpack(&entries, root).map(|_| ())
+}
+
+/// Every frame, as zstd -T0 may write more than one.
+fn unzstd(mut b: &[u8]) -> io::Result<Vec<u8>> {
+    let mut out = vec![];
+    while !b.is_empty() {
+        ruzstd::decoding::StreamingDecoder::new(&mut b).map_err(io::Error::other)?.read_to_end(&mut out)?;
+    }
+    Ok(out)
+}
+
+/// Whether the initramfs or an addon has the feature.
+pub fn has(feature: &str) -> bool {
+    Path::new("/").join(FEATURES).join(feature).exists()
+}
+
+/// The modules the feature loads whatever the devices: words of its file, `#` to the line's end left out.
+pub fn modules(feature: &str) -> Vec<String> {
+    let text = fs::read_to_string(Path::new("/").join(FEATURES).join(feature)).unwrap_or_default();
+    text.lines().flat_map(|l| l.split('#').next().unwrap_or_default().split_whitespace()).map(String::from).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpio::{DIR as D, Entry, FILE};
+
+    #[test]
+    fn loads_once_and_for_its_kernel() {
+        let dir = std::env::temp_dir().join(format!("psboot-addon-{}", std::process::id()));
+        let (top, root) = (dir.join("esp"), dir.join("root"));
+        fs::create_dir_all(top.join(DIR)).unwrap();
+        let ko = b"\x7fELF";
+        let net = cpio::write([
+            Entry::new("etc/psboot/features", D | 0o755, &[]),
+            Entry::new("etc/psboot/features/net", FILE | 0o644, b"af_packet # always\n"),
+            Entry::new("lib/modules/6.1.0/kernel/r8169.ko", FILE | 0o644, ko),
+        ]);
+        let z = ruzstd::encoding::compress_to_vec(&net[..], ruzstd::encoding::CompressionLevel::Fastest);
+        fs::write(top.join(DIR).join("10-net.cpio.zst"), z).unwrap();
+        let old = cpio::write([Entry::new("lib/modules/5.0.0/kernel/x.ko", FILE | 0o644, ko)]);
+        fs::write(top.join(DIR).join("20-old.cpio"), old).unwrap();
+        fs::write(top.join(DIR).join("README"), "not an addon").unwrap();
+        assert_eq!(load_into(&top, &root, "6.1.0"), ["10-net.cpio.zst"]);
+        assert_eq!(fs::read(root.join("lib/modules/6.1.0/kernel/r8169.ko")).unwrap(), ko);
+        assert!(!root.join("lib/modules/5.0.0").exists());
+        assert!(load_into(&top, &root, "6.1.0").is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

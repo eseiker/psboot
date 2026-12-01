@@ -1,12 +1,15 @@
 //! A kexec boot loader: finds the roots and their BLS entries, shows a menu
 //! when there is a screen, kexecs into the entry picked. What a machine
 //! needs on top is its [`Platform`].
+#[cfg(feature = "bt")]
+mod bluetooth;
+
+#[cfg(feature = "bt")]
 pub use psboot_bt as bt;
-pub use psboot_core::{MNT, bls, cmdline, disk, kexec, log, luks, lvm, modules, name, set_name};
+pub use psboot_core::{MNT, addon, bls, cmdline, disk, kexec, log, luks, lvm, modules, name, set_name};
 pub use psboot_ui as ui;
 
 use disk::Root;
-use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -46,7 +49,7 @@ pub struct Opts {
     pub menu: u64,
     pub wait: Option<u64>,
     pub shell: bool,
-    /// The host's vsock port that boots the entry instead of kexec ([`kexec::hand_off`]).
+    /// The host's vsock port that boots the entry instead of kexec ([`psboot_core::handoff::boot`]).
     pub handoff: Option<u32>,
     pub pass: Vec<String>,
 }
@@ -120,6 +123,7 @@ pub trait Platform: Sync {
     }
 
     /// Pairings besides the BlueZ ones on the roots.
+    #[cfg(feature = "bt")]
     fn bt_keys(&self) -> Vec<bt::Key> {
         vec![]
     }
@@ -152,15 +156,54 @@ pub trait Platform: Sync {
     }
 }
 
-/// No platform: drivers built in, or modules for [`modules::autoload`].
+/// An optional part, in the binary by its cargo feature; most also need
+/// their modules, which the initramfs or an addon has ([`addon`]).
+pub trait Feature: Sync {
+    /// Its cargo feature and its file in etc/psboot/features.
+    fn name(&self) -> &'static str;
+
+    /// Each root while they are scanned, mounted on /mnt.
+    fn scanning(&self, _root: &Path) {}
+
+    /// The roots are scanned and the menu is up.
+    fn start(&self, _p: &'static dyn Platform) {}
+
+    /// Lines under the menu.
+    fn notes(&self) -> Vec<String> {
+        vec![]
+    }
+
+    /// The entry's kernel is loaded; the kexec is next.
+    fn stop(&self) {}
+}
+
+/// The features built in.
+static FEATURES: &[&dyn Feature] = &[
+    #[cfg(feature = "bt")]
+    &bluetooth::BT,
+];
+
+pub fn features() -> &'static [&'static dyn Feature] {
+    FEATURES
+}
+
+/// Stops every feature, before a kexec.
+pub fn stop() {
+    features().iter().for_each(|f| f.stop());
+}
+
+/// No platform: drivers built in, or modules for [`modules::autoload`];
+/// a feature is there when the initramfs or an addon names it.
 pub struct Generic;
 
 impl Platform for Generic {
-    /// Bluetooth HID is no device's driver.
+    fn has_modules(&self, group: &str) -> bool {
+        group == "menu" || addon::has(group)
+    }
+
+    /// The ones no device asks for, such as Bluetooth HID.
     fn load_modules(&self, group: &str) -> Vec<String> {
-        if group == "bt" {
-            modules::modprobe(&["hidp"]);
-        }
+        modules::modprobe(&addon::modules(group));
         vec![]
     }
 }
@@ -261,20 +304,8 @@ fn menu(p: &dyn Platform, roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick
         look: ui::Look::default(),
     }));
     let default = roots.iter().take_while(|r| r.dev != dev).map(|r| r.entries.len()).sum::<usize>();
-    let kmsg = RefCell::new(bt::Kmsg::open());
     let lockdown = kexec::locked_down().then(|| "Secure Boot: only signed kernels boot".to_string());
-    let notes = || {
-        let mut k = kmsg.borrow_mut();
-        k.read();
-        let (status, failed) = (bt::status(), bt::failed());
-        (!status.is_empty())
-            .then(|| format!("Bluetooth: {status}"))
-            .into_iter()
-            .chain(k.1.iter().filter(|_| failed).cloned())
-            .chain(bt::trace())
-            .chain(lockdown.clone())
-            .collect()
-    };
+    let notes = || features().iter().flat_map(|f| f.notes()).chain(lockdown.clone()).collect();
     match ui::choose(p.title(), &items, default.min(entries.saturating_sub(1)), secs, &notes) {
         ui::Choice::Boot(i) if i >= ours => p.menu_item(i - ours),
         ui::Choice::Boot(i) if i >= entries => Pick::Unlock,
@@ -294,24 +325,14 @@ pub fn run(p: &'static dyn Platform) -> ! {
     }
     let screen = (o.menu > 0 && o.entry.is_none() && !o.shell && !p.no_menu() && p.has_modules("menu"))
         .then(|| ui::start(move || p.load_modules("menu")));
-    let pairings = p.bt_keys();
     let mut dev = p.find_root(&o);
     fs::create_dir_all(MNT).ok();
     lvm::activate();
-    let mut stored = vec![];
-    let mut roots = disk::scan(&mut |m| stored.extend(bt::keys_bluez(m)));
+    let mut roots = disk::scan(&mut |m| features().iter().for_each(|f| f.scanning(m)));
     let args = p.scanned(&roots);
     let mut want = o.entry.clone().unwrap_or_else(|| "1".into());
     if let Some(mut s) = screen {
-        let mut keys = pairings;
-        for k in stored {
-            if !keys.iter().any(|x| x.peer == k.peer) {
-                keys.push(k);
-            }
-        }
-        if p.has_modules("bt") {
-            bt::start(keys, move || p.load_modules("bt"));
-        }
+        features().iter().for_each(|f| f.start(p));
         let mut secs = Some(o.menu);
         while s.up() {
             match menu(p, &roots, &dev, secs) {
@@ -368,10 +389,13 @@ pub fn run(p: &'static dyn Platform) -> ! {
     }
     let cmdline = b.options.join(" ");
     if let Some(port) = o.handoff {
-        let err = kexec::hand_off(port, &b.kernel, &initrd, &cmdline, &bt::stop).unwrap_err();
+        #[cfg(feature = "handoff")]
+        let err = psboot_core::handoff::boot(port, &b.kernel, &initrd, &cmdline, &stop).unwrap_err();
+        #[cfg(not(feature = "handoff"))]
+        let err = format!("built without handoff, for port {port}");
         fail(format!("cannot hand {} to the host: {err}", conf.display()))
     }
-    let err = kexec::exec(&b.kernel, &initrd, &cmdline, &bt::stop).unwrap_err();
+    let err = kexec::exec(&b.kernel, &initrd, &cmdline, &stop).unwrap_err();
     let unsigned = matches!(
         err.raw_os_error(),
         Some(libc::EPERM | libc::EKEYREJECTED | libc::ENOKEY | libc::EBADMSG | libc::ENODATA)
