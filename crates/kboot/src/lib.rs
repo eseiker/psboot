@@ -2,7 +2,7 @@
 //! when there is a screen, kexecs into the entry picked. What a machine
 //! needs on top is its [`Platform`].
 pub use kboot_bt as bt;
-pub use kboot_core::{MNT, bls, cmdline, disk, kexec, log, name, set_name};
+pub use kboot_core::{MNT, bls, cmdline, disk, kexec, log, luks, lvm, name, set_name};
 pub use kboot_ui as ui;
 
 use disk::Root;
@@ -136,16 +136,25 @@ pub struct Generic;
 
 impl Platform for Generic {}
 
-/// <prefix>.root= when given, else the first root by its partition type.
+/// <prefix>.root= when given, else the first root by its partition type;
+/// it may be on LVM, or in an encrypted volume it asks the passphrase of.
 pub fn find_root(o: &Opts) -> PathBuf {
     let wait = o.wait.unwrap_or(30);
+    let mut asked = false;
     for _ in 0..wait {
+        lvm::activate();
         let dev = match &o.root {
             Some(r) => disk::find(r),
             None => disk::by_type(),
         };
         if let Some(d) = dev {
             return d;
+        }
+        if !asked && !luks::locked().is_empty() {
+            asked = true;
+            if unlock(name()) {
+                continue;
+            }
         }
         sleep(Duration::from_secs(1));
     }
@@ -158,11 +167,47 @@ pub fn find_root(o: &Opts) -> PathBuf {
     fail(format!("no root found after {wait}s"))
 }
 
-/// The boot menu, when there is a screen: the root and entry number picked.
-fn menu(p: &dyn Platform, screen: ui::Screen, roots: &[Root], dev: &Path, secs: u64) -> Option<(PathBuf, String)> {
-    if !screen.wait() {
-        return None;
+/// Asks for a passphrase until a locked LUKS volume opens with it, then
+/// makes the logical volumes on what opened; false when none did.
+pub fn unlock(title: &str) -> bool {
+    let mut note = String::new();
+    for _ in 0..3 {
+        let locked = luks::locked();
+        if locked.is_empty() {
+            return false;
+        }
+        let names: Vec<String> = locked
+            .iter()
+            .map(|v| if v.label.is_empty() { v.dev.display().to_string() } else { v.label.clone() })
+            .collect();
+        let label = format!("Passphrase for {}", names.join(", "));
+        log!("{label}?");
+        let Some(pass) = ui::ask(title, &label, &note) else { return false };
+        let mut opened = false;
+        for v in &locked {
+            match v.open(pass.as_bytes()) {
+                Ok(o) => opened |= o,
+                Err(e) => log!("{}: {e}", v.dev.display()),
+            }
+        }
+        if opened {
+            lvm::activate();
+            return true;
+        }
+        log!("wrong passphrase");
+        note = "Wrong passphrase".into();
     }
+    false
+}
+
+enum Pick {
+    Entry(PathBuf, String),
+    Unlock,
+    Default,
+}
+
+/// The boot menu: the root and entry number picked; `secs` None for no countdown.
+fn menu(p: &dyn Platform, roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick {
     let mut items = vec![];
     let mut at = vec![];
     for r in roots {
@@ -171,13 +216,19 @@ fn menu(p: &dyn Platform, screen: ui::Screen, roots: &[Root], dev: &Path, secs: 
             at.push((r.dev.clone(), (n + 1).to_string()));
         }
     }
-    if items.is_empty() {
-        return None;
-    }
     let entries = items.len();
+    let locked = !luks::locked().is_empty();
+    if locked {
+        items.push(ui::Item { title: "Unlock encrypted volumes".into(), root: String::new() });
+    }
+    if items.is_empty() {
+        return Pick::Default;
+    }
+    let ours = items.len();
     items.extend(p.menu_items().into_iter().map(|title| ui::Item { title, root: String::new() }));
     let default = roots.iter().take_while(|r| r.dev != dev).map(|r| r.entries.len()).sum::<usize>();
     let kmsg = RefCell::new(bt::Kmsg::open());
+    let lockdown = kexec::locked_down().then(|| "Secure Boot: only signed kernels boot".to_string());
     let notes = || {
         let mut k = kmsg.borrow_mut();
         k.read();
@@ -187,11 +238,16 @@ fn menu(p: &dyn Platform, screen: ui::Screen, roots: &[Root], dev: &Path, secs: 
             .into_iter()
             .chain(k.1.iter().filter(|_| failed).cloned())
             .chain(bt::trace())
+            .chain(lockdown.clone())
             .collect()
     };
-    match ui::choose(p.title(), &items, default.min(entries - 1), secs, &notes) {
-        ui::Choice::Boot(i) if i >= entries => p.menu_item(i - entries),
-        ui::Choice::Boot(i) => Some(at[i].clone()),
+    match ui::choose(p.title(), &items, default.min(entries.saturating_sub(1)), secs, &notes) {
+        ui::Choice::Boot(i) if i >= ours => p.menu_item(i - ours),
+        ui::Choice::Boot(i) if i >= entries => Pick::Unlock,
+        ui::Choice::Boot(i) => {
+            let (d, n) = at[i].clone();
+            Pick::Entry(d, n)
+        }
         ui::Choice::Shell => fail("shell from the boot menu"),
     }
 }
@@ -199,16 +255,20 @@ fn menu(p: &dyn Platform, screen: ui::Screen, roots: &[Root], dev: &Path, secs: 
 /// Boots. Returns only by exiting, for the init to drop to a shell.
 pub fn run(p: &'static dyn Platform) -> ! {
     let o = opts(p.prefix());
+    if kexec::locked_down() {
+        log!("locked down (Secure Boot): kexec boots only signed kernels");
+    }
     let screen = (o.menu > 0 && o.entry.is_none() && !o.shell && !p.no_menu() && p.has_modules("menu"))
         .then(|| ui::start(move || p.load_modules("menu")));
     let pairings = p.bt_keys();
     let mut dev = p.find_root(&o);
     fs::create_dir_all(MNT).ok();
+    lvm::activate();
     let mut stored = vec![];
-    let roots = disk::scan(&mut |m| stored.extend(bt::keys_bluez(m)));
+    let mut roots = disk::scan(&mut |m| stored.extend(bt::keys_bluez(m)));
     let args = p.scanned(&roots);
     let mut want = o.entry.clone().unwrap_or_else(|| "1".into());
-    if let Some(s) = screen {
+    if let Some(mut s) = screen {
         let mut keys = pairings;
         for k in stored {
             if !keys.iter().any(|x| x.peer == k.peer) {
@@ -218,11 +278,27 @@ pub fn run(p: &'static dyn Platform) -> ! {
         if p.has_modules("bt") {
             bt::start(keys, move || p.load_modules("bt"));
         }
-        if let Some((d, n)) = menu(p, s, &roots, &dev, o.menu) {
-            (dev, want) = (d, n);
+        let mut secs = Some(o.menu);
+        while s.up() {
+            match menu(p, &roots, &dev, secs) {
+                Pick::Entry(d, n) => {
+                    (dev, want) = (d, n);
+                    break;
+                }
+                Pick::Unlock => {
+                    if unlock(p.title()) {
+                        roots = disk::scan(&mut |_| {});
+                    }
+                    secs = None;
+                }
+                Pick::Default => break,
+            }
         }
     }
-    disk::mount(&dev, libc::MS_RDONLY).unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
+    // A read-only device (LVM, LUKS) cannot replay a journal.
+    disk::mount(&dev, libc::MS_RDONLY)
+        .or_else(|_| disk::peek(&dev))
+        .unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
     if o.shell {
         fail(format!("{}.shell is set; root is mounted on /mnt", p.prefix()));
     }
@@ -252,6 +328,18 @@ pub fn run(p: &'static dyn Platform) -> ! {
     if !b.extra.is_empty() {
         log!("extra kernel arguments: {}", b.extra.join(" "));
     }
-    let err = kexec::exec(&b.kernel, &b.initrd, &b.options.join(" "), &bt::stop).unwrap_err();
+    let initrd = luks::with_keys(&b.initrd).unwrap_or_else(|e| fail(format!("cannot add the passphrases: {e}")));
+    let err = kexec::exec(&b.kernel, &initrd, &b.options.join(" "), &bt::stop).unwrap_err();
+    let unsigned = matches!(
+        err.raw_os_error(),
+        Some(libc::EPERM | libc::EKEYREJECTED | libc::ENOKEY | libc::EBADMSG | libc::ENODATA)
+    );
+    if unsigned && kexec::locked_down() {
+        fail(format!(
+            "kexec refused {} ({err}): the kernel is locked down (Secure Boot) and loads only kernels signed by \
+             a key it trusts: built in, in the firmware's db, or in shim's MOK list",
+            b.kernel.display()
+        ));
+    }
     fail(format!("kexec failed for {}: {err}", conf.display()))
 }

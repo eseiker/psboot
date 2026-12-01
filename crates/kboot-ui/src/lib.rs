@@ -31,34 +31,39 @@ pub enum Choice {
 }
 
 /// The menu's modules, loading in the background.
-pub struct Screen(JoinHandle<bool>);
+pub struct Screen(Option<JoinHandle<bool>>, bool);
 
 /// `load` loads the screen's and the input's drivers; it returns the ones that failed.
 pub fn start(load: impl FnOnce() -> Vec<String> + Send + 'static) -> Screen {
     // Kernel messages would write over the menu.
     quiet(true);
-    Screen(thread::spawn(move || {
-        for m in load() {
-            log!("could not load {m}");
-        }
-        (0..50).any(|_| {
-            connected() || {
-                sleep(Duration::from_millis(100));
-                false
+    Screen(
+        Some(thread::spawn(move || {
+            for m in load() {
+                log!("could not load {m}");
             }
-        })
-    }))
+            (0..50).any(|_| {
+                connected() || {
+                    sleep(Duration::from_millis(100));
+                    false
+                }
+            })
+        })),
+        false,
+    )
 }
 
 impl Screen {
     /// Whether a TV shows the console.
-    pub fn wait(self) -> bool {
-        let up = self.0.join().unwrap_or(false);
-        if !up {
-            quiet(false);
-            log!("no screen; no boot menu");
+    pub fn up(&mut self) -> bool {
+        if let Some(t) = self.0.take() {
+            self.1 = t.join().unwrap_or(false);
+            if !self.1 {
+                quiet(false);
+                log!("no screen; no boot menu");
+            }
         }
-        up
+        self.1
     }
 }
 
@@ -135,6 +140,23 @@ fn key(kind: u16, code: u16, value: i32) -> Option<Key> {
     }
 }
 
+/// What a key types on a US keyboard.
+fn typed(code: u16, shift: bool) -> Option<char> {
+    let rows: [(u16, &str, &str); 4] = [
+        (2, "1234567890-=", "!@#$%^&*()_+"),
+        (16, "qwertyuiop[]", "QWERTYUIOP{}"),
+        (30, "asdfghjkl;'`", "ASDFGHJKL:\"~"),
+        (43, "\\zxcvbnm,./", "|ZXCVBNM<>?"),
+    ];
+    if code == 57 {
+        return Some(' ');
+    }
+    rows.iter().find_map(|&(first, plain, shifted)| {
+        let i = usize::from(code.checked_sub(first)?);
+        (if shift { shifted } else { plain }).chars().nth(i)
+    })
+}
+
 struct Inputs(Vec<(PathBuf, File)>);
 
 impl Inputs {
@@ -159,6 +181,11 @@ impl Inputs {
     }
 
     fn keys(&mut self, wait: Duration) -> Vec<Key> {
+        self.events(wait).into_iter().filter_map(|(k, c, v)| key(k, c, v)).collect()
+    }
+
+    /// Type, code, value.
+    fn events(&mut self, wait: Duration) -> Vec<(u16, u16, i32)> {
         let mut fds: Vec<_> =
             self.0.iter().map(|(_, f)| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 }).collect();
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, wait.as_millis() as _) };
@@ -171,7 +198,7 @@ impl Inputs {
                     for e in b[..n].chunks_exact(24) {
                         let u = |i: usize| u16::from_ne_bytes([e[i], e[i + 1]]);
                         let v = i32::from_ne_bytes(e[20..24].try_into().unwrap());
-                        out.extend(key(u(16), u(18), v));
+                        out.push((u(16), u(18), v));
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -286,6 +313,19 @@ impl Out {
         }
     }
 
+    fn prompt(&mut self, title: &str, label: &str, typed: usize, note: &str) {
+        match &mut self.pic {
+            Some((p, c, f)) => {
+                look::prompt(c, f, title, label, typed, note);
+                p.show(c);
+            }
+            None => {
+                let s = format!("\x1b[H\x1b[J\n  {title}\n\n  {label}\n\n  {}\n\n  {note}\n", "*".repeat(typed));
+                let _ = self.tty.write_all(s.as_bytes());
+            }
+        }
+    }
+
     /// The console back, empty.
     fn done(mut self) {
         self.pic = None;
@@ -293,19 +333,25 @@ impl Out {
     }
 }
 
-/// Shows the entries until one is picked, or `secs` go by without input.
+/// Shows the entries until one is picked, or `secs` go by without input (none: no countdown).
 /// `notes` gives the lines under them, asked again each second.
-pub fn choose(title: &str, items: &[Item], default: usize, secs: u64, notes: &dyn Fn() -> Vec<String>) -> Choice {
+pub fn choose(
+    title: &str,
+    items: &[Item],
+    default: usize,
+    secs: Option<u64>,
+    notes: &dyn Fn() -> Vec<String>,
+) -> Choice {
     let Ok(tty) = OpenOptions::new().write(true).open(TTY) else {
         return Choice::Boot(default);
     };
     let mut out = Out::open(tty);
     let mut inputs = Inputs(vec![]);
     inputs.scan();
-    let (start, mut sel, mut counting) = (Instant::now(), default, true);
+    let (start, mut sel, mut counting) = (Instant::now(), default, secs.is_some());
     let mut shown = None;
     let pick = loop {
-        let left = counting.then(|| secs.saturating_sub(start.elapsed().as_secs()));
+        let left = counting.then(|| secs.unwrap_or(0).saturating_sub(start.elapsed().as_secs()));
         if left == Some(0) {
             break Choice::Boot(sel);
         }
@@ -341,6 +387,75 @@ pub fn choose(title: &str, items: &[Item], default: usize, secs: u64, notes: &dy
     pick
 }
 
+/// A passphrase typed on a keyboard: on the screen when there is one,
+/// else on the console; None for Esc.
+pub fn ask(title: &str, label: &str, note: &str) -> Option<String> {
+    if connected()
+        && let Ok(tty) = OpenOptions::new().write(true).open(TTY)
+    {
+        let was = QUIET.load(Ordering::Relaxed);
+        quiet(true);
+        let typed = ask_screen(tty, title, label, note);
+        quiet(was);
+        return typed;
+    }
+    ask_console(label, note)
+}
+
+fn ask_screen(tty: File, title: &str, label: &str, note: &str) -> Option<String> {
+    let mut out = Out::open(tty);
+    let mut inputs = Inputs(vec![]);
+    let (mut s, mut shift, mut shown) = (String::new(), false, None);
+    let done = loop {
+        if shown != Some(s.len()) {
+            out.prompt(title, label, s.chars().count(), note);
+            shown = Some(s.len());
+        }
+        inputs.scan();
+        let mut done = None;
+        for (kind, code, v) in inputs.events(Duration::from_millis(100)) {
+            match (kind, code, v) {
+                (1, 42 | 54, _) => shift = v != 0,
+                (1, _, 0) | (0 | 2.., _, _) => {}
+                (1, 28 | 96, _) => done = Some(Some(std::mem::take(&mut s))),
+                (1, 1, _) => done = Some(None),
+                (1, 14, _) => drop(s.pop()),
+                (1, _, _) => s.extend(typed(code, shift)),
+            }
+        }
+        if let Some(d) = done {
+            break d;
+        }
+    };
+    out.done();
+    done
+}
+
+fn ask_console(label: &str, note: &str) -> Option<String> {
+    if !note.is_empty() {
+        println!("{note}");
+    }
+    print!("{label}: ");
+    let _ = io::stdout().flush();
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    let echo = unsafe { libc::tcgetattr(0, &mut t) } == 0;
+    if echo {
+        let mut quiet = t;
+        quiet.c_lflag &= !libc::ECHO;
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) };
+    }
+    let mut line = String::new();
+    let read = io::stdin().read_line(&mut line);
+    if echo {
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
+    }
+    println!();
+    match read {
+        Ok(n) if n > 0 => Some(line.trim_end_matches(['\n', '\r']).to_string()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,5 +470,13 @@ mod tests {
         assert_eq!(key(3, 0x01, 200), None);
         assert_eq!(key(1, 0x130, 1), Some(Key::Boot));
         assert_eq!(key(1, 0x133, 1), Some(Key::Other));
+    }
+
+    #[test]
+    fn keymap() {
+        let t = |codes: &[(u16, bool)]| codes.iter().filter_map(|&(c, s)| typed(c, s)).collect::<String>();
+        assert_eq!(t(&[(37, false), (48, false), (24, false), (24, false), (20, false)]), "kboot");
+        assert_eq!(t(&[(2, true), (57, false), (11, false), (43, false), (43, true), (53, true)]), "! 0\\|?");
+        assert_eq!(t(&[(1, false), (28, false), (58, false)]), "");
     }
 }

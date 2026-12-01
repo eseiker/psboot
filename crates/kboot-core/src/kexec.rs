@@ -31,6 +31,24 @@ pub fn load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
     if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
+/// Whether the kernel is locked down, as Secure Boot makes it: kexec then
+/// loads only kernels signed by a key it trusts.
+pub fn locked_down() -> bool {
+    let p = Path::new("/sys/kernel/security/lockdown");
+    if !p.exists() {
+        unsafe {
+            libc::mount(
+                c"securityfs".as_ptr(),
+                c"/sys/kernel/security".as_ptr(),
+                c"securityfs".as_ptr(),
+                0,
+                std::ptr::null(),
+            )
+        };
+    }
+    std::fs::read_to_string(p).is_ok_and(|s| !s.contains("[none]"))
+}
+
 /// Does not return when it works. `before` runs once the kernel is loaded.
 pub fn exec(kernel: &Path, initrd: &Path, cmdline: &str, before: &dyn Fn()) -> io::Result<()> {
     load(kernel, initrd, cmdline)?;

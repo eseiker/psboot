@@ -55,6 +55,22 @@ pub fn frame(
     f.text(c, false, 24.0 * s, x, foot, DIM, keys);
 }
 
+/// A passphrase being typed, one * per character.
+pub fn prompt(c: &mut Canvas, f: &mut Fonts, title: &str, label: &str, typed: usize, note: &str) {
+    let s = c.h as f32 / 1080.0;
+    let (x, w) = (120.0 * s, c.w as f32 - 240.0 * s);
+    c.fill(BG);
+    f.text(c, true, 52.0 * s, x, 130.0 * s, TEXT, title);
+    let label = f.fit(false, 36.0 * s, label, w);
+    f.text(c, false, 36.0 * s, x, 270.0 * s, TEXT, &label);
+    c.rounded(x - 24.0 * s, 310.0 * s, w + 48.0 * s, 72.0 * s, 14.0 * s, SEL, 1.0);
+    let stars = f.fit(true, 36.0 * s, &"*".repeat(typed), w);
+    f.text(c, true, 36.0 * s, x, 362.0 * s, SEL_DIM, &stars);
+    f.text(c, false, 28.0 * s, x, 440.0 * s, TEXT, note);
+    let keys = "Type the passphrase on a keyboard      Enter  unlock      Esc  skip";
+    f.text(c, false, 24.0 * s, x, c.h as f32 - 60.0 * s, DIM, keys);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
