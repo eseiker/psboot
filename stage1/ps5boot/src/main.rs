@@ -14,7 +14,8 @@ use std::time::Duration;
 
 const MNT: &str = "/mnt";
 const INSTALLER: &str = "/usr/bin/ps5-m2-install";
-const INSTALL_CONF: &str = "/ps5-install.conf";
+/// The payload's installer settings; the second from payloads before 0.2.8.
+const INSTALL_CONF: [&str; 2] = ["/ps5-bootc-install.conf", "/ps5-install.conf"];
 const BT_SYNC: &str = "/ps5-bt-sync.json";
 const VIOLA: [&str; 8] = ["ce", "me", "mec", "mec2", "pfp", "rlc", "sdma", "sdma1"];
 const IW620: &str = "nxp/pcieuartiw620_combo_v1.bin";
@@ -118,10 +119,13 @@ fn find_root(o: &Opts) -> PathBuf {
         ),
     };
     // The SSD shows up at once.
-    let mut install = Path::new(INSTALLER).exists() && Path::new(INSTALL_CONF).exists();
+    let conf_file = INSTALL_CONF.into_iter().find(|c| Path::new(c).exists());
+    let mut install = Path::new(INSTALLER).exists() && conf_file.is_some();
     let wait = o.wait.unwrap_or(if install { 10 } else { 30 });
     if install {
-        let conf = fs::read_to_string(INSTALL_CONF).unwrap_or_default();
+        let conf = conf_file
+            .and_then(|c| fs::read_to_string(c).ok())
+            .unwrap_or_default();
         let label = conf
             .lines()
             .find_map(|l| l.trim_end().strip_prefix("label="))
