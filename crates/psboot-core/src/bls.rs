@@ -166,6 +166,15 @@ pub fn boot_files(conf: &Path, e: &BLSEntry) -> Result<(PathBuf, PathBuf), Strin
     uki::split(&efi, Path::new("/tmp/psboot")).map_err(|err| format!("{}: {err}", efi.display()))
 }
 
+/// The files boot_files() reads, as the entry names them.
+pub fn entry_files(e: &BLSEntry) -> Vec<String> {
+    let linux = value(&e.linux);
+    if linux.is_empty() {
+        return e.efi.iter().map(|f| value(f).to_string()).collect();
+    }
+    [linux].into_iter().chain(e.initrd.first().map(value)).map(String::from).collect()
+}
+
 /// The os-release in the entry's UKI.
 pub fn uki_osrel(e: &BLSEntry) -> Option<String> {
     let efi = e.efi.as_ref().filter(|_| value(&e.linux).is_empty())?;

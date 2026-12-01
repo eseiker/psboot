@@ -22,7 +22,7 @@ type Result<T = ()> = std::result::Result<T, String>;
 /// Path, mode, bytes.
 type Files = Vec<(String, u32, Vec<u8>)>;
 
-/// A feature's modules: directories under kernel/ (or single files), and
+/// A feature's modules: directories or files under kernel/, and
 /// the ones it loads whatever the devices.
 struct Set {
     name: &'static str,
@@ -72,7 +72,30 @@ const BASE_ARM: &[&str] = &[
     "drivers/usb/musb",
     "drivers/usb/phy",
 ];
-const FEATURES: &[Set] = &[Set { name: "bt", dirs: &["drivers/bluetooth", "net/bluetooth"], always: &["hidp"] }];
+const FEATURES: &[Set] = &[
+    Set { name: "bt", dirs: &["drivers/bluetooth", "net/bluetooth"], always: &["hidp"] },
+    // Wired: the common PC and board adapters, USB ones and VMs'; all of drivers/net/ethernet is 15 MB.
+    Set {
+        name: "net",
+        dirs: &[
+            "drivers/net/ethernet/aquantia",
+            "drivers/net/ethernet/broadcom/genet",
+            "drivers/net/ethernet/broadcom/tg3",
+            "drivers/net/ethernet/cadence",
+            "drivers/net/ethernet/freescale/fec",
+            "drivers/net/ethernet/intel/e1000",
+            "drivers/net/ethernet/intel/e1000e",
+            "drivers/net/ethernet/intel/igb",
+            "drivers/net/ethernet/intel/igc",
+            "drivers/net/ethernet/realtek",
+            "drivers/net/ethernet/stmicro",
+            "drivers/net/usb",
+            "drivers/net/virtio_net",
+            "net/packet",
+        ],
+        always: &["af_packet"],
+    },
+];
 
 /// Base modules by name: SCSI's own (not its many host drivers) and the
 /// firmware's framebuffer for the menu.
@@ -158,7 +181,9 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
         }
         set
     };
-    let under = |dirs: &[&str], m: &str| dirs.iter().any(|d| m.starts_with(&format!("kernel/{d}/")));
+    let under = |dirs: &[&str], m: &str| {
+        dirs.iter().any(|d| m.starts_with(&format!("kernel/{d}/")) || m.starts_with(&format!("kernel/{d}.ko")))
+    };
     let base = closure(&|m| under(BASE, m) || under(base_arch, m) || base_file(m));
 
     let w = std::env::temp_dir().join(format!("psboot-build-{}-root", std::process::id()));

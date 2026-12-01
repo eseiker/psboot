@@ -128,8 +128,13 @@ fn look(e: &BLSEntry, dev: &Path) -> icon::Look {
 }
 
 fn mount_with(dev: &Path, at: &str, flags: libc::c_ulong, data: Option<&str>) -> io::Result<()> {
-    let fstype = probe(dev).map_or("ext4", |f| f.kind);
     let c = |s: &str| CString::new(s).unwrap();
+    if dev.is_dir() {
+        let (dev, at) = (c(dev.to_str().unwrap_or_default()), c(at));
+        let r = unsafe { libc::mount(dev.as_ptr(), at.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };
+        return if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
+    }
+    let fstype = probe(dev).map_or("ext4", |f| f.kind);
     let (dev, data) = (c(dev.to_str().unwrap_or_default()), data.map(c));
     let data = data.as_ref().map_or(std::ptr::null(), |d| d.as_ptr().cast());
     let r = unsafe { libc::mount(dev.as_ptr(), c(at).as_ptr(), c(fstype).as_ptr(), flags, data) };
@@ -171,6 +176,23 @@ pub fn spec(dev: &Path, part: Option<&Part>, f: &Fs) -> String {
         None if !f.uuid.is_empty() => format!("UUID={}", f.uuid),
         None => dev.display().to_string(),
     }
+}
+
+/// A directory with BLS entries (fetched from the network, say) as a root.
+pub fn dir_root(dir: &Path, name: &str) -> Option<Root> {
+    fs::create_dir_all(MNT).ok();
+    mount(dir, 0).ok()?;
+    let entries: Vec<Entry> = bls::entries()
+        .iter()
+        .map(|(c, e)| Entry {
+            id: bls::entry_id(c, e),
+            title: bls::title(c, e),
+            look: icon::look(Path::new(MNT), None),
+        })
+        .collect();
+    umount(c"/mnt");
+    let spec = dir.display().to_string();
+    (!entries.is_empty()).then(|| Root { dev: dir.into(), spec, name: name.into(), entries })
 }
 
 /// Every root with BLS entries; `each` sees each one mounted on /mnt.
