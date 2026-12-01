@@ -166,6 +166,12 @@ pub fn boot_files(conf: &Path, e: &BLSEntry) -> Result<(PathBuf, PathBuf), Strin
     uki::split(&efi, Path::new("/tmp/kboot")).map_err(|err| format!("{}: {err}", efi.display()))
 }
 
+/// The os-release in the entry's UKI.
+pub fn uki_osrel(e: &BLSEntry) -> Option<String> {
+    let efi = e.efi.as_ref().filter(|_| value(&e.linux).is_empty())?;
+    uki::info(&resolve(value(efi))?).ok().map(|i| i.osrel)
+}
+
 pub fn options(e: &BLSEntry) -> Vec<String> {
     e.options.iter().flat_map(|v| value(v).split_whitespace().map(String::from)).collect()
 }

@@ -1,4 +1,5 @@
-//! Drawing the menu into memory: filled and rounded boxes, text in Inter.
+//! Drawing the menu into memory: filled and rounded boxes, icons, the mouse arrow, text in Inter.
+use crate::icons::Sprite;
 use fontdue::{Font, FontSettings, Metrics};
 use std::collections::HashMap;
 
@@ -47,6 +48,60 @@ impl Canvas {
                 let inside = (x - cx).max(cx - x - w).max(y - cy).max(cy - y - h);
                 let cover = (0.5 - edge.max(inside)).clamp(0.0, 1.0);
                 self.blend(px, py, color, cover * alpha);
+            }
+        }
+    }
+}
+
+impl Canvas {
+    /// A premultiplied picture with its top left at (x, y).
+    pub fn sprite(&mut self, s: &Sprite, x: i64, y: i64) {
+        for sy in 0..s.h {
+            let py = y + sy as i64;
+            if py < 0 || py as usize >= self.h {
+                continue;
+            }
+            for sx in 0..s.w {
+                let px = x + sx as i64;
+                let p = s.px[sy * s.w + sx];
+                let a = p >> 24;
+                if px < 0 || px as usize >= self.w || a == 0 {
+                    continue;
+                }
+                let d = &mut self.px[py as usize * self.w + px as usize];
+                let ch = |sh: u32| ((p >> sh) & 0xff) + (((*d >> sh) & 0xff) * (255 - a) + 127) / 255;
+                *d = ch(16).min(255) << 16 | ch(8).min(255) << 8 | ch(0).min(255);
+            }
+        }
+    }
+
+    /// The mouse arrow: white, outlined, its tip at (x, y), 20 units of `k` px high.
+    pub fn arrow(&mut self, x: f32, y: f32, k: f32) {
+        const P: [(f32, f32); 7] =
+            [(0.0, 0.0), (0.0, 17.0), (4.0, 13.5), (7.0, 20.0), (9.5, 19.0), (6.5, 12.5), (12.0, 12.5)];
+        let pts: Vec<(f32, f32)> = P.iter().map(|&(px, py)| (x + px * k, y + py * k)).collect();
+        let edges: Vec<_> = pts.iter().zip(pts.iter().cycle().skip(1)).collect();
+        let line = 1.2 * k;
+        for py in (y - 2.0) as i64..(y + 21.0 * k + 2.0) as i64 {
+            for px in (x - 2.0) as i64..(x + 13.0 * k + 2.0) as i64 {
+                let (cx, cy) = (px as f32 + 0.5, py as f32 + 0.5);
+                let mut inside = false;
+                let mut dist = f32::MAX;
+                for &(&(ax, ay), &(bx, by)) in &edges {
+                    if (ay > cy) != (by > cy) && cx < ax + (cy - ay) * (bx - ax) / (by - ay) {
+                        inside = !inside;
+                    }
+                    let (dx, dy) = (bx - ax, by - ay);
+                    let t = (((cx - ax) * dx + (cy - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                    dist = dist.min((cx - ax - t * dx).hypot(cy - ay - t * dy));
+                }
+                if inside {
+                    let white = (dist - line + 0.5).clamp(0.0, 1.0);
+                    self.blend(px, py, 0x000000, 1.0);
+                    self.blend(px, py, 0xffffff, white);
+                } else {
+                    self.blend(px, py, 0x000000, 0.5 - dist);
+                }
             }
         }
     }

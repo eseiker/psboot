@@ -1,5 +1,5 @@
 //! Roots: finding, mounting and listing them.
-use crate::{MNT, bls, log};
+use crate::{MNT, bls, icon, log};
 use ps5_bootc_common::gpt;
 use ps5_bootc_common::probe::{Fs, probe};
 use ps5_bootc_common::root::{Disks, Part, Sysfs};
@@ -101,8 +101,14 @@ pub struct Root {
     /// How <name>.root= names it.
     pub spec: String,
     pub name: String,
-    /// Id and title, in <name>.entry= order.
-    pub entries: Vec<(String, String)>,
+    /// In <name>.entry= order.
+    pub entries: Vec<Entry>,
+}
+
+pub struct Entry {
+    pub id: String,
+    pub title: String,
+    pub look: icon::Look,
 }
 
 /// How <name>.root= names a file system: PARTUUID=, else UUID=, else its node.
@@ -131,7 +137,14 @@ pub fn scan(each: &mut dyn FnMut(&Path)) -> Vec<Root> {
                 .into_iter()
                 .find(|n| !n.is_empty())
                 .map_or_else(|| dev.display().to_string(), String::from);
-            let entries = list.iter().map(|(c, e)| (bls::entry_id(c, e), bls::title(c, e))).collect();
+            let entries = list
+                .iter()
+                .map(|(c, e)| Entry {
+                    id: bls::entry_id(c, e),
+                    title: bls::title(c, e),
+                    look: icon::look(&bls::deployment(&bls::options(e)), bls::uki_osrel(e).as_deref()),
+                })
+                .collect();
             roots.push(Root { dev: dev.clone(), spec, name, entries });
             each(Path::new(MNT));
         }

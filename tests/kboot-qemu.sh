@@ -12,7 +12,8 @@
 # and LVM in it (made with sudo); the passphrase is typed on the menu's
 # screen. OVMF_SB=<OVMF_CODE secboot.fd> adds Secure Boot runs, with a key
 # of its own enrolled: kboot's UKI and one entry signed with it, one not;
-# SHIM=<shimx64.efi> one more with that key in shim's MOK list.
+# SHIM=<shimx64.efi> one more with that key in shim's MOK list. The
+# pointer run picks an entry with a click of QEMU's virtio tablet.
 # Usage: tests/kboot-qemu.sh <kboot, static> <dir with boot/vmlinuz-* and (usr/)lib/modules/*> <out>
 # KVM=1 uses /dev/kvm.
 set -euo pipefail
@@ -43,7 +44,7 @@ mkdir -p "$W/mods"
 i=0
 # vfat's default iocharset is a module on most distribution kernels.
 # dm-crypt finds its ciphers by name, which needs no modprobe when they are loaded.
-for m in virtio-gpu nls_iso8859-1 dm-crypt xts aesni-intel; do modprobe -S "$KVER" -d "$MODS" --show-depends $m 2>/dev/null; done |
+for m in virtio-gpu virtio_input nls_iso8859-1 dm-crypt xts aesni-intel; do modprobe -S "$KVER" -d "$MODS" --show-depends $m 2>/dev/null; done |
     awk '$1 == "insmod" && !seen[$2]++' | while read -r _ ko _; do
     i=$((i + 1))
     case "$ko" in
@@ -229,12 +230,13 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
         boot=(-kernel "$VMLINUZ" -initrd "$W/kboot.img" -append "$cmdline")
     fi
     qemu-system-x86_64 -m 2048 -smp 2 ${KVM:+-enable-kvm -cpu host} -no-reboot -display none -device virtio-vga \
+        -device virtio-tablet-pci \
         -drive "file=$W/root.img,format=raw,if=virtio" -drive "file=$W/esp.img,format=raw,if=virtio" \
         ${BOOTC_DISK:+-drive "file=$BOOTC_DISK,format=raw,if=virtio,snapshot=on"} \
         ${CRYPT:+-drive "file=$W/crypt.img,format=raw,if=virtio,snapshot=on"} "${boot[@]}" \
         -serial "file:$W/serial" -qmp "unix:$W/qmp,server,nowait" -pidfile "$W/pid" -daemonize
     # An entry given on the command line skips the menu.
-    [[ "$args" == *kboot.entry=* ]] || TYPE="${TYPE:-}" python3 "$HERE/qemu-shots.py" "$W/qmp" "$W/serial" "$OUT/$name" || ok=$?
+    [[ "$args" == *kboot.entry=* ]] || TYPE="${TYPE:-}" POINT="${POINT:-}" python3 "$HERE/qemu-shots.py" "$W/qmp" "$W/serial" "$OUT/$name" || ok=$?
     while kill -0 "$(cat "$W/pid" 2>/dev/null)" 2>/dev/null; do
         [ $((n += 1)) -lt 300 ] || { kill "$(cat "$W/pid")"; ok=timeout; }
         sleep 1
@@ -250,6 +252,8 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
 run fb "KBOOT-QEMU-FINAL.*kboot-test=final" "kboot.root=LABEL=kroot"
 run kms "KBOOT-QEMU-FINAL.*kboot-test=final" "kboot.root=LABEL=kroot kboot.ui=kms"
 run uki "KBOOT-QEMU-FINAL.*kboot-test=uki-entry" "kboot.root=LABEL=KESP"
+# Any entry but the highlighted one.
+POINT=1 run pointer "KBOOT-QEMU-FINAL.*kboot-test=(own|unsigned|uki-entry|uki-type2)" "kboot.root=LABEL=kroot"
 run uki-type2 "KBOOT-QEMU-FINAL.*kboot-test=uki-type2" "kboot.root=LABEL=KESP kboot.entry=2"
 if [ -n "${OVMF:-}" ]; then
     # fb0 and KMS both find virtio-gpu's output unlit after it took over from the firmware's.

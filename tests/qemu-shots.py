@@ -1,6 +1,7 @@
 """Screenshots of a QEMU screen until the guest's kboot says it is booting:
 keeps the last one before, checks it shows the menu's background colour.
 TYPE=<text> types it, then Enter, when kboot asks for a passphrase.
+POINT=1 points QEMU's tablet at the entry right of the highlighted one, and clicks.
 Usage: qemu-shots.py <qmp socket> <serial log> <out, without extension>"""
 import json, os, socket, struct, sys, time, zlib
 
@@ -30,11 +31,35 @@ def ppm(path):
 
 
 BG = bytes.fromhex("0f1216")
+SEL = bytes.fromhex("2f6fed")
+
+
+def click_next(w, h, px):
+    """Moves to the right of the highlight's box, by its width, and clicks."""
+    xs, ys = [], []
+    i = px.find(SEL)
+    while i >= 0:
+        if i % 3 == 0:
+            xs.append(i // 3 % w)
+            ys.append(i // 3 // w)
+        i = px.find(SEL, i + 1)
+    if not xs:
+        return False
+    x, y = max(xs) + (max(xs) - min(xs)) // 2 + 10, (min(ys) + max(ys)) // 2
+    abs_ = lambda axis, v, n: {"type": "abs", "data": {"axis": axis, "value": v * 0x7FFF // (n - 1)}}
+    cmd("input-send-event", events=[abs_("x", x, w), abs_("y", y, h)])
+    time.sleep(0.5)
+    for down in (True, False):
+        cmd("input-send-event", events=[{"type": "btn", "data": {"down": down, "button": "left"}}])
+        time.sleep(0.1)
+    print(f"{out}: clicked at {x},{y}")
+    return True
 json.loads(f.readline())
 cmd("qmp_capabilities")
 end = time.time() + 600
 shots = menus = 0
 typing = os.environ.get("TYPE", "")
+pointing = os.environ.get("POINT") == "1"
 while time.time() < end:
     log = open(serial, errors="replace").read() if os.path.exists(serial) else ""
     if "kboot: booting" in log or "Kernel panic" in log:
@@ -54,6 +79,8 @@ while time.time() < end:
         if px[:3] == BG:
             menus += 1
             os.replace(n, out + ".ppm")
+            if pointing and click_next(w, h, px):
+                pointing = False
     time.sleep(0.5)
 else:
     sys.exit("no 'kboot: booting' in time")

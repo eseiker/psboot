@@ -213,21 +213,26 @@ fn menu(p: &dyn Platform, roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick
     let mut items = vec![];
     let mut at = vec![];
     for r in roots {
-        for (n, (_, title)) in r.entries.iter().enumerate() {
-            items.push(ui::Item { title: title.clone(), root: r.name.clone() });
+        for (n, e) in r.entries.iter().enumerate() {
+            items.push(ui::Item { title: e.title.clone(), root: r.name.clone(), look: e.look.clone() });
             at.push((r.dev.clone(), (n + 1).to_string()));
         }
     }
     let entries = items.len();
     let locked = !luks::locked().is_empty();
     if locked {
-        items.push(ui::Item { title: "Unlock encrypted volumes".into(), root: String::new() });
+        let look = ui::Look { name: "Locked".into(), color: Some(0x6b7280), icon: None };
+        items.push(ui::Item { title: "Unlock encrypted volumes".into(), root: String::new(), look });
     }
     if items.is_empty() {
         return Pick::Default;
     }
     let ours = items.len();
-    items.extend(p.menu_items().into_iter().map(|title| ui::Item { title, root: String::new() }));
+    items.extend(p.menu_items().into_iter().map(|title| ui::Item {
+        title,
+        root: String::new(),
+        look: ui::Look::default(),
+    }));
     let default = roots.iter().take_while(|r| r.dev != dev).map(|r| r.entries.len()).sum::<usize>();
     let kmsg = RefCell::new(bt::Kmsg::open());
     let lockdown = kexec::locked_down().then(|| "Secure Boot: only signed kernels boot".to_string());

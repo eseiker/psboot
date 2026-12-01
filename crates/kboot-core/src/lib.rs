@@ -3,6 +3,7 @@
 pub mod bls;
 pub mod disk;
 pub mod dm;
+pub mod icon;
 pub mod kexec;
 pub mod luks;
 pub mod lvm;

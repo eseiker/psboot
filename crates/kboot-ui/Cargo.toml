@@ -11,3 +11,5 @@ kboot-core.workspace = true
 libc.workspace = true
 drm = "0.15"
 fontdue = "0.9"
+resvg = { version = "0.50", default-features = false }
+png = "0.18"
