@@ -1,6 +1,7 @@
 // psboot in unkernel under Node: it finds entries on an ext4 disk and hands
 // the one asked for to the host, which boots it; a reboot there comes back
-// to psboot; a kernel no runtime takes is refused. Needs mkfs.ext4, python3.
+// to psboot; a kernel no runtime takes is refused; with a display, psboot's
+// menu draws on it. Needs mkfs.ext4, python3.
 // Usage: node test.mjs <psboot for aarch64, static>
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -39,15 +40,20 @@ entry("again", "unkernel.wasm", "again");
 entry("native", "vmlinuz", "native");
 execFileSync("mkfs.ext4", ["-q", "-L", "psboot-test", "-d", root, join(w, "disk.img"), "64M"]);
 
-async function run(id, until) {
-  console.log(`\n=== ${id}`);
+async function run(id, until, display) {
+  console.log(`\n=== ${id ?? "menu"}`);
   let out = "";
   const boots = [];
+  const modes = [];
   const end = await boot({
     kernel,
     stage1,
-    cmdline: `psboot.root=LABEL=psboot-test psboot.entry=${id}`,
-    opts: { memoryMiB: 256, disks: [await openDisk(join(w, "disk.img"), { readOnly: true })] },
+    cmdline: `psboot.root=LABEL=psboot-test ${id ? `psboot.entry=${id}` : "psboot.menu=1"}`,
+    opts: {
+      memoryMiB: 256,
+      disks: [await openDisk(join(w, "disk.img"), { readOnly: true })],
+      ...(display && { display: { width: 640, height: 400 }, onDisplay: (m) => modes.push(`${boots.at(-1)}:${!!m}`) }),
+    },
     attach(vm, what) {
       boots.push(what);
       vm.onOutput((b) => {
@@ -58,7 +64,7 @@ async function run(id, until) {
       if (until?.(out, boots)) vm.stop();
     },
   });
-  return { end, out, boots };
+  return { end, out, boots, modes };
 }
 
 const fails = [];
@@ -74,6 +80,9 @@ check(r.boots.join() === "psboot,unkernel,psboot" && /test=again/.test(r.out), "
 r = await run("native", (out) => out.includes("will not boot it"));
 check(/will not boot it: no runtime here boots this kernel/.test(r.out) && r.boots.join() === "psboot",
   "a kernel no runtime takes is refused, and psboot says so");
+
+r = await run(null, null, true);
+check(r.modes.includes("psboot:true") && /booted: .*test=os/.test(r.out), "the menu draws on the display, then boots the default");
 
 rmSync(w, { recursive: true, force: true });
 if (fails.length) {

@@ -94,6 +94,12 @@ initramfs), boots the entry it gets with a runtime that takes its kernel
 Entries for it are BLS entries whose `linux` is a WebAssembly kernel.
 `web/test.mjs` boots a test disk this way under Node 24.
 
+The page (`web/index.html`, on this repository's GitHub Pages from main)
+shows psboot's menu on a canvas and the console in a terminal, and boots a
+demo disk (unkernel's Alpine and its shell) or disk images picked from the
+computer. It needs a browser with JSPI: Chrome or Edge 137+, Firefox 153+,
+Safari 27+. `web/build.sh` makes it.
+
 ## As a library
 
 `crates/psboot` is the binary and a library: a platform implements

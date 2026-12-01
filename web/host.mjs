@@ -24,7 +24,7 @@ export const runtimes = [
 export async function boot({ kernel, stage1, cmdline = "", opts = {}, attach = () => {} }) {
   const base = bundledBoot(kernel);
   const initrd = concat(base.initrd, stage1);
-  const args = `console=hvc0 rdinit=/psboot-init psboot.handoff=vsock:${PORT} ${cmdline}`.trim();
+  const args = `console=hvc0 quiet rdinit=/psboot-init psboot.handoff=vsock:${PORT} ${cmdline}`.trim();
   for (;;) {
     let next = null;
     const vm = await createKernel({ ...opts, kernel, initrd, cmdline: args });
