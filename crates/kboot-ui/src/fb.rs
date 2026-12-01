@@ -7,6 +7,8 @@ use std::os::fd::AsRawFd;
 use std::ptr::NonNull;
 
 const FBIOGET_VSCREENINFO: libc::Ioctl = 0x4600;
+const FBIOPUT_VSCREENINFO: libc::Ioctl = 0x4601;
+const FB_ACTIVATE_FORCE: u32 = 128;
 const FBIOGET_FSCREENINFO: libc::Ioctl = 0x4602;
 const KDSETMODE: libc::Ioctl = 0x4b3a;
 
@@ -23,7 +25,9 @@ struct Var {
     grayscale: u32,
     /// red, green, blue, transp: offset, length, msb_right.
     colors: [u32; 12],
-    rest: [u32; 20],
+    nonstd: u32,
+    activate: u32,
+    rest: [u32; 18],
 }
 
 #[repr(C)]
@@ -64,12 +68,29 @@ fn ioctl<T>(f: &File, req: libc::Ioctl, arg: &mut T) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether a KMS output is lit; true without KMS (efifb, simpledrm alone
+/// have no connectors).
+fn lit() -> bool {
+    let outputs: Vec<String> = std::fs::read_dir("/sys/class/drm")
+        .map(|d| d.flatten().filter_map(|e| std::fs::read_to_string(e.path().join("enabled")).ok()).collect())
+        .unwrap_or_default();
+    outputs.is_empty() || outputs.iter().any(|s| s.trim() == "enabled")
+}
+
 impl Fb {
     /// XRGB8888 only, what fbdev emulation of KMS drivers gives.
     pub fn open(tty: &File) -> io::Result<Fb> {
         let dev = OpenOptions::new().read(true).write(true).open("/dev/fb0")?;
         let (mut var, mut fix) = (Var::default(), Fix::default());
         ioctl(&dev, FBIOGET_VSCREENINFO, &mut var)?;
+        if !lit() {
+            // A KMS driver that took over from the firmware's framebuffer
+            // (simpledrm, efifb) may not have set a mode yet; setting fb0's
+            // own makes it.
+            var.activate = FB_ACTIVATE_FORCE;
+            let _ = ioctl(&dev, FBIOPUT_VSCREENINFO, &mut var);
+            ioctl(&dev, FBIOGET_VSCREENINFO, &mut var)?;
+        }
         ioctl(&dev, FBIOGET_FSCREENINFO, &mut fix)?;
         let [r, _, _, g, _, _, b, ..] = var.colors;
         if var.bits_per_pixel != 32 || (r, g, b) != (16, 8, 0) {

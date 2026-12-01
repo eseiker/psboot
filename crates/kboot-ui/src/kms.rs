@@ -39,8 +39,13 @@ fn output(card: &Card) -> io::Result<(connector::Handle, crtc::Handle, Mode)> {
         if info.state() != connector::State::Connected {
             continue;
         }
-        let Some(enc) = info.current_encoder() else { continue };
-        let Some(crtc) = card.get_encoder(enc)?.crtc() else { continue };
+        // The console's CRTC; for an output nothing lit yet, the first one it can use.
+        let lit = info.current_encoder().and_then(|e| card.get_encoder(e).ok()?.crtc());
+        let free = || {
+            let e = card.get_encoder(*info.encoders().first()?).ok()?;
+            res.filter_crtcs(e.possible_crtcs()).first().copied()
+        };
+        let Some(crtc) = lit.or_else(free) else { continue };
         let mode = card.get_crtc(crtc)?.mode().or_else(|| info.modes().first().copied());
         if let Some(mode) = mode {
             return Ok((c, crtc, mode));
