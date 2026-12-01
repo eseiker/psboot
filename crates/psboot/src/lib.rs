@@ -3,6 +3,8 @@
 //! needs on top is its [`Platform`].
 #[cfg(feature = "bt")]
 mod bluetooth;
+#[cfg(feature = "net")]
+mod network;
 
 #[cfg(feature = "bt")]
 pub use psboot_bt as bt;
@@ -40,8 +42,8 @@ fn by_node(options: &mut [String]) {
 }
 
 /// What the kernel command line asks of the boot loader: <prefix>.root=,
-/// .entry=, .menu=, .wait=, .shell, .handoff=vsock:<port>; `pass` is for
-/// the entry's kernel.
+/// .entry=, .menu=, .wait=, .shell, .handoff=vsock:<port>, .url=; `pass`
+/// is for the entry's kernel.
 pub struct Opts {
     pub root: Option<String>,
     pub entry: Option<String>,
@@ -51,11 +53,14 @@ pub struct Opts {
     pub shell: bool,
     /// The host's vsock port that boots the entry instead of kexec ([`psboot_core::handoff::boot`]).
     pub handoff: Option<u32>,
+    /// A list of BLS entries on an HTTP server; `<prefix>.root=net` boots one without waiting for disks.
+    pub url: Option<String>,
     pub pass: Vec<String>,
 }
 
 pub fn opts(prefix: &str) -> Opts {
-    let mut o = Opts { root: None, entry: None, menu: 8, wait: None, shell: false, handoff: None, pass: vec![] };
+    let mut o =
+        Opts { root: None, entry: None, menu: 8, wait: None, shell: false, handoff: None, url: None, pass: vec![] };
     for arg in cmdline().split_whitespace() {
         let (k, v) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
         match (k.strip_prefix(prefix).and_then(|k| k.strip_prefix('.')), v) {
@@ -65,6 +70,7 @@ pub fn opts(prefix: &str) -> Opts {
             (Some("wait"), Some(v)) => o.wait = v.parse().ok(),
             (Some("shell"), None) => o.shell = true,
             (Some("handoff"), Some(v)) => o.handoff = v.strip_prefix("vsock:").and_then(|p| p.parse().ok()),
+            (Some("url"), Some(v)) => o.url = Some(v.into()),
             _ => match (k, v) {
                 // "--" would hand the rest to systemd.
                 ("--" | "rw" | "ro" | "rootwait", None) => {}
@@ -162,8 +168,21 @@ pub trait Feature: Sync {
     /// Its cargo feature and its file in etc/psboot/features.
     fn name(&self) -> &'static str;
 
+    /// First thing, before the disks are looked for.
+    fn early(&self, _p: &'static dyn Platform, _o: &Opts) {}
+
     /// Each root while they are scanned, mounted on /mnt.
     fn scanning(&self, _root: &Path) {}
+
+    /// Roots besides the disks', after the scan.
+    fn roots(&self) -> Vec<Root> {
+        vec![]
+    }
+
+    /// The entry's files on `root` (as the entry names them), before they are read.
+    fn fetch(&self, _root: &Path, _files: &[String]) -> Result<(), String> {
+        Ok(())
+    }
 
     /// The roots are scanned and the menu is up.
     fn start(&self, _p: &'static dyn Platform) {}
@@ -181,6 +200,8 @@ pub trait Feature: Sync {
 static FEATURES: &[&dyn Feature] = &[
     #[cfg(feature = "bt")]
     &bluetooth::BT,
+    #[cfg(feature = "net")]
+    &network::NET,
 ];
 
 pub fn features() -> &'static [&'static dyn Feature] {
@@ -325,10 +346,20 @@ pub fn run(p: &'static dyn Platform) -> ! {
     }
     let screen = (o.menu > 0 && o.entry.is_none() && !o.shell && !p.no_menu() && p.has_modules("menu"))
         .then(|| ui::start(move || p.load_modules("menu")));
-    let mut dev = p.find_root(&o);
+    features().iter().for_each(|f| f.early(p, &o));
+    let net = o.root.as_deref() == Some("net");
+    let mut dev = if net { PathBuf::new() } else { p.find_root(&o) };
     fs::create_dir_all(MNT).ok();
     lvm::activate();
     let mut roots = disk::scan(&mut |m| features().iter().for_each(|f| f.scanning(m)));
+    roots.extend(features().iter().flat_map(|f| f.roots()));
+    if net {
+        dev = roots
+            .iter()
+            .find(|r| r.spec == "net")
+            .map(|r| r.dev.clone())
+            .unwrap_or_else(|| fail("no entries from the network"));
+    }
     let args = p.scanned(&roots);
     let mut want = o.entry.clone().unwrap_or_else(|| "1".into());
     if let Some(mut s) = screen {
@@ -345,7 +376,9 @@ pub fn run(p: &'static dyn Platform) -> ! {
                 }
                 Pick::Unlock => {
                     if unlock(p.title()) {
+                        let others: Vec<_> = roots.into_iter().filter(|r| r.dev.is_dir()).collect();
                         roots = disk::scan(&mut |_| {});
+                        roots.extend(others);
                     }
                     secs = None;
                 }
@@ -364,6 +397,9 @@ pub fn run(p: &'static dyn Platform) -> ! {
 
     let list = bls::entries();
     let (conf, e) = bls::pick(&list, &want).unwrap_or_else(|e| fail(format!("{e} on {}", dev.display())));
+    for f in features() {
+        f.fetch(&dev, &bls::entry_files(e)).unwrap_or_else(|e| fail(e));
+    }
     let (kernel, initrd) = bls::boot_files(conf, e).unwrap_or_else(|e| fail(e));
     let mut options = bls::options(e);
     let key = |a: &str| a.split_once('=').map_or(a, |(k, _)| k).to_string();

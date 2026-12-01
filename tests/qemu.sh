@@ -19,7 +19,9 @@
 # itself and the Bluetooth addon on that root: "pc", where OVMF starts the UKI with its arguments as load options
 # (as efibootmgr --unicode gives them), keys on a USB keyboard; "board", its
 # kernel and initrd started without UEFI (on arm64 with a device tree, as
-# U-Boot would), no screen, the menu and keys on the serial console.
+# U-Boot would), no screen, the menu and keys on the serial console; and
+# "net", the same with entries, kernel and initrd from an HTTP server named
+# by DHCP's boot file, the wired drivers from an addon on the disk.
 # On arm64 (ARCH=aarch64, default: this machine's) OVMF is AAVMF; no BIOS, Secure Boot or LUKS runs.
 # Usage: tests/qemu.sh <psboot, static> <dir with boot/vmlinuz-* or (usr/)lib/modules/*/vmlinuz, and the modules> <out>
 # KVM=1 uses /dev/kvm.
@@ -253,7 +255,7 @@ bios_disk() { # <kernel arguments>
 # A PC's disk: GPT, a btrfs root partition with two entries and an addon.
 pc_disk() {
     mkdir -p "$W/pc/boot/loader/entries" "$W/pc/psboot/addons"
-    cp "$PSBOOT_OUT/psboot-$ARCH-bt.cpio.zst" "$W/pc/psboot/addons/"
+    cp "$PSBOOT_OUT/psboot-$ARCH-bt.cpio.zst" "$PSBOOT_OUT/psboot-$ARCH-net.cpio.zst" "$W/pc/psboot/addons/"
     cp "$VMLINUZ" "$W/pc/boot/vmlinuz"
     cp "$W/final.img" "$W/pc/boot/final.img"
     for v in 1 2; do
@@ -305,12 +307,16 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
     else
         boot=(-kernel "$KERNEL" -initrd "$W/psboot.img" -append "$cmdline")
     fi
+    # NET=<URL>: a NIC whose DHCP server gives that as the boot file.
+    [ -z "${NET:-}" ] || disks+=(-nic "user,model=virtio-net-pci,bootfile=$NET")
     "${QEMU[@]}" -m 2048 -smp 2 -no-reboot -display none "${gpu[@]}" -device virtio-tablet-pci "${disks[@]}" "${boot[@]}" \
         "${serial[@]}" -qmp "unix:$W/qmp,server,nowait" -pidfile "$W/pid" -daemonize
     # An entry given on the command line skips the menu.
-    if [ "$ui" = serial ]; then
+    if [[ "$args" == *psboot.entry=* ]]; then
+        :
+    elif [ "$ui" = serial ]; then
         t serial-keys "$W/console" '\x1b[B\r' || ok=$?
-    elif [[ "$args" != *psboot.entry=* ]]; then
+    else
         TYPE="${TYPE:-}" POINT="${POINT:-}" t qemu-shots "$W/qmp" "$W/serial" "$OUT/$name" $keys || ok=$?
     fi
     while kill -0 "$(cat "$W/pid" 2>/dev/null)" 2>/dev/null; do
@@ -376,6 +382,21 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
     FW=board run board "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
     grep -aq "psboot: addon psboot-$ARCH-bt.cpio.zst" "$OUT/board.log" ||
         { echo "board: no Bluetooth addon"; grep -a "psboot: addon" "$OUT/board.log"; exit 1; }
+    # Network boot: the wired drivers from the addon on the disk, the
+    # entries and then the second one's kernel and initrd over HTTP.
+    mkdir -p "$W/http/loader/entries"
+    cp "$VMLINUZ" "$W/http/vmlinuz"
+    cp "$W/final.img" "$W/http/final.img"
+    for v in 1 2; do
+        printf '%s\n' "title Network entry $v" "linux /vmlinuz" "initrd /final.img" "options console=$CON psboot-test=net-$v" \
+            > "$W/http/loader/entries/net-$v.conf"
+        echo "loader/entries/net-$v.conf" >> "$W/http/entries.txt"
+    done
+    "$BUSYBOX" httpd -f -p 127.0.0.1:8088 -h "$W/http" &
+    NET=http://10.0.2.2:8088/entries.txt FW=board run net "PSBOOT-QEMU-FINAL.*psboot-test=net-2" "psboot.root=net psboot.entry=net-2"
+    kill $!
+    grep -aq "psboot: network: entries from http://10.0.2.2:8088/entries.txt" "$OUT/net.log" ||
+        { echo "net: no entries from the network"; grep -a "psboot: \(addon\|network\)" "$OUT/net.log"; exit 1; }
 fi
 [ -z "${BOOTC_DISK:-}" ] && exit
 # psboot passes arguments it does not know on to the entry; the entry has

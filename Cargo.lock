@@ -548,6 +548,7 @@ dependencies = [
  "libc",
  "psboot-bt",
  "psboot-core",
+ "psboot-net",
  "psboot-ui",
 ]
 
@@ -585,6 +586,13 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
+]
+
+[[package]]
+name = "psboot-net"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

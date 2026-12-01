@@ -37,8 +37,9 @@ PS5 stage-1 (`ps5boot`) is psboot with the PS5's part on top.
 `psboot-build` (`crates/psboot-build`) makes from Fedora's kernel (from
 fedora-bootc): `psboot-<arch>.efi`, a unified kernel image for UEFI,
 `psboot-<arch>.linux` with `psboot-<arch>.initrd` for anything that starts a
-kernel itself (SYSLINUX, U-Boot), and the Bluetooth addon
-`psboot-<arch>-bt.cpio.zst`. The initramfs has psboot and the modules for
+kernel itself (SYSLINUX, U-Boot), and the addons
+`psboot-<arch>-bt.cpio.zst` (Bluetooth) and `psboot-<arch>-net.cpio.zst`
+(wired network). The initramfs has psboot and the modules for
 disks, USB, input and file systems (on arm64 also SoC USB, PHYs, clocks and
 the like), which psboot loads as devices show up. Firmware comes from an OS
 on the disks: with the menu up, psboot points the kernel at the first
@@ -64,7 +65,8 @@ sudo efibootmgr --create --disk /dev/nvme0n1 --part 1 --label psboot \
 
 That puts it first in the boot order; `efibootmgr --bootnum <n>
 --delete-bootnum` takes it out. `--unicode` gives psboot's arguments
-(`psboot.root=`, `psboot.entry=`, `psboot.menu=`, `psboot.shell`; any other
+(`psboot.root=`, `psboot.entry=`, `psboot.menu=`, `psboot.shell`,
+`psboot.url=`; any other
 is added to the entry's). Copy a new `psboot.efi` over the old one to
 update it.
 
@@ -79,6 +81,22 @@ Bluetooth pad in the menu, copy `psboot-<arch>-bt.cpio.zst` to
 `psboot/addons/` next to `psboot.efi`. `WITH=bt psboot-build ...` puts it
 in the initramfs instead, and `FIRMWARE=1` puts the firmware its drivers name
 in the addon, for machines with no OS on the disks.
+
+With the network addon psboot also boots from an HTTP server, as PXE
+would: it takes an address by DHCP on the first wired link with a cable,
+fetches a list of BLS entry files, one a line, from `psboot.url=<URL>` (or
+the DHCP server's boot file when that is an http URL), and shows them as
+one more root. The entries' `linux` and `initrd` are relative to the list
+too, and are fetched when one boots; `psboot.root=net` boots one without
+the disks' menu. Plain HTTP: under Secure Boot kexec still checks the
+kernel's signature.
+
+```
+psboot.url=http://10.0.0.1/psboot/entries.txt
+  entries.txt                  loader/entries/fedora.conf
+  loader/entries/fedora.conf   linux /vmlinuz, initrd /initramfs.img
+  vmlinuz, initramfs.img
+```
 
 A board whose U-Boot has no UEFI (`bootefi`) starts the other two, for
 example from `extlinux/extlinux.conf` on its boot partition:
@@ -125,7 +143,7 @@ Safari 27+. `web/build.sh` makes it.
 `crates/psboot` is the binary and a library: a platform implements
 `psboot::Platform` (where roots are, extra menu items, what to do before
 the kexec) and calls `psboot::run`. Its cargo features, all on by default:
-`bt` (a Bluetooth pad in the menu), `luks`, `lvm`, `svg` (SVG icons, about
+`bt` (a Bluetooth pad in the menu), `net` (network boot), `luks`, `lvm`, `svg` (SVG icons, about
 1 MB of the 3.4 MB binary) and `handoff` (psboot in a browser). ps5-bootc's `ps5boot` does that; it
 depends on this repository through Cargo's git dependencies.
 
@@ -135,6 +153,7 @@ depends on this repository through Cargo's git dependencies.
 | `psboot-core` | roots, BLS entries, UKIs, LVM, LUKS, kexec, modules |
 | `psboot-ui` | the menu: fb0, KMS, text; evdev input and pointer |
 | `psboot-bt` | a Bluetooth game pad without bluetoothd |
+| `psboot-net` | DHCP, DNS and HTTP for network boot |
 | `psboot` | the boot flow and `Platform` |
 
 ## Test
