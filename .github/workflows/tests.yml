@@ -104,6 +104,21 @@ jobs:
           path: work/psboot
           compression-level: 0
 
+  # psboot in a browser's kernel: unkernel (Linux compiled to WebAssembly) under Node.
+  unkernel:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: psboot hands its entries to the host, which boots them
+        run: |
+          rustup target add aarch64-unknown-linux-musl
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+            cargo build --locked --release -p psboot --target aarch64-unknown-linux-musl
+          cd web && npm ci --no-audit --no-fund && node test.mjs ../target/aarch64-unknown-linux-musl/release/psboot
+
   # ghcr.io/<owner>/psboot:latest on main: psboot-<arch>.efi, .linux, .initrd.
   push:
     needs: [crates, qemu, qemu-arm]
