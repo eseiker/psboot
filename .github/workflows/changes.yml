@@ -1,0 +1,40 @@
+name: changes
+
+on:
+  workflow_call:
+    inputs:
+      paths:
+        description: globs, separated by |
+        type: string
+        required: true
+    outputs:
+      run:
+        value: ${{ jobs.changes.outputs.run }}
+
+jobs:
+  changes:
+    runs-on: ubuntu-26.04
+    permissions:
+      pull-requests: read
+    outputs:
+      run: ${{ steps.c.outputs.run }}
+    steps:
+      - id: c
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.number }}
+          PATHS: ${{ inputs.paths }}
+        run: |
+          run=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            run=false
+            IFS='|' read -ra globs <<<"$PATHS"
+            while read -r f; do
+              [[ $f == *.md ]] && continue
+              for g in "${globs[@]}"; do
+                # shellcheck disable=SC2053 # a glob
+                [[ $f == $g ]] && run=true
+              done
+            done < <(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename')
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
