@@ -1,0 +1,143 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  pull_request:
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+# A new push to a pull request cancels its older run.
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  crates:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: The crates, on files, loop devices and dm
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq e2fsprogs fdisk dosfstools cryptsetup-bin lvm2 >/dev/null
+          cargo test --workspace --locked -- --include-ignored
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
+
+  qemu:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Ubuntu's kernel, QEMU, busybox
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-x86 busybox-static e2fsprogs btrfs-progs zstd kmod \
+            cpio systemd-ukify systemd-boot-efi dosfstools mtools ovmf syslinux syslinux-common \
+            cryptsetup-bin lvm2 sbsigntool python3-virt-firmware shim-signed >/dev/null
+          image="$(apt-cache depends linux-image-generic | awk '/Depends: linux-image-[0-9]/ {print $2}')"
+          mkdir -p work/debs work/kernel && cd work/debs
+          apt-get download -qq "$image" "${image/image/modules}"
+          for d in *.deb; do dpkg-deb -x "$d" ../kernel; done
+          sudo chmod -R a+r ../kernel/boot
+          [ -w /dev/kvm ] || sudo chmod 666 /dev/kvm
+      - name: A bootc install with the composefs backend and systemd-boot
+        run: |
+          sudo bash tests/bootc-composefs.sh work/bootc.img
+          sudo chmod a+r work/bootc.img
+      - name: psboot for PCs and boards, on fedora-bootc's kernel
+        run: |
+          RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release -p psboot --target x86_64-unknown-linux-gnu
+          mkdir -p work/fedora/usr/lib
+          sudo cp -r "$(sudo podman image mount quay.io/fedora/fedora-bootc:45)/usr/lib/modules" work/fedora/usr/lib/
+          sudo chown -R "$USER" work/fedora
+          bash build/psboot.sh target/x86_64-unknown-linux-gnu/release/psboot work/fedora work/psboot
+      - name: psboot boots entries through its menu (fb0, KMS), UKIs from an ESP, the bootc install, LUKS and LVM; started by UEFI, with Secure Boot, and BIOS; PC, board
+        run: |
+          KVM=1 BOOTC_DISK=work/bootc.img OVMF=/usr/share/OVMF/OVMF_CODE_4M.fd SYSLINUX=/usr/lib/syslinux CRYPT=1 \
+            OVMF_SB=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd SHIM=/usr/lib/shim/shimx64.efi.signed.latest \
+            PSBOOT_OUT=work/psboot bash tests/qemu.sh target/x86_64-unknown-linux-gnu/release/psboot work/kernel work/shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: psboot-menu
+          path: work/shots
+      - uses: actions/upload-artifact@v4
+        with:
+          name: psboot-x86_64
+          path: work/psboot
+          compression-level: 0
+
+  # The same on arm64, all on Fedora's kernel (an EFI zboot image); a board is QEMU's virt with its device tree.
+  qemu-arm:
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@v5
+      - name: QEMU, busybox, Rust, fedora-bootc's kernel
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm qemu-efi-aarch64 busybox-static e2fsprogs \
+            btrfs-progs zstd kmod cpio systemd-ukify systemd-boot-efi dosfstools mtools fdisk podman >/dev/null
+          command -v cargo || { curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal && echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; }
+          mkdir -p work/fedora/usr/lib
+          sudo podman pull -q quay.io/fedora/fedora-bootc:45
+          sudo cp -r "$(sudo podman image mount quay.io/fedora/fedora-bootc:45)/usr/lib/modules" work/fedora/usr/lib/
+          sudo chown -R "$USER" work/fedora
+          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm && echo KVM=1 >> "$GITHUB_ENV"; fi
+      - name: psboot for PCs and boards
+        run: |
+          RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release -p psboot --target aarch64-unknown-linux-gnu
+          bash build/psboot.sh target/aarch64-unknown-linux-gnu/release/psboot work/fedora work/psboot
+      - name: psboot boots entries (Fedora's zboot kernel) through its menu, UKIs from an ESP; started by UEFI; PC, board
+        run: |
+          OVMF=/usr/share/AAVMF/AAVMF_CODE.fd PSBOOT_OUT=work/psboot \
+            bash tests/qemu.sh target/aarch64-unknown-linux-gnu/release/psboot work/fedora work/shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: psboot-menu-arm
+          path: work/shots
+      - uses: actions/upload-artifact@v4
+        with:
+          name: psboot-aarch64
+          path: work/psboot
+          compression-level: 0
+
+  # ghcr.io/<owner>/psboot:latest on main: psboot-<arch>.efi, .linux, .initrd.
+  push:
+    needs: [crates, qemu, qemu-arm]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: psboot-*64
+          merge-multiple: true
+          path: psboot
+      - run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | sudo podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/psboot:latest"
+          ls -l psboot
+          sudo podman artifact add "$image" psboot/*
+          sudo podman artifact push "$image"
+
+  # bootc's composefs backend installs systemd-boot this way; psboot machines have no EFI.
+  bootctl-no-efi:
+    runs-on: ubuntu-26.04
+    container: quay.io/fedora/fedora:45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: |
+          dnf install -y -q systemd systemd-boot-unsigned
+          test ! -e /sys/firmware/efi
+          mkdir /esp
+          SYSTEMD_RELAX_ESP_CHECKS=1 SYSTEMD_IN_CHROOT=0 bootctl install --root / --esp-path /esp
+          find /esp -type f
+          test -f /esp/EFI/systemd/systemd-bootx64.efi && test -f /esp/loader/loader.conf
+
