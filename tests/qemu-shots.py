@@ -48,10 +48,9 @@ while time.time() < end:
 else:
     sys.exit("no 'kboot: booting' in time")
 if os.path.exists(out + ".next.ppm"):
-    os.remove(out + ".next.ppm")
+    # Without a menu, the last screen shows what was there instead.
+    (os.remove if menus else lambda n: os.replace(n, out + ".ppm"))(out + ".next.ppm")
 print(f"{out}: {menus} of {shots} screenshots show the menu")
-if not menus:
-    sys.exit(f"{out}: no menu on the screen")
 
 
 def png(path, w, h, rgb):
@@ -61,6 +60,9 @@ def png(path, w, h, rgb):
     open(path, "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
-w, h, px = ppm(out + ".ppm")
-png(out + ".png", w, h, px)
-os.remove(out + ".ppm")
+if os.path.exists(out + ".ppm"):
+    w, h, px = ppm(out + ".ppm")
+    png(out + ".png", w, h, px)
+    os.remove(out + ".ppm")
+if not menus:
+    sys.exit(f"{out}: no menu on the screen ({out}.png is the last screen)")

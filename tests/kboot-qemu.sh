@@ -5,7 +5,10 @@
 # images (a type 1 entry with `uki`, and one in EFI/Linux). Screenshots of
 # the menu land in <out>. BOOTC_DISK=<disk image> also boots that (bootc's
 # composefs backend with systemd-boot, from tests/bootc-composefs.sh) to
-# its root, and powers it off there.
+# its root, and powers it off there. OVMF=<OVMF_CODE.fd> adds runs where
+# the firmware starts kboot as a UKI from an ESP, as on a UEFI PC.
+# SYSLINUX=<dir with mbr/mbr.bin> adds one where SeaBIOS starts it through
+# SYSLINUX from an MBR disk, as on a BIOS PC.
 # Usage: tests/kboot-qemu.sh <kboot, static> <dir with boot/vmlinuz-* and (usr/)lib/modules/*> <out>
 # KVM=1 uses /dev/kvm.
 set -euo pipefail
@@ -63,7 +66,12 @@ INIT
 cat > "$W/final" <<'INIT'
 #!/bin/sh
 /bin/busybox mount -t proc proc /proc
+# Kernel messages still on their way would split the line.
+echo 1 > /proc/sys/kernel/printk
+/bin/busybox sleep 1
 echo "KBOOT-QEMU-FINAL $(/bin/busybox cat /proc/cmdline)"
+# poweroff -f does not wait for the serial port to send it.
+/bin/busybox sleep 1
 /bin/busybox poweroff -f
 INIT
 {
@@ -105,15 +113,51 @@ mcopy -i "$W/esp.img" "$W/entry.efi" ::/EFI/bootc/entry.efi
 mcopy -i "$W/esp.img" "$W/type2.efi" ::/EFI/Linux/test.efi
 mcopy -i "$W/esp.img" "$W/bootc.conf" ::/loader/entries/bootc_kboottest-1-0.conf
 
-run() { # <name> <what the serial log must show at the end> <extra kernel arguments>
-    local name="$1" want="$2" args="$3" ok=0 ui=fb n=0
+# kboot as a UKI on an ESP of its own, the firmware's default boot file.
+uefi_disk() { # <kernel arguments>
+    ukify build --linux "$VMLINUZ" --initrd "$W/kboot.img" --cmdline "$1" --output "$W/kboot.efi" > /dev/null
+    rm -f "$W/boot.img"
+    truncate -s 64M "$W/boot.img"
+    mkfs.vfat -n KBOOT "$W/boot.img" > /dev/null
+    mmd -i "$W/boot.img" ::/EFI ::/EFI/BOOT
+    mcopy -i "$W/boot.img" "$W/kboot.efi" ::/EFI/BOOT/BOOTX64.EFI
+    cp "${OVMF_VARS:-${OVMF%/*}/OVMF_VARS_4M.fd}" "$W/vars.fd"
+}
+
+# kboot on a FAT partition of an MBR disk, started by SYSLINUX.
+bios_disk() { # <kernel arguments>
+    rm -f "$W/fat.img" "$W/boot.img"
+    truncate -s 63M "$W/fat.img"
+    mkfs.vfat -n KBOOT -h 2048 "$W/fat.img" > /dev/null
+    syslinux --install "$W/fat.img"
+    printf '%s\n' "DEFAULT kboot" "LABEL kboot" "  LINUX /vmlinuz" "  INITRD /kboot.img" "  APPEND $1" > "$W/syslinux.cfg"
+    mcopy -i "$W/fat.img" "$VMLINUZ" ::/vmlinuz
+    mcopy -i "$W/fat.img" "$W/kboot.img" "$W/syslinux.cfg" ::/
+    truncate -s 64M "$W/boot.img"
+    printf 'label: dos\nstart=2048, type=c, bootable\n' | sfdisk -q "$W/boot.img"
+    dd if="$W/fat.img" of="$W/boot.img" bs=512 seek=2048 conv=notrunc status=none
+    dd if="$SYSLINUX/mbr/mbr.bin" of="$W/boot.img" bs=440 count=1 conv=notrunc status=none
+}
+
+run() { # <name> <what the serial log must show at the end> <extra kernel arguments>; FW=uefi|bios: from a disk
+    local name="$1" want="$2" args="$3" ok=0 ui=fb n=0 boot
+    local cmdline="console=ttyS0 panic=-1 kboot.menu=6 $args"
     [[ "$args" == *kboot.ui=kms* ]] && ui=kms
     rm -f "$W/serial" "$W/qmp"
+    if [ -n "${FW:-}" ]; then
+        boot=(-drive "file=$W/boot.img,format=raw,if=none,id=boot" -device "virtio-blk-pci,drive=boot,bootindex=0")
+        if [ "$FW" = uefi ]; then
+            uefi_disk "$cmdline"
+            boot+=(-drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF" -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd")
+        else
+            bios_disk "$cmdline"
+        fi
+    else
+        boot=(-kernel "$VMLINUZ" -initrd "$W/kboot.img" -append "$cmdline")
+    fi
     qemu-system-x86_64 -m 2048 -smp 2 ${KVM:+-enable-kvm -cpu host} -no-reboot -display none -device virtio-vga \
         -drive "file=$W/root.img,format=raw,if=virtio" -drive "file=$W/esp.img,format=raw,if=virtio" \
-        ${BOOTC_DISK:+-drive "file=$BOOTC_DISK,format=raw,if=virtio,snapshot=on"} \
-        -kernel "$VMLINUZ" -initrd "$W/kboot.img" \
-        -append "console=ttyS0 panic=-1 kboot.menu=6 $args" \
+        ${BOOTC_DISK:+-drive "file=$BOOTC_DISK,format=raw,if=virtio,snapshot=on"} "${boot[@]}" \
         -serial "file:$W/serial" -qmp "unix:$W/qmp,server,nowait" -pidfile "$W/pid" -daemonize
     # An entry given on the command line skips the menu.
     [[ "$args" == *kboot.entry=* ]] || python3 "$HERE/qemu-shots.py" "$W/qmp" "$W/serial" "$OUT/$name" || ok=$?
@@ -133,12 +177,26 @@ run fb "KBOOT-QEMU-FINAL.*kboot-test=final" "kboot.root=LABEL=kroot"
 run kms "KBOOT-QEMU-FINAL.*kboot-test=final" "kboot.root=LABEL=kroot kboot.ui=kms"
 run uki "KBOOT-QEMU-FINAL.*kboot-test=uki-entry" "kboot.root=LABEL=KESP"
 run uki-type2 "KBOOT-QEMU-FINAL.*kboot-test=uki-type2" "kboot.root=LABEL=KESP kboot.entry=2"
+if [ -n "${OVMF:-}" ]; then
+    # fb0 and KMS both find virtio-gpu's output unlit after it took over from the firmware's.
+    FW=uefi run uefi "KBOOT-QEMU-FINAL.*kboot-test=final" "kboot.root=LABEL=kroot"
+    FW=uefi run uefi-kms "KBOOT-QEMU-FINAL.*kboot-test=final" "kboot.root=LABEL=kroot kboot.ui=kms"
+    # The entry's kernel still has EFI runtime services after the kexec.
+    grep -aE "^\[ +[0-9.]+\] efi: EFI v" "$OUT/uefi.log" | tail -1
+    [ "$(grep -acE "^\[ +[0-9.]+\] efi: EFI v" "$OUT/uefi.log")" -ge 2 ] || { echo "uefi: no EFI after the kexec"; exit 1; }
+fi
+[ -n "${SYSLINUX:-}" ] && FW=bios run bios "KBOOT-QEMU-FINAL.*kboot-test=final" "kboot.root=LABEL=kroot"
 [ -z "${BOOTC_DISK:-}" ] && exit
 # kboot passes arguments it does not know on to the entry; the entry has
 # no root=, kboot adds the one gpt-auto would find.
-run bootc "Welcome to .*Fedora" "kboot.root=LABEL=EFI-SYSTEM systemd.unit=poweroff.target"
-log="$(sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' "$OUT/bootc.log")"
-grep -aE "kboot: extra|Command line:|bootc-root-setup|EXT4-fs|erofs|Power down" <<<"$log" | sed 's/digest=[^ ]*/digest=.../' | tail -12
-grep -aqE "Command line:.*root=PARTUUID=.*composefs.digest=|Command line:.*composefs.digest=.*root=PARTUUID=" <<<"$log" ||
-    { echo "bootc: no composefs.digest= and root= after the kexec"; exit 1; }
-grep -aq "Finished bootc-root-setup" <<<"$log" || { echo "bootc: bootc-root-setup did not finish"; exit 1; }
+bootc() { # <name>
+    run "$1" "Welcome to .*Fedora" "kboot.root=LABEL=EFI-SYSTEM systemd.unit=poweroff.target"
+    local log
+    log="$(sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' "$OUT/$1.log")"
+    grep -aE "kboot: extra|Command line:|bootc-root-setup|EXT4-fs|erofs|Power down" <<<"$log" | sed 's/digest=[^ ]*/digest=.../' | tail -12
+    grep -aqE "Command line:.*root=PARTUUID=.*composefs.digest=|Command line:.*composefs.digest=.*root=PARTUUID=" <<<"$log" ||
+        { echo "$1: no composefs.digest= and root= after the kexec"; return 1; }
+    grep -aq "Finished bootc-root-setup" <<<"$log" || { echo "$1: bootc-root-setup did not finish"; return 1; }
+}
+bootc bootc
+[ -z "${OVMF:-}" ] || FW=uefi bootc uefi-bootc
