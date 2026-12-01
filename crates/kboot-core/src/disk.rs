@@ -1,5 +1,6 @@
 //! Roots: finding, mounting and listing them.
-use crate::{MNT, bls, icon, log};
+use crate::{MNT, bls, dm, icon, log, lvm};
+use boot_loader_spec::BLSEntry;
 use ps5_bootc_common::gpt;
 use ps5_bootc_common::probe::{Fs, probe};
 use ps5_bootc_common::root::{Disks, Part, Sysfs};
@@ -60,18 +61,69 @@ pub fn mount_at(dev: &Path, at: &str, flags: libc::c_ulong) -> io::Result<()> {
 /// file system must not write to them (a system that hibernated, say). The
 /// one that boots is mounted again with mount().
 pub fn peek(dev: &Path) -> io::Result<()> {
+    peek_at(dev, MNT, false)
+}
+
+/// `top`: btrfs' top level, whatever its default subvolume.
+fn peek_at(dev: &Path, at: &str, top: bool) -> io::Result<()> {
     let keep = match probe(dev).map(|f| f.kind) {
         Some("ext4") => Some("noload"),
         Some("xfs") => Some("norecovery"),
+        Some("btrfs") if top => Some("rescue=nologreplay,subvolid=5"),
         Some("btrfs") => Some("rescue=nologreplay"),
         _ => None,
     };
-    mount_with(dev, MNT, libc::MS_RDONLY, keep).or_else(|e| {
+    mount_with(dev, at, libc::MS_RDONLY, keep).or_else(|e| {
         if let Some(k) = keep {
             log!("{}: no {k} ({e}); mounting it read-only as it is", dev.display());
         }
-        mount(dev, libc::MS_RDONLY)
+        mount_at(dev, at, libc::MS_RDONLY)
     })
+}
+
+/// A root= value's node: LABEL=, UUID=, PARTUUID=, /dev/disk/by-*,
+/// /dev/mapper/<name>, /dev/<vg>/<lv>.
+fn node(spec: &str) -> Option<PathBuf> {
+    let by =
+        [("/dev/disk/by-label/", "LABEL="), ("/dev/disk/by-uuid/", "UUID="), ("/dev/disk/by-partuuid/", "PARTUUID=")];
+    if let Some(s) = by.iter().find_map(|(dir, key)| spec.strip_prefix(dir).map(|v| format!("{key}{v}"))) {
+        return Sysfs.find(&s, &|_| true);
+    }
+    if let Some(n) = spec.strip_prefix("/dev/mapper/") {
+        return dm::find(n);
+    }
+    if let Some((vg, lv)) = spec.strip_prefix("/dev/").and_then(|r| r.split_once('/'))
+        && let Some(d) = dm::find(&lvm::dm_name(vg, lv))
+    {
+        return Some(d);
+    }
+    Sysfs.find(spec, &|_| true)
+}
+
+/// Where another root is mounted to look at it.
+const OTHER: &str = "/tmp/kboot-root";
+
+/// How the entry looks: from its own tree when that has an os-release, else
+/// from the root= it names (a root apart from /boot, in a subvolume, on LVM,
+/// in an opened LUKS volume), mounted read-only for it.
+fn look(e: &BLSEntry, dev: &Path) -> icon::Look {
+    let opts = bls::options(e);
+    let (tree, uki) = (bls::deployment(&opts), bls::uki_osrel(e));
+    let arg = |k: &str| opts.iter().find_map(|a| a.strip_prefix(k));
+    let other = (!icon::has_release(&tree)).then(|| arg("root=").and_then(node)).flatten().filter(|d| d != dev);
+    let Some(d) = other else { return icon::look(&tree, uki.as_deref()) };
+    let subvol = arg("rootflags=").and_then(|f| f.split(',').find_map(|o| o.strip_prefix("subvol=")));
+    fs::create_dir_all(OTHER).ok();
+    if peek_at(&d, OTHER, subvol.is_some()).is_err() {
+        return icon::look(&tree, uki.as_deref());
+    }
+    let mut t = Path::new(OTHER).join(subvol.unwrap_or_default().trim_start_matches('/'));
+    if let Some(o) = arg("ostree=") {
+        t.push(o.trim_start_matches('/'));
+    }
+    let l = icon::look(&t, uki.as_deref());
+    umount(c"/tmp/kboot-root");
+    l
 }
 
 fn mount_with(dev: &Path, at: &str, flags: libc::c_ulong, data: Option<&str>) -> io::Result<()> {
@@ -139,11 +191,7 @@ pub fn scan(each: &mut dyn FnMut(&Path)) -> Vec<Root> {
                 .map_or_else(|| dev.display().to_string(), String::from);
             let entries = list
                 .iter()
-                .map(|(c, e)| Entry {
-                    id: bls::entry_id(c, e),
-                    title: bls::title(c, e),
-                    look: icon::look(&bls::deployment(&bls::options(e)), bls::uki_osrel(e).as_deref()),
-                })
+                .map(|(c, e)| Entry { id: bls::entry_id(c, e), title: bls::title(c, e), look: look(e, &dev) })
                 .collect();
             roots.push(Root { dev: dev.clone(), spec, name, entries });
             each(Path::new(MNT));

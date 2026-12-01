@@ -34,6 +34,10 @@ pub fn look(tree: &Path, uki: Option<&str>) -> Look {
     }
 }
 
+pub fn has_release(tree: &Path) -> bool {
+    ["etc/os-release", "usr/lib/os-release"].iter().any(|f| tree.join(f).exists())
+}
+
 /// The largest picture of icon `name`, a scalable one before small ones.
 fn logo(tree: &Path, name: &str) -> Option<Vec<u8>> {
     if name.contains('/') {

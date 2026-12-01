@@ -190,7 +190,7 @@ pub fn pv(dev: &Path) -> Option<(String, String)> {
 }
 
 /// The device mapper's name for vg/lv.
-fn dm_name(vg: &str, lv: &str) -> String {
+pub fn dm_name(vg: &str, lv: &str) -> String {
     format!("{}-{}", vg.replace('-', "--"), lv.replace('-', "--"))
 }
 
