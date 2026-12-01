@@ -2,7 +2,10 @@
 //! entries, kexec.
 pub mod bls;
 pub mod disk;
+pub mod dm;
 pub mod kexec;
+pub mod luks;
+pub mod lvm;
 pub mod uki;
 
 use std::fs;
