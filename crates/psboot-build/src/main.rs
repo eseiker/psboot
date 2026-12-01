@@ -1,0 +1,367 @@
+//! Makes psboot's images from a distribution's kernel and modules:
+//! `psboot-<arch>.initrd` (psboot, busybox, the base drivers), an addon
+//! `psboot-<arch>-<feature>.cpio.zst` for each feature that is not in it,
+//! `psboot-<arch>.linux` and the UKI `psboot-<arch>.efi`. The base
+//! initramfs' modules.dep and modules.alias name every addon's modules too,
+//! so psboot loads them once an addon is unpacked.
+//!
+//! Usage: psboot-build <psboot, static> <tree with (usr/)lib/modules/<kver>> <out> [<kernel arguments>]
+//! ARCH=x86_64|aarch64 (default: this machine's); BUSYBOX=<static busybox>; WITH=<features in the
+//! initramfs, comma-separated>; FIRMWARE=1: the features' firmware from the tree's (usr/)lib/firmware,
+//! else psboot reads it from the disk; UKIFY_ARGS: more ukify arguments (signing).
+//! psboot-build kernel <vmlinuz> <out>: arm64's plain Image, which U-Boot's booti and QEMU's -kernel take.
+use psboot_core::cpio::{self, Entry};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+
+type Result<T = ()> = std::result::Result<T, String>;
+/// Path, mode, bytes.
+type Files = Vec<(String, u32, Vec<u8>)>;
+
+/// A feature's modules: directories under kernel/ (or single files), and
+/// the ones it loads whatever the devices.
+struct Set {
+    name: &'static str,
+    dirs: &'static [&'static str],
+    always: &'static [&'static str],
+}
+
+const BASE: &[&str] = &[
+    "drivers/ata",
+    "drivers/block",
+    "drivers/hid",
+    "drivers/input/keyboard",
+    "drivers/input/serio",
+    "drivers/md",
+    "drivers/mmc",
+    "drivers/nvme",
+    "drivers/pci/controller",
+    "drivers/thunderbolt",
+    "drivers/usb/host",
+    "drivers/usb/storage",
+    "drivers/virtio",
+    "fs/btrfs",
+    "fs/ext4",
+    "fs/fat",
+    "fs/nls",
+    "fs/xfs",
+    "crypto",
+];
+// Laptop touchpads: PS/2 and I2C HID behind the SoC's I2C.
+const BASE_X86: &[&str] = &["arch/x86/crypto", "drivers/i2c/busses", "drivers/input/mouse"];
+// Boards: their USB, PHYs, clocks, power and buses.
+const BASE_ARM: &[&str] = &[
+    "arch/arm64/crypto",
+    "drivers/clk",
+    "drivers/gpio",
+    "drivers/i2c",
+    "drivers/mfd",
+    "drivers/phy",
+    "drivers/pinctrl",
+    "drivers/power",
+    "drivers/regulator",
+    "drivers/reset",
+    "drivers/soc",
+    "drivers/usb/chipidea",
+    "drivers/usb/dwc2",
+    "drivers/usb/dwc3",
+    "drivers/usb/musb",
+    "drivers/usb/phy",
+];
+const FEATURES: &[Set] = &[Set { name: "bt", dirs: &["drivers/bluetooth", "net/bluetooth"], always: &["hidp"] }];
+
+/// Base modules by name: SCSI's own (not its many host drivers) and the
+/// firmware's framebuffer for the menu.
+fn base_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or_default();
+    let scsi = path.strip_prefix("kernel/drivers/scsi/").is_some_and(|r| !r.contains('/'));
+    let fb = path.starts_with("kernel/drivers/gpu/drm/")
+        && ["efidrm.", "simpledrm.", "vesadrm.", "ofdrm."].iter().any(|p| name.starts_with(p));
+    scsi || fb
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let r = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["kernel", vmlinuz, out] => plain(Path::new(vmlinuz)).and_then(|k| copy(&k, Path::new(out))),
+        [psboot, tree, out] => build(psboot, tree, out, ""),
+        [psboot, tree, out, cmdline] => build(psboot, tree, out, cmdline),
+        _ => Err("usage: psboot-build <psboot> <tree> <out> [<kernel arguments>] | kernel <vmlinuz> <out>".into()),
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("psboot-build: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn copy(from: &Path, to: &Path) -> Result {
+    fs::copy(from, to).map(|_| ()).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+fn run(c: &mut Command) -> Result {
+    let s = c.status().map_err(|e| format!("{c:?}: {e}"))?;
+    if s.success() { Ok(()) } else { Err(format!("{c:?}: {s}")) }
+}
+
+/// arm64's Image: unpacked from Image.gz or an EFI zboot image; other kernels as they are.
+fn plain(vmlinuz: &Path) -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("psboot-build-{}", std::process::id()));
+    psboot_core::image::plain(vmlinuz, &dir).map_err(|e| format!("{}: {e}", vmlinuz.display()))
+}
+
+fn env(k: &str) -> String {
+    std::env::var(k).unwrap_or_default()
+}
+
+fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
+    let arch = Some(env("ARCH")).filter(|a| !a.is_empty()).unwrap_or_else(|| std::env::consts::ARCH.into());
+    let (base_arch, efi) = match arch.as_str() {
+        "x86_64" => (BASE_X86, "x64"),
+        "aarch64" => (BASE_ARM, "aa64"),
+        a => return Err(format!("no {a}")),
+    };
+    let tree = Path::new(tree);
+    let mods_root = ["usr/lib/modules", "lib/modules"]
+        .iter()
+        .map(|d| tree.join(d))
+        .find(|d| d.is_dir())
+        .ok_or("no (usr/)lib/modules in the tree")?;
+    let kdir = fs::read_dir(&mods_root).map_err(|e| e.to_string())?.flatten().next().ok_or("no kernel")?.path();
+    let kver = kdir.file_name().unwrap().to_string_lossy().into_owned();
+    let out = Path::new(out);
+    fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let with: Vec<String> = env("WITH").split(',').filter(|s| !s.is_empty()).map(String::from).collect();
+    if let Some(w) = with.iter().find(|w| !FEATURES.iter().any(|f| f.name == *w)) {
+        return Err(format!("no feature {w}"));
+    }
+
+    if !kdir.join("modules.dep").exists() {
+        run(Command::new("depmod").arg("-b").arg(mods_root.parent().unwrap().parent().unwrap()).arg(&kver))?;
+    }
+    let dep = fs::read_to_string(kdir.join("modules.dep")).map_err(|e| e.to_string())?;
+    let deps: BTreeMap<&str, Vec<&str>> =
+        dep.lines().filter_map(|l| l.split_once(':')).map(|(m, d)| (m, d.split_whitespace().collect())).collect();
+    let closure = |want: &dyn Fn(&str) -> bool| -> BTreeSet<&str> {
+        let mut set = BTreeSet::new();
+        let mut todo: Vec<&str> = deps.keys().copied().filter(|m| want(m)).collect();
+        while let Some(m) = todo.pop() {
+            if set.insert(m) {
+                todo.extend(deps.get(m).into_iter().flatten().copied());
+            }
+        }
+        set
+    };
+    let under = |dirs: &[&str], m: &str| dirs.iter().any(|d| m.starts_with(&format!("kernel/{d}/")));
+    let base = closure(&|m| under(BASE, m) || under(base_arch, m) || base_file(m));
+
+    let w = std::env::temp_dir().join(format!("psboot-build-{}-root", std::process::id()));
+    let _ = fs::remove_dir_all(&w);
+    let m = w.join("lib/modules").join(&kver);
+    // Each file of the image: in the base, or in an addon.
+    let mut files: BTreeMap<PathBuf, Option<&str>> = BTreeMap::new();
+    let mut add = |rel: &str, what: Option<&'static str>, b: &[u8]| -> Result {
+        let p = w.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
+        fs::write(&p, b).map_err(|e| format!("{}: {e}", p.display()))?;
+        files.insert(p, what);
+        Ok(())
+    };
+    let firmware = env("FIRMWARE") == "1";
+    let fw_dir = ["usr/lib/firmware", "lib/firmware"].iter().map(|d| tree.join(d)).find(|d| d.is_dir());
+    let mut sizes = vec![];
+    for set in [None].into_iter().chain(FEATURES.iter().map(Some)) {
+        let (mods, what) = match set {
+            None => (base.clone(), None),
+            Some(s) => {
+                let mut c = closure(&|m| under(s.dirs, m));
+                c.retain(|m| !base.contains(m));
+                (c, Some(s.name))
+            }
+        };
+        let mut wanted_fw = BTreeSet::new();
+        for rel in &mods {
+            let ko = unpack(&kdir.join(rel))?;
+            let name = rel.trim_end_matches(".zst").trim_end_matches(".xz").trim_end_matches(".gz");
+            add(&format!("lib/modules/{kver}/{name}"), what, &ko)?;
+            wanted_fw.extend(firmware_names(&ko));
+        }
+        if let (Some(s), true, Some(fw)) = (set, firmware, &fw_dir) {
+            for f in &wanted_fw {
+                for ext in ["", ".zst", ".xz"] {
+                    if let Ok(b) = fs::read(fw.join(format!("{f}{ext}"))) {
+                        add(&format!("lib/firmware/{f}{ext}"), Some(s.name), &b)?;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(s) = set {
+            add(&format!("etc/psboot/features/{}", s.name), Some(s.name), (s.always.join("\n") + "\n").as_bytes())?;
+        }
+        sizes.push((what.unwrap_or("base"), mods.len()));
+    }
+    for f in ["modules.builtin", "modules.builtin.modinfo", "modules.order"] {
+        if let Ok(b) = fs::read(kdir.join(f)) {
+            add(&format!("lib/modules/{kver}/{f}"), None, &b)?;
+        }
+    }
+    run(Command::new("depmod").arg("-b").arg(&w).arg(&kver))?;
+    for e in fs::read_dir(&m).map_err(|e| e.to_string())?.flatten() {
+        if e.file_name().to_string_lossy().starts_with("modules.") {
+            files.insert(e.path(), None);
+        }
+    }
+
+    // The base: busybox, psboot, init, the base's modules and every module's index.
+    let busybox = Some(env("BUSYBOX")).filter(|b| !b.is_empty()).or_else(|| {
+        std::env::split_paths(&env("PATH"))
+            .map(|d| d.join("busybox"))
+            .find(|p| p.exists())
+            .map(|p| p.display().to_string())
+    });
+    let busybox = busybox.ok_or("no busybox")?;
+    let read = |p: &str| fs::read(p).map_err(|e| format!("{p}: {e}"));
+    let (bb, ps) = (read(&busybox)?, read(psboot)?);
+    let mut entries: Files = ["bin", "dev", "proc", "sys", "mnt", "tmp", "lib", "lib/modules"]
+        .iter()
+        .map(|d| (d.to_string(), cpio::DIR | 0o755, vec![]))
+        .collect();
+    entries.push(("sbin".into(), cpio::LINK | 0o777, b"bin".to_vec()));
+    entries.push(("bin/busybox".into(), cpio::FILE | 0o755, bb));
+    entries.push(("bin/psboot".into(), cpio::FILE | 0o755, ps));
+    entries.push(("init".into(), cpio::FILE | 0o755, INIT.as_bytes().to_vec()));
+    let mut addons: BTreeMap<&str, Files> = BTreeMap::new();
+    for (p, what) in &files {
+        let rel = p.strip_prefix(&w).unwrap().to_string_lossy().into_owned();
+        let b = fs::read(p).map_err(|e| e.to_string())?;
+        let mut dirs = vec![];
+        let mut d = Path::new(&rel).parent();
+        while let Some(x) = d.filter(|x| !x.as_os_str().is_empty()) {
+            dirs.push((x.to_string_lossy().into_owned(), cpio::DIR | 0o755, vec![]));
+            d = x.parent();
+        }
+        let list = match what {
+            Some(f) if !with.iter().any(|x| x == f) => addons.entry(f).or_default(),
+            _ => &mut entries,
+        };
+        for x in dirs.into_iter().rev() {
+            if !list.iter().any(|e| e.0 == x.0) {
+                list.push(x);
+            }
+        }
+        list.push((rel, cpio::FILE | 0o644, b));
+    }
+    let pack = |list: &Files, to: &Path| -> Result {
+        let c = cpio::write(list.iter().map(|(n, m, b)| Entry::new(n, *m, b)));
+        let mut z = Command::new("zstd")
+            .args(["-q", "-19", "-T0", "-c"])
+            .stdin(Stdio::piped())
+            .stdout(fs::File::create(to).map_err(|e| e.to_string())?)
+            .spawn()
+            .map_err(|e| format!("zstd: {e}"))?;
+        z.stdin.take().unwrap().write_all(&c).map_err(|e| e.to_string())?;
+        run_wait(z)?;
+        println!("{}: {} KiB", to.display(), fs::metadata(to).map_or(0, |m| m.len() / 1024));
+        Ok(())
+    };
+    let initrd = out.join(format!("psboot-{arch}.initrd"));
+    pack(&entries, &initrd)?;
+    for (f, list) in &addons {
+        pack(list, &out.join(format!("psboot-{arch}-{f}.cpio.zst")))?;
+    }
+    for (what, n) in sizes {
+        println!("{what}: {n} modules{}", if with.iter().any(|w| w == what) { ", in the initramfs" } else { "" });
+    }
+    let _ = fs::remove_dir_all(&w);
+
+    let vmlinuz = [kdir.join("vmlinuz"), tree.join(format!("boot/vmlinuz-{kver}"))]
+        .into_iter()
+        .find(|p| p.exists())
+        .ok_or("no vmlinuz")?;
+    let linux = out.join(format!("psboot-{arch}.linux"));
+    let image = if arch == "aarch64" { plain(&vmlinuz)? } else { vmlinuz.clone() };
+    copy(&image, &linux)?;
+    fs::set_permissions(&linux, fs::Permissions::from_mode(0o644)).map_err(|e| e.to_string())?;
+    // systemd-stub takes an EFI zboot image as it is.
+    let mut head = [0u8; 8];
+    fs::File::open(&vmlinuz).and_then(|mut f| f.read_exact(&mut head)).map_err(|e| e.to_string())?;
+    let pe = if &head[4..8] == b"zimg" { vmlinuz } else { linux };
+    let ukify_args = env("UKIFY_ARGS");
+    // Under Secure Boot, systemd-stub ignores load options when the UKI has a command line; a signed one needs its own.
+    let cmdline = if cmdline.is_empty() && ukify_args.contains("--secureboot-") { "psboot.menu=8" } else { cmdline };
+    let mut u = Command::new("ukify");
+    u.args(["build", "--efi-arch", efi, "--linux"]).arg(&pe).arg("--initrd").arg(&initrd);
+    if !cmdline.is_empty() {
+        u.args(["--cmdline", cmdline]);
+    }
+    u.arg("--os-release").arg(format!("ID=psboot\nNAME=psboot\nPRETTY_NAME=\"psboot ({kver})\"\n"));
+    u.args(ukify_args.split_whitespace()).arg("--output").arg(out.join(format!("psboot-{arch}.efi")));
+    run(u.stdout(Stdio::null()))
+}
+
+fn run_wait(mut c: std::process::Child) -> Result {
+    let s = c.wait().map_err(|e| e.to_string())?;
+    if s.success() { Ok(()) } else { Err(format!("zstd: {s}")) }
+}
+
+/// A module uncompressed, for busybox's modprobe.
+fn unpack(p: &Path) -> Result<Vec<u8>> {
+    let b = fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    if ext == "ko" {
+        return Ok(b);
+    }
+    let tool = match ext {
+        "zst" => "zstd",
+        "xz" => "xz",
+        "gz" => "gzip",
+        _ => return Err(format!("{}: unknown compression", p.display())),
+    };
+    let o = Command::new(tool).args(["-d", "-c"]).arg(p).output().map_err(|e| format!("{tool}: {e}"))?;
+    if !o.status.success() {
+        return Err(format!("{tool} -d {}: {}", p.display(), o.status));
+    }
+    Ok(o.stdout)
+}
+
+/// `firmware=` of a module's .modinfo.
+fn firmware_names(ko: &[u8]) -> Vec<String> {
+    ko.split(|&c| c == 0)
+        .filter_map(|s| s.strip_prefix(b"firmware="))
+        .filter_map(|s| std::str::from_utf8(s).ok())
+        .map(String::from)
+        .collect()
+}
+
+const INIT: &str = r#"#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+psboot
+echo "psboot: dropping to a shell"
+exec setsid cttyhack sh
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modinfo() {
+        assert_eq!(firmware_names(b"\0license=GPL\0firmware=rtl_bt/a.bin\0firmware=b\0x"), ["rtl_bt/a.bin", "b"]);
+        assert!(base_file("kernel/drivers/scsi/sd_mod.ko.xz"));
+        assert!(!base_file("kernel/drivers/scsi/qla2xxx/qla2xxx.ko.xz"));
+        assert!(base_file("kernel/drivers/gpu/drm/tiny/simpledrm.ko.zst"));
+        assert!(!base_file("kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko.zst"));
+    }
+}

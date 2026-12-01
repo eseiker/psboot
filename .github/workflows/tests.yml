@@ -63,7 +63,7 @@ jobs:
           mkdir -p work/fedora/usr/lib
           sudo cp -r "$(sudo podman image mount quay.io/fedora/fedora-bootc:45)/usr/lib/modules" work/fedora/usr/lib/
           sudo chown -R "$USER" work/fedora
-          bash build/psboot.sh target/x86_64-unknown-linux-gnu/release/psboot work/fedora work/psboot
+          cargo run -q --locked -p psboot-build -- target/x86_64-unknown-linux-gnu/release/psboot work/fedora work/psboot
       - name: psboot boots entries through its menu (fb0, KMS), UKIs from an ESP, the bootc install, LUKS and LVM; started by UEFI, with Secure Boot, and BIOS; PC, board
         run: |
           KVM=1 BOOTC_DISK=work/bootc.img OVMF=/usr/share/OVMF/OVMF_CODE_4M.fd SYSLINUX=/usr/lib/syslinux CRYPT=1 \
@@ -100,7 +100,7 @@ jobs:
       - name: psboot for PCs and boards
         run: |
           RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release -p psboot --target aarch64-unknown-linux-gnu
-          bash build/psboot.sh target/aarch64-unknown-linux-gnu/release/psboot work/fedora work/psboot
+          cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-gnu/release/psboot work/fedora work/psboot
       - name: psboot boots entries (Fedora's zboot kernel) through its menu, UKIs from an ESP; started by UEFI; PC, board
         run: |
           OVMF=/usr/share/AAVMF/AAVMF_CODE.fd PSBOOT_OUT=work/psboot \

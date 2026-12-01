@@ -65,7 +65,7 @@ pub fn peek(dev: &Path) -> io::Result<()> {
 }
 
 /// `top`: btrfs' top level, whatever its default subvolume.
-fn peek_at(dev: &Path, at: &str, top: bool) -> io::Result<()> {
+pub fn peek_at(dev: &Path, at: &str, top: bool) -> io::Result<()> {
     let keep = match probe(dev).map(|f| f.kind) {
         Some("ext4") => Some("noload"),
         Some("xfs") => Some("norecovery"),
