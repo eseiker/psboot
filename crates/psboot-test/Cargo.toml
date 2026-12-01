@@ -1,0 +1,11 @@
+[package]
+name = "psboot-test"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+png = "0.18"
+serde_json.workspace = true

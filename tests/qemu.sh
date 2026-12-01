@@ -30,6 +30,7 @@ PSBOOT="$(realpath "$1")"
 TREE="$(realpath "$2")"
 OUT="$(realpath -m "$3")"
 BUSYBOX="${BUSYBOX:-$(command -v busybox)}"
+t() { cargo run -q --locked --manifest-path "$HERE/../Cargo.toml" -p psboot-test -- "$@"; }
 W="$(mktemp -d)"
 trap 'kill "$(cat "$W/pid" 2>/dev/null)" 2>/dev/null || true; rm -rf "$W"' EXIT
 mkdir -p "$OUT"
@@ -94,7 +95,7 @@ INIT
     echo "file /init $W/init 755"
     echo "file /bin/psboot $PSBOOT 755"
     for m in "$W"/mods/*.ko; do echo "file /lib/${m##*/} $m 644"; done
-} | python3 "$HERE/cpio.py" > "$W/psboot.img"
+} | t cpio > "$W/psboot.img"
 
 cat > "$W/final" <<'INIT'
 #!/bin/sh
@@ -113,7 +114,7 @@ INIT
 {
     base
     echo "file /init $W/final 755"
-} | python3 "$HERE/cpio.py" > "$W/final.img"
+} | t cpio > "$W/final.img"
 
 # The root: one BLS entry, kernel and initrd under /boot.
 mkdir -p "$W/root/boot/loader/entries"
@@ -301,9 +302,9 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
         "${serial[@]}" -qmp "unix:$W/qmp,server,nowait" -pidfile "$W/pid" -daemonize
     # An entry given on the command line skips the menu.
     if [ "$ui" = serial ]; then
-        python3 "$HERE/serial-keys.py" "$W/console" '\x1b[B\r' || ok=$?
+        t serial-keys "$W/console" '\x1b[B\r' || ok=$?
     elif [[ "$args" != *psboot.entry=* ]]; then
-        TYPE="${TYPE:-}" POINT="${POINT:-}" python3 "$HERE/qemu-shots.py" "$W/qmp" "$W/serial" "$OUT/$name" $keys || ok=$?
+        TYPE="${TYPE:-}" POINT="${POINT:-}" t qemu-shots "$W/qmp" "$W/serial" "$OUT/$name" $keys || ok=$?
     fi
     while kill -0 "$(cat "$W/pid" 2>/dev/null)" 2>/dev/null; do
         [ $((n += 1)) -lt 300 ] || { kill "$(cat "$W/pid")"; ok=timeout; }

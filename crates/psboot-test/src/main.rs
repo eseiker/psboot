@@ -1,0 +1,99 @@
+//! Helpers for tests/qemu.sh and web/: `cpio`, `serial-keys`, `qemu-shots`.
+
+mod cpio;
+mod qmp;
+mod shots;
+
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::process::ExitCode;
+use std::thread::sleep;
+use std::time::Duration;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let r = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["cpio"] => cpio::run(),
+        ["serial-keys", socket, keys] => serial_keys(socket, keys),
+        ["qemu-shots", qmp, serial, out, ref keys @ ..] if keys.len() < 2 => {
+            shots::run(qmp, serial, out, keys.first().copied())
+        }
+        _ => Err("usage: psboot-test cpio < list | serial-keys <socket> <keys> | \
+                  qemu-shots <qmp socket> <serial log> <out> [<key>,...]"
+            .into()),
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+pub type Result<T = ()> = std::result::Result<T, String>;
+
+pub fn connect(path: &str) -> Result<UnixStream> {
+    for _ in 0..100 {
+        if let Ok(s) = UnixStream::connect(path) {
+            return Ok(s);
+        }
+        sleep(Duration::from_millis(100));
+    }
+    Err(format!("{path}: no socket"))
+}
+
+/// `\xNN`, `\r`, `\n`, `\\`.
+fn unescape(s: &str) -> Vec<u8> {
+    let (mut out, mut rest) = (Vec::new(), s.as_bytes());
+    while let [c, tail @ ..] = rest {
+        rest = tail;
+        let (b, tail) = match (c, rest) {
+            (b'\\', [b'x', h, l, tail @ ..]) => {
+                let hex = std::str::from_utf8(&[*h, *l]).ok().and_then(|x| u8::from_str_radix(x, 16).ok());
+                (hex.unwrap_or(b'?'), tail)
+            }
+            (b'\\', [b'r', tail @ ..]) => (b'\r', tail),
+            (b'\\', [b'n', tail @ ..]) => (b'\n', tail),
+            (b'\\', [b'\\', tail @ ..]) => (b'\\', tail),
+            _ => (*c, rest),
+        };
+        out.push(b);
+        rest = tail;
+    }
+    out
+}
+
+/// Types keys on a QEMU serial console once psboot's menu shows there, then reads it until QEMU is gone.
+fn serial_keys(socket: &str, keys: &str) -> Result {
+    let mut s = connect(socket)?;
+    s.set_read_timeout(Some(Duration::from_secs(1))).map_err(|e| e.to_string())?;
+    let (mut seen, mut sent, mut buf) = (Vec::new(), false, [0; 4096]);
+    loop {
+        let n = match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+                continue;
+            }
+            Err(_) => break,
+        };
+        seen.extend_from_slice(&buf[..n]);
+        seen.drain(..seen.len().saturating_sub(8192));
+        if !sent && seen.windows(29).any(|w| w == b"Booting the highlighted entry") {
+            sleep(Duration::from_secs(1));
+            s.write_all(&unescape(keys)).map_err(|e| e.to_string())?;
+            sent = true;
+        }
+    }
+    if sent { Ok(()) } else { Err("no menu on the serial console".into()) }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unescape() {
+        assert_eq!(super::unescape(r"\x1b[B\r"), b"\x1b[B\r");
+        assert_eq!(super::unescape(r"a\\b\n"), b"a\\b\n");
+    }
+}

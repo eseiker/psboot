@@ -2,7 +2,7 @@
 # The page in <out>: web/, unkernel's SDK, psboot's stage 1, and a demo disk
 # whose entries boot unkernel's Alpine (alpine.erofs, from unkernel's
 # release) and its base shell. Run `npm ci` in web/ first.
-# Usage: web/build.sh <psboot for aarch64, static> <out>   (needs sfdisk, mkfs.ext4, curl, python3, node)
+# Usage: web/build.sh <psboot for aarch64, static> <out>   (needs sfdisk, mkfs.ext4, curl, node, cargo)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -20,7 +20,7 @@ cp "$UNKERNEL"/dist/*.mjs "$UNKERNEL"/dist/*.wasm "$OUT/unkernel/"
 cp -r "$UNKERNEL/dist/_chunks" "$OUT/unkernel/"
 rm -f "$OUT"/unkernel/{,_chunks/}*.d.mts
 printf 'file psboot-init %s 755\nfile bin/psboot %s 755\n' "$HERE/psboot-init" "$PSBOOT" |
-    python3 "$HERE/../tests/cpio.py" > "$OUT/stage1.cpio"
+    cargo run -q --locked --manifest-path "$HERE/../Cargo.toml" -p psboot-test -- cpio > "$OUT/stage1.cpio"
 
 # The demo disk: one GPT partition (Linux data) with the entries.
 R="$W/root"
@@ -44,6 +44,6 @@ dd if="$W/part.img" of="$OUT/demo/boot.img" bs=512 seek=2048 conv=notrunc status
 REL="https://github.com/pithings/unkernel/releases/download/v$VERSION"
 curl -sSfL -o "$W/distros.json" "$REL/distros.json"
 curl -sSfL -o "$OUT/demo/alpine.erofs" "$REL/alpine.erofs"
-sum="$(python3 -c "import json,sys; print(next(d['sha256'] for d in json.load(open(sys.argv[1]))['distros'] if d['name'] == 'alpine'))" "$W/distros.json")"
+sum="$(node -p "require('$W/distros.json').distros.find((d) => d.name === 'alpine').sha256")"
 echo "$sum  $OUT/demo/alpine.erofs" | sha256sum -c --quiet
 ls -lR "$OUT"
