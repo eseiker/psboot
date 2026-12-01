@@ -1,8 +1,8 @@
 //! Roots: finding, mounting and listing them.
 use crate::{MNT, bls};
-use ps5_common::gpt;
-use ps5_common::probe::{Fs, probe};
-use ps5_common::root::{Disks, Part, Sysfs};
+use ps5_bootc_common::gpt;
+use ps5_bootc_common::probe::{Fs, probe};
+use ps5_bootc_common::root::{Disks, Part, Sysfs};
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
