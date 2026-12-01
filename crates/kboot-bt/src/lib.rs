@@ -128,6 +128,15 @@ pub fn stop() {
     }
 }
 
+/// Set Default System Configuration: interlaced page scan, window = interval
+/// = 11.25 ms, i.e. scanning all the time.
+fn page_scan() -> Vec<u8> {
+    [(0x0000u16, 1u16), (0x0001, 0x0012), (0x0002, 0x0012)]
+        .iter()
+        .flat_map(|(t, v)| [&t.to_le_bytes()[..], &[2], &v.to_le_bytes()].concat())
+        .collect()
+}
+
 fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
     // The chip's firmware may still be loading.
     let start = Instant::now();
@@ -162,6 +171,11 @@ fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
         p.push(0);
     }
     m.cmd(0x0012, index, &p)?; // Load Link Keys
+    // A pad pages its host; BlueZ's default page scan (11.25 ms every 1.28 s)
+    // may be what makes it take seconds. A boot loader can scan all the time.
+    if let Err(e) = m.cmd(0x004b, index, &page_scan()) {
+        note(format!("page scan: {e}"));
+    }
     m.cmd(0x0007, index, &[1])?; // Connectable
     m.cmd(0x0005, index, &[1])?; // Powered
     let paired: Vec<String> = keys.iter().map(|k| show(k.peer)).collect();
@@ -239,5 +253,13 @@ fn event(m: &Mgmt, index: u16) {
         0x000d => fail(format!("{} could not connect: {:#04x}", who(0), p[7])),
         0x0011 => fail(format!("{} authentication failed: {:#04x}", who(0), p[7])),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn page_scan() {
+        assert_eq!(super::page_scan(), [0, 0, 2, 1, 0, 1, 0, 2, 0x12, 0, 2, 0, 2, 0x12, 0]);
     }
 }
