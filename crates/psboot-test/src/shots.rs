@@ -1,0 +1,118 @@
+//! Screenshots of a QEMU screen until the guest's psboot says it is booting: keeps the last one before, checks it
+//! shows the menu's background colour. TYPE=<text> types it, then Enter, when psboot asks for a passphrase. POINT=1
+//! points QEMU's tablet at the entry right of the highlighted one, and clicks. With <key>,... it presses those keys
+//! once the menu has shown for a while.
+
+use crate::Result;
+use crate::qmp::Qmp;
+use serde_json::json;
+use std::fs;
+use std::path::Path;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+const BG: [u8; 3] = [0x0f, 0x12, 0x16];
+const SEL: [u8; 3] = [0x2f, 0x6f, 0xed];
+
+pub fn run(qmp: &str, serial: &str, out: &str, keys: Option<&str>) -> Result {
+    for _ in 0..100 {
+        if Path::new(qmp).exists() {
+            break;
+        }
+        sleep(Duration::from_millis(100));
+    }
+    let mut q = Qmp::connect(qmp)?;
+    let (next, last) = (format!("{out}.next.ppm"), format!("{out}.ppm"));
+    let mut typing = std::env::var("TYPE").unwrap_or_default();
+    let mut pointing = std::env::var("POINT").is_ok_and(|p| p == "1");
+    let (mut shots, mut menus) = (0, 0);
+    let end = Instant::now() + Duration::from_secs(600);
+    loop {
+        if Instant::now() > end {
+            return Err("no 'psboot: booting' in time".into());
+        }
+        let log = fs::read(serial).map(|l| String::from_utf8_lossy(&l).into_owned()).unwrap_or_default();
+        if log.contains("psboot: booting") || log.contains("Kernel panic") {
+            break;
+        }
+        if !typing.is_empty() && log.contains("psboot: Passphrase for") {
+            // Once the prompt reads the keyboard.
+            sleep(Duration::from_secs(2));
+            for c in typing.chars() {
+                q.key(&if c == ' ' { "spc".into() } else { c.to_string() })?;
+                sleep(Duration::from_millis(50));
+            }
+            q.key("ret")?;
+            typing.clear();
+        }
+        if q.cmd("screendump", json!({"filename": next})).is_ok() {
+            shots += 1;
+            let (w, h, px) = ppm(&next)?;
+            if px.starts_with(&BG) {
+                menus += 1;
+                fs::rename(&next, &last).map_err(|e| e.to_string())?;
+                if pointing && click_next(&mut q, out, w, h, &px)? {
+                    pointing = false;
+                }
+                // The keyboard's driver comes after the menu's first picture.
+                if let Some(keys) = keys.filter(|_| menus == 4) {
+                    for k in keys.split(',') {
+                        q.key(k)?;
+                        sleep(Duration::from_millis(300));
+                    }
+                }
+            }
+        }
+        sleep(Duration::from_millis(500));
+    }
+    if Path::new(&next).exists() {
+        // Without a menu, the last screen shows what was there instead.
+        if menus > 0 { fs::remove_file(&next) } else { fs::rename(&next, &last) }.map_err(|e| e.to_string())?;
+    }
+    println!("{out}: {menus} of {shots} screenshots show the menu");
+    if Path::new(&last).exists() {
+        let (w, h, px) = ppm(&last)?;
+        png(&format!("{out}.png"), w, h, &px)?;
+        fs::remove_file(&last).map_err(|e| e.to_string())?;
+    }
+    if menus == 0 {
+        return Err(format!("{out}: no menu on the screen ({out}.png is the last screen)"));
+    }
+    Ok(())
+}
+
+/// Width, height, RGB of a binary PPM, as QEMU writes it.
+fn ppm(path: &str) -> Result<(usize, usize, Vec<u8>)> {
+    let d = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let head = String::from_utf8_lossy(&d[..d.len().min(64)]);
+    let mut f = head.split_ascii_whitespace().skip(1).map(|n| n.parse::<usize>());
+    let (Some(Ok(w)), Some(Ok(h))) = (f.next(), f.next()) else { return Err(format!("{path}: not a PPM")) };
+    let px = d.get(d.len().saturating_sub(w * h * 3)..).filter(|p| p.len() == w * h * 3);
+    Ok((w, h, px.ok_or(format!("{path}: short"))?.to_vec()))
+}
+
+/// Moves to the right of the highlight's box, by its width, and clicks.
+fn click_next(q: &mut Qmp, out: &str, w: usize, h: usize, px: &[u8]) -> Result<bool> {
+    let sel: Vec<(usize, usize)> =
+        px.chunks_exact(3).enumerate().filter(|(_, p)| *p == SEL).map(|(i, _)| (i % w, i / w)).collect();
+    let (Some(x0), Some(x1)) = (sel.iter().map(|p| p.0).min(), sel.iter().map(|p| p.0).max()) else { return Ok(false) };
+    let (y0, y1) = (sel.iter().map(|p| p.1).min().unwrap(), sel.iter().map(|p| p.1).max().unwrap());
+    let (x, y) = (x1 + (x1 - x0) / 2 + 10, (y0 + y1) / 2);
+    let abs = |axis, v: usize, n: usize| json!({"type": "abs", "data": {"axis": axis, "value": v * 0x7fff / (n - 1)}});
+    q.cmd("input-send-event", json!({"events": [abs("x", x, w), abs("y", y, h)]}))?;
+    sleep(Duration::from_millis(500));
+    for down in [true, false] {
+        q.cmd("input-send-event", json!({"events": [{"type": "btn", "data": {"down": down, "button": "left"}}]}))?;
+        sleep(Duration::from_millis(100));
+    }
+    println!("{out}: clicked at {x},{y}");
+    Ok(true)
+}
+
+fn png(path: &str, w: usize, h: usize, rgb: &[u8]) -> Result {
+    let f = fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut e = png::Encoder::new(f, w as u32, h as u32);
+    e.set_color(png::ColorType::Rgb);
+    e.set_depth(png::BitDepth::Eight);
+    e.write_header().and_then(|mut wr| wr.write_image_data(rgb)).map_err(|e| format!("{path}: {e}"))
+}

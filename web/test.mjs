@@ -1,7 +1,7 @@
 // psboot in unkernel under Node: it finds entries on an ext4 disk and hands
 // the one asked for to the host, which boots it; a reboot there comes back
 // to psboot; a kernel no runtime takes is refused; with a display, psboot's
-// menu draws on it. Needs mkfs.ext4, python3.
+// menu draws on it. Needs mkfs.ext4, cargo.
 // Usage: node test.mjs <psboot for aarch64, static>
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -13,7 +13,11 @@ import { boot } from "./host.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const w = mkdtempSync(join(tmpdir(), "psboot-unkernel-"));
-const cpio = (lines) => execFileSync("python3", [join(here, "../tests/cpio.py")], { input: lines.join("\n"), maxBuffer: 1 << 26 });
+const cpio = (lines) =>
+  execFileSync("cargo", ["run", "-q", "--locked", "--manifest-path", join(here, "../Cargo.toml"), "-p", "psboot-test", "--", "cpio"], {
+    input: lines.join("\n"),
+    maxBuffer: 1 << 26,
+  });
 const cat = (...parts) => Buffer.concat(parts);
 
 const wasm = readFileSync(fileURLToPath(import.meta.resolve("unkernel/unkernel.wasm")));
