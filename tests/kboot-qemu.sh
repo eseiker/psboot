@@ -1,7 +1,9 @@
 #!/bin/bash
 # The kboot binary as a boot loader in QEMU: its menu as a picture on a
 # virtio GPU (fb0, then KMS), then a kexec into a BLS entry whose initrd
-# only says it got there. Screenshots of the menu land in <out>.
+# only says it got there; then the same from an ESP with unified kernel
+# images (a type 1 entry with `uki`, and one in EFI/Linux). Screenshots of
+# the menu land in <out>.
 # Usage: tests/kboot-qemu.sh <kboot, static> <dir with boot/vmlinuz-* and (usr/)lib/modules/*> <out>
 # KVM=1 uses /dev/kvm.
 set -euo pipefail
@@ -30,7 +32,8 @@ base() {
 
 mkdir -p "$W/mods"
 i=0
-modprobe -S "$KVER" -d "$MODS" --show-depends virtio-gpu | while read -r _ ko _; do
+# vfat's default iocharset is a module on most distribution kernels.
+for m in virtio-gpu nls_iso8859-1; do modprobe -S "$KVER" -d "$MODS" --show-depends $m; done | while read -r _ ko _; do
     i=$((i + 1))
     case "$ko" in
     *.zst) zstd -q -d -c "$ko" > "$W/mods/$(printf %02d $i).ko" ;;
@@ -79,23 +82,49 @@ CONF
 truncate -s 64M "$W/root.img"
 mkfs.ext4 -q -L kroot -d "$W/root" "$W/root.img"
 
-run() { # <name> <extra kernel arguments>
-    local name="$1" args="$2"
+# The ESP, as bootc's composefs backend fills it for systemd-boot: a type 1
+# entry naming a UKI and giving no options, and a UKI of its own (type 2).
+uki() { # <out> <name> <version> <kboot-test value>
+    printf '%s\n' ID=kboottest "PRETTY_NAME=\"$2\"" "VERSION_ID=$3" > "$W/osrel"
+    ukify build --linux "$VMLINUZ" --initrd "$W/final.img" --os-release "@$W/osrel" \
+        --cmdline "console=ttyS0 kboot-test=$4" --output "$1" > /dev/null
+}
+uki "$W/entry.efi" "kboot UKI entry" 1 uki-entry
+uki "$W/type2.efi" "kboot UKI type 2" 2 uki-type2
+cat > "$W/bootc.conf" <<CONF
+uki /EFI/bootc/entry.efi
+sort-key bootc-kboottest-0
+version 1
+CONF
+truncate -s 96M "$W/esp.img"
+mkfs.vfat -n KESP "$W/esp.img" > /dev/null
+mmd -i "$W/esp.img" ::/EFI ::/EFI/Linux ::/EFI/bootc ::/loader ::/loader/entries
+mcopy -i "$W/esp.img" "$W/entry.efi" ::/EFI/bootc/entry.efi
+mcopy -i "$W/esp.img" "$W/type2.efi" ::/EFI/Linux/test.efi
+mcopy -i "$W/esp.img" "$W/bootc.conf" ::/loader/entries/bootc_kboottest-1-0.conf
+
+run() { # <name> <kboot-test value the entry passes> <extra kernel arguments>
+    local name="$1" want="$2" args="$3" ok=0 ui=fb
+    [[ "$args" == *kboot.ui=kms* ]] && ui=kms
     rm -f "$W/serial" "$W/qmp"
     qemu-system-x86_64 -m 1024 -smp 2 ${KVM:+-enable-kvm -cpu host} -no-reboot -display none \
-        -device virtio-vga -drive "file=$W/root.img,format=raw,if=virtio" \
+        -device virtio-vga -drive "file=$W/root.img,format=raw,if=virtio" -drive "file=$W/esp.img,format=raw,if=virtio" \
         -kernel "$VMLINUZ" -initrd "$W/kboot.img" \
-        -append "console=ttyS0 panic=-1 kboot.root=LABEL=kroot kboot.menu=6 $args" \
+        -append "console=ttyS0 panic=-1 kboot.menu=6 $args" \
         -serial "file:$W/serial" -qmp "unix:$W/qmp,server,nowait" -pidfile "$W/pid" -daemonize
-    local ok=0
-    python3 "$HERE/qemu-shots.py" "$W/qmp" "$W/serial" "$OUT/$name" || ok=$?
+    # An entry given on the command line skips the menu.
+    [[ "$args" == *kboot.entry=* ]] || python3 "$HERE/qemu-shots.py" "$W/qmp" "$W/serial" "$OUT/$name" || ok=$?
     while kill -0 "$(cat "$W/pid" 2>/dev/null)" 2>/dev/null; do sleep 1; done
     cp "$W/serial" "$OUT/$name.log"
     [ $ok = 0 ] || { grep -E "kboot|init|panic" "$W/serial" | tail -20; return 1; }
-    grep -q "kboot: menu through $name" "$W/serial" || { echo "$name: the menu did not use $name"; return 1; }
-    grep -q "KBOOT-QEMU-FINAL.*kboot-test=final" "$W/serial" || { echo "$name: the entry did not start"; tail -30 "$W/serial"; return 1; }
-    echo "$name: menu on the screen ($OUT/$name.png), entry started"
+    [[ "$args" == *kboot.entry=* ]] || grep -q "kboot: menu through $ui" "$W/serial" ||
+        { echo "$name: the menu did not use $ui"; return 1; }
+    grep -q "KBOOT-QEMU-FINAL.*kboot-test=$want" "$W/serial" ||
+        { echo "$name: the entry did not start"; tail -30 "$W/serial"; return 1; }
+    echo "$name: kboot-test=$want started"
 }
 
-run fb ""
-run kms "kboot.ui=kms"
+run fb final "kboot.root=LABEL=kroot"
+run kms final "kboot.root=LABEL=kroot kboot.ui=kms"
+run uki uki-entry "kboot.root=LABEL=KESP"
+run uki-type2 uki-type2 "kboot.root=LABEL=KESP kboot.entry=2"

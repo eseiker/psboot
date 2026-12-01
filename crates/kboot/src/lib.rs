@@ -227,16 +227,9 @@ pub fn run(p: &'static dyn Platform) -> ! {
         fail(format!("{}.shell is set; root is mounted on /mnt", p.prefix()));
     }
 
-    let dir = bls::entries_dir().unwrap_or_else(|| fail(format!("no loader/entries on {}", dev.display())));
-    let list = bls::entries(&dir);
-    let (conf, e) = bls::pick(&list, &want, &dir).unwrap_or_else(|e| fail(e));
-    let kernel =
-        bls::resolve(bls::value(&e.linux)).unwrap_or_else(|| fail(format!("kernel of {} not found", conf.display())));
-    let initrd = e
-        .initrd
-        .first()
-        .and_then(|i| bls::resolve(bls::value(i)))
-        .unwrap_or_else(|| fail(format!("initrd of {} not found", conf.display())));
+    let list = bls::entries();
+    let (conf, e) = bls::pick(&list, &want).unwrap_or_else(|e| fail(format!("{e} on {}", dev.display())));
+    let (kernel, initrd) = bls::boot_files(conf, e).unwrap_or_else(|e| fail(e));
     let mut options = bls::options(e);
     let key = |a: &str| a.split_once('=').map_or(a, |(k, _)| k).to_string();
     let given = |a: &String| o.pass.iter().any(|x| key(x) == key(a));

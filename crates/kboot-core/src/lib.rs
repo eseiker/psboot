@@ -3,6 +3,7 @@
 pub mod bls;
 pub mod disk;
 pub mod kexec;
+pub mod uki;
 
 use std::fs;
 use std::sync::OnceLock;

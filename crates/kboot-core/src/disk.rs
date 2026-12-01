@@ -13,7 +13,7 @@ pub fn bootable(dev: &Path) -> bool {
     if mount(dev, libc::MS_RDONLY).is_err() {
         return false;
     }
-    let ok = bls::entries_dir().is_some();
+    let ok = bls::found();
     umount(c"/mnt");
     ok
 }
@@ -79,14 +79,15 @@ pub fn scan(each: &mut dyn FnMut(&Path)) -> Vec<Root> {
         if mount(&dev, libc::MS_RDONLY).is_err() {
             continue;
         }
-        if let Some(dir) = bls::entries_dir() {
+        let list = bls::entries();
+        if !list.is_empty() {
             let part = parts.iter().find(|p| p.dev == dev);
             let spec = spec(&dev, part, &f);
             let name = [f.label.as_str(), part.map_or("", |p| p.entry.name.as_str())]
                 .into_iter()
                 .find(|n| !n.is_empty())
                 .map_or_else(|| dev.display().to_string(), String::from);
-            let entries = bls::entries(&dir).iter().map(|(c, e)| (bls::entry_id(c, e), bls::title(c, e))).collect();
+            let entries = list.iter().map(|(c, e)| (bls::entry_id(c, e), bls::title(c, e))).collect();
             roots.push(Root { dev: dev.clone(), spec, name, entries });
             each(Path::new(MNT));
         }
