@@ -239,6 +239,9 @@ pub fn run(p: &'static dyn Platform) -> ! {
             extra.push(a.clone());
         }
     }
+    if !options.iter().chain(&extra).any(|a| a.starts_with("root=")) {
+        extra.extend(disk::gpt_auto_root(&dev));
+    }
     options.extend(extra.iter().cloned());
     let spec = roots.iter().find(|r| r.dev == dev).map_or_else(|| dev.display().to_string(), |r| r.spec.clone());
     let mut b =

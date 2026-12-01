@@ -1,5 +1,6 @@
 //! Roots: finding, mounting and listing them.
 use crate::{MNT, bls};
+use ps5_common::gpt;
 use ps5_common::probe::{Fs, probe};
 use ps5_common::root::{Disks, Part, Sysfs};
 use std::ffi::{CStr, CString};
@@ -25,6 +26,20 @@ pub fn find(spec: &str) -> Option<PathBuf> {
 /// The first root by its partition type: /boot on its own, ESP, root, Linux data.
 pub fn by_type() -> Option<PathBuf> {
     Sysfs.by_type(&bootable)
+}
+
+/// The root systemd-gpt-auto-generator would mount: the first root
+/// partition of this architecture on the disk `dev` is on. It goes by the
+/// loader's EFI variable naming that disk, which a kexec cannot pass, so
+/// entries from an ESP (bootc's composefs backend) need it as root=.
+pub fn gpt_auto_root(dev: &Path) -> Option<String> {
+    Sysfs.disks().into_iter().find_map(|(disk, sector)| {
+        let table = gpt::table(&disk, sector);
+        table
+            .iter()
+            .any(|e| Sysfs.partition(&disk, e.n).as_deref() == Some(dev))
+            .then(|| table.iter().find(|e| e.kind == gpt::ROOT_X86_64).map(|e| format!("root=PARTUUID={}", e.uuid)))?
+    })
 }
 
 pub fn mount(dev: &Path, flags: libc::c_ulong) -> io::Result<()> {

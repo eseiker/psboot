@@ -3,7 +3,9 @@
 # virtio GPU (fb0, then KMS), then a kexec into a BLS entry whose initrd
 # only says it got there; then the same from an ESP with unified kernel
 # images (a type 1 entry with `uki`, and one in EFI/Linux). Screenshots of
-# the menu land in <out>.
+# the menu land in <out>. BOOTC_DISK=<disk image> also boots that (bootc's
+# composefs backend with systemd-boot, from tests/bootc-composefs.sh) to
+# its root, and powers it off there.
 # Usage: tests/kboot-qemu.sh <kboot, static> <dir with boot/vmlinuz-* and (usr/)lib/modules/*> <out>
 # KVM=1 uses /dev/kvm.
 set -euo pipefail
@@ -103,28 +105,40 @@ mcopy -i "$W/esp.img" "$W/entry.efi" ::/EFI/bootc/entry.efi
 mcopy -i "$W/esp.img" "$W/type2.efi" ::/EFI/Linux/test.efi
 mcopy -i "$W/esp.img" "$W/bootc.conf" ::/loader/entries/bootc_kboottest-1-0.conf
 
-run() { # <name> <kboot-test value the entry passes> <extra kernel arguments>
-    local name="$1" want="$2" args="$3" ok=0 ui=fb
+run() { # <name> <what the serial log must show at the end> <extra kernel arguments>
+    local name="$1" want="$2" args="$3" ok=0 ui=fb n=0
     [[ "$args" == *kboot.ui=kms* ]] && ui=kms
     rm -f "$W/serial" "$W/qmp"
-    qemu-system-x86_64 -m 1024 -smp 2 ${KVM:+-enable-kvm -cpu host} -no-reboot -display none \
-        -device virtio-vga -drive "file=$W/root.img,format=raw,if=virtio" -drive "file=$W/esp.img,format=raw,if=virtio" \
+    qemu-system-x86_64 -m 2048 -smp 2 ${KVM:+-enable-kvm -cpu host} -no-reboot -display none -device virtio-vga \
+        -drive "file=$W/root.img,format=raw,if=virtio" -drive "file=$W/esp.img,format=raw,if=virtio" \
+        ${BOOTC_DISK:+-drive "file=$BOOTC_DISK,format=raw,if=virtio,snapshot=on"} \
         -kernel "$VMLINUZ" -initrd "$W/kboot.img" \
         -append "console=ttyS0 panic=-1 kboot.menu=6 $args" \
         -serial "file:$W/serial" -qmp "unix:$W/qmp,server,nowait" -pidfile "$W/pid" -daemonize
     # An entry given on the command line skips the menu.
     [[ "$args" == *kboot.entry=* ]] || python3 "$HERE/qemu-shots.py" "$W/qmp" "$W/serial" "$OUT/$name" || ok=$?
-    while kill -0 "$(cat "$W/pid" 2>/dev/null)" 2>/dev/null; do sleep 1; done
+    while kill -0 "$(cat "$W/pid" 2>/dev/null)" 2>/dev/null; do
+        [ $((n += 1)) -lt 300 ] || { kill "$(cat "$W/pid")"; ok=timeout; }
+        sleep 1
+    done
     cp "$W/serial" "$OUT/$name.log"
-    [ $ok = 0 ] || { grep -E "kboot|init|panic" "$W/serial" | tail -20; return 1; }
+    [ $ok = 0 ] || { echo "$name: $ok"; sed "s/\x1b\[[0-9;]*[a-zA-Z]//g" "$W/serial" | grep -aE "kboot|Command line|panic|Failed|Timed out|root|composefs" | tail -40; return 1; }
     [[ "$args" == *kboot.entry=* ]] || grep -q "kboot: menu through $ui" "$W/serial" ||
         { echo "$name: the menu did not use $ui"; return 1; }
-    grep -q "KBOOT-QEMU-FINAL.*kboot-test=$want" "$W/serial" ||
-        { echo "$name: the entry did not start"; tail -30 "$W/serial"; return 1; }
-    echo "$name: kboot-test=$want started"
+    grep -qE "$want" "$W/serial" || { echo "$name: no '$want'"; tail -40 "$W/serial"; return 1; }
+    echo "$name: $(grep -oE "$want" "$W/serial" | tail -1)"
 }
 
-run fb final "kboot.root=LABEL=kroot"
-run kms final "kboot.root=LABEL=kroot kboot.ui=kms"
-run uki uki-entry "kboot.root=LABEL=KESP"
-run uki-type2 uki-type2 "kboot.root=LABEL=KESP kboot.entry=2"
+run fb "KBOOT-QEMU-FINAL.*kboot-test=final" "kboot.root=LABEL=kroot"
+run kms "KBOOT-QEMU-FINAL.*kboot-test=final" "kboot.root=LABEL=kroot kboot.ui=kms"
+run uki "KBOOT-QEMU-FINAL.*kboot-test=uki-entry" "kboot.root=LABEL=KESP"
+run uki-type2 "KBOOT-QEMU-FINAL.*kboot-test=uki-type2" "kboot.root=LABEL=KESP kboot.entry=2"
+[ -z "${BOOTC_DISK:-}" ] && exit
+# kboot passes arguments it does not know on to the entry; the entry has
+# no root=, kboot adds the one gpt-auto would find.
+run bootc "Welcome to .*Fedora" "kboot.root=LABEL=EFI-SYSTEM systemd.unit=poweroff.target"
+log="$(sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' "$OUT/bootc.log")"
+grep -aE "kboot: extra|Command line:|bootc-root-setup|EXT4-fs|erofs|Power down" <<<"$log" | sed 's/digest=[^ ]*/digest=.../' | tail -12
+grep -aqE "Command line:.*root=PARTUUID=.*composefs.digest=|Command line:.*composefs.digest=.*root=PARTUUID=" <<<"$log" ||
+    { echo "bootc: no composefs.digest= and root= after the kexec"; exit 1; }
+grep -aq "Finished bootc-root-setup" <<<"$log" || { echo "bootc: bootc-root-setup did not finish"; exit 1; }
