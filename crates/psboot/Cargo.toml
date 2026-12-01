@@ -6,8 +6,21 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+# What it can do; each also needs its modules in the initramfs or an addon (README).
+[features]
+default = ["bt", "luks", "lvm", "svg", "handoff"]
+# A Bluetooth game pad in the menu.
+bt = ["dep:psboot-bt"]
+# Roots in LUKS volumes and on LVM.
+luks = ["psboot-core/luks"]
+lvm = ["psboot-core/lvm"]
+# Icons in SVG (resvg, about 1 MB).
+svg = ["psboot-ui/svg"]
+# psboot.handoff=: a host boots the entry (psboot in a browser).
+handoff = ["psboot-core/handoff"]
+
 [dependencies]
-psboot-bt.workspace = true
+psboot-bt = { workspace = true, optional = true }
 psboot-core.workspace = true
 psboot-ui.workspace = true
 libc.workspace = true

@@ -17,11 +17,7 @@ pub fn autoload() {
     }
     // Before the walk, so a device that comes in between is not missed.
     let sock = uevents();
-    let mut aliases = vec![];
-    walk(Path::new("/sys/devices"), &mut aliases);
-    aliases.sort();
-    aliases.dedup();
-    modprobe(&aliases);
+    coldplug();
     let Some(fd) = sock else { return log!("no uevents; drivers only for the devices there were") };
     thread::spawn(move || {
         let mut b = [0u8; 8192];
@@ -35,6 +31,15 @@ pub fn autoload() {
             }
         }
     });
+}
+
+/// Loads the drivers of the devices there are, as after an addon brought more.
+pub fn coldplug() {
+    let mut aliases = vec![];
+    walk(Path::new("/sys/devices"), &mut aliases);
+    aliases.sort();
+    aliases.dedup();
+    modprobe(&aliases);
 }
 
 /// The kernel's uevents.

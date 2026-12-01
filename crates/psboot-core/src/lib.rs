@@ -1,12 +1,18 @@
 //! A kexec boot loader's parts that know no platform: roots, their BLS
 //! entries, kexec.
+pub mod addon;
 pub mod bls;
+pub mod cpio;
 pub mod disk;
 pub mod dm;
+#[cfg(feature = "handoff")]
+pub mod handoff;
 pub mod icon;
 pub mod image;
 pub mod kexec;
+#[cfg_attr(not(feature = "luks"), path = "off/luks.rs")]
 pub mod luks;
+#[cfg_attr(not(feature = "lvm"), path = "off/lvm.rs")]
 pub mod lvm;
 pub mod modules;
 pub mod uki;

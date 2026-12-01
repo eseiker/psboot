@@ -1,6 +1,7 @@
 //! LUKS1 and LUKS2 volumes opened read-only with a passphrase, as
 //! `cryptsetup open --readonly` would; the passphrases go on to the entry's
 //! initrd so that systemd-cryptsetup does not ask again.
+use crate::cpio::{self, Entry};
 use crate::dm;
 use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use base64ct::{Base64, Encoding};
@@ -298,30 +299,15 @@ pub fn with_keys(initrd: &Path) -> io::Result<PathBuf> {
     }
     let mut b = fs::read(initrd)?;
     b.resize(b.len().next_multiple_of(4), 0);
-    let mut files = vec![("etc".to_string(), 0o40755, vec![]), ("etc/cryptsetup-keys.d".into(), 0o40700, vec![])];
-    files.extend(keys.iter().map(|(n, k)| (format!("etc/cryptsetup-keys.d/{n}.key"), 0o100400, k.clone())));
-    b.extend(cpio(&files));
+    let names: Vec<String> = keys.iter().map(|(n, _)| format!("etc/cryptsetup-keys.d/{n}.key")).collect();
+    let dirs = [Entry::new("etc", cpio::DIR | 0o755, &[]), Entry::new("etc/cryptsetup-keys.d", cpio::DIR | 0o700, &[])];
+    b.extend(cpio::write(
+        dirs.into_iter().chain(names.iter().zip(keys.iter()).map(|(n, (_, k))| Entry::new(n, cpio::FILE | 0o400, k))),
+    ));
     let out = PathBuf::from("/tmp/psboot-initrd");
     fs::create_dir_all("/tmp")?;
     fs::write(&out, b)?;
     Ok(out)
-}
-
-/// newc cpio, as the kernel unpacks it.
-fn cpio(files: &[(String, u32, Vec<u8>)]) -> Vec<u8> {
-    let mut b = vec![];
-    let trailer = ("TRAILER!!!".to_string(), 0, vec![]);
-    for (i, (name, mode, data)) in files.iter().chain([&trailer]).enumerate() {
-        let f = [i as u32 + 1, *mode, 0, 0, 1, 0, data.len() as u32, 0, 0, 0, 0, name.len() as u32 + 1, 0];
-        b.extend(b"070701");
-        f.iter().for_each(|x| b.extend(format!("{x:08x}").bytes()));
-        b.extend(name.bytes());
-        b.push(0);
-        b.resize(b.len().next_multiple_of(4), 0);
-        b.extend(data);
-        b.resize(b.len().next_multiple_of(4), 0);
-    }
-    b
 }
 
 #[cfg(test)]
@@ -397,15 +383,5 @@ mod tests {
             assert!(wrong.unwrap().is_none(), "{name}");
         }
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn newc() {
-        let c = cpio(&[("a".into(), 0o100400, b"xy".to_vec())]);
-        assert!(c.starts_with(
-            "070701 00000001 00008100 00000000 00000000 00000001 00000000 00000002".replace(" ", "").as_bytes()
-        ));
-        assert_eq!(c.len() % 4, 0);
-        assert!(c.windows(10).any(|w| w == b"TRAILER!!!"));
     }
 }

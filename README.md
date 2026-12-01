@@ -66,6 +66,14 @@ That puts it first in the boot order; `efibootmgr --bootnum <n>
 is added to the entry's). Copy a new `psboot.efi` over the old one to
 update it.
 
+Addons turn features on without a new image: `psboot/addons/*.cpio` or
+`*.cpio.zst` on any file system psboot looks at (the ESP next to
+`psboot.efi`, say) are unpacked into its root while it scans the disks, and
+it loads the drivers they bring for the devices there are.
+`etc/psboot/features/<name>` in one turns that feature on and lists the
+modules to load that no device asks for (`hidp` for `bt`). An addon whose
+`lib/modules/<version>` is not the running kernel's is left out.
+
 A board whose U-Boot has no UEFI (`bootefi`) starts the other two, for
 example from `extlinux/extlinux.conf` on its boot partition:
 
@@ -110,7 +118,9 @@ Safari 27+. `web/build.sh` makes it.
 
 `crates/psboot` is the binary and a library: a platform implements
 `psboot::Platform` (where roots are, extra menu items, what to do before
-the kexec) and calls `psboot::run`. ps5-bootc's `ps5boot` does that; it
+the kexec) and calls `psboot::run`. Its cargo features, all on by default:
+`bt` (a Bluetooth pad in the menu), `luks`, `lvm`, `svg` (SVG icons, about
+1 MB of the 3.4 MB binary) and `handoff` (psboot in a browser). ps5-bootc's `ps5boot` does that; it
 depends on this repository through Cargo's git dependencies.
 
 | Crate | |
