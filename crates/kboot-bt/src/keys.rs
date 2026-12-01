@@ -1,4 +1,4 @@
-//! Pairings: the loader's copy of the PS5 OS's, and BlueZ's.
+//! Pairings: BlueZ's, and others a platform brings.
 use std::fs;
 use std::path::Path;
 
@@ -24,26 +24,11 @@ fn hex16(s: &str) -> Option<[u8; 16]> {
     b.try_into().ok()
 }
 
-/// The string value of "name" in a flat JSON object.
-fn field<'a>(obj: &'a str, name: &str) -> Option<&'a str> {
-    let rest = &obj[obj.find(&format!("\"{name}\""))? + name.len() + 2..];
-    let rest = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
-    Some(&rest[..rest.find('"')?])
-}
-
-/// ps5-bt-sync.json, the loader's copy of the PS5 OS's pairings.
-pub fn keys_json(text: &str) -> Vec<Key> {
-    let Some(at) = text.find("\"devices\"") else {
-        return vec![];
-    };
-    text[at..]
-        .split('{')
-        .skip(1)
-        .filter_map(|o| {
-            let o = &o[..o.find('}')?];
-            Some(Key { peer: addr(field(o, "peer")?)?, kind: 4, val: hex16(field(o, "key")?)? })
-        })
-        .collect()
+impl Key {
+    /// From an address as printed (AA:BB:..) and the key in hex.
+    pub fn parse(peer: &str, key: &str, kind: u8) -> Option<Key> {
+        Some(Key { peer: addr(peer)?, kind, val: hex16(key)? })
+    }
 }
 
 /// BlueZ's store: <adapter>/<peer>/info under each var/lib/bluetooth below `root`.
@@ -78,19 +63,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn json() {
-        let j = r#"{"version":2,"adapter":null,"devices":[{"peer":"A0:5A:5E:01:02:03","name":"Wireless Controller","class":9480,"type":4,"key":"00112233445566778899AABBCCDDEEFF"},{"peer": "bad","key":"00"}],"skipped":0}"#;
-        let k = keys_json(j);
-        assert_eq!(k.len(), 1);
-        assert_eq!(k[0].peer, [3, 2, 1, 0x5e, 0x5a, 0xa0]);
-        assert_eq!(k[0].val[0], 0x00);
-        assert_eq!(k[0].val[15], 0xff);
-        assert!(keys_json("{}").is_empty());
-    }
-
-    #[test]
     fn bluez() {
-        let d = std::env::temp_dir().join(format!("ps5boot-bt-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("kboot-bt-{}", std::process::id()));
         let p = d.join("ostree/deploy/default/var/lib/bluetooth/11:22:33:44:55:66/A0:5A:5E:01:02:03");
         fs::create_dir_all(&p).unwrap();
         fs::write(p.join("info"), "[General]\nName=Wireless Controller\n\n[LinkKey]\nKey=00112233445566778899AABBCCDDEEFF\nType=4\nPINLength=0\n").unwrap();

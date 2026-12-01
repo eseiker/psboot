@@ -2,14 +2,16 @@
 //! to the kernel over the management socket, the adapter takes
 //! connections, and the pad's two HID channels go to hidp, where
 //! hid-playstation picks it up. The pad connects on its own when its PS
-//! button is pressed, as to the PS5 OS: same adapter, same keys.
+//! button is pressed, as to any host that has its keys.
 mod hid;
 mod keys;
+mod kmsg;
 mod sdp;
 mod sock;
 mod trace;
 
-pub use keys::{Key, keys_bluez, keys_json};
+pub use keys::{Key, keys_bluez};
+pub use kmsg::Kmsg;
 pub use trace::trace;
 
 use hid::add;
@@ -54,9 +56,9 @@ fn fail(s: String) {
 
 /// Lets paired pads connect, in the background, until stage-1 kexecs.
 /// `load` loads the adapter's driver; it returns the modules that failed.
-pub fn start(keys: Vec<Key>, load: fn() -> Vec<String>) {
+pub fn start<F: Fn() -> Vec<String> + Send + Copy + 'static>(keys: Vec<Key>, load: F) {
     if keys.is_empty() {
-        set("no pairings (pair the pad in the PS5 OS or in Linux)".into());
+        set("no pairings (pair the pad first)".into());
         return;
     }
     set("loading the driver".into());
@@ -126,7 +128,7 @@ pub fn stop() {
     }
 }
 
-fn run(keys: &[Key], load: fn() -> Vec<String>) -> io::Result<()> {
+fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
     // The chip's firmware may still be loading.
     let start = Instant::now();
     set("waiting for the adapter".into());

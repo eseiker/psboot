@@ -1,0 +1,45 @@
+//! kexec_file_load; KBOOT_KEXEC names a kexec-tools stand-in for tests.
+use std::ffi::CString;
+use std::fs::File;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::path::Path;
+use std::process::Command;
+
+pub fn load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
+    if let Ok(k) = std::env::var("KBOOT_KEXEC") {
+        let st = Command::new(&k)
+            .arg("-l")
+            .arg(kernel)
+            .arg(format!("--initrd={}", initrd.display()))
+            .arg(format!("--command-line={cmdline}"))
+            .status()?;
+        return if st.success() { Ok(()) } else { Err(io::Error::other("kexec -l failed")) };
+    }
+    let (k, i) = (File::open(kernel)?, File::open(initrd)?);
+    let c = CString::new(cmdline).map_err(io::Error::other)?;
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_kexec_file_load,
+            k.as_raw_fd(),
+            i.as_raw_fd(),
+            c.as_bytes_with_nul().len(),
+            c.as_ptr(),
+            0 as libc::c_ulong,
+        )
+    };
+    if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// Does not return when it works. `before` runs once the kernel is loaded.
+pub fn exec(kernel: &Path, initrd: &Path, cmdline: &str, before: &dyn Fn()) -> io::Result<()> {
+    load(kernel, initrd, cmdline)?;
+    crate::disk::umount(c"/mnt");
+    before();
+    if let Ok(k) = std::env::var("KBOOT_KEXEC") {
+        Command::new(&k).arg("-e").status()?;
+        return Err(io::Error::other("kexec -e returned"));
+    }
+    unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_KEXEC) };
+    Err(io::Error::last_os_error())
+}

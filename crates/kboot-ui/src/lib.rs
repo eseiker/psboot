@@ -1,6 +1,6 @@
-//! The boot menu on the TV: amdgpu's console, input from evdev (USB
-//! keyboards, DualSense by cable or Bluetooth).
-use ps5_common::kmod;
+//! The boot menu on the console: text on the framebuffer console, input
+//! from evdev (keyboards, game pads by cable or Bluetooth).
+use kboot_core::log;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
 
-const LIST: &str = "stage1.list";
 const TTY: &str = "/dev/tty0";
 const KDFONTOP: libc::Ioctl = 0x4b72;
 const EVIOCGRAB: libc::Ioctl = 0x4004_4590;
@@ -28,14 +27,12 @@ pub enum Choice {
 /// The menu's modules, loading in the background.
 pub struct Screen(JoinHandle<bool>);
 
-pub fn start() -> Option<Screen> {
-    if !Path::new(kmod::DIR).join(LIST).exists() {
-        return None;
-    }
+/// `load` loads the screen's and the input's drivers; it returns the ones that failed.
+pub fn start(load: impl FnOnce() -> Vec<String> + Send + 'static) -> Screen {
     // Kernel messages would write over the menu.
     quiet(true);
-    Some(Screen(thread::spawn(|| {
-        for m in kmod::load(LIST) {
+    Screen(thread::spawn(move || {
+        for m in load() {
             log!("could not load {m}");
         }
         (0..50).any(|_| {
@@ -44,7 +41,7 @@ pub fn start() -> Option<Screen> {
                 false
             }
         })
-    })))
+    }))
 }
 
 impl Screen {
@@ -182,46 +179,13 @@ impl Inputs {
     }
 }
 
-/// The kernel's Bluetooth and input messages, for the menu's last lines.
-struct Kmsg(Option<File>, Vec<String>);
-
-impl Kmsg {
-    fn open() -> Kmsg {
-        let f = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open("/dev/kmsg");
-        Kmsg(f.ok(), vec![])
-    }
-
-    fn read(&mut self) {
-        let Some(f) = self.0.as_mut() else { return };
-        let mut b = [0u8; 2048];
-        loop {
-            match f.read(&mut b) {
-                Ok(n) if n > 0 => {
-                    let rec = String::from_utf8_lossy(&b[..n]);
-                    let msg = rec.split_once(';').map_or("", |(_, m)| m).lines().next().unwrap_or("");
-                    let want = ["Bluetooth", "btusb", "btmtk", "hidp", "playstation", "hci0"];
-                    if want.iter().any(|w| msg.contains(w)) {
-                        self.1.push(msg.to_string());
-                        if self.1.len() > 3 {
-                            self.1.remove(0);
-                        }
-                    }
-                }
-                // EPIPE: records went by; the next read goes on.
-                Err(e) if e.raw_os_error() == Some(libc::EPIPE) => {}
-                _ => return,
-            }
-        }
-    }
-}
-
-fn draw(tty: &mut File, items: &[Item], sel: usize, left: Option<u64>, notes: &[String]) {
+fn draw(tty: &mut File, title: &str, items: &[Item], sel: usize, left: Option<u64>, notes: &[String]) {
     let (rows, cols) = size(tty);
     let w = cols.saturating_sub(4).max(20);
     let room = rows.saturating_sub(10 + notes.len()).max(1);
     let top = sel.saturating_sub(room - 1).min(items.len().saturating_sub(room));
     let fit = |s: &str, n: usize| s.chars().take(n).collect::<String>();
-    let mut s = String::from("\x1b[H\x1b[?25l\n  ps5-bootc\x1b[K\n\x1b[K\n");
+    let mut s = format!("\x1b[H\x1b[?25l\n  {title}\x1b[K\n\x1b[K\n");
     let rw = items.iter().map(|i| i.root.chars().count()).max().unwrap_or(0).min(w / 3);
     for (i, it) in items.iter().enumerate().skip(top).take(room) {
         let line = format!(" {:<tw$}  {:>rw$} ", fit(&it.title, w - rw - 4), fit(&it.root, rw), tw = w - rw - 4);
@@ -243,13 +207,13 @@ fn draw(tty: &mut File, items: &[Item], sel: usize, left: Option<u64>, notes: &[
 }
 
 /// Shows the entries until one is picked, or `secs` go by without input.
-pub fn choose(items: &[Item], default: usize, secs: u64) -> Choice {
+/// `notes` gives the lines under them, asked again each second.
+pub fn choose(title: &str, items: &[Item], default: usize, secs: u64, notes: &dyn Fn() -> Vec<String>) -> Choice {
     let Ok(mut tty) = OpenOptions::new().write(true).open(TTY) else {
         return Choice::Boot(default);
     };
     big_font(&tty);
     let _ = tty.write_all(b"\x1b[2J");
-    let mut kmsg = Kmsg::open();
     let mut inputs = Inputs(vec![]);
     inputs.scan();
     let (start, mut sel, mut counting) = (Instant::now(), default, true);
@@ -259,19 +223,10 @@ pub fn choose(items: &[Item], default: usize, secs: u64) -> Choice {
         if left == Some(0) {
             break;
         }
-        // Each second too, for Bluetooth's status.
+        // Each second too, for the notes.
         let now = (sel, left, start.elapsed().as_secs());
         if shown != Some(now) {
-            kmsg.read();
-            let bt = crate::bt::status();
-            let failed = crate::bt::failed();
-            let notes: Vec<String> = (!bt.is_empty())
-                .then(|| format!("Bluetooth: {bt}"))
-                .into_iter()
-                .chain(kmsg.1.iter().filter(|_| failed).cloned())
-                .chain(crate::bt::trace())
-                .collect();
-            draw(&mut tty, items, sel, left, &notes);
+            draw(&mut tty, title, items, sel, left, &notes());
             shown = Some(now);
         }
         // A pad that just connected counts as input.

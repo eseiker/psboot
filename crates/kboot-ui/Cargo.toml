@@ -1,5 +1,5 @@
 [package]
-name = "ps5boot"
+name = "kboot-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,8 +7,5 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-boot-loader-spec = "0.1.5"
-cpio = "0.4.2"
+kboot-core.workspace = true
 libc.workspace = true
-ps5-bt.workspace = true
-ps5-common.workspace = true

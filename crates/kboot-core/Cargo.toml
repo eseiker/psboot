@@ -1,0 +1,12 @@
+[package]
+name = "kboot-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+boot-loader-spec = "0.1.5"
+libc.workspace = true
+ps5-common.workspace = true

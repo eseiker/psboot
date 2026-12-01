@@ -1,5 +1,5 @@
 [package]
-name = "ps5-bt"
+name = "kboot"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,4 +7,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+kboot-bt.workspace = true
+kboot-core.workspace = true
+kboot-ui.workspace = true
 libc.workspace = true

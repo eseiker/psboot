@@ -1,5 +1,5 @@
 //! Boot Loader Specification entries of the root mounted on /mnt.
-use crate::{MNT, fail};
+use crate::{MNT, log};
 use boot_loader_spec::{BLSEntry, BLSValue};
 use std::cmp::Ordering;
 use std::fs;
@@ -81,29 +81,26 @@ pub fn title(conf: &Path, e: &BLSEntry) -> String {
     e.title.as_ref().map_or_else(|| conf.display().to_string(), |t| value(t).to_string())
 }
 
-/// ps5boot.entry=: a number from 1, or an id from ps5boot-entries.txt.
-pub fn pick<'a>(list: &'a [(PathBuf, BLSEntry)], want: &str, dir: &Path) -> &'a (PathBuf, BLSEntry) {
+/// <name>.entry=: a number from 1, or an entry id.
+pub fn pick<'a>(list: &'a [(PathBuf, BLSEntry)], want: &str, dir: &Path) -> Result<&'a (PathBuf, BLSEntry), String> {
     if let Ok(n) = want.parse::<usize>() {
-        return list
-            .get(n.wrapping_sub(1))
-            .unwrap_or_else(|| fail(format!("no BLS entry number {n} in {}", dir.display())));
+        return list.get(n.wrapping_sub(1)).ok_or_else(|| format!("no BLS entry number {n} in {}", dir.display()));
     }
     match list.iter().find(|(p, e)| entry_id(p, e) == want) {
-        Some(x) => x,
+        Some(x) => Ok(x),
         None => {
             log!("no BLS entry {want}; booting the default one");
-            list.first().unwrap_or_else(|| fail(format!("no BLS entries in {}", dir.display())))
+            list.first().ok_or_else(|| format!("no BLS entries in {}", dir.display()))
         }
     }
 }
 
-/// The stage-1 the entry's deployment carries (ps5-platform), for its kernel.
-pub fn deployment_stage1(options: &[String]) -> Option<PathBuf> {
-    let root = options
+/// The entry's root: its ostree deployment, or the root itself.
+pub fn deployment(options: &[String]) -> PathBuf {
+    options
         .iter()
         .find_map(|a| a.strip_prefix("ostree="))
-        .map_or_else(|| PathBuf::from(MNT), |p| Path::new(MNT).join(p.trim_start_matches('/')));
-    Some(root.join("usr/lib/ps5-boot/stage1.img")).filter(|f| f.is_file())
+        .map_or_else(|| PathBuf::from(MNT), |p| Path::new(MNT).join(p.trim_start_matches('/')))
 }
 
 /// Relative to /boot, which may be a directory of the root.
