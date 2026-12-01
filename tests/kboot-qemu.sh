@@ -8,7 +8,11 @@
 # its root, and powers it off there. OVMF=<OVMF_CODE.fd> adds runs where
 # the firmware starts kboot as a UKI from an ESP, as on a UEFI PC.
 # SYSLINUX=<dir with mbr/mbr.bin> adds one where SeaBIOS starts it through
-# SYSLINUX from an MBR disk, as on a BIOS PC.
+# SYSLINUX from an MBR disk, as on a BIOS PC. CRYPT=1 adds a disk with LUKS2
+# and LVM in it (made with sudo); the passphrase is typed on the menu's
+# screen. OVMF_SB=<OVMF_CODE secboot.fd> adds Secure Boot runs, with a key
+# of its own enrolled: kboot's UKI and one entry signed with it, one not;
+# SHIM=<shimx64.efi> one more with that key in shim's MOK list.
 # Usage: tests/kboot-qemu.sh <kboot, static> <dir with boot/vmlinuz-* and (usr/)lib/modules/*> <out>
 # KVM=1 uses /dev/kvm.
 set -euo pipefail
@@ -38,7 +42,9 @@ base() {
 mkdir -p "$W/mods"
 i=0
 # vfat's default iocharset is a module on most distribution kernels.
-for m in virtio-gpu nls_iso8859-1; do modprobe -S "$KVER" -d "$MODS" --show-depends $m; done | while read -r _ ko _; do
+# dm-crypt finds its ciphers by name, which needs no modprobe when they are loaded.
+for m in virtio-gpu nls_iso8859-1 dm-crypt xts aesni-intel; do modprobe -S "$KVER" -d "$MODS" --show-depends $m 2>/dev/null; done |
+    awk '$1 == "insmod" && !seen[$2]++' | while read -r _ ko _; do
     i=$((i + 1))
     case "$ko" in
     *.zst) zstd -q -d -c "$ko" > "$W/mods/$(printf %02d $i).ko" ;;
@@ -69,6 +75,9 @@ cat > "$W/final" <<'INIT'
 # Kernel messages still on their way would split the line.
 echo 1 > /proc/sys/kernel/printk
 /bin/busybox sleep 1
+for k in /etc/cryptsetup-keys.d/*.key; do
+    [ -e "$k" ] && echo "KBOOT-QEMU-KEY ${k##*/}=$(/bin/busybox cat "$k")"
+done
 echo "KBOOT-QEMU-FINAL $(/bin/busybox cat /proc/cmdline)"
 # poweroff -f does not wait for the serial port to send it.
 /bin/busybox sleep 1
@@ -89,7 +98,20 @@ linux /boot/vmlinuz
 initrd /boot/final.img
 options console=ttyS0 kboot-test=final
 CONF
-truncate -s 64M "$W/root.img"
+# Under Secure Boot: the same kernel unsigned, and signed with the test's
+# own key. Their names sort after test.conf.
+if [ -n "${OVMF_SB:-}" ]; then
+    openssl req -new -x509 -newkey rsa:2048 -nodes -days 7 -subj /CN=kboot-test \
+        -keyout "$W/db.key" -out "$W/db.crt" 2> /dev/null
+    cp "$VMLINUZ" "$W/root/boot/vmlinuz-unsigned"
+    sbattach --remove "$W/root/boot/vmlinuz-unsigned" > /dev/null
+    sbsign --key "$W/db.key" --cert "$W/db.crt" --output "$W/root/boot/vmlinuz-own" "$W/root/boot/vmlinuz-unsigned" 2> /dev/null
+    for k in unsigned own; do
+        printf '%s\n' "title $k kernel" "linux /boot/vmlinuz-$k" "initrd /boot/final.img" "options console=ttyS0 kboot-test=$k" \
+            > "$W/root/boot/loader/entries/0-$k.conf"
+    done
+fi
+truncate -s 96M "$W/root.img"
 mkfs.ext4 -q -L kroot -d "$W/root" "$W/root.img"
 
 # The ESP, as bootc's composefs backend fills it for systemd-boot: a type 1
@@ -113,15 +135,62 @@ mcopy -i "$W/esp.img" "$W/entry.efi" ::/EFI/bootc/entry.efi
 mcopy -i "$W/esp.img" "$W/type2.efi" ::/EFI/Linux/test.efi
 mcopy -i "$W/esp.img" "$W/bootc.conf" ::/loader/entries/bootc_kboottest-1-0.conf
 
-# kboot as a UKI on an ESP of its own, the firmware's default boot file.
+# A GPT disk, a LUKS2 volume on it, LVM in that: a root LV of two segments
+# with another LV between them, so that reading it crosses from one to the other.
+PASS="kboot test 42"
+if [ -n "${CRYPT:-}" ]; then
+    SUDO=
+    [ "$(id -u)" = 0 ] || SUDO=sudo
+    vg="kbootvg$$"
+    mkdir -p "$W/croot/boot/loader/entries"
+    cp "$VMLINUZ" "$W/final.img" "$W/croot/boot/"
+    truncate -s 192M "$W/crypt.img"
+    printf 'label: gpt\nstart=2048, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4\n' | sfdisk -q "$W/crypt.img"
+    # The partition, by its offset: containers may have no partition nodes.
+    loop="$($SUDO losetup -f --show -o $((2048 * 512)) "$W/crypt.img")"
+    printf %s "$PASS" | $SUDO cryptsetup luksFormat -q --type luks2 --pbkdf argon2id --pbkdf-memory 65536 \
+        --iter-time 200 --label kcrypt --key-file - "$loop"
+    uuid="$($SUDO cryptsetup luksUUID "$loop")"
+    printf '%s\n' "title kboot encrypted entry" "linux /boot/${VMLINUZ##*/}" "initrd /boot/final.img" \
+        "options console=ttyS0 kboot-test=crypt rd.luks.uuid=$uuid" > "$W/croot/boot/loader/entries/crypt.conf"
+    printf %s "$PASS" | $SUDO cryptsetup open --key-file - "$loop" "$vg-crypt"
+    $SUDO pvcreate -q "/dev/mapper/$vg-crypt"
+    $SUDO vgcreate -q "$vg" "/dev/mapper/$vg-crypt"
+    $SUDO lvcreate -q -y -L 32M -n root "$vg"
+    $SUDO lvcreate -q -y -L 8M -n other "$vg"
+    $SUDO lvextend -q -L +32M "$vg/root"
+    $SUDO mkfs.ext4 -q -L croot -d "$W/croot" "/dev/$vg/root"
+    $SUDO vgchange -q -an "$vg"
+    $SUDO cryptsetup close "$vg-crypt"
+    $SUDO losetup -d "$loop"
+fi
+
+# kboot as a UKI on an ESP of its own, the firmware's default boot file;
+# with SB=1 signed with the test's key.
 uefi_disk() { # <kernel arguments>
-    ukify build --linux "$VMLINUZ" --initrd "$W/kboot.img" --cmdline "$1" --output "$W/kboot.efi" > /dev/null
+    local sign=()
+    [ -z "${SB:-}" ] || sign=(--secureboot-private-key "$W/db.key" --secureboot-certificate "$W/db.crt")
+    ukify build --linux "$VMLINUZ" --initrd "$W/kboot.img" --cmdline "$1" "${sign[@]}" --output "$W/kboot.efi" > /dev/null
     rm -f "$W/boot.img"
     truncate -s 64M "$W/boot.img"
     mkfs.vfat -n KBOOT "$W/boot.img" > /dev/null
     mmd -i "$W/boot.img" ::/EFI ::/EFI/BOOT
+    local vars="${OVMF_VARS:-${OVMF%/*}/OVMF_VARS_4M.fd}" g=6b6f6f74-0000-4000-8000-000000000001
+    if [ "${SB:-}" = shim ]; then
+        # Microsoft's keys start the distribution's shim, which starts kboot
+        # by the test's key in its MOK list.
+        mcopy -i "$W/boot.img" "$SHIM" ::/EFI/BOOT/BOOTX64.EFI
+        mcopy -i "$W/boot.img" "$W/kboot.efi" ::/EFI/BOOT/grubx64.efi
+        virt-fw-vars -i "${OVMF%/*}/OVMF_VARS_4M.ms.fd" -o "$W/vars.fd" --add-mok $g "$W/db.crt" > /dev/null 2>&1
+        return
+    fi
     mcopy -i "$W/boot.img" "$W/kboot.efi" ::/EFI/BOOT/BOOTX64.EFI
-    cp "${OVMF_VARS:-${OVMF%/*}/OVMF_VARS_4M.fd}" "$W/vars.fd"
+    if [ -n "${SB:-}" ]; then
+        virt-fw-vars -i "$vars" -o "$W/vars.fd" --set-pk $g "$W/db.crt" --add-kek $g "$W/db.crt" --add-db $g "$W/db.crt" \
+            --sb > /dev/null 2>&1
+    else
+        cp "$vars" "$W/vars.fd"
+    fi
 }
 
 # kboot on a FAT partition of an MBR disk, started by SYSLINUX.
@@ -148,7 +217,11 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
         boot=(-drive "file=$W/boot.img,format=raw,if=none,id=boot" -device "virtio-blk-pci,drive=boot,bootindex=0")
         if [ "$FW" = uefi ]; then
             uefi_disk "$cmdline"
-            boot+=(-drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF" -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd")
+            # Secure Boot's firmware keeps its variables in SMM.
+            [ -z "${SB:-}" ] || boot+=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on)
+            local code="$OVMF"
+            [ -z "${SB:-}" ] || code="$OVMF_SB"
+            boot+=(-drive "if=pflash,format=raw,unit=0,readonly=on,file=$code" -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd")
         else
             bios_disk "$cmdline"
         fi
@@ -157,10 +230,11 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
     fi
     qemu-system-x86_64 -m 2048 -smp 2 ${KVM:+-enable-kvm -cpu host} -no-reboot -display none -device virtio-vga \
         -drive "file=$W/root.img,format=raw,if=virtio" -drive "file=$W/esp.img,format=raw,if=virtio" \
-        ${BOOTC_DISK:+-drive "file=$BOOTC_DISK,format=raw,if=virtio,snapshot=on"} "${boot[@]}" \
+        ${BOOTC_DISK:+-drive "file=$BOOTC_DISK,format=raw,if=virtio,snapshot=on"} \
+        ${CRYPT:+-drive "file=$W/crypt.img,format=raw,if=virtio,snapshot=on"} "${boot[@]}" \
         -serial "file:$W/serial" -qmp "unix:$W/qmp,server,nowait" -pidfile "$W/pid" -daemonize
     # An entry given on the command line skips the menu.
-    [[ "$args" == *kboot.entry=* ]] || python3 "$HERE/qemu-shots.py" "$W/qmp" "$W/serial" "$OUT/$name" || ok=$?
+    [[ "$args" == *kboot.entry=* ]] || TYPE="${TYPE:-}" python3 "$HERE/qemu-shots.py" "$W/qmp" "$W/serial" "$OUT/$name" || ok=$?
     while kill -0 "$(cat "$W/pid" 2>/dev/null)" 2>/dev/null; do
         [ $((n += 1)) -lt 300 ] || { kill "$(cat "$W/pid")"; ok=timeout; }
         sleep 1
@@ -186,6 +260,23 @@ if [ -n "${OVMF:-}" ]; then
     [ "$(grep -acE "^\[ +[0-9.]+\] efi: EFI v" "$OUT/uefi.log")" -ge 2 ] || { echo "uefi: no EFI after the kexec"; exit 1; }
 fi
 [ -n "${SYSLINUX:-}" ] && FW=bios run bios "KBOOT-QEMU-FINAL.*kboot-test=final" "kboot.root=LABEL=kroot"
+if [ -n "${CRYPT:-}" ]; then
+    # The root is in the LUKS volume: kboot asks for its passphrase, opens
+    # it and the LVs, and hands the passphrase to the entry's initrd.
+    TYPE="$PASS" run luks "KBOOT-QEMU-FINAL.*kboot-test=crypt" "kboot.root=LABEL=croot"
+    grep -q "KBOOT-QEMU-KEY luks-$uuid.key=$PASS" "$OUT/luks.log" || { echo "luks: no passphrase in the entry's initrd"; exit 1; }
+fi
+if [ -n "${OVMF_SB:-}" ] && [ -n "${OVMF:-}" ]; then
+    # Locked down: kexec takes a kernel signed with a key in the firmware's
+    # db and refuses an unsigned one. (Ubuntu's own kernel needs its CA from
+    # shim's MOK list, which this firmware does not have.)
+    SB=1 FW=uefi run sb-own "KBOOT-QEMU-FINAL.*kboot-test=own" "kboot.root=LABEL=kroot kboot.entry=0-own"
+    grep -q "kboot: locked down" "$OUT/sb-own.log" || { echo "sb-own: not locked down"; exit 1; }
+    SB=1 FW=uefi run sb-unsigned "kexec refused [^ ]*vmlinuz-unsigned" "kboot.root=LABEL=kroot kboot.entry=0-unsigned"
+    # SHIM=<shimx64.efi signed by Microsoft>: started through it, kboot
+    # boots the distribution's kernel, whose CA shim hands on.
+    [ -z "${SHIM:-}" ] || SB=shim FW=uefi run sb-shim "KBOOT-QEMU-FINAL.*kboot-test=final" "kboot.root=LABEL=kroot"
+fi
 [ -z "${BOOTC_DISK:-}" ] && exit
 # kboot passes arguments it does not know on to the entry; the entry has
 # no root=, kboot adds the one gpt-auto would find.

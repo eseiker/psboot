@@ -1,5 +1,6 @@
 """Screenshots of a QEMU screen until the guest's kboot says it is booting:
 keeps the last one before, checks it shows the menu's background colour.
+TYPE=<text> types it, then Enter, when kboot asks for a passphrase.
 Usage: qemu-shots.py <qmp socket> <serial log> <out, without extension>"""
 import json, os, socket, struct, sys, time, zlib
 
@@ -33,10 +34,19 @@ json.loads(f.readline())
 cmd("qmp_capabilities")
 end = time.time() + 600
 shots = menus = 0
+typing = os.environ.get("TYPE", "")
 while time.time() < end:
     log = open(serial, errors="replace").read() if os.path.exists(serial) else ""
     if "kboot: booting" in log or "Kernel panic" in log:
         break
+    if typing and "kboot: Passphrase for" in log:
+        # Once the prompt reads the keyboard.
+        time.sleep(2)
+        for c in typing:
+            cmd("send-key", keys=[{"type": "qcode", "data": {" ": "spc"}.get(c, c)}])
+            time.sleep(0.05)
+        cmd("send-key", keys=[{"type": "qcode", "data": "ret"}])
+        typing = ""
     n = out + ".next.ppm"
     if "error" not in cmd("screendump", filename=n):
         shots += 1
