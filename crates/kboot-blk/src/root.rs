@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 pub const USB_ROOT: &str = "ps5root";
 /// The M.2 SSD's.
 pub const M2_ROOT: &str = "ps5root-m2";
+/// The M.2 SSD's ESP, for the composefs backend.
+pub const M2_ESP: &str = "ps5esp-m2";
 
 /// Where BLS entries may be: /boot on its own first, then a root.
 pub const TYPES: [&str; 4] = [XBOOTLDR, ESP, ROOT_X86_64, LINUX_DATA];

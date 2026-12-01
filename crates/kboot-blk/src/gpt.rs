@@ -78,22 +78,33 @@ fn used(entries: &[u8], size: usize) -> Vec<Entry> {
         .collect()
 }
 
+/// The PS5 kernel's GPT header on an M.2 SSD: after PS5 OS's first 32 MiB.
+pub const PS5_HEADER_LBA: u64 = 65537;
+
+fn table_at(f: &File, lba: u64, sector: u64) -> Option<Vec<Entry>> {
+    // Whole sectors: PS5 OS's disk devices read nothing less.
+    let mut h = vec![0; sector as usize];
+    f.read_exact_at(&mut h, lba * sector).ok()?;
+    let (at, n, size) = header(&h)?;
+    let mut e = vec![0; (n * size).next_multiple_of(sector as usize)];
+    f.read_exact_at(&mut e, at * sector).ok()?;
+    Some(used(&e[..n * size], size))
+}
+
 /// The used entries of a disk's GPT, the PS5 M.2 SSD's (LBA 65537) too.
 pub fn table(disk: &Path, sector: u64) -> Vec<Entry> {
     let Ok(f) = File::open(disk) else { return vec![] };
-    // Whole sectors: PS5 OS's disk devices read nothing less.
-    for lba in [1, 65537] {
-        let mut h = vec![0; sector as usize];
-        if f.read_exact_at(&mut h, lba * sector).is_err() {
-            continue;
-        }
-        let Some((at, n, size)) = header(&h) else { continue };
-        let mut e = vec![0; (n * size).next_multiple_of(sector as usize)];
-        if f.read_exact_at(&mut e, at * sector).is_ok() {
-            return used(&e[..n * size], size);
-        }
+    [1, PS5_HEADER_LBA].into_iter().find_map(|lba| table_at(&f, lba, sector)).unwrap_or_default()
+}
+
+/// The entries of a GPT only the PS5 kernel reads (at LBA 65537), none for
+/// a disk with an ordinary one.
+pub fn ps5_table(disk: &Path, sector: u64) -> Option<Vec<Entry>> {
+    let f = File::open(disk).ok()?;
+    match table_at(&f, 1, sector) {
+        Some(_) => None,
+        None => table_at(&f, PS5_HEADER_LBA, sector),
     }
-    vec![]
 }
 
 /// The used entries of the GPT at the start of a disk image with 512-byte
