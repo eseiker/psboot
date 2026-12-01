@@ -5,7 +5,6 @@ on:
     branches: [main]
     paths-ignore: ["**.md"]
   pull_request:
-    paths-ignore: ["**.md"]
   workflow_dispatch:
 
 # A new push to a pull request cancels its older run.
@@ -17,7 +16,16 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    uses: ./.github/workflows/changes.yml
+    permissions:
+      pull-requests: read
+    with:
+      paths: "*"
+
   crates:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v5
@@ -29,6 +37,8 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
 
   qemu:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v5
@@ -72,6 +82,8 @@ jobs:
 
   # The same on arm64, all on Fedora's kernel (an EFI zboot image); a board is QEMU's virt with its device tree.
   qemu-arm:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-26.04-arm
     steps:
       - uses: actions/checkout@v5
@@ -106,6 +118,8 @@ jobs:
 
   # psboot in a browser's kernel: unkernel (Linux compiled to WebAssembly) under Node.
   unkernel:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v5
@@ -165,6 +179,8 @@ jobs:
 
   # bootc's composefs backend installs systemd-boot this way; psboot machines have no EFI.
   bootctl-no-efi:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-26.04
     container: quay.io/fedora/fedora:45
     defaults:
@@ -179,3 +195,12 @@ jobs:
           find /esp -type f
           test -f /esp/EFI/systemd/systemd-bootx64.efi && test -f /esp/loader/loader.conf
 
+  # The required check: green when every test passed or was skipped (a PR of only .md files).
+  tests-ok:
+    if: always()
+    needs: [changes, crates, qemu, qemu-arm, unkernel, bootctl-no-efi]
+    runs-on: ubuntu-26.04
+    steps:
+      - run: |
+          echo "${{ join(needs.*.result, ' ') }}"
+          ! grep -qE 'failure|cancelled' <<<"${{ join(needs.*.result, ' ') }}"
