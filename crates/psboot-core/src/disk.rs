@@ -221,6 +221,8 @@ pub fn scan(each: &mut dyn FnMut(&Path)) -> Vec<Root> {
         umount(c"/mnt");
     }
     if addons {
+        // Drivers from addons (Wi-Fi's) ask for their firmware as they load.
+        crate::firmware::from(&roots.iter().map(|r| r.dev.clone()).collect::<Vec<_>>());
         modules::coldplug();
     }
     roots

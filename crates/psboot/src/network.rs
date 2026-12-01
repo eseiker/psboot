@@ -30,6 +30,15 @@ pub struct Network(Mutex<State>);
 pub static NET: Network =
     Network(Mutex::new(State { p: None, url: None, wait: Duration::ZERO, done: None, started: false, base: None }));
 
+impl Network {
+    /// Starts it now (Wi-Fi is connecting), if it has not started.
+    pub fn bring_up(&self, p: &'static dyn Platform) {
+        let mut s = self.0.lock().unwrap();
+        s.p.get_or_insert(p);
+        start(&mut s);
+    }
+}
+
 fn start(s: &mut State) {
     let Some(p) = s.p.filter(|_| !s.started) else { return };
     let (tx, rx) = channel();

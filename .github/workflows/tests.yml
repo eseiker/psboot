@@ -46,10 +46,13 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-x86 busybox-static e2fsprogs btrfs-progs zstd kmod \
             cpio systemd-ukify systemd-boot-efi dosfstools mtools ovmf syslinux syslinux-common \
-            cryptsetup-bin lvm2 sbsigntool python3-virt-firmware shim-signed >/dev/null
+            cryptsetup-bin lvm2 sbsigntool python3-virt-firmware shim-signed libnl-3-dev libnl-genl-3-dev libssl-dev libzstd-dev zlib1g-dev \
+            pkg-config >/dev/null
           image="$(apt-cache depends linux-image-generic | awk '/Depends: linux-image-[0-9]/ {print $2}')"
           mkdir -p work/debs work/kernel && cd work/debs
           apt-get download -qq "$image" "${image/image/modules}"
+          # Wi-Fi's modules and mac80211_hwsim, where the release still has them apart.
+          apt-get download -qq "${image/image/modules-extra}" 2>/dev/null || true
           for d in *.deb; do dpkg-deb -x "$d" ../kernel; done
           sudo chmod -R a+r ../kernel/boot
           [ -w /dev/kvm ] || sudo chmod 666 /dev/kvm
@@ -60,13 +63,15 @@ jobs:
       - name: psboot for PCs and boards, on fedora-bootc's kernel
         run: |
           RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release -p psboot --target x86_64-unknown-linux-gnu
+          bash build/hostap.sh work/hostap
           mkdir -p work/fedora/usr/lib
           sudo cp -r "$(sudo podman image mount quay.io/fedora/fedora-bootc:45)/usr/lib/modules" work/fedora/usr/lib/
           sudo chown -R "$USER" work/fedora
-          cargo run -q --locked -p psboot-build -- target/x86_64-unknown-linux-gnu/release/psboot work/fedora work/psboot
-      - name: psboot boots entries through its menu (fb0, KMS), UKIs from an ESP, the bootc install, LUKS and LVM; started by UEFI, with Secure Boot, and BIOS; PC, board
+          WPA_SUPPLICANT=work/hostap/wpa_supplicant \
+            cargo run -q --locked -p psboot-build -- target/x86_64-unknown-linux-gnu/release/psboot work/fedora work/psboot
+      - name: psboot boots entries through its menu (fb0, KMS), UKIs from an ESP, the bootc install, LUKS and LVM; started by UEFI, with Secure Boot, and BIOS; PC, board; over wired and Wi-Fi networks
         run: |
-          KVM=1 BOOTC_DISK=work/bootc.img OVMF=/usr/share/OVMF/OVMF_CODE_4M.fd SYSLINUX=/usr/lib/syslinux CRYPT=1 \
+          KVM=1 HOSTAP=work/hostap BOOTC_DISK=work/bootc.img OVMF=/usr/share/OVMF/OVMF_CODE_4M.fd SYSLINUX=/usr/lib/syslinux CRYPT=1 \
             OVMF_SB=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd SHIM=/usr/lib/shim/shimx64.efi.signed.latest \
             PSBOOT_OUT=work/psboot bash tests/qemu.sh target/x86_64-unknown-linux-gnu/release/psboot work/kernel work/shots
       - uses: actions/upload-artifact@v4
@@ -90,7 +95,8 @@ jobs:
       - name: QEMU, busybox, Rust, fedora-bootc's kernel
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm qemu-efi-aarch64 busybox-static e2fsprogs \
-            btrfs-progs zstd kmod cpio systemd-ukify systemd-boot-efi dosfstools mtools fdisk podman >/dev/null
+            btrfs-progs zstd kmod cpio systemd-ukify systemd-boot-efi dosfstools mtools fdisk podman libnl-3-dev libnl-genl-3-dev \
+            libssl-dev libzstd-dev zlib1g-dev pkg-config >/dev/null
           command -v cargo || { curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal && echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; }
           mkdir -p work/fedora/usr/lib
           sudo podman pull -q quay.io/fedora/fedora-bootc:45
@@ -100,7 +106,9 @@ jobs:
       - name: psboot for PCs and boards
         run: |
           RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release -p psboot --target aarch64-unknown-linux-gnu
-          cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-gnu/release/psboot work/fedora work/psboot
+          bash build/hostap.sh work/hostap
+          WPA_SUPPLICANT=work/hostap/wpa_supplicant \
+            cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-gnu/release/psboot work/fedora work/psboot
       - name: psboot boots entries (Fedora's zboot kernel) through its menu, UKIs from an ESP; started by UEFI; PC, board
         run: |
           OVMF=/usr/share/AAVMF/AAVMF_CODE.fd PSBOOT_OUT=work/psboot \
