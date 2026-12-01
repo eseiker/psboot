@@ -312,7 +312,7 @@ fn menu(p: &dyn Platform, roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick
     let entries = items.len();
     let locked = !luks::locked().is_empty();
     if locked {
-        let look = ui::Look { name: "Locked".into(), color: Some(0x6b7280), icon: None };
+        let look = ui::Look::system("locked", "Locked", 0x6b7280);
         items.push(ui::Item { title: "Unlock encrypted volumes".into(), root: String::new(), look });
     }
     if items.is_empty() {

@@ -1,7 +1,7 @@
 //! Screenshots of a QEMU screen until the guest's psboot says it is booting: keeps the last one before, checks it
-//! shows the menu's background colour. TYPE=<text> types it, then Enter, when psboot asks for a passphrase. POINT=1
-//! points QEMU's tablet at the entry right of the highlighted one, and clicks. With <key>,... it presses those keys
-//! once the menu has shown for a while.
+//! shows the menu (a background that is not the console's black). TYPE=<text> types it, then Enter, when psboot asks
+//! for a passphrase. POINT=1 points QEMU's tablet at the entry right of the highlighted one (the classic theme's blue
+//! tile), and clicks. With <key>,... it presses those keys once the menu has shown for a while.
 
 use crate::Result;
 use crate::qmp::Qmp;
@@ -11,7 +11,6 @@ use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-const BG: [u8; 3] = [0x0f, 0x12, 0x16];
 const SEL: [u8; 3] = [0x2f, 0x6f, 0xed];
 
 pub fn run(qmp: &str, serial: &str, out: &str, keys: Option<&str>) -> Result {
@@ -48,7 +47,7 @@ pub fn run(qmp: &str, serial: &str, out: &str, keys: Option<&str>) -> Result {
         if q.cmd("screendump", json!({"filename": next})).is_ok() {
             shots += 1;
             let (w, h, px) = ppm(&next)?;
-            if px.starts_with(&BG) {
+            if px[..3].iter().any(|&c| c > 8) {
                 menus += 1;
                 fs::rename(&next, &last).map_err(|e| e.to_string())?;
                 if pointing && click_next(&mut q, out, w, h, &px)? {

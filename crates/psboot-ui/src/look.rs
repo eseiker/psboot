@@ -1,13 +1,10 @@
-//! The menu as a picture: icons in rows, laid out for 1080 lines, scaled to the mode.
+//! The menu as a picture, in the theme's colours: big icons in a row (rows
+//! when many), the picked one on a tile with a round button under it that
+//! counts down; laid out for 1080 lines, scaled to the mode.
 use crate::Item;
 use crate::gfx::{Canvas, Fonts};
 use crate::icons::{self, Sprite};
-
-const BG: u32 = 0x0f1216;
-const TEXT: u32 = 0xf2f4f7;
-const DIM: u32 = 0x8a94a3;
-const SEL: u32 = 0x2f6fed;
-const SEL_DIM: u32 = 0xd6e2ff;
+use crate::theme::{Selection, Theme};
 
 /// Where the entries are: a box for each one on the screen.
 #[derive(Default)]
@@ -39,23 +36,43 @@ impl Layout {
     }
 }
 
-/// Icon pictures made for one size, kept between frames.
+/// The background and icon pictures made for one size, kept between frames.
 #[derive(Default)]
-pub struct Icons {
+pub struct Cache {
+    bg: Option<Canvas>,
     size: usize,
     got: Vec<Option<Option<Sprite>>>,
 }
 
-impl Icons {
-    fn get(&mut self, i: usize, it: &Item, size: usize) -> Option<&Sprite> {
-        if self.size != size || self.got.len() <= i {
-            if self.size != size {
-                self.got.clear();
-            }
+impl Cache {
+    fn icon(&mut self, i: usize, it: &Item, t: &Theme, size: usize) -> Option<&Sprite> {
+        if self.size != size {
+            self.got.clear();
             self.size = size;
-            self.got.resize_with(self.got.len().max(i + 1), || None);
         }
-        self.got[i].get_or_insert_with(|| it.look.icon.as_deref().and_then(|b| icons::decode(b, size))).as_ref()
+        if self.got.len() <= i {
+            self.got.resize_with(i + 1, || None);
+        }
+        self.got[i]
+            .get_or_insert_with(|| {
+                let own = it.look.icon.as_deref().filter(|_| it.look.own);
+                let b = own.map(Vec::from).or_else(|| t.icon(&it.look.ids)).or_else(|| it.look.icon.clone());
+                b.and_then(|b| icons::decode(&b, size))
+            })
+            .as_ref()
+    }
+
+    /// The theme's background on `c`.
+    fn background(&mut self, c: &mut Canvas, t: &Theme) {
+        if self.bg.as_ref().is_none_or(|b| (b.w, b.h) != (c.w, c.h)) {
+            let mut b = Canvas::new(c.w, c.h);
+            match t.image.as_deref().and_then(|i| icons::cover(i, c.w, c.h)) {
+                Some(s) => b.sprite(&s, 0, 0),
+                None => b.gradient(t.top, t.bottom, t.vignette),
+            }
+            self.bg = Some(b);
+        }
+        c.px.copy_from_slice(&self.bg.as_ref().unwrap().px);
     }
 }
 
@@ -67,12 +84,12 @@ fn letter(c: &mut Canvas, f: &mut Fonts, it: &Item, x: f32, y: f32, size: f32) {
         const SOFT: [u32; 6] = [0x3b6fd4, 0x8a4fd1, 0x2f9e8f, 0xc0603a, 0x5a7a2e, 0xb8457a];
         SOFT[name.bytes().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize)) % SOFT.len()]
     });
-    let m = size * 0.1;
-    c.rounded(x + m, y + m, size - 2.0 * m, size - 2.0 * m, size * 0.22, color, 1.0);
+    let m = size * 0.08;
+    c.rounded(x + m, y + m, size - 2.0 * m, size - 2.0 * m, size * 0.24, color, 1.0);
     let t = ch.to_string();
     let fs = size * 0.46;
     let w = f.width(true, fs, &t);
-    f.text(c, true, fs, x + (size - w) / 2.0, y + size / 2.0 + fs * 0.36, TEXT, &t);
+    f.text(c, true, fs, x + (size - w) / 2.0, y + size / 2.0 + fs * 0.36, 0xffffff, &t);
 }
 
 /// `s` centred on `cx`.
@@ -82,83 +99,123 @@ fn centre(c: &mut Canvas, f: &mut Fonts, bold: bool, size: f32, cx: f32, y: f32,
     f.text(c, bold, size, cx - w / 2.0, y, color, &s);
 }
 
+/// A cell's parts, in icon sizes from its top: the icon, the name's and the root's baselines, the button's centre.
+const ICON_AT: f32 = 0.12;
+const NAME_AT: f32 = 1.4;
+const ROOT_AT: f32 = 1.62;
+const BUTTON_AT: f32 = 2.0;
+const CELL: (f32, f32) = (1.7, 2.26);
+
 pub fn frame(
     c: &mut Canvas,
     f: &mut Fonts,
-    icons: &mut Icons,
+    cache: &mut Cache,
+    t: &Theme,
     title: &str,
     items: &[Item],
     sel: usize,
-    left: Option<u64>,
+    left: Option<(u64, u64)>,
     notes: &[String],
 ) -> Layout {
     let s = c.h as f32 / 1080.0;
-    let (x, w) = (120.0 * s, c.w as f32 - 240.0 * s);
-    c.fill(BG);
-    f.text(c, true, 44.0 * s, x, 110.0 * s, TEXT, title);
-
-    let foot = c.h as f32 - 60.0 * s;
-    let count = foot - 60.0 * s;
-    let mut bottom = count - 50.0 * s;
-    for n in notes.iter().rev() {
-        let n = f.fit(false, 24.0 * s, n, w);
-        f.text(c, false, 24.0 * s, x, bottom, DIM, &n);
-        bottom -= 36.0 * s;
+    let (w, mid) = (c.w as f32, c.w as f32 / 2.0);
+    cache.background(c, t);
+    let mut top = 80.0 * s;
+    if t.title {
+        centre(c, f, true, 34.0 * s, mid, 90.0 * s, t.text, title, w * 0.6);
+        top = 140.0 * s;
     }
+    // What psboot is doing, at the top right.
+    for (i, n) in notes.iter().enumerate() {
+        let n = f.fit(false, 22.0 * s, n, w * 0.45);
+        let nw = f.width(false, 22.0 * s, &n);
+        f.text(c, false, 22.0 * s, w - 48.0 * s - nw, (52.0 + 32.0 * i as f32) * s, t.dim, &n);
+    }
+    top = top.max((70.0 + 32.0 * notes.len() as f32) * s);
 
-    // The highlighted entry in full, under the icons.
-    let detail = bottom - 30.0 * s;
+    let foot = c.h as f32 - 48.0 * s;
+    centre(c, f, false, 22.0 * s, mid, foot, t.dim, "← →  choose      Enter or click  start      C  shell", w);
+    // The picked entry in full: its name in the row may be cut short.
+    let detail = foot - 64.0 * s;
     if let Some(it) = items.get(sel) {
-        let size = 32.0 * s;
-        let t = f.fit(true, size, &it.title, w * 0.7);
         let root = if it.root.is_empty() { String::new() } else { format!("   {}", it.root) };
-        let room = w - f.width(true, size, &t);
-        let root = f.fit(false, 26.0 * s, &root, room);
-        let tw = f.width(true, size, &t) + f.width(false, 26.0 * s, &root);
-        let tx = c.w as f32 / 2.0 - tw / 2.0;
-        let tx = tx + f.text(c, true, size, tx, detail, TEXT, &t);
-        f.text(c, false, 26.0 * s, tx, detail, DIM, &root);
+        let name = f.fit(true, 28.0 * s, &it.title, w * 0.6);
+        let root = f.fit(false, 24.0 * s, &root, w * 0.3);
+        let nw = f.width(true, 28.0 * s, &name) + f.width(false, 24.0 * s, &root);
+        let x = mid - nw / 2.0;
+        let x = x + f.text(c, true, 28.0 * s, x, detail, t.text, &name);
+        f.text(c, false, 24.0 * s, x, detail, t.dim, &root);
     }
 
-    let l = layout(c.w as f32, s, items.len(), 160.0 * s, detail - 70.0 * s, sel);
+    let l = layout(w, t.icon * s, items.len(), top, detail - 50.0 * s, sel);
+    let icon = l.icon as f32;
     for (i, (it, cell)) in items.iter().zip(&l.cells).enumerate() {
-        let Some((cx, cy, cw, ch)) = *cell else { continue };
-        let k = cw / (300.0 * s);
-        let on = i == sel;
+        let Some((cx, cy, cw, _)) = *cell else { continue };
+        let (on, m) = (i == sel, cx + cw / 2.0);
+        let (ix, iy) = (m - icon / 2.0, cy + ICON_AT * icon);
         if on {
-            c.rounded(cx, cy, cw, ch, 24.0 * k * s, SEL, 1.0);
+            let (pad, r) = (0.1 * icon, 0.14 * icon);
+            match t.style {
+                Selection::Tile => {
+                    let h = (ROOT_AT + 0.1) * icon;
+                    c.rounded(cx, cy, cw, h, r, t.selection, t.selection_alpha);
+                }
+                Selection::Ring => {
+                    let side = icon + 2.0 * pad;
+                    c.outline(
+                        ix - pad,
+                        iy - pad,
+                        side,
+                        side,
+                        r,
+                        (0.025 * icon).max(2.0),
+                        t.selection,
+                        t.selection_alpha,
+                    );
+                }
+                Selection::Underline => {
+                    let y = cy + (ROOT_AT + 0.06) * icon;
+                    c.rounded(m - cw * 0.2, y, cw * 0.4, (0.03 * icon).max(3.0), 2.0, t.selection, t.selection_alpha);
+                }
+            }
         }
-        let size = l.icon as f32;
-        let (ix, iy) = (cx + (cw - size) / 2.0, cy + 20.0 * k * s);
-        match icons.get(i, it, l.icon) {
+        match cache.icon(i, it, t, l.icon) {
             Some(sp) => {
-                let (sx, sy) = (ix + (size - sp.w as f32) / 2.0, iy + (size - sp.h as f32) / 2.0);
+                let (sx, sy) = (ix + (icon - sp.w as f32) / 2.0, iy + (icon - sp.h as f32) / 2.0);
                 c.sprite(sp, sx.round() as i64, sy.round() as i64);
             }
-            None => letter(c, f, it, ix, iy, size),
+            None => letter(c, f, it, ix, iy, icon),
         }
-        let base = iy + size + 48.0 * k * s;
-        let mid = cx + cw / 2.0;
-        centre(c, f, on, 28.0 * k * s, mid, base, TEXT, &it.title, cw - 24.0 * k * s);
-        let root_color = if on { SEL_DIM } else { DIM };
-        centre(c, f, false, 24.0 * k * s, mid, base + 34.0 * k * s, root_color, &it.root, cw - 24.0 * k * s);
+        let room = cw - 0.1 * icon;
+        centre(c, f, on, 0.17 * icon, m, cy + NAME_AT * icon, t.text, &it.title, room);
+        centre(c, f, false, 0.14 * icon, m, cy + ROOT_AT * icon, t.dim, &it.root, room);
+        if on {
+            button(c, f, t, m, cy + BUTTON_AT * icon, 0.16 * icon, left);
+        }
     }
-
-    if let Some(left) = left {
-        f.text(c, false, 28.0 * s, x, count, TEXT, &format!("Booting the highlighted entry in {left} s"));
-    }
-    let keys = "← →  choose      Click, Cross or Enter  boot      C  shell";
-    f.text(c, false, 24.0 * s, x, foot, DIM, keys);
     l
 }
 
-/// Rows of boxes centred between `top` and `bottom`, smaller when many;
+/// The round button that starts the picked entry, a ring round it counting down.
+fn button(c: &mut Canvas, f: &mut Fonts, t: &Theme, x: f32, y: f32, r: f32, left: Option<(u64, u64)>) {
+    c.rounded(x - r, y - r, 2.0 * r, 2.0 * r, r, t.selection, (t.selection_alpha * 1.6).min(1.0));
+    let size = r * 1.3;
+    let aw = f.width(true, size, "→");
+    f.text(c, true, size, x - aw / 2.0, y + size * 0.36, t.text, "→");
+    if let Some((left, of)) = left.filter(|l| l.1 > 0) {
+        let line = (r * 0.16).max(2.5);
+        c.arc(x, y, r + line * 1.8, line, 1.0, t.dim, 0.3);
+        c.arc(x, y, r + line * 1.8, line, left as f32 / of as f32, t.text, 0.95);
+    }
+}
+
+/// Rows of cells centred between `top` and `bottom`, smaller when many;
 /// when even the smallest do not fit, the rows around `sel`.
-fn layout(width: f32, s: f32, n: usize, top: f32, bottom: f32, sel: usize) -> Layout {
-    let room = (width - 160.0 * s, (bottom - top).max(1.0));
+fn layout(width: f32, icon: f32, n: usize, top: f32, bottom: f32, sel: usize) -> Layout {
+    let room = (width * 0.92, (bottom - top).max(1.0));
     let mut fit = (1.0, 1, 1, 1);
     for k in [1.0, 0.85, 0.7, 0.6, 0.5] {
-        let (cw, ch) = (300.0 * k * s, 300.0 * k * s);
+        let (cw, ch) = (CELL.0 * icon * k, CELL.1 * icon * k);
         let cols = ((room.0 / cw) as usize).clamp(1, n.max(1));
         let rows = n.div_ceil(cols);
         let shown = ((room.1 / ch) as usize).max(1).min(rows);
@@ -168,9 +225,10 @@ fn layout(width: f32, s: f32, n: usize, top: f32, bottom: f32, sel: usize) -> La
         }
     }
     let (k, cols, rows, shown) = fit;
-    let (cw, ch) = (300.0 * k * s, 300.0 * k * s);
+    let (cw, ch) = (CELL.0 * icon * k, CELL.1 * icon * k);
     let first = (sel / cols).saturating_sub(shown - 1).min(rows - shown);
-    let y0 = top + (room.1 - shown as f32 * ch) / 2.0;
+    // A little above the middle, as the eye expects.
+    let y0 = top + (room.1 - shown as f32 * ch) * 0.42;
     let cells = (0..n)
         .map(|i| {
             let (r, col) = (i / cols, i % cols);
@@ -179,31 +237,38 @@ fn layout(width: f32, s: f32, n: usize, top: f32, bottom: f32, sel: usize) -> La
             }
             let in_row = (n - r * cols).min(cols);
             let x0 = (width - in_row as f32 * cw) / 2.0;
-            Some((
-                x0 + col as f32 * cw + 10.0 * k * s,
-                y0 + (r - first) as f32 * ch,
-                cw - 20.0 * k * s,
-                ch - 10.0 * k * s,
-            ))
+            let gap = 0.06 * icon * k;
+            Some((x0 + col as f32 * cw + gap, y0 + (r - first) as f32 * ch, cw - 2.0 * gap, ch))
         })
         .collect();
-    Layout { cells, icon: (180.0 * k * s).round() as usize }
+    Layout { cells, icon: (icon * k).round() as usize }
 }
 
-/// A passphrase being typed, one * per character.
-pub fn prompt(c: &mut Canvas, f: &mut Fonts, title: &str, label: &str, typed: usize, note: &str) {
+/// A passphrase being typed, one dot per character.
+pub fn prompt(
+    c: &mut Canvas,
+    f: &mut Fonts,
+    cache: &mut Cache,
+    t: &Theme,
+    title: &str,
+    label: &str,
+    typed: usize,
+    note: &str,
+) {
     let s = c.h as f32 / 1080.0;
-    let (x, w) = (120.0 * s, c.w as f32 - 240.0 * s);
-    c.fill(BG);
-    f.text(c, true, 44.0 * s, x, 110.0 * s, TEXT, title);
-    let label = f.fit(false, 36.0 * s, label, w);
-    f.text(c, false, 36.0 * s, x, 270.0 * s, TEXT, &label);
-    c.rounded(x - 24.0 * s, 310.0 * s, w + 48.0 * s, 72.0 * s, 14.0 * s, SEL, 1.0);
-    let stars = f.fit(true, 36.0 * s, &"*".repeat(typed), w);
-    f.text(c, true, 36.0 * s, x, 362.0 * s, SEL_DIM, &stars);
-    f.text(c, false, 28.0 * s, x, 440.0 * s, TEXT, note);
+    let (w, mid) = (c.w as f32, c.w as f32 / 2.0);
+    let bw = (900.0 * s).min(w * 0.9);
+    cache.background(c, t);
+    centre(c, f, true, 34.0 * s, mid, 330.0 * s, t.text, title, bw);
+    centre(c, f, false, 28.0 * s, mid, 400.0 * s, t.text, label, bw);
+    let (x, y, h) = (mid - bw / 2.0, 440.0 * s, 72.0 * s);
+    c.rounded(x, y, bw, h, h / 2.0, t.selection, t.selection_alpha);
+    c.outline(x, y, bw, h, h / 2.0, 2.0 * s, t.selection, (t.selection_alpha * 2.5).min(1.0));
+    let dots = f.fit(true, 34.0 * s, &"•".repeat(typed), bw - 60.0 * s);
+    f.text(c, true, 34.0 * s, x + 32.0 * s, y + h / 2.0 + 12.0 * s, t.text, &dots);
+    centre(c, f, false, 24.0 * s, mid, 580.0 * s, t.dim, note, bw);
     let keys = "Type the passphrase on a keyboard      Enter  unlock      Esc  skip";
-    f.text(c, false, 24.0 * s, x, c.h as f32 - 60.0 * s, DIM, keys);
+    centre(c, f, false, 22.0 * s, mid, c.h as f32 - 48.0 * s, t.dim, keys, w);
 }
 
 #[cfg(test)]
@@ -214,16 +279,16 @@ mod tests {
 
     #[test]
     fn rows() {
-        let l = layout(1920.0, 1.0, 12, 160.0, 900.0, 11);
+        let l = layout(1920.0, 150.0, 12, 80.0, 900.0, 11);
         let ys: Vec<f32> = l.cells.iter().flatten().map(|c| c.1).collect();
         assert_eq!(ys.len(), 12);
         assert!(ys.windows(2).all(|w| w[0] <= w[1]));
-        assert_eq!(l.step(0, true), 6.min(l.cells.iter().position(|c| c.unwrap().1 > ys[0]).unwrap()));
-        let many = layout(1920.0, 1.0, 80, 160.0, 900.0, 79);
+        assert_eq!(l.step(0, true), l.cells.iter().position(|c| c.unwrap().1 > ys[0]).unwrap());
+        let many = layout(1920.0, 150.0, 80, 80.0, 900.0, 79);
         assert!(many.cells[79].is_some() && many.cells[0].is_none());
     }
 
-    /// PSBOOT_UI_PPM=<file> keeps the picture, to look at.
+    /// PSBOOT_UI_PPM=<file> keeps the picture, to look at; PSBOOT_UI_THEME=<dir> draws it in that theme.
     #[test]
     fn picture() {
         let mut c = Canvas::new(1920, 1080);
@@ -231,21 +296,34 @@ mod tests {
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
             <circle cx="32" cy="32" r="30" fill="#8a2be2"/><path d="M20 18h16a10 10 0 0 1 0 20H26v8h-6z" fill="#fff"/></svg>"##;
         let png = crate::icons::tests::png_file(256, 256, [0x3c, 0x6e, 0xb4]);
-        let look =
-            |name: &str, color, icon: Option<&[u8]>| Look { name: name.into(), color, icon: icon.map(Vec::from) };
+        let look = |name: &str, color, icon: Option<&[u8]>| Look {
+            name: name.into(),
+            color,
+            icon: icon.map(Vec::from),
+            ..Default::default()
+        };
         let items: Vec<Item> = [
             ("Bazzite 43.20261201.0 (ostree:0)", "USB drive", look("Bazzite", Some(0x8a2be2), Some(&svg[..]))),
             ("Bazzite 43.20261128.0 (ostree:1)", "USB drive", look("Bazzite", Some(0x8a2be2), Some(&svg[..]))),
             ("Fedora Linux 43 (ostree:0)", "SSD", look("Fedora Linux", None, Some(&png))),
             ("Arch Linux", "SSD", look("Arch Linux", Some(0x1793d1), None)),
+            ("Fedora Linux 43", "Network", Look::system("network", "Network", 0x2f7d6d)),
             ("Back to the PS5 OS", "", Look::default()),
         ]
         .into_iter()
         .map(|(t, r, look)| Item { title: t.into(), root: r.into(), look })
         .collect();
-        let notes = ["Bluetooth: connected to DualSense Wireless Controller".to_string()];
-        let l = frame(&mut c, &mut f, &mut Icons::default(), "ps5-bootc", &items, 1, Some(7), &notes);
-        assert_eq!(c.px[0], BG);
+        let notes =
+            ["Bluetooth: connected to DualSense Wireless Controller".to_string(), "Network: eth0: 192.168.7.20".into()];
+        let t = match std::env::var_os("PSBOOT_UI_THEME").filter(|d| !d.is_empty()) {
+            Some(d) => {
+                let d = std::path::Path::new(&d);
+                Theme::from_dir(&std::fs::read_to_string(d.join("theme.toml")).unwrap(), d)
+            }
+            None => Theme::default(),
+        };
+        let mut cache = Cache::default();
+        let l = frame(&mut c, &mut f, &mut cache, &t, "ps5-bootc", &items, 1, Some((5, 8)), &notes);
         let (x, y, w, h) = l.cells[1].unwrap();
         assert_eq!(l.hit(x + w / 2.0, y + h / 2.0), Some(1));
         assert_eq!(l.hit(1.0, 1.0), None);

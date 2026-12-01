@@ -78,6 +78,19 @@ fn svg(_: &[u8], _: usize) -> Option<Sprite> {
     None
 }
 
+/// A background: scaled to cover `w`×`h`, the middle of it, opaque.
+pub fn cover(b: &[u8], w: usize, h: usize) -> Option<Sprite> {
+    let s = decode(b, w.max(h))?;
+    let k = (w as f32 / s.w as f32).max(h as f32 / s.h as f32);
+    let s = if k > 1.0 { fit(&s, (s.w.max(s.h) as f32 * k).ceil() as usize) } else { s };
+    let (x0, y0) = (s.w.saturating_sub(w) / 2, s.h.saturating_sub(h) / 2);
+    let px = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .map(|(x, y)| s.px[(y0 + y).min(s.h - 1) * s.w + (x0 + x).min(s.w - 1)] | 0xff00_0000)
+        .collect();
+    Some(Sprite { w, h, px })
+}
+
 /// Scaled to fit a `size` square: averaged boxes down, then bilinear.
 fn fit(s: &Sprite, size: usize) -> Sprite {
     let k = (s.w.max(s.h) / size).max(1);
@@ -151,6 +164,13 @@ pub mod tests {
         let s = decode(&png_file(16, 16, [0, 0, 255]), 64).unwrap();
         assert_eq!((s.w, s.h), (64, 64));
         assert_eq!(s.px[64 * 32 + 60], 0xff0000ff);
+    }
+
+    #[test]
+    fn covers() {
+        let s = cover(&png_file(400, 100, [0, 0, 255]), 200, 100).unwrap();
+        assert_eq!((s.w, s.h), (200, 100));
+        assert_eq!(s.px[50 * 200 + 100], 0xff0000ff);
     }
 
     #[test]

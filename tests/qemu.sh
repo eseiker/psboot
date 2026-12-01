@@ -13,7 +13,8 @@
 # screen. OVMF_SB=<OVMF_CODE secboot.fd> adds Secure Boot runs, with a key
 # of its own enrolled: psboot's UKI and one entry signed with it, one not;
 # SHIM=<shimx64.efi> one more with that key in shim's MOK list. The
-# pointer run picks an entry with a click of QEMU's virtio tablet.
+# pointer run picks an entry with a click of QEMU's virtio tablet, in the
+# classic theme from the ESP.
 # PSBOOT_OUT=<psboot-build's out> adds two with its files, each picking
 # the second entry of a root on btrfs on NVMe, with drivers psboot loads
 # itself and the Bluetooth addon on that root: "pc", where OVMF starts the UKI with its arguments as load options
@@ -168,8 +169,9 @@ mcopy -i "$W/esp.img" "$W/bootc.conf" ::/loader/entries/bootc_psboottest-1-0.con
 printf '%s\n' "dir etc 755" "dir etc/psboot 755" "dir etc/psboot/features 755" \
     "file etc/psboot/features/qemu $W/osrel 644" | t cpio | zstd -q > "$W/test.cpio.zst"
 echo "file lib/modules/0.0-other/x.ko $W/osrel 644" | t cpio > "$W/other.cpio"
-mmd -i "$W/esp.img" ::/psboot ::/psboot/addons
+mmd -i "$W/esp.img" ::/psboot ::/psboot/addons ::/psboot/themes ::/psboot/themes/classic
 mcopy -i "$W/esp.img" "$W/test.cpio.zst" "$W/other.cpio" ::/psboot/addons/
+mcopy -i "$W/esp.img" "$HERE/../themes/classic/theme.toml" ::/psboot/themes/classic/
 
 # A GPT disk, a LUKS2 volume on it, LVM in that: a root LV of two segments
 # with another LV between them, so that reading it crosses from one to the other.
@@ -344,8 +346,9 @@ grep -aq "psboot: addon test.cpio.zst" "$OUT/uki.log" && grep -aq "psboot: addon
 if [ "$ARCH" != aarch64 ]; then
     run fb "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
     run kms "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.ui=kms"
-    # Any entry but the highlighted one.
-    POINT=1 run pointer "PSBOOT-QEMU-FINAL.*psboot-test=(own|unsigned|uki-entry|uki-type2)" "psboot.root=LABEL=kroot"
+    # Any entry but the highlighted one; the theme from the ESP, whose tile it looks for.
+    POINT=1 run pointer "PSBOOT-QEMU-FINAL.*psboot-test=(own|unsigned|uki-entry|uki-type2)" "psboot.root=LABEL=kroot psboot.theme=classic"
+    grep -aq "psboot: themes: classic" "$OUT/pointer.log" || { echo "pointer: no theme from the ESP"; exit 1; }
     run uki-type2 "PSBOOT-QEMU-FINAL.*psboot-test=uki-type2" "psboot.root=LABEL=KESP psboot.entry=2"
 fi
 if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ]; then

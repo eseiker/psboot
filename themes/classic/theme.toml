@@ -1,0 +1,14 @@
+# psboot's first look: flat, a blue tile, the title at the top.
+[background]
+color = "#0f1216"
+vignette = 0
+
+[colors]
+text = "#f2f4f7"
+dim = "#8a94a3"
+selection = "#2f6fed"
+selection_alpha = 1
+
+[layout]
+icon = 170
+title = true

@@ -20,6 +20,7 @@ mod icons;
 mod kms;
 mod look;
 mod pointer;
+pub mod theme;
 
 const TTY: &str = "/dev/tty0";
 const KDFONTOP: libc::Ioctl = 0x4b72;
@@ -376,7 +377,8 @@ struct Pic {
     /// The menu without the cursor.
     base: gfx::Canvas,
     f: gfx::Fonts,
-    icons: look::Icons,
+    cache: look::Cache,
+    theme: theme::Theme,
     layout: look::Layout,
 }
 
@@ -402,12 +404,14 @@ impl Out {
                     log!("menu through {how}");
                     let (w, h) = p.size();
                     let (c, base) = (gfx::Canvas::new(w, h), gfx::Canvas::new(w, h));
+                    let theme = theme::Theme::load();
                     let pic = Pic {
                         px: p,
                         c,
                         base,
-                        f: gfx::Fonts::new(),
-                        icons: Default::default(),
+                        f: gfx::Fonts::with(theme.fonts.as_ref()),
+                        cache: Default::default(),
+                        theme,
                         layout: Default::default(),
                     };
                     return Out { tty, pic: Some(pic) };
@@ -429,13 +433,23 @@ impl Out {
         self.pic.as_ref().map_or(Cursor::new(0, 0), |p| Cursor::new(p.c.w, p.c.h))
     }
 
-    fn draw(&mut self, title: &str, items: &[Item], sel: usize, left: Option<u64>, notes: &[String], cur: &Cursor) {
+    /// `left`: seconds left, of how many.
+    fn draw(
+        &mut self,
+        title: &str,
+        items: &[Item],
+        sel: usize,
+        left: Option<(u64, u64)>,
+        notes: &[String],
+        cur: &Cursor,
+    ) {
         match &mut self.pic {
             Some(p) => {
-                p.layout = look::frame(&mut p.base, &mut p.f, &mut p.icons, title, items, sel, left, notes);
+                let (c, f, cache, t) = (&mut p.base, &mut p.f, &mut p.cache, &p.theme);
+                p.layout = look::frame(c, f, cache, t, title, items, sel, left, notes);
                 self.point(cur);
             }
-            None => draw(&mut self.tty, title, items, sel, left, notes),
+            None => draw(&mut self.tty, title, items, sel, left.map(|l| l.0), notes),
         }
     }
 
@@ -466,7 +480,7 @@ impl Out {
     fn prompt(&mut self, title: &str, label: &str, typed: usize, note: &str) {
         match &mut self.pic {
             Some(p) => {
-                look::prompt(&mut p.c, &mut p.f, title, label, typed, note);
+                look::prompt(&mut p.c, &mut p.f, &mut p.cache, &p.theme, title, label, typed, note);
                 p.px.show(&p.c);
             }
             None => {
@@ -512,7 +526,7 @@ pub fn choose(
         // Each second too, for the notes.
         let now = (sel, left, start.elapsed().as_secs());
         if shown != Some(now) {
-            out.draw(title, items, sel, left, &notes(), &cur);
+            out.draw(title, items, sel, left.map(|l| (l, secs.unwrap_or(0))), &notes(), &cur);
             shown = Some(now);
         }
         // A pad that just connected counts as input.
