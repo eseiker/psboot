@@ -64,7 +64,7 @@ mod tests {
 
     #[test]
     fn file_systems() {
-        let dir = std::env::temp_dir().join(format!("ps5-probe-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kboot-probe-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for (kind, mkfs, size, label, uuid) in [
             (

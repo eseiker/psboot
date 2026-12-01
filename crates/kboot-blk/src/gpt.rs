@@ -2,6 +2,7 @@
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Discoverable Partitions Specification.
 pub const XBOOTLDR: &str = "bc13c2ff-59e6-4262-a352-b275fd6f7172";
@@ -81,11 +82,17 @@ fn used(entries: &[u8], size: usize) -> Vec<Entry> {
         .collect()
 }
 
-/// The PS5 kernel's GPT header on an M.2 SSD: after PS5 OS's first 32 MiB.
-pub const PS5_HEADER_LBA: u64 = 65537;
+/// A header [`table`] also looks for when LBA 1 has none (0: none).
+static ALSO_AT: AtomicU64 = AtomicU64::new(0);
 
-fn table_at(f: &File, lba: u64, sector: u64) -> Option<Vec<Entry>> {
-    // Whole sectors: PS5 OS's disk devices read nothing less.
+/// Have [`table`] look for a header at `lba` too, for disks that keep it there.
+pub fn also_at(lba: u64) {
+    ALSO_AT.store(lba, Ordering::Relaxed);
+}
+
+/// The used entries of the GPT whose header is at `lba`.
+pub fn table_at(f: &File, lba: u64, sector: u64) -> Option<Vec<Entry>> {
+    // Whole sectors: some disk devices read nothing less.
     let mut h = vec![0; sector as usize];
     f.read_exact_at(&mut h, lba * sector).ok()?;
     let (at, n, size) = header(&h)?;
@@ -94,20 +101,11 @@ fn table_at(f: &File, lba: u64, sector: u64) -> Option<Vec<Entry>> {
     Some(used(&e[..n * size], size))
 }
 
-/// The used entries of a disk's GPT, the PS5 M.2 SSD's (LBA 65537) too.
+/// The used entries of a disk's GPT.
 pub fn table(disk: &Path, sector: u64) -> Vec<Entry> {
     let Ok(f) = File::open(disk) else { return vec![] };
-    [1, PS5_HEADER_LBA].into_iter().find_map(|lba| table_at(&f, lba, sector)).unwrap_or_default()
-}
-
-/// The entries of a GPT only the PS5 kernel reads (at LBA 65537), none for
-/// a disk with an ordinary one.
-pub fn ps5_table(disk: &Path, sector: u64) -> Option<Vec<Entry>> {
-    let f = File::open(disk).ok()?;
-    match table_at(&f, 1, sector) {
-        Some(_) => None,
-        None => table_at(&f, PS5_HEADER_LBA, sector),
-    }
+    let also = ALSO_AT.load(Ordering::Relaxed);
+    [1, also].into_iter().filter(|&l| l != 0).find_map(|lba| table_at(&f, lba, sector)).unwrap_or_default()
 }
 
 /// The used entries of the GPT at the start of a disk image with 512-byte
@@ -131,11 +129,11 @@ mod tests {
 
     #[test]
     fn tables() {
-        let img = std::env::temp_dir().join(format!("ps5-gpt-{}.img", std::process::id()));
+        let img = std::env::temp_dir().join(format!("kboot-gpt-{}.img", std::process::id()));
         File::create(&img).unwrap().set_len(8 << 20).unwrap();
         let mut c = Command::new("sfdisk").args(["--quiet"]).arg(&img).stdin(Stdio::piped()).spawn().unwrap();
         let script = format!(
-            "label: gpt\nstart=2048, size=4096, type={ROOT_X86_64}, name=ps5root, uuid=01234567-89ab-cdef-0123-456789abcdef\nstart=6144, size=2048, type=uefi, name=ps5boot\n"
+            "label: gpt\nstart=2048, size=4096, type={ROOT_X86_64}, name=root1, uuid=01234567-89ab-cdef-0123-456789abcdef\nstart=6144, size=2048, type=uefi, name=esp\n"
         );
         c.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
         assert!(c.wait().unwrap().success());
@@ -144,9 +142,9 @@ mod tests {
             assert_eq!(t.len(), 2);
             assert_eq!(
                 (t[0].n, t[0].kind.as_str(), t[0].uuid.as_str(), t[0].name.as_str()),
-                (1, ROOT_X86_64, "01234567-89ab-cdef-0123-456789abcdef", "ps5root")
+                (1, ROOT_X86_64, "01234567-89ab-cdef-0123-456789abcdef", "root1")
             );
-            assert_eq!((t[1].n, t[1].kind.as_str(), t[1].name.as_str()), (2, ESP, "ps5boot"));
+            assert_eq!((t[1].n, t[1].kind.as_str(), t[1].name.as_str()), (2, ESP, "esp"));
             assert_eq!((t[0].first_lba, t[0].last_lba, t[1].first_lba), (2048, 6143, 6144));
         }
         assert!(in_image(&start[..1024]).is_none());

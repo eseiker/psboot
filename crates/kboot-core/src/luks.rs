@@ -4,7 +4,7 @@
 use crate::dm;
 use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use base64ct::{Base64, Encoding};
-use ps5_bootc_common::root::{Disks, Sysfs};
+use kboot_blk::root::{Disks, Sysfs};
 use serde_json::Value;
 use sha2::Digest;
 use std::fs::{self, File};
