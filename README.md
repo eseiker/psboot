@@ -34,14 +34,16 @@ PS5 stage-1 (`ps5boot`) is psboot with the PS5's part on top.
 ## Use it
 
 `ghcr.io/eseiker/psboot:latest` holds, for x86_64 and arm64, what
-`build/psboot.sh` makes from Fedora's kernel (from fedora-bootc):
-`psboot-<arch>.efi`, a unified kernel image for UEFI, and
+`psboot-build` (`crates/psboot-build`) makes from Fedora's kernel (from
+fedora-bootc): `psboot-<arch>.efi`, a unified kernel image for UEFI,
 `psboot-<arch>.linux` with `psboot-<arch>.initrd` for anything that starts a
-kernel itself (SYSLINUX, U-Boot). The initramfs has psboot and the modules
-for disks, USB, input and file systems (on arm64 also SoC USB, PHYs,
-clocks and the like), which psboot loads as devices show up. No firmware
-files, so no Bluetooth adapter that needs them. Secure Boot has to be off
-for these unsigned images.
+kernel itself (SYSLINUX, U-Boot), and the Bluetooth addon
+`psboot-<arch>-bt.cpio.zst`. The initramfs has psboot and the modules for
+disks, USB, input and file systems (on arm64 also SoC USB, PHYs, clocks and
+the like), which psboot loads as devices show up. Firmware comes from an OS
+on the disks: with the menu up, psboot points the kernel at the first
+`(usr/)lib/firmware` it finds. Secure Boot has to be off for these unsigned
+images.
 
 ```sh
 podman artifact pull ghcr.io/eseiker/psboot:latest
@@ -72,7 +74,11 @@ Addons turn features on without a new image: `psboot/addons/*.cpio` or
 it loads the drivers they bring for the devices there are.
 `etc/psboot/features/<name>` in one turns that feature on and lists the
 modules to load that no device asks for (`hidp` for `bt`). An addon whose
-`lib/modules/<version>` is not the running kernel's is left out.
+`lib/modules/<version>` is not the running kernel's is left out. For the
+Bluetooth pad in the menu, copy `psboot-<arch>-bt.cpio.zst` to
+`psboot/addons/` next to `psboot.efi`. `WITH=bt psboot-build ...` puts it
+in the initramfs instead, and `FIRMWARE=1` puts the firmware its drivers name
+in the addon, for machines with no OS on the disks.
 
 A board whose U-Boot has no UEFI (`bootefi`) starts the other two, for
 example from `extlinux/extlinux.conf` on its boot partition:

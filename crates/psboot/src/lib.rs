@@ -332,6 +332,9 @@ pub fn run(p: &'static dyn Platform) -> ! {
     let args = p.scanned(&roots);
     let mut want = o.entry.clone().unwrap_or_else(|| "1".into());
     if let Some(mut s) = screen {
+        let mut devs: Vec<PathBuf> = vec![dev.clone()];
+        devs.extend(roots.iter().map(|r| r.dev.clone()).filter(|d| *d != dev));
+        psboot_core::firmware::from(&devs);
         features().iter().for_each(|f| f.start(p));
         let mut secs = Some(o.menu);
         while s.up() {
@@ -350,6 +353,7 @@ pub fn run(p: &'static dyn Platform) -> ! {
             }
         }
     }
+    psboot_core::firmware::release();
     // A read-only device (LVM, LUKS) cannot replay a journal.
     disk::mount(&dev, libc::MS_RDONLY)
         .or_else(|_| disk::peek(&dev))

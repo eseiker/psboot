@@ -1,0 +1,61 @@
+//! Firmware from an OS on a disk: the kernel looks in its firmware
+//! directory for what the initramfs lacks, so addons need not carry it.
+use crate::disk::{peek_at, umount};
+use crate::log;
+use psboot_blk::probe::probe;
+use psboot_blk::root::{Disks, Sysfs};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const AT: &str = "/run/psboot-firmware";
+
+/// Mounts the first file system with a firmware directory, of `first`
+/// then of the others, and points the kernel at it; true when one has.
+pub fn from(first: &[PathBuf]) -> bool {
+    fs::create_dir_all(AT).ok();
+    let mut others = Sysfs.devices();
+    others.retain(|d| !first.contains(d));
+    for dev in first.iter().chain(&others) {
+        if probe(dev).is_none() || peek_at(dev, AT, true).is_err() {
+            continue;
+        }
+        if let Some(dir) = find(Path::new(AT))
+            && fs::write("/sys/module/firmware_class/parameters/path", dir.as_os_str().as_encoded_bytes()).is_ok()
+        {
+            log!("firmware from {}", dev.display());
+            return true;
+        }
+        umount(c"/run/psboot-firmware");
+    }
+    false
+}
+
+/// Before the root is mounted to boot it.
+pub fn release() {
+    let _ = fs::write("/sys/module/firmware_class/parameters/path", "\n");
+    umount(c"/run/psboot-firmware");
+}
+
+/// (usr/)lib/firmware in the tree, in a btrfs subvolume of it, or in an ostree deployment.
+fn find(top: &Path) -> Option<PathBuf> {
+    let dirs = |p: PathBuf| fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+    let deploy = dirs(top.join("ostree/deploy")).into_iter().flat_map(|os| dirs(os.join("deploy")));
+    let trees = [top.to_path_buf()].into_iter().chain(dirs(top.to_path_buf())).chain(deploy);
+    trees.flat_map(|t| [t.join("usr/lib/firmware"), t.join("lib/firmware")]).find(|d| d.is_dir())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trees() {
+        let top = std::env::temp_dir().join(format!("psboot-fw-{}", std::process::id()));
+        let d = top.join("ostree/deploy/fedora/deploy/abc.0/usr/lib/firmware");
+        fs::create_dir_all(&d).unwrap();
+        assert_eq!(find(&top), Some(d));
+        fs::create_dir_all(top.join("root/usr/lib/firmware")).unwrap();
+        assert_eq!(find(&top), Some(top.join("root/usr/lib/firmware")));
+        fs::remove_dir_all(top).unwrap();
+    }
+}

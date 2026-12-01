@@ -14,9 +14,9 @@
 # of its own enrolled: psboot's UKI and one entry signed with it, one not;
 # SHIM=<shimx64.efi> one more with that key in shim's MOK list. The
 # pointer run picks an entry with a click of QEMU's virtio tablet.
-# PSBOOT_OUT=<build/psboot.sh's out> adds two with its files, each picking
+# PSBOOT_OUT=<psboot-build's out> adds two with its files, each picking
 # the second entry of a root on btrfs on NVMe, with drivers psboot loads
-# itself: "pc", where OVMF starts the UKI with its arguments as load options
+# itself and the Bluetooth addon on that root: "pc", where OVMF starts the UKI with its arguments as load options
 # (as efibootmgr --unicode gives them), keys on a USB keyboard; "board", its
 # kernel and initrd started without UEFI (on arm64 with a device tree, as
 # U-Boot would), no screen, the menu and keys on the serial console.
@@ -44,7 +44,7 @@ KVER="$(basename "$(first "$TREE"/usr/lib/modules/* "$TREE"/lib/modules/*)")"
 KERNEL="$VMLINUZ" PE="$VMLINUZ"
 if [ "$ARCH" = aarch64 ]; then
     KERNEL="$W/Image"
-    bash "$HERE/../build/unpack-kernel.sh" "$VMLINUZ" > "$KERNEL"
+    cargo run -q --locked --manifest-path "$HERE/../Cargo.toml" -p psboot-build -- kernel "$VMLINUZ" "$KERNEL"
     [ "$(dd if="$VMLINUZ" bs=1 skip=4 count=4 status=none | tr -d "\0")" = zimg ] || PE="$KERNEL"
 fi
 if [ "$ARCH" = aarch64 ]; then
@@ -250,9 +250,10 @@ bios_disk() { # <kernel arguments>
     dd if="$SYSLINUX/mbr/mbr.bin" of="$W/boot.img" bs=440 count=1 conv=notrunc status=none
 }
 
-# A PC's disk: GPT, a btrfs root partition with two entries.
+# A PC's disk: GPT, a btrfs root partition with two entries and an addon.
 pc_disk() {
-    mkdir -p "$W/pc/boot/loader/entries"
+    mkdir -p "$W/pc/boot/loader/entries" "$W/pc/psboot/addons"
+    cp "$PSBOOT_OUT/psboot-$ARCH-bt.cpio.zst" "$W/pc/psboot/addons/"
     cp "$VMLINUZ" "$W/pc/boot/vmlinuz"
     cp "$W/final.img" "$W/pc/boot/final.img"
     for v in 1 2; do
@@ -373,6 +374,8 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
     pc_disk
     [ -z "${OVMF:-}" ] || FW=pc run pc "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
     FW=board run board "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
+    grep -aq "psboot: addon psboot-$ARCH-bt.cpio.zst" "$OUT/board.log" ||
+        { echo "board: no Bluetooth addon"; grep -a "psboot: addon" "$OUT/board.log"; exit 1; }
 fi
 [ -z "${BOOTC_DISK:-}" ] && exit
 # psboot passes arguments it does not know on to the entry; the entry has

@@ -563,6 +563,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "psboot-build"
+version = "0.1.0"
+dependencies = [
+ "psboot-core",
+]
+
+[[package]]
 name = "psboot-core"
 version = "0.1.0"
 dependencies = [
