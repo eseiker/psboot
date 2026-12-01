@@ -103,15 +103,10 @@ mod tests {
     #[test]
     fn steps() {
         let hdr = |op: u8, d: &[u8]| [&[op, 0, 0, 0, d.len() as u8, 0][..], d].concat();
-        assert_eq!(
-            step(&hdr(3, &[0x05, 4, 0, 1, 0, 0x13])),
-            Some("disc 13".into())
-        );
+        assert_eq!(step(&hdr(3, &[0x05, 4, 0, 1, 0, 0x13])), Some("disc 13".into()));
         assert_eq!(step(&hdr(2, &[0x0b, 0x04, 22])), Some(">key".into()));
         // ACL in: handle 1, L2CAP signalling, connection response, result 3 (security block).
-        let rsp = [
-            1, 0x20, 16, 0, 12, 0, 1, 0, 0x03, 1, 8, 0, 0x40, 0, 0x41, 0, 3, 0, 0, 0,
-        ];
+        let rsp = [1, 0x20, 16, 0, 12, 0, 1, 0, 0x03, 1, 8, 0, 0x40, 0, 0x41, 0, 3, 0, 0, 0];
         assert_eq!(step(&hdr(5, &rsp)), Some("<L2 rsp 3/0".into()));
         assert_eq!(step(&hdr(3, &[0x0e, 4, 1, 0, 0, 0])), None);
     }

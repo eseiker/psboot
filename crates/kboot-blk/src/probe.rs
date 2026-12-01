@@ -20,7 +20,8 @@ fn uuid(b: &[u8]) -> String {
 
 /// ext4, btrfs, xfs or vfat from the first [`PROBE`] bytes.
 pub fn fs_in(b: &[u8]) -> Option<Fs> {
-    let text = |r: &[u8]| String::from_utf8_lossy(r.split(|&c| c == 0).next().unwrap_or_default()).trim_end().to_string();
+    let text =
+        |r: &[u8]| String::from_utf8_lossy(r.split(|&c| c == 0).next().unwrap_or_default()).trim_end().to_string();
     if b.len() < PROBE {
         return None;
     }
@@ -66,7 +67,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ps5-probe-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for (kind, mkfs, size, label, uuid) in [
-            ("ext4", &["mke2fs", "-q", "-F", "-t", "ext4", "-L", "r1", "-U", "11111111-2222-3333-4444-555555555555"][..], "8M", "r1", "11111111-2222-3333-4444-555555555555"),
+            (
+                "ext4",
+                &["mke2fs", "-q", "-F", "-t", "ext4", "-L", "r1", "-U", "11111111-2222-3333-4444-555555555555"][..],
+                "8M",
+                "r1",
+                "11111111-2222-3333-4444-555555555555",
+            ),
             ("vfat", &["mkfs.vfat", "-n", "BOOT", "-i", "1234ABCD", "-C"][..], "8192", "BOOT", "1234-ABCD"),
         ] {
             let f = dir.join(kind);

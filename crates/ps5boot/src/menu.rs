@@ -73,9 +73,7 @@ fn connected() -> bool {
             .into_iter()
             .flatten()
             .flatten()
-            .any(|c| {
-                fs::read_to_string(c.path().join("status")).is_ok_and(|s| s.trim() == "connected")
-            })
+            .any(|c| fs::read_to_string(c.path().join("status")).is_ok_and(|s| s.trim() == "connected"))
 }
 
 #[repr(C)]
@@ -90,14 +88,7 @@ struct FontOp {
 
 /// A font that reads on a TV, when the kernel has it.
 fn big_font(tty: &File) {
-    let op = FontOp {
-        op: 2,
-        flags: 0,
-        width: 0,
-        height: 0,
-        charcount: 0,
-        data: c"TER16x32".as_ptr().cast(),
-    };
+    let op = FontOp { op: 2, flags: 0, width: 0, height: 0, charcount: 0, data: c"TER16x32".as_ptr().cast() };
     unsafe { libc::ioctl(tty.as_raw_fd(), KDFONTOP, &op) };
 }
 
@@ -149,18 +140,12 @@ impl Inputs {
         let mut new = false;
         for e in fs::read_dir("/dev/input").into_iter().flatten().flatten() {
             let p = e.path();
-            if !p
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with("event"))
+            if !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event"))
                 || self.0.iter().any(|(q, _)| *q == p)
             {
                 continue;
             }
-            if let Ok(f) = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&p)
-            {
+            if let Ok(f) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&p) {
                 // Keys stay out of the console underneath.
                 unsafe { libc::ioctl(f.as_raw_fd(), EVIOCGRAB, 1) };
                 self.0.push((p, f));
@@ -171,15 +156,8 @@ impl Inputs {
     }
 
     fn keys(&mut self, wait: Duration) -> Vec<Key> {
-        let mut fds: Vec<_> = self
-            .0
-            .iter()
-            .map(|(_, f)| libc::pollfd {
-                fd: f.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            })
-            .collect();
+        let mut fds: Vec<_> =
+            self.0.iter().map(|(_, f)| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 }).collect();
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, wait.as_millis() as _) };
         let mut out = vec![];
         let mut gone = vec![];
@@ -209,10 +187,7 @@ struct Kmsg(Option<File>, Vec<String>);
 
 impl Kmsg {
     fn open() -> Kmsg {
-        let f = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open("/dev/kmsg");
+        let f = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open("/dev/kmsg");
         Kmsg(f.ok(), vec![])
     }
 
@@ -223,12 +198,7 @@ impl Kmsg {
             match f.read(&mut b) {
                 Ok(n) if n > 0 => {
                     let rec = String::from_utf8_lossy(&b[..n]);
-                    let msg = rec
-                        .split_once(';')
-                        .map_or("", |(_, m)| m)
-                        .lines()
-                        .next()
-                        .unwrap_or("");
+                    let msg = rec.split_once(';').map_or("", |(_, m)| m).lines().next().unwrap_or("");
                     let want = ["Bluetooth", "btusb", "btmtk", "hidp", "playstation", "hci0"];
                     if want.iter().any(|w| msg.contains(w)) {
                         self.1.push(msg.to_string());
@@ -249,32 +219,17 @@ fn draw(tty: &mut File, items: &[Item], sel: usize, left: Option<u64>, notes: &[
     let (rows, cols) = size(tty);
     let w = cols.saturating_sub(4).max(20);
     let room = rows.saturating_sub(10 + notes.len()).max(1);
-    let top = sel
-        .saturating_sub(room - 1)
-        .min(items.len().saturating_sub(room));
+    let top = sel.saturating_sub(room - 1).min(items.len().saturating_sub(room));
     let fit = |s: &str, n: usize| s.chars().take(n).collect::<String>();
     let mut s = String::from("\x1b[H\x1b[?25l\n  ps5-bootc\x1b[K\n\x1b[K\n");
-    let rw = items
-        .iter()
-        .map(|i| i.root.chars().count())
-        .max()
-        .unwrap_or(0)
-        .min(w / 3);
+    let rw = items.iter().map(|i| i.root.chars().count()).max().unwrap_or(0).min(w / 3);
     for (i, it) in items.iter().enumerate().skip(top).take(room) {
-        let line = format!(
-            " {:<tw$}  {:>rw$} ",
-            fit(&it.title, w - rw - 4),
-            fit(&it.root, rw),
-            tw = w - rw - 4
-        );
+        let line = format!(" {:<tw$}  {:>rw$} ", fit(&it.title, w - rw - 4), fit(&it.root, rw), tw = w - rw - 4);
         let mark = if i == sel { "\x1b[7m" } else { "" };
         s += &format!("  {mark}{line}\x1b[0m\x1b[K\n");
     }
     s += "\x1b[K\n";
-    s += &fit(
-        "  Up/Down: choose   Enter, cross or options: boot   c: shell (keyboard)",
-        cols,
-    );
+    s += &fit("  Up/Down: choose   Enter, cross or options: boot   c: shell (keyboard)", cols);
     s += "\x1b[K\n\x1b[K\n";
     if let Some(l) = left {
         s += &format!("  Booting the highlighted entry in {l} s.");

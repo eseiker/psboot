@@ -11,10 +11,7 @@ pub struct Key {
 }
 
 fn addr(s: &str) -> Option<[u8; 6]> {
-    let b: Vec<u8> = s
-        .split(':')
-        .map(|x| u8::from_str_radix(x, 16).ok())
-        .collect::<Option<_>>()?;
+    let b: Vec<u8> = s.split(':').map(|x| u8::from_str_radix(x, 16).ok()).collect::<Option<_>>()?;
     let mut a: [u8; 6] = b.try_into().ok()?;
     a.reverse();
     Some(a)
@@ -23,20 +20,14 @@ fn addr(s: &str) -> Option<[u8; 6]> {
 fn hex16(s: &str) -> Option<[u8; 16]> {
     let s = s.trim();
     (s.len() == 32).then_some(())?;
-    let b: Vec<u8> = (0..16)
-        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
-        .collect::<Option<_>>()?;
+    let b: Vec<u8> = (0..16).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()).collect::<Option<_>>()?;
     b.try_into().ok()
 }
 
 /// The string value of "name" in a flat JSON object.
 fn field<'a>(obj: &'a str, name: &str) -> Option<&'a str> {
     let rest = &obj[obj.find(&format!("\"{name}\""))? + name.len() + 2..];
-    let rest = rest
-        .trim_start()
-        .strip_prefix(':')?
-        .trim_start()
-        .strip_prefix('"')?;
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
     Some(&rest[..rest.find('"')?])
 }
 
@@ -50,11 +41,7 @@ pub fn keys_json(text: &str) -> Vec<Key> {
         .skip(1)
         .filter_map(|o| {
             let o = &o[..o.find('}')?];
-            Some(Key {
-                peer: addr(field(o, "peer")?)?,
-                kind: 4,
-                val: hex16(field(o, "key")?)?,
-            })
+            Some(Key { peer: addr(field(o, "peer")?)?, kind: 4, val: hex16(field(o, "key")?)? })
         })
         .collect()
 }
@@ -62,22 +49,11 @@ pub fn keys_json(text: &str) -> Vec<Key> {
 /// BlueZ's store: <adapter>/<peer>/info under each var/lib/bluetooth below `root`.
 pub fn keys_bluez(root: &Path) -> Vec<Key> {
     let mut vars = vec![root.join("var")];
-    vars.extend(
-        fs::read_dir(root.join("ostree/deploy"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|d| d.path().join("var")),
-    );
+    vars.extend(fs::read_dir(root.join("ostree/deploy")).into_iter().flatten().flatten().map(|d| d.path().join("var")));
     let mut out = vec![];
     for store in vars.iter().map(|v| v.join("lib/bluetooth")) {
-        for peer in fs::read_dir(store)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .flat_map(|a| fs::read_dir(a.path()))
-            .flatten()
-            .flatten()
+        for peer in
+            fs::read_dir(store).into_iter().flatten().flatten().flat_map(|a| fs::read_dir(a.path())).flatten().flatten()
         {
             let Ok(info) = fs::read_to_string(peer.path().join("info")) else {
                 continue;
@@ -85,18 +61,11 @@ pub fn keys_bluez(root: &Path) -> Vec<Key> {
             let Some(peer) = addr(&peer.file_name().to_string_lossy()) else {
                 continue;
             };
-            let sect = info
-                .split("\n[")
-                .find(|s| s.trim_start_matches('[').starts_with("LinkKey]"));
-            let get = |k: &str| {
-                sect?
-                    .lines()
-                    .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
-            };
-            if let (Some(val), Some(kind)) = (
-                get("Key").and_then(hex16),
-                get("Type").and_then(|t| t.trim().parse().ok()),
-            ) {
+            let sect = info.split("\n[").find(|s| s.trim_start_matches('[').starts_with("LinkKey]"));
+            let get = |k: &str| sect?.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('='));
+            if let (Some(val), Some(kind)) =
+                (get("Key").and_then(hex16), get("Type").and_then(|t| t.trim().parse().ok()))
+            {
                 out.push(Key { peer, kind, val });
             }
         }
@@ -122,8 +91,7 @@ mod tests {
     #[test]
     fn bluez() {
         let d = std::env::temp_dir().join(format!("ps5boot-bt-{}", std::process::id()));
-        let p =
-            d.join("ostree/deploy/default/var/lib/bluetooth/11:22:33:44:55:66/A0:5A:5E:01:02:03");
+        let p = d.join("ostree/deploy/default/var/lib/bluetooth/11:22:33:44:55:66/A0:5A:5E:01:02:03");
         fs::create_dir_all(&p).unwrap();
         fs::write(p.join("info"), "[General]\nName=Wireless Controller\n\n[LinkKey]\nKey=00112233445566778899AABBCCDDEEFF\nType=4\nPINLength=0\n").unwrap();
         let k = keys_bluez(&d);

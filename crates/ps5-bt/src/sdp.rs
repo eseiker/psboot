@@ -21,10 +21,7 @@ pub enum De {
 pub fn de(b: &[u8]) -> Option<(De, &[u8])> {
     let (&h, rest) = b.split_first()?;
     let (kind, size) = (h >> 3, h & 7);
-    let n = |k: usize| {
-        rest.get(..k)
-            .map(|x| x.iter().fold(0usize, |a, &v| a << 8 | v as usize))
-    };
+    let n = |k: usize| rest.get(..k).map(|x| x.iter().fold(0usize, |a, &v| a << 8 | v as usize));
     let (len, rest) = match size {
         _ if kind == 0 => (0, rest),
         0..=4 => (1 << size, rest),
@@ -35,9 +32,7 @@ pub fn de(b: &[u8]) -> Option<(De, &[u8])> {
     let (v, rest) = (rest.get(..len)?, &rest[len..]);
     let d = match kind {
         1 | 5 if len <= 8 => De::Uint(v.iter().fold(0, |a, &x| a << 8 | x as u64)),
-        3 if matches!(len, 2 | 4 | 16) => {
-            De::Uuid(v[..len.min(4)].iter().fold(0, |a, &x| a << 8 | x as u32))
-        }
+        3 if matches!(len, 2 | 4 | 16) => De::Uuid(v[..len.min(4)].iter().fold(0, |a, &x| a << 8 | x as u32)),
         4 | 8 => De::Data(v.to_vec()),
         6 | 7 => {
             let (mut l, mut r) = (vec![], v);
@@ -57,10 +52,7 @@ pub fn de(b: &[u8]) -> Option<(De, &[u8])> {
 pub fn attr(records: &De, id: u64) -> Option<&De> {
     let De::List(recs) = records else { return None };
     recs.iter().find_map(|r| match r {
-        De::List(a) => a
-            .chunks(2)
-            .find(|p| p.len() == 2 && p[0] == De::Uint(id))
-            .map(|p| &p[1]),
+        De::List(a) => a.chunks(2).find(|p| p.len() == 2 && p[0] == De::Uint(id)).map(|p| &p[1]),
         _ => None,
     })
 }
@@ -99,11 +91,7 @@ pub fn sdp(peer: [u8; 6], uuid: u16) -> io::Result<De> {
         }
         let count = u16::from_be_bytes([r[5], r[6]]) as usize;
         all.extend_from_slice(r.get(7..7 + count).ok_or_else(bad)?);
-        cont = r
-            .get(7 + count..)
-            .filter(|c| !c.is_empty() && c.len() == 1 + c[0] as usize)
-            .ok_or_else(bad)?
-            .to_vec();
+        cont = r.get(7 + count..).filter(|c| !c.is_empty() && c.len() == 1 + c[0] as usize).ok_or_else(bad)?.to_vec();
         if cont == [0] {
             return de(&all).map(|(d, _)| d).ok_or_else(bad);
         }
@@ -145,19 +133,10 @@ fn records() -> Vec<Record> {
             (0x0005, seq(&uuid16(0x1002))),
         ];
         attrs.append(&mut more);
-        Record {
-            handle,
-            uuids,
-            attrs,
-        }
+        Record { handle, uuids, attrs }
     };
     vec![
-        rec(
-            0,
-            &[0x1000, 0x1002],
-            0x1000,
-            vec![(0x0200, seq(&u16de(0x0100)))],
-        ),
+        rec(0, &[0x1000, 0x1002], 0x1000, vec![(0x0200, seq(&u16de(0x0100)))]),
         rec(
             0x0001_0000,
             &[0x1200, 0x1002],
@@ -215,30 +194,19 @@ fn pick(r: &Record, want: &[(u16, u16)]) -> Vec<u8> {
 /// The answer to one SDP request (Core spec, Vol 3 Part B 4).
 fn sdp_answer(req: &[u8]) -> Vec<u8> {
     let recs = records();
-    let (pdu, tid) = (
-        req.first().copied().unwrap_or(0),
-        req.get(1..3).unwrap_or(&[0, 0]),
-    );
+    let (pdu, tid) = (req.first().copied().unwrap_or(0), req.get(1..3).unwrap_or(&[0, 0]));
     let params = req.get(5..).unwrap_or_default();
     let matching = |pattern: &De| {
         let De::List(want) = pattern else {
             return vec![];
         };
-        recs.iter()
-            .filter(|r| {
-                want.iter()
-                    .all(|u| matches!(u, De::Uuid(u) if r.uuids.contains(u)))
-            })
-            .collect::<Vec<_>>()
+        recs.iter().filter(|r| want.iter().all(|u| matches!(u, De::Uuid(u) if r.uuids.contains(u)))).collect::<Vec<_>>()
     };
     let answer = || -> Option<(u8, Vec<u8>)> {
         match pdu {
             0x02 => {
                 let (pattern, _) = de(params)?;
-                let hs: Vec<u8> = matching(&pattern)
-                    .iter()
-                    .flat_map(|r| r.handle.to_be_bytes())
-                    .collect();
+                let hs: Vec<u8> = matching(&pattern).iter().flat_map(|r| r.handle.to_be_bytes()).collect();
                 let n = (hs.len() / 4) as u16;
                 Some((0x03, [&n.to_be_bytes()[..], &n.to_be_bytes(), &hs].concat()))
             }
@@ -252,10 +220,7 @@ fn sdp_answer(req: &[u8]) -> Vec<u8> {
             0x06 => {
                 let (pattern, rest) = de(params)?;
                 let want = ids(rest.get(2..)?)?;
-                let all: Vec<u8> = matching(&pattern)
-                    .iter()
-                    .flat_map(|r| pick(r, &want))
-                    .collect();
+                let all: Vec<u8> = matching(&pattern).iter().flat_map(|r| pick(r, &want)).collect();
                 let l = seq(&all);
                 Some((0x07, [&(l.len() as u16).to_be_bytes()[..], &l].concat()))
             }
@@ -307,31 +272,23 @@ mod tests {
     fn sdp_records() {
         // One HID record: 0x0201 parser 0x0111, 0x0206 [[0x22, <05 01 09 05>]].
         let rec = [
-            0x35, 0x15, 0x09, 0x02, 0x01, 0x09, 0x01, 0x11, 0x09, 0x02, 0x06, 0x35, 0x0a, 0x35,
-            0x08, 0x08, 0x22, 0x25, 0x04, 0x05, 0x01, 0x09, 0x05,
+            0x35, 0x15, 0x09, 0x02, 0x01, 0x09, 0x01, 0x11, 0x09, 0x02, 0x06, 0x35, 0x0a, 0x35, 0x08, 0x08, 0x22, 0x25,
+            0x04, 0x05, 0x01, 0x09, 0x05,
         ];
         let mut all = vec![0x35, rec.len() as u8];
         all.extend(rec);
         let (d, rest) = de(&all).unwrap();
         assert!(rest.is_empty());
         assert_eq!(uint(attr(&d, 0x0201)), 0x0111);
-        let Some(De::List(l)) = attr(&d, 0x0206) else {
-            panic!()
-        };
-        assert_eq!(
-            l[0],
-            De::List(vec![De::Uint(0x22), De::Data(vec![5, 1, 9, 5])])
-        );
+        let Some(De::List(l)) = attr(&d, 0x0206) else { panic!() };
+        assert_eq!(l[0], De::List(vec![De::Uint(0x22), De::Data(vec![5, 1, 9, 5])]));
         assert_eq!(attr(&d, 0x0202), None);
     }
 
     #[test]
     fn sdp_server_answers() {
         // ServiceSearchAttribute: PnP Information, attributes 0x0000-0xffff.
-        let req = [
-            0x06, 0, 7, 0, 15, 0x35, 3, 0x19, 0x12, 0x00, 0x01, 0, 0x35, 5, 0x0a, 0, 0, 0xff, 0xff,
-            0,
-        ];
+        let req = [0x06, 0, 7, 0, 15, 0x35, 3, 0x19, 0x12, 0x00, 0x01, 0, 0x35, 5, 0x0a, 0, 0, 0xff, 0xff, 0];
         let r = sdp_answer(&req);
         assert_eq!(&r[..3], &[0x07, 0, 7]);
         let (d, _) = de(&r[7..]).unwrap();
@@ -340,14 +297,9 @@ mod tests {
         assert_eq!(*r.last().unwrap(), 0);
         // ServiceSearch: SDP server only.
         let req = [0x02, 0, 1, 0, 8, 0x35, 3, 0x19, 0x10, 0x00, 0, 5, 0];
-        assert_eq!(
-            sdp_answer(&req),
-            [0x03, 0, 1, 0, 9, 0, 1, 0, 1, 0, 0, 0, 0, 0]
-        );
+        assert_eq!(sdp_answer(&req), [0x03, 0, 1, 0, 9, 0, 1, 0, 1, 0, 0, 0, 0, 0]);
         // ServiceAttribute: an unknown handle.
-        let req = [
-            0x04, 0, 2, 0, 12, 0, 0, 0, 9, 0, 0x40, 0x35, 3, 0x09, 0, 1, 0,
-        ];
+        let req = [0x04, 0, 2, 0, 12, 0, 0, 0, 9, 0, 0x40, 0x35, 3, 0x09, 0, 1, 0];
         assert_eq!(sdp_answer(&req)[0], 0x01);
     }
 }

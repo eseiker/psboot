@@ -16,11 +16,7 @@ pub fn load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
             .arg(format!("--initrd={}", initrd.display()))
             .arg(format!("--command-line={cmdline}"))
             .status()?;
-        return if st.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other("kexec -l failed"))
-        };
+        return if st.success() { Ok(()) } else { Err(io::Error::other("kexec -l failed")) };
     }
     let (k, i) = (File::open(kernel)?, File::open(initrd)?);
     let c = CString::new(cmdline).map_err(io::Error::other)?;
@@ -34,11 +30,7 @@ pub fn load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
             0 as libc::c_ulong,
         )
     };
-    if r == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 /// Does not return when it works.
@@ -71,10 +63,7 @@ pub fn warm_reboot() -> Result<(), String> {
             kernel = format!("/usr/lib/modules/{}/vmlinuz", kver.trim()).into();
             initrd = "/usr/lib/ps5-boot/stage1.img".into();
             let cmdline = cmdline();
-            let root = cmdline
-                .split_whitespace()
-                .filter_map(|a| a.strip_prefix("root="))
-                .next_back();
+            let root = cmdline.split_whitespace().filter_map(|a| a.strip_prefix("root=")).next_back();
             let Some(root) = root.filter(|_| kernel.is_file() && initrd.is_file()) else {
                 log!(
                     "no {}/bzImage and no {}, {} or root=; the reboot will not use kexec",

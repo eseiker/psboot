@@ -51,7 +51,9 @@ pub trait Disks {
         match spec.split_once('=') {
             Some(("LABEL", v)) => by_fs(&|f| f.label == v).or_else(|| by_part(&|e| e.name == v).filter(|d| boots(d))),
             Some(("UUID", v)) => by_fs(&|f| f.uuid.eq_ignore_ascii_case(v)),
-            Some(("PARTLABEL", v)) => by_part(&|e| e.name == v).or_else(|| by_fs(&|f| f.label == v).filter(|d| boots(d))),
+            Some(("PARTLABEL", v)) => {
+                by_part(&|e| e.name == v).or_else(|| by_fs(&|f| f.label == v).filter(|d| boots(d)))
+            }
             Some(("PARTUUID", v)) => by_part(&|e| e.uuid.eq_ignore_ascii_case(v)),
             _ => Some(PathBuf::from(spec)).filter(|d| d.exists()),
         }
@@ -60,7 +62,13 @@ pub trait Disks {
     /// The first partition of [`TYPES`], in that order, that boots.
     fn by_type(&self, boots: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
         let parts = self.partitions();
-        TYPES.iter().find_map(|t| parts.iter().filter(|p| p.entry.kind == *t && probe(&p.dev).is_some()).map(|p| p.dev.clone()).find(|d| boots(d)))
+        TYPES.iter().find_map(|t| {
+            parts
+                .iter()
+                .filter(|p| p.entry.kind == *t && probe(&p.dev).is_some())
+                .map(|p| p.dev.clone())
+                .find(|d| boots(d))
+        })
     }
 }
 
@@ -78,12 +86,15 @@ fn ordered(mut v: Vec<String>) -> Vec<String> {
 
 impl Disks for Sysfs {
     fn disks(&self) -> Vec<(PathBuf, u64)> {
-        let names = fs::read_dir(sys()).into_iter().flatten().flatten().filter(|e| !e.path().join("partition").exists());
+        let names =
+            fs::read_dir(sys()).into_iter().flatten().flatten().filter(|e| !e.path().join("partition").exists());
         let names = ordered(names.map(|e| e.file_name().to_string_lossy().into_owned()).collect());
         names
             .into_iter()
             .map(|d| {
-                let sector = fs::read_to_string(sys().join(&d).join("queue/logical_block_size")).ok().and_then(|s| s.trim().parse().ok());
+                let sector = fs::read_to_string(sys().join(&d).join("queue/logical_block_size"))
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok());
                 (Path::new("/dev").join(d), sector.unwrap_or(512))
             })
             .collect()
@@ -99,7 +110,8 @@ impl Disks for Sysfs {
     }
 
     fn devices(&self) -> Vec<PathBuf> {
-        let names = fs::read_dir(sys()).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+        let names =
+            fs::read_dir(sys()).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
         ordered(names.collect()).into_iter().map(|d| Path::new("/dev").join(d)).collect()
     }
 }

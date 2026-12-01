@@ -17,9 +17,7 @@ pub fn bootable(dev: &Path) -> bool {
     if mount(dev, libc::MS_RDONLY).is_err() {
         return false;
     }
-    let ok = ["boot/loader/entries", "loader/entries"]
-        .iter()
-        .any(|d| Path::new(MNT).join(d).is_dir());
+    let ok = ["boot/loader/entries", "loader/entries"].iter().any(|d| Path::new(MNT).join(d).is_dir());
     unsafe { libc::umount(c"/mnt".as_ptr()) };
     ok
 }
@@ -36,20 +34,8 @@ fn mount_at(dev: &Path, at: &str, flags: libc::c_ulong) -> io::Result<()> {
     let fstype = probe(dev).map_or("ext4", |f| f.kind);
     let c = |s: &str| CString::new(s).unwrap();
     let dev = c(dev.to_str().unwrap_or_default());
-    let r = unsafe {
-        libc::mount(
-            dev.as_ptr(),
-            c(at).as_ptr(),
-            c(fstype).as_ptr(),
-            flags,
-            std::ptr::null(),
-        )
-    };
-    if r == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    let r = unsafe { libc::mount(dev.as_ptr(), c(at).as_ptr(), c(fstype).as_ptr(), flags, std::ptr::null()) };
+    if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 pub fn remount_rw() -> bool {
@@ -57,15 +43,7 @@ pub fn remount_rw() -> bool {
 }
 
 fn remount_rw_at(at: &std::ffi::CStr) -> bool {
-    let r = unsafe {
-        libc::mount(
-            std::ptr::null(),
-            at.as_ptr(),
-            std::ptr::null(),
-            libc::MS_REMOUNT,
-            std::ptr::null(),
-        )
-    };
+    let r = unsafe { libc::mount(std::ptr::null(), at.as_ptr(), std::ptr::null(), libc::MS_REMOUNT, std::ptr::null()) };
     r == 0
 }
 
@@ -83,11 +61,7 @@ fn mount_fat() -> Option<(PathBuf, String)> {
         let dir = ["", "PS5/Linux"]
             .iter()
             .map(|d| Path::new(FAT).join(d))
-            .find(|d| {
-                ["bzImage", "initrd.img"]
-                    .iter()
-                    .all(|f| d.join(f).is_file())
-            });
+            .find(|d| ["bzImage", "initrd.img"].iter().all(|f| d.join(f).is_file()));
         if let Some(d) = dir {
             return Some((d, spec(&dev, parts.iter().find(|p| p.dev == dev), &f)));
         }
@@ -130,16 +104,8 @@ pub fn scan() -> (Vec<Root>, Vec<bt::Key>) {
                 .into_iter()
                 .find(|n| !n.is_empty())
                 .map_or_else(|| dev.display().to_string(), String::from);
-            let entries = bls::entries(&dir)
-                .iter()
-                .map(|(c, e)| (bls::entry_id(c, e), bls::title(c, e)))
-                .collect();
-            roots.push(Root {
-                dev: dev.clone(),
-                spec,
-                name,
-                entries,
-            });
+            let entries = bls::entries(&dir).iter().map(|(c, e)| (bls::entry_id(c, e), bls::title(c, e))).collect();
+            roots.push(Root { dev: dev.clone(), spec, name, entries });
             keys.extend(bt::keys_bluez(Path::new(MNT)));
         }
         unsafe { libc::umount(c"/mnt".as_ptr()) };
@@ -166,11 +132,7 @@ pub fn write_entries(roots: &[Root]) -> Option<String> {
     let path = fat.join(entries::FILE);
     if fs::read_to_string(&path).ok().as_deref() != Some(out.as_str()) {
         let ok = remount_rw_at(c"/fat") && fs::write(&path, &out).is_ok();
-        log!(
-            "{} the boot entries in {}",
-            if ok { "wrote" } else { "could not write" },
-            entries::FILE
-        );
+        log!("{} the boot entries in {}", if ok { "wrote" } else { "could not write" }, entries::FILE);
     }
     unsafe {
         libc::sync();

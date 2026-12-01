@@ -20,13 +20,15 @@ pub fn put(b: &mut [u8], at: usize, v: u64, n: usize) {
 }
 
 pub fn crc32(b: &[u8]) -> u32 {
-    !b.iter().fold(!0u32, |c, &x| (0..8).fold(c ^ x as u32, |c, _| if c & 1 != 0 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 }))
+    !b.iter()
+        .fold(!0u32, |c, &x| (0..8).fold(c ^ x as u32, |c, _| if c & 1 != 0 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 }))
 }
 
 /// The bytes of a GUID as they are on disk.
 pub fn guid_bytes(g: &str) -> [u8; 16] {
     let hex = g.replace('-', "");
-    let h: Vec<u8> = (0..16).map(|i| hex.get(i * 2..i * 2 + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(0)).collect();
+    let h: Vec<u8> =
+        (0..16).map(|i| hex.get(i * 2..i * 2 + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(0)).collect();
     let mut b = [0; 16];
     for (i, &j) in [3, 2, 1, 0, 5, 4, 7, 6].iter().enumerate() {
         b[i] = h[j];
@@ -62,7 +64,8 @@ fn used(entries: &[u8], size: usize) -> Vec<Entry> {
         .enumerate()
         .filter(|(_, e)| e[..16].iter().any(|&b| b != 0))
         .map(|(i, e)| {
-            let name: Vec<u16> = e[56..128].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+            let name: Vec<u16> =
+                e[56..128].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
             Entry {
                 n: i as u32 + 1,
                 kind: guid(&e[..16]),
@@ -117,13 +120,18 @@ mod tests {
         let img = std::env::temp_dir().join(format!("ps5-gpt-{}.img", std::process::id()));
         File::create(&img).unwrap().set_len(8 << 20).unwrap();
         let mut c = Command::new("sfdisk").args(["--quiet"]).arg(&img).stdin(Stdio::piped()).spawn().unwrap();
-        let script = format!("label: gpt\nstart=2048, size=4096, type={ROOT_X86_64}, name=ps5root, uuid=01234567-89ab-cdef-0123-456789abcdef\nstart=6144, size=2048, type=uefi, name=ps5boot\n");
+        let script = format!(
+            "label: gpt\nstart=2048, size=4096, type={ROOT_X86_64}, name=ps5root, uuid=01234567-89ab-cdef-0123-456789abcdef\nstart=6144, size=2048, type=uefi, name=ps5boot\n"
+        );
         c.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
         assert!(c.wait().unwrap().success());
         let start = std::fs::read(&img).unwrap();
         for t in [table(&img, 512), in_image(&start[..1 << 20]).unwrap()] {
             assert_eq!(t.len(), 2);
-            assert_eq!((t[0].n, t[0].kind.as_str(), t[0].uuid.as_str(), t[0].name.as_str()), (1, ROOT_X86_64, "01234567-89ab-cdef-0123-456789abcdef", "ps5root"));
+            assert_eq!(
+                (t[0].n, t[0].kind.as_str(), t[0].uuid.as_str(), t[0].name.as_str()),
+                (1, ROOT_X86_64, "01234567-89ab-cdef-0123-456789abcdef", "ps5root")
+            );
             assert_eq!((t[1].n, t[1].kind.as_str(), t[1].name.as_str()), (2, ESP, "ps5boot"));
             assert_eq!((t[0].first_lba, t[0].last_lba, t[1].first_lba), (2048, 6143, 6144));
         }

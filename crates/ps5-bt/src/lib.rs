@@ -72,11 +72,7 @@ pub fn start(keys: Vec<Key>, load: fn() -> Vec<String>) {
 }
 
 fn show(a: [u8; 6]) -> String {
-    a.iter()
-        .rev()
-        .map(|b| format!("{b:02X}"))
-        .collect::<Vec<_>>()
-        .join(":")
+    a.iter().rev().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
 }
 
 /// The adapter's address.
@@ -102,26 +98,16 @@ const USBDEVFS_RESET: libc::Ioctl = 0x5514;
 
 /// A USB port reset of the Bluetooth chip.
 fn usb_reset() {
-    for d in fs::read_dir("/sys/bus/usb/devices")
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
+    for d in fs::read_dir("/sys/bus/usb/devices").into_iter().flatten().flatten() {
         let r = |f: &str| fs::read_to_string(d.path().join(f)).unwrap_or_default();
         let id = format!("{}:{}", r("idVendor").trim(), r("idProduct").trim());
         if !CHIPS.contains(&id.as_str()) {
             continue;
         }
-        let (Ok(bus), Ok(dev)) = (
-            r("busnum").trim().parse::<u32>(),
-            r("devnum").trim().parse::<u32>(),
-        ) else {
+        let (Ok(bus), Ok(dev)) = (r("busnum").trim().parse::<u32>(), r("devnum").trim().parse::<u32>()) else {
             continue;
         };
-        if let Ok(f) = fs::OpenOptions::new()
-            .write(true)
-            .open(format!("/dev/bus/usb/{bus:03}/{dev:03}"))
-        {
+        if let Ok(f) = fs::OpenOptions::new().write(true).open(format!("/dev/bus/usb/{bus:03}/{dev:03}")) {
             unsafe { libc::ioctl(f.as_raw_fd(), USBDEVFS_RESET) };
         }
     }
@@ -177,19 +163,12 @@ fn run(keys: &[Key], load: fn() -> Vec<String>) -> io::Result<()> {
     m.cmd(0x0007, index, &[1])?; // Connectable
     m.cmd(0x0005, index, &[1])?; // Powered
     let paired: Vec<String> = keys.iter().map(|k| show(k.peer)).collect();
-    set(format!(
-        "{} paired, press the PS button (adapter {})",
-        paired.join(", "),
-        info(&m, index)
-    ));
+    set(format!("{} paired, press the PS button (adapter {})", paired.join(", "), info(&m, index)));
     let mut waiting: Vec<(OwnedFd, [u8; 6])> = vec![];
     let mut kept = vec![];
     loop {
-        let mut fds = [&ctrl, &intr, &m.0].map(|f| libc::pollfd {
-            fd: f.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
+        let mut fds =
+            [&ctrl, &intr, &m.0].map(|f| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         unsafe { libc::poll(fds.as_mut_ptr(), 3, -1) };
         if fds[2].revents != 0 {
             event(&m, index);
@@ -197,9 +176,7 @@ fn run(keys: &[Key], load: fn() -> Vec<String>) -> io::Result<()> {
         if fds[0].revents != 0 {
             match accept(&ctrl) {
                 Err(e) => fail(format!("accepting a pad: {e}")),
-                Ok((_, peer)) if !keys.iter().any(|k| k.peer == peer) => {
-                    fail(format!("not paired: {}", show(peer)))
-                }
+                Ok((_, peer)) if !keys.iter().any(|k| k.peer == peer) => fail(format!("not paired: {}", show(peer))),
                 Ok((c, peer)) => {
                     set(format!("{} connecting", show(peer)));
                     waiting.retain(|(_, p)| *p != peer);

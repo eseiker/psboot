@@ -52,8 +52,7 @@ pub fn add(ctrl: &OwnedFd, intr: &OwnedFd, peer: [u8; 6]) -> io::Result<()> {
         vendor: uint(attr(&pnp, 0x0201)) as u16,
         product: uint(attr(&pnp, 0x0202)) as u16,
         version: uint(attr(&pnp, 0x0203)) as u16,
-        flags: (uint(attr(&hid, 0x0204)) != 0) as u32
-            | ((uint(attr(&hid, 0x020e)) != 0) as u32) << 1,
+        flags: (uint(attr(&hid, 0x0204)) != 0) as u32 | ((uint(attr(&hid, 0x020e)) != 0) as u32) << 1,
         idle_to: 0,
         name,
     };

@@ -42,25 +42,14 @@ struct Opts {
 }
 
 fn cmdline() -> String {
-    std::env::var("PS5BOOT_CMDLINE")
-        .unwrap_or_else(|_| fs::read_to_string("/proc/cmdline").unwrap_or_default())
+    std::env::var("PS5BOOT_CMDLINE").unwrap_or_else(|_| fs::read_to_string("/proc/cmdline").unwrap_or_default())
 }
 
 fn opts() -> Opts {
     let cmdline = cmdline();
-    let mut o = Opts {
-        root: None,
-        entry: None,
-        menu: 8,
-        wait: None,
-        shell: false,
-        pass: vec![],
-    };
+    let mut o = Opts { root: None, entry: None, menu: 8, wait: None, shell: false, pass: vec![] };
     for arg in cmdline.split_whitespace() {
-        match arg
-            .split_once('=')
-            .map_or((arg, None), |(k, v)| (k, Some(v)))
-        {
+        match arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v))) {
             ("ps5boot.root", Some(v)) => o.root = Some(v.into()),
             ("ps5boot.entry", Some(v)) => o.entry = Some(v.into()),
             ("ps5boot.menu", Some(v)) => o.menu = v.parse().unwrap_or(o.menu),
@@ -68,11 +57,8 @@ fn opts() -> Opts {
             ("ps5boot.shell", None) => o.shell = true,
             // "--" would hand the rest to systemd.
             ("--" | "rw" | "ro" | "rootwait", None) => {}
-            (
-                "root" | "rootflags" | "rootfstype" | "ostree" | "init" | "rdinit" | "initrd"
-                | "BOOT_IMAGE",
-                Some(_),
-            ) => {}
+            ("root" | "rootflags" | "rootfstype" | "ostree" | "init" | "rdinit" | "initrd" | "BOOT_IMAGE", Some(_)) => {
+            }
             _ => o.pass.push(arg.into()),
         }
     }
@@ -80,11 +66,7 @@ fn opts() -> Opts {
 }
 
 fn run_installer(root: &str) -> bool {
-    match Command::new(INSTALLER)
-        .args(["auto", root])
-        .status()
-        .map(|s| s.code())
-    {
+    match Command::new(INSTALLER).args(["auto", root]).status().map(|s| s.code()) {
         Ok(Some(0)) => true,
         Ok(Some(2)) => {
             log!("rebooting in 5 s");
@@ -108,10 +90,7 @@ fn install_conf() -> Option<String> {
 fn find_root(o: &Opts) -> PathBuf {
     let (mut root, mut fallback) = match &o.root {
         Some(r) => (r.clone(), None),
-        None => (
-            format!("LABEL={USB_ROOT}"),
-            Some(format!("LABEL={M2_ROOT}")),
-        ),
+        None => (format!("LABEL={USB_ROOT}"), Some(format!("LABEL={M2_ROOT}"))),
     };
     let conf = install_conf();
     let mut install = conf.is_some();
@@ -174,21 +153,14 @@ fn menu(screen: menu::Screen, roots: &[Root], dev: &Path, secs: u64) -> Option<(
     let mut at = vec![];
     for r in roots {
         for (n, (_, title)) in r.entries.iter().enumerate() {
-            items.push(menu::Item {
-                title: title.clone(),
-                root: r.name.clone(),
-            });
+            items.push(menu::Item { title: title.clone(), root: r.name.clone() });
             at.push((r.dev.clone(), (n + 1).to_string()));
         }
     }
     if items.is_empty() {
         return None;
     }
-    let default = roots
-        .iter()
-        .take_while(|r| r.dev != dev)
-        .map(|r| r.entries.len())
-        .sum::<usize>();
+    let default = roots.iter().take_while(|r| r.dev != dev).map(|r| r.entries.len()).sum::<usize>();
     match menu::choose(&items, default.min(items.len() - 1), secs) {
         menu::Choice::Boot(i) => Some(at[i].clone()),
         menu::Choice::Shell => fail("shell from the boot menu"),
@@ -206,9 +178,7 @@ fn boot() {
     let o = opts();
     // An entry picked already (the payload's, for one start), the installer, or a shell: no menu.
     let installing = install_conf().is_some();
-    let screen = (o.menu > 0 && o.entry.is_none() && !o.shell && !installing)
-        .then(menu::start)
-        .flatten();
+    let screen = (o.menu > 0 && o.entry.is_none() && !o.shell && !installing).then(menu::start).flatten();
     let pairings = fs::read_to_string(BT_SYNC).unwrap_or_default();
     let mut dev = find_root(&o);
     fs::create_dir_all(MNT).ok();
@@ -227,18 +197,16 @@ fn boot() {
             (dev, want) = (d, n);
         }
     }
-    mount(&dev, libc::MS_RDONLY)
-        .unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
+    mount(&dev, libc::MS_RDONLY).unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
     if o.shell {
         fail("ps5boot.shell is set; root is mounted on /mnt");
     }
 
-    let dir =
-        bls::entries_dir().unwrap_or_else(|| fail(format!("no loader/entries on {}", dev.display())));
+    let dir = bls::entries_dir().unwrap_or_else(|| fail(format!("no loader/entries on {}", dev.display())));
     let list = bls::entries(&dir);
     let (conf, e) = bls::pick(&list, &want, &dir);
-    let kernel = bls::resolve(value(&e.linux))
-        .unwrap_or_else(|| fail(format!("kernel of {} not found", conf.display())));
+    let kernel =
+        bls::resolve(value(&e.linux)).unwrap_or_else(|| fail(format!("kernel of {} not found", conf.display())));
     let mut initrd = e
         .initrd
         .first()
@@ -247,11 +215,7 @@ fn boot() {
     let mut options = bls::options(e);
     let mut extra = vec![];
     let has_efi = |l: &[String]| l.iter().any(|a| a.starts_with("ps5boot.efi="));
-    for a in o
-        .pass
-        .iter()
-        .chain(efi.iter().filter(|_| !has_efi(&o.pass)))
-    {
+    for a in o.pass.iter().chain(efi.iter().filter(|_| !has_efi(&o.pass))) {
         if !options.contains(a) && !extra.contains(a) {
             extra.push(a.clone());
         }
@@ -266,13 +230,7 @@ fn boot() {
         .filter(|v| v.is_dir());
     let var = var.as_deref();
     if Path::new(BT_SYNC).exists() {
-        firmware::keep(
-            var,
-            "the Bluetooth pairings",
-            Path::new(BT_SYNC),
-            "lib/ps5-bootc/ps5-bt-sync.json",
-            0o600,
-        );
+        firmware::keep(var, "the Bluetooth pairings", Path::new(BT_SYNC), "lib/ps5-bootc/ps5-bt-sync.json", 0o600);
         let _ = fs::remove_file(BT_SYNC);
     }
     if let Some(i) = firmware::viola(var, &initrd) {
@@ -285,16 +243,10 @@ fn boot() {
     if Path::new("/sys/module/amdgpu").exists()
         && let Some(stage1) = bls::deployment_stage1(&options)
     {
-        let spec = roots
-            .iter()
-            .find(|r| r.dev == dev)
-            .map_or_else(|| dev.display().to_string(), |r| r.spec.clone());
+        let spec = roots.iter().find(|r| r.dev == dev).map_or_else(|| dev.display().to_string(), |r| r.spec.clone());
         let skip = ["ps5boot.root=", "ps5boot.entry=", "ps5boot.menu="];
-        let mut args: Vec<String> = cmdline()
-            .split_whitespace()
-            .filter(|a| !skip.iter().any(|p| a.starts_with(p)))
-            .map(String::from)
-            .collect();
+        let mut args: Vec<String> =
+            cmdline().split_whitespace().filter(|a| !skip.iter().any(|p| a.starts_with(p))).map(String::from).collect();
         args.push(format!("ps5boot.root={spec}"));
         args.push(format!("ps5boot.entry={}", entry_id(conf, e)));
         if !has_efi(&args) {

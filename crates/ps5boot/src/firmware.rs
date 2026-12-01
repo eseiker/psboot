@@ -11,12 +11,7 @@ const IW620: &str = "nxp/pcieuartiw620_combo_v1.bin";
 
 fn copy(from: &Path, to: &Path, mode: u32) -> io::Result<()> {
     fs::create_dir_all(to.parent().unwrap())?;
-    let mut out = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .open(to)?;
+    let mut out = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(to)?;
     io::copy(&mut File::open(from)?, &mut out)?;
     out.set_permissions(fs::Permissions::from_mode(mode))
 }
@@ -27,10 +22,7 @@ fn same(a: &Path, b: &Path) -> bool {
 
 pub fn keep(var: Option<&Path>, what: &str, from: &Path, to: &str, mode: u32) {
     let ok = var.is_some_and(|v| remount_rw() && copy(from, &v.join(to), mode).is_ok());
-    log!(
-        "{} {what} in /var",
-        if ok { "kept" } else { "could not keep" }
-    );
+    log!("{} {what} in /var", if ok { "kept" } else { "could not keep" });
 }
 
 fn is_pro() -> bool {
@@ -45,23 +37,14 @@ fn is_pro() -> bool {
 fn has_viola(dir: &Path, like: Option<&Path>) -> bool {
     VIOLA.iter().all(|n| {
         let f = dir.join(format!("viola_{n}.bin"));
-        f.metadata().is_ok_and(|m| m.len() > 0)
-            && like.is_none_or(|l| same(&f, &l.join(format!("viola_{n}.bin"))))
+        f.metadata().is_ok_and(|m| m.len() > 0) && like.is_none_or(|l| same(&f, &l.join(format!("viola_{n}.bin"))))
     })
 }
 
 fn viola_initrd(fw: &Path, initrd: &Path, out: &Path) -> io::Result<()> {
     let mut items = vec![];
-    for d in [
-        "usr",
-        "usr/lib",
-        "usr/lib/firmware",
-        "usr/lib/firmware/amdgpu",
-    ] {
-        items.push((
-            cpio::newc::Builder::new(d).mode(0o040755),
-            io::Cursor::new(vec![]),
-        ));
+    for d in ["usr", "usr/lib", "usr/lib/firmware", "usr/lib/firmware/amdgpu"] {
+        items.push((cpio::newc::Builder::new(d).mode(0o040755), io::Cursor::new(vec![])));
     }
     for n in VIOLA {
         let name = format!("viola_{n}.bin");
@@ -87,17 +70,9 @@ pub fn viola(var: Option<&Path>, initrd: &Path) -> Option<PathBuf> {
         if let Some(k) = kept.as_ref().filter(|k| !has_viola(k, Some(fw))) {
             let ok = remount_rw()
                 && VIOLA.iter().all(|n| {
-                    copy(
-                        &fw.join(format!("viola_{n}.bin")),
-                        &k.join(format!("viola_{n}.bin")),
-                        0o644,
-                    )
-                    .is_ok()
+                    copy(&fw.join(format!("viola_{n}.bin")), &k.join(format!("viola_{n}.bin")), 0o644).is_ok()
                 });
-            log!(
-                "{} the Viola GPU firmware in /var",
-                if ok { "kept" } else { "could not keep" }
-            );
+            log!("{} the Viola GPU firmware in /var", if ok { "kept" } else { "could not keep" });
         }
         Some(fw.to_path_buf())
     } else {

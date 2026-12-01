@@ -58,17 +58,11 @@ pub fn entries(dir: &Path) -> Vec<(PathBuf, BLSEntry)> {
 }
 
 pub fn entries_dir() -> Option<PathBuf> {
-    ["boot/loader/entries", "loader/entries"]
-        .iter()
-        .map(|d| Path::new(MNT).join(d))
-        .find(|d| d.is_dir())
+    ["boot/loader/entries", "loader/entries"].iter().map(|d| Path::new(MNT).join(d)).find(|d| d.is_dir())
 }
 
 pub fn options(e: &BLSEntry) -> Vec<String> {
-    e.options
-        .iter()
-        .flat_map(|v| value(v).split_whitespace().map(String::from))
-        .collect()
+    e.options.iter().flat_map(|v| value(v).split_whitespace().map(String::from)).collect()
 }
 
 /// The same entry after updates: ostree's deployment, composefs' image, else the file name.
@@ -80,18 +74,11 @@ pub fn entry_id(conf: &Path, e: &BLSEntry) -> String {
         .and_then(|l| Some(l.file_name()?.to_string_lossy().into_owned()));
     deployment
         .or_else(|| arg("composefs=").map(String::from))
-        .unwrap_or_else(|| {
-            conf.file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
-        })
+        .unwrap_or_else(|| conf.file_stem().unwrap_or_default().to_string_lossy().into_owned())
 }
 
 pub fn title(conf: &Path, e: &BLSEntry) -> String {
-    e.title
-        .as_ref()
-        .map_or_else(|| conf.display().to_string(), |t| value(t).to_string())
+    e.title.as_ref().map_or_else(|| conf.display().to_string(), |t| value(t).to_string())
 }
 
 /// ps5boot.entry=: a number from 1, or an id from ps5boot-entries.txt.
@@ -105,8 +92,7 @@ pub fn pick<'a>(list: &'a [(PathBuf, BLSEntry)], want: &str, dir: &Path) -> &'a 
         Some(x) => x,
         None => {
             log!("no BLS entry {want}; booting the default one");
-            list.first()
-                .unwrap_or_else(|| fail(format!("no BLS entries in {}", dir.display())))
+            list.first().unwrap_or_else(|| fail(format!("no BLS entries in {}", dir.display())))
         }
     }
 }
@@ -116,17 +102,12 @@ pub fn deployment_stage1(options: &[String]) -> Option<PathBuf> {
     let root = options
         .iter()
         .find_map(|a| a.strip_prefix("ostree="))
-        .map_or_else(
-            || PathBuf::from(MNT),
-            |p| Path::new(MNT).join(p.trim_start_matches('/')),
-        );
+        .map_or_else(|| PathBuf::from(MNT), |p| Path::new(MNT).join(p.trim_start_matches('/')));
     Some(root.join("usr/lib/ps5-boot/stage1.img")).filter(|f| f.is_file())
 }
 
 /// Relative to /boot, which may be a directory of the root.
 pub fn resolve(p: &str) -> Option<PathBuf> {
     let p = p.trim_start_matches('/');
-    [Path::new(MNT).join("boot").join(p), Path::new(MNT).join(p)]
-        .into_iter()
-        .find(|f| f.is_file())
+    [Path::new(MNT).join("boot").join(p), Path::new(MNT).join(p)].into_iter().find(|f| f.is_file())
 }
