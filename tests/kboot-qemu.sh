@@ -243,7 +243,7 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
     [ $ok = 0 ] || { echo "$name: $ok"; sed "s/\x1b\[[0-9;]*[a-zA-Z]//g" "$W/serial" | grep -aE "kboot|Command line|panic|Failed|Timed out|root|composefs" | tail -40; return 1; }
     [[ "$args" == *kboot.entry=* ]] || grep -q "kboot: menu through $ui" "$W/serial" ||
         { echo "$name: the menu did not use $ui"; return 1; }
-    grep -qE "$want" "$W/serial" || { echo "$name: no '$want'"; tail -40 "$W/serial"; return 1; }
+    grep -qE "$want" "$W/serial" || { echo "$name: no '$want'"; grep -a "kboot:" "$W/serial"; tail -40 "$W/serial"; return 1; }
     echo "$name: $(grep -oE "$want" "$W/serial" | tail -1)"
 }
 
@@ -272,7 +272,9 @@ if [ -n "${OVMF_SB:-}" ] && [ -n "${OVMF:-}" ]; then
     # shim's MOK list, which this firmware does not have.)
     SB=1 FW=uefi run sb-own "KBOOT-QEMU-FINAL.*kboot-test=own" "kboot.root=LABEL=kroot kboot.entry=0-own"
     grep -q "kboot: locked down" "$OUT/sb-own.log" || { echo "sb-own: not locked down"; exit 1; }
-    SB=1 FW=uefi run sb-unsigned "kexec refused [^ ]*vmlinuz-unsigned" "kboot.root=LABEL=kroot kboot.entry=0-unsigned"
+    # Kernel messages printed from their own thread would split kboot's line.
+    SB=1 FW=uefi run sb-unsigned "kexec refused [^ ]*vmlinuz-unsigned" \
+        "kboot.root=LABEL=kroot kboot.entry=0-unsigned loglevel=1"
     # SHIM=<shimx64.efi signed by Microsoft>: started through it, kboot
     # boots the distribution's kernel, whose CA shim hands on.
     [ -z "${SHIM:-}" ] || SB=shim FW=uefi run sb-shim "KBOOT-QEMU-FINAL.*kboot-test=final" "kboot.root=LABEL=kroot"
