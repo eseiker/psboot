@@ -1,5 +1,5 @@
 //! Roots: finding, mounting and listing them.
-use crate::{MNT, bls};
+use crate::{MNT, bls, log};
 use ps5_bootc_common::gpt;
 use ps5_bootc_common::probe::{Fs, probe};
 use ps5_bootc_common::root::{Disks, Part, Sysfs};
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 /// A file system with BLS entries on it.
 pub fn bootable(dev: &Path) -> bool {
     fs::create_dir_all(MNT).ok();
-    if mount(dev, libc::MS_RDONLY).is_err() {
+    if peek(dev).is_err() {
         return false;
     }
     let ok = bls::found();
@@ -53,10 +53,33 @@ pub fn mount(dev: &Path, flags: libc::c_ulong) -> io::Result<()> {
 }
 
 pub fn mount_at(dev: &Path, at: &str, flags: libc::c_ulong) -> io::Result<()> {
+    mount_with(dev, at, flags, None)
+}
+
+/// Read-only on /mnt without replaying a journal or log: looking at every
+/// file system must not write to them (a system that hibernated, say). The
+/// one that boots is mounted again with mount().
+pub fn peek(dev: &Path) -> io::Result<()> {
+    let keep = match probe(dev).map(|f| f.kind) {
+        Some("ext4") => Some("noload"),
+        Some("xfs") => Some("norecovery"),
+        Some("btrfs") => Some("rescue=nologreplay"),
+        _ => None,
+    };
+    mount_with(dev, MNT, libc::MS_RDONLY, keep).or_else(|e| {
+        if let Some(k) = keep {
+            log!("{}: no {k} ({e}); mounting it read-only as it is", dev.display());
+        }
+        mount(dev, libc::MS_RDONLY)
+    })
+}
+
+fn mount_with(dev: &Path, at: &str, flags: libc::c_ulong, data: Option<&str>) -> io::Result<()> {
     let fstype = probe(dev).map_or("ext4", |f| f.kind);
     let c = |s: &str| CString::new(s).unwrap();
-    let dev = c(dev.to_str().unwrap_or_default());
-    let r = unsafe { libc::mount(dev.as_ptr(), c(at).as_ptr(), c(fstype).as_ptr(), flags, std::ptr::null()) };
+    let (dev, data) = (c(dev.to_str().unwrap_or_default()), data.map(c));
+    let data = data.as_ref().map_or(std::ptr::null(), |d| d.as_ptr().cast());
+    let r = unsafe { libc::mount(dev.as_ptr(), c(at).as_ptr(), c(fstype).as_ptr(), flags, data) };
     if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
@@ -97,7 +120,7 @@ pub fn scan(each: &mut dyn FnMut(&Path)) -> Vec<Root> {
     let mut roots = vec![];
     for dev in Sysfs.devices() {
         let Some(f) = probe(&dev) else { continue };
-        if mount(&dev, libc::MS_RDONLY).is_err() {
+        if peek(&dev).is_err() {
             continue;
         }
         let list = bls::entries();
