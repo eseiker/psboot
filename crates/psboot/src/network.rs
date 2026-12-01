@@ -4,6 +4,7 @@
 //! are relative to it too, and are fetched when one boots.
 use crate::{Feature, Opts, Platform, log};
 use psboot_core::disk::{self, Root};
+use psboot_core::icon::Look;
 use psboot_net::{self as net, http};
 use std::path::Path;
 use std::sync::Mutex;
@@ -81,7 +82,8 @@ impl Feature for Network {
             Ok(Ok(url)) => {
                 log!("network: entries from {url}");
                 self.0.lock().unwrap().base = Some(url);
-                disk::dir_root(Path::new(DIR), "Network")
+                let look = Look::system("network", "Network", 0x2f7d6d);
+                disk::dir_root(Path::new(DIR), "Network", &look)
                     .map(|r| Root { spec: "net".into(), ..r })
                     .into_iter()
                     .collect()

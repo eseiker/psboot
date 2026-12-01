@@ -178,17 +178,13 @@ pub fn spec(dev: &Path, part: Option<&Part>, f: &Fs) -> String {
     }
 }
 
-/// A directory with BLS entries (fetched from the network, say) as a root.
-pub fn dir_root(dir: &Path, name: &str) -> Option<Root> {
+/// A directory with BLS entries (fetched from the network, say) as a root, each entry looking like `look`.
+pub fn dir_root(dir: &Path, name: &str, look: &icon::Look) -> Option<Root> {
     fs::create_dir_all(MNT).ok();
     mount(dir, 0).ok()?;
     let entries: Vec<Entry> = bls::entries()
         .iter()
-        .map(|(c, e)| Entry {
-            id: bls::entry_id(c, e),
-            title: bls::title(c, e),
-            look: icon::look(Path::new(MNT), None),
-        })
+        .map(|(c, e)| Entry { id: bls::entry_id(c, e), title: bls::title(c, e), look: look.clone() })
         .collect();
     umount(c"/mnt");
     let spec = dir.display().to_string();

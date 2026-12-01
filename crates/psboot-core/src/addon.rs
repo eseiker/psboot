@@ -3,7 +3,9 @@
 //! root, or put in the initramfs when it is made. An addon turns features
 //! on: `etc/psboot/features/<name>` names one and lists modules to load that
 //! no device asks for; kernel modules, firmware and other files come along.
-//! One made for another kernel is left out.
+//! One made for another kernel is left out. Themes and icon packs in
+//! `psboot/themes/` and `psboot/icons/`, and the theme's name in
+//! `psboot/theme`, are copied to where the menu looks for them.
 use crate::{cpio, log};
 use std::fs;
 use std::io::{self, Read};
@@ -12,6 +14,8 @@ use std::sync::Mutex;
 
 pub const DIR: &str = "psboot/addons";
 const FEATURES: &str = "etc/psboot/features";
+/// Where themes and icon packs are, from the initramfs, addons or file systems.
+pub const SHARE: &str = "usr/share/psboot";
 
 /// The archives unpacked so far, by file name.
 static DONE: Mutex<Vec<String>> = Mutex::new(vec![]);
@@ -34,6 +38,18 @@ fn load_into(top: &Path, root: &Path, kver: &str) -> Vec<String> {
         .filter(|p| p.to_str().is_some_and(|s| s.ends_with(".cpio") || s.ends_with(".cpio.zst")))
         .collect();
     files.sort();
+    for d in ["themes", "icons"] {
+        for e in fs::read_dir(top.join("psboot").join(d)).into_iter().flatten().flatten() {
+            let to = root.join(SHARE).join(d).join(e.file_name());
+            if e.path().is_dir() && !to.exists() && copy(&e.path(), &to).is_ok() {
+                log!("{d}: {}", e.file_name().to_string_lossy());
+            }
+        }
+    }
+    let theme = root.join("etc/psboot/theme");
+    if !theme.exists() && fs::create_dir_all(root.join("etc/psboot")).is_ok() {
+        let _ = fs::copy(top.join("psboot/theme"), theme);
+    }
     let mut new = vec![];
     for f in files {
         let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -64,6 +80,20 @@ fn unpack(f: &Path, root: &Path, kver: &str) -> io::Result<()> {
         return Err(io::Error::other(format!("its modules are for {k}, this kernel is {kver}")));
     }
     cpio::unpack(&entries, root).map(|_| ())
+}
+
+/// Files and directories, no links, none over 16 MB.
+fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for e in fs::read_dir(from)?.flatten() {
+        let (t, dst) = (e.file_type()?, to.join(e.file_name()));
+        if t.is_dir() {
+            copy(&e.path(), &dst)?;
+        } else if t.is_file() && e.metadata()?.len() <= 16 << 20 {
+            fs::copy(e.path(), dst)?;
+        }
+    }
+    Ok(())
 }
 
 /// Every frame, as zstd -T0 may write more than one.
@@ -107,9 +137,14 @@ mod tests {
         let old = cpio::write([Entry::new("lib/modules/5.0.0/kernel/x.ko", FILE | 0o644, ko)]);
         fs::write(top.join(DIR).join("20-old.cpio"), old).unwrap();
         fs::write(top.join(DIR).join("README"), "not an addon").unwrap();
+        fs::create_dir_all(top.join("psboot/themes/dark/icons")).unwrap();
+        fs::write(top.join("psboot/themes/dark/icons/fedora.svg"), "<svg/>").unwrap();
+        fs::write(top.join("psboot/theme"), "dark\n").unwrap();
         assert_eq!(load_into(&top, &root, "6.1.0"), ["10-net.cpio.zst"]);
         assert_eq!(fs::read(root.join("lib/modules/6.1.0/kernel/r8169.ko")).unwrap(), ko);
         assert!(!root.join("lib/modules/5.0.0").exists());
+        assert!(root.join(SHARE).join("themes/dark/icons/fedora.svg").exists());
+        assert_eq!(fs::read_to_string(root.join("etc/psboot/theme")).unwrap(), "dark\n");
         assert!(load_into(&top, &root, "6.1.0").is_empty());
         fs::remove_dir_all(dir).unwrap();
     }

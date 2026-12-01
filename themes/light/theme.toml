@@ -1,0 +1,14 @@
+# Light grey, a ring round the picked icon.
+[background]
+top = "#f4f5f7"
+bottom = "#d9dce2"
+vignette = 0.25
+
+[colors]
+text = "#1d1f23"
+dim = "#5f6670"
+selection = "#2f6fed"
+selection_alpha = 0.9
+
+[layout]
+selection = "ring"

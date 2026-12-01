@@ -1,7 +1,7 @@
 //! How an entry looks in the menu: .VolumeIcon.{png,svg,icns} on its file
-//! system, as macOS and rEFInd have it; else its os-release LOGO from the
-//! entry's hicolor icon theme or pixmaps; else none, and the menu draws a
-//! letter in its ANSI_COLOR.
+//! system, as macOS and rEFInd have it; else the theme's icon for one of its
+//! ids; else its os-release LOGO from the entry's hicolor icon theme or
+//! pixmaps; else none, and the menu draws a letter in its ANSI_COLOR.
 use crate::{MNT, uki::osrel};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -14,6 +14,17 @@ pub struct Look {
     pub color: Option<u32>,
     /// A PNG, SVG or ICNS file's bytes.
     pub icon: Option<Vec<u8>>,
+    /// The icon is the file system's own (.VolumeIcon), before a theme's.
+    pub own: bool,
+    /// Names a theme's icons go by: os-release ID with VARIANT_ID, ID, ID_LIKE; or "network", "locked".
+    pub ids: Vec<String>,
+}
+
+impl Look {
+    /// A theme's icon, else a letter on `color`.
+    pub fn system(id: &str, name: &str, color: u32) -> Look {
+        Look { name: name.into(), color: Some(color), ids: vec![id.into()], ..Default::default() }
+    }
 }
 
 const MAX: u64 = 2 << 20;
@@ -23,14 +34,20 @@ const MAX: u64 = 2 << 20;
 pub fn look(tree: &Path, uki: Option<&str>) -> Look {
     let rel = ["etc/os-release", "usr/lib/os-release"].iter().find_map(|f| read(tree, f));
     let rel = rel.map(|b| String::from_utf8_lossy(&b).into_owned()).or(uki.map(String::from)).unwrap_or_default();
-    let icon = [".VolumeIcon.png", ".VolumeIcon.svg", ".VolumeIcon.icns"]
-        .iter()
-        .find_map(|f| read(Path::new(MNT), f))
-        .or_else(|| logo(tree, osrel(&rel, "LOGO")?));
+    let own = [".VolumeIcon.png", ".VolumeIcon.svg", ".VolumeIcon.icns"].iter().find_map(|f| read(Path::new(MNT), f));
+    let key = |k| osrel(&rel, k).unwrap_or_default();
+    let id = key("ID");
+    let ids = [(!key("VARIANT_ID").is_empty()).then(|| format!("{id}-{}", key("VARIANT_ID")))]
+        .into_iter()
+        .flatten()
+        .chain([id].into_iter().chain(key("ID_LIKE").split_whitespace()).filter(|s| !s.is_empty()).map(String::from))
+        .collect();
     Look {
-        name: osrel(&rel, "NAME").unwrap_or_default().to_string(),
+        name: key("NAME").to_string(),
         color: osrel(&rel, "ANSI_COLOR").and_then(ansi),
-        icon,
+        own: own.is_some(),
+        icon: own.or_else(|| logo(tree, osrel(&rel, "LOGO")?)),
+        ids,
     }
 }
 

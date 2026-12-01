@@ -27,8 +27,9 @@ PS5 stage-1 (`ps5boot`) is psboot with the PS5's part on top.
 - The menu: every root's entries as icons, the default one highlighted,
   picked with arrows and Enter, a mouse, a touchpad or a tablet; `c` opens
   a shell. An entry's icon is `.VolumeIcon.png`, `.svg` or `.icns` at the
-  top of its file system, else its os-release `LOGO`, else a letter in its
-  `ANSI_COLOR`. It draws on `/dev/fb0`, else through KMS; without either,
+  top of its file system, else the theme's for its os-release `ID`, else
+  its os-release `LOGO`, else a letter in its `ANSI_COLOR`. Themes change
+  the colours, background, fonts and icons (below). It draws on `/dev/fb0`, else through KMS; without either,
   text on the serial console with the terminal's arrow keys and Enter.
 
 ## Use it
@@ -97,6 +98,36 @@ psboot.url=http://10.0.0.1/psboot/entries.txt
   loader/entries/fedora.conf   linux /vmlinuz, initrd /initramfs.img
   vmlinuz, initramfs.img
 ```
+
+Themes: `psboot/themes/<name>/theme.toml` on any file system psboot looks
+at, picked with `psboot.theme=<name>` or a file `psboot/theme` holding the
+name. What a theme leaves out is the built-in one's; `themes/` has two.
+
+```toml
+[background]
+top = "#3a3f47"        # a gradient, darker at the corners
+bottom = "#16181c"
+vignette = 0.45
+image = "bg.png"       # or a picture (PNG, SVG) covering the screen
+[colors]
+text = "#f5f6f8"
+dim = "#a3a9b3"
+selection = "#ffffff"
+selection_alpha = 0.14
+[layout]
+selection = "tile"     # tile, ring or underline
+icon = 150             # px at 1080 lines
+title = false
+[fonts]
+regular = "a.ttf"
+bold = "b.ttf"
+[icons]
+packs = "mine"         # psboot/icons/mine/ after the theme's own icons/
+```
+
+Icons are `<id>.svg` or `<id>.png`, by os-release `ID` with `VARIANT_ID`
+(`fedora-kinoite.svg`), `ID`, then `ID_LIKE`; `network.svg` and
+`locked.svg` replace psboot's own.
 
 A board whose U-Boot has no UEFI (`bootefi`) starts the other two, for
 example from `extlinux/extlinux.conf` on its boot partition:

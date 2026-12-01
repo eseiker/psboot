@@ -23,10 +23,6 @@ impl Canvas {
         Canvas { w, h, px: vec![0; w * h] }
     }
 
-    pub fn fill(&mut self, color: u32) {
-        self.px.fill(color);
-    }
-
     fn blend(&mut self, x: i64, y: i64, color: u32, a: f32) {
         if x < 0 || y < 0 || x as usize >= self.w || y as usize >= self.h || a <= 0.0 {
             return;
@@ -37,6 +33,15 @@ impl Canvas {
 
     /// A box with round corners of radius `r`, edges smoothed.
     pub fn rounded(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32, alpha: f32) {
+        self.boxed(x, y, w, h, r, None, color, alpha);
+    }
+
+    /// The same box's edge, `line` px wide, inside it.
+    pub fn outline(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, line: f32, color: u32, alpha: f32) {
+        self.boxed(x, y, w, h, r, Some(line), color, alpha);
+    }
+
+    fn boxed(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, line: Option<f32>, color: u32, alpha: f32) {
         let r = r.min(w / 2.0).min(h / 2.0);
         for py in y.floor() as i64..(y + h).ceil() as i64 {
             for px in x.floor() as i64..(x + w).ceil() as i64 {
@@ -46,8 +51,38 @@ impl Canvas {
                 let dy = (y + r - cy).max(cy - (y + h - r)).max(0.0);
                 let edge = (dx * dx + dy * dy).sqrt() - r;
                 let inside = (x - cx).max(cx - x - w).max(y - cy).max(cy - y - h);
-                let cover = (0.5 - edge.max(inside)).clamp(0.0, 1.0);
-                self.blend(px, py, color, cover * alpha);
+                let d = edge.max(inside);
+                let d = line.map_or(d, |l| (d + l / 2.0).abs() - l / 2.0);
+                self.blend(px, py, color, (0.5 - d).clamp(0.0, 1.0) * alpha);
+            }
+        }
+    }
+
+    /// Part of a ring round (cx, cy) of radius `r` and `line` px, from the top clockwise, `part` of the way round.
+    pub fn arc(&mut self, cx: f32, cy: f32, r: f32, line: f32, part: f32, color: u32, alpha: f32) {
+        let o = r + line;
+        for py in (cy - o).floor() as i64..(cy + o).ceil() as i64 {
+            for px in (cx - o).floor() as i64..(cx + o).ceil() as i64 {
+                let (dx, dy) = (px as f32 + 0.5 - cx, py as f32 + 0.5 - cy);
+                let turn = (dx.atan2(-dy) / std::f32::consts::TAU).rem_euclid(1.0);
+                if turn <= part {
+                    let d = ((dx * dx + dy * dy).sqrt() - r).abs() - line / 2.0;
+                    self.blend(px, py, color, (0.5 - d).clamp(0.0, 1.0) * alpha);
+                }
+            }
+        }
+    }
+
+    /// A gradient from `top` to `bottom`, darker towards the corners by `vignette`.
+    pub fn gradient(&mut self, top: u32, bottom: u32, vignette: f32) {
+        let (w, h) = (self.w as f32, self.h as f32);
+        for y in 0..self.h {
+            let row = mix(top, bottom, y as f32 / h.max(1.0));
+            let ny = (y as f32 + 0.5) / h * 2.0 - 1.0;
+            for x in 0..self.w {
+                let nx = (x as f32 + 0.5) / w * 2.0 - 1.0;
+                let dark = (vignette * (nx * nx + ny * ny) * 0.5).min(1.0);
+                self.px[y * self.w + x] = mix(row, 0, dark);
             }
         }
     }
@@ -119,6 +154,15 @@ impl Fonts {
     pub fn new() -> Fonts {
         let load = |b: &[u8]| Font::from_bytes(b, FontSettings::default()).expect("built-in font");
         Fonts { fonts: [load(REGULAR), load(SEMIBOLD)], glyphs: HashMap::new() }
+    }
+
+    /// A theme's, else the built-in ones.
+    pub fn with(own: Option<&(Vec<u8>, Vec<u8>)>) -> Fonts {
+        let load = |b: &[u8]| Font::from_bytes(b, FontSettings::default());
+        match own.map(|(r, b)| (load(r), load(b))) {
+            Some((Ok(r), Ok(b))) => Fonts { fonts: [r, b], glyphs: HashMap::new() },
+            _ => Fonts::new(),
+        }
     }
 
     fn glyph(&mut self, bold: bool, c: char, size: f32) -> &(Metrics, Vec<u8>) {
