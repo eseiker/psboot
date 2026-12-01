@@ -1,0 +1,68 @@
+//! Kernels kexec_file_load cannot take as they are: arm64's takes a plain
+//! Image, not Image.gz (Debian, Ubuntu) or an EFI zboot image (Fedora).
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+/// `kernel`, else its Image unpacked to `dir`.
+pub fn plain(kernel: &Path, dir: &Path) -> io::Result<PathBuf> {
+    let mut head = [0u8; 32];
+    let n = File::open(kernel)?.read(&mut head)?;
+    let head = &head[..n];
+    let (data, kind) = if head.starts_with(&[0x1f, 0x8b]) {
+        (fs::read(kernel)?, "gzip".to_string())
+    } else if head.len() == 32 && head.starts_with(b"MZ") && &head[4..8] == b"zimg" {
+        // The zboot header: payload offset and size, then the compression.
+        let u = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().unwrap()) as usize;
+        let kind = String::from_utf8_lossy(&head[24..32]).trim_end_matches('\0').to_string();
+        let all = fs::read(kernel)?;
+        let (at, len) = (u(8), u(12));
+        let data = all.get(at..at + len).ok_or_else(|| io::Error::other("zboot payload past the end"))?;
+        (data.to_vec(), kind)
+    } else {
+        return Ok(kernel.to_path_buf());
+    };
+    let mut out = vec![];
+    match kind.as_str() {
+        "gzip" => flate2::read::MultiGzDecoder::new(&data[..]).read_to_end(&mut out)?,
+        k if k.starts_with("zstd") => {
+            ruzstd::decoding::StreamingDecoder::new(&data[..]).map_err(io::Error::other)?.read_to_end(&mut out)?
+        }
+        k => return Err(io::Error::other(format!("{}: {k} compression", kernel.display()))),
+    };
+    fs::create_dir_all(dir)?;
+    let p = dir.join("Image");
+    fs::write(&p, out)?;
+    Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn unpack() {
+        let dir = std::env::temp_dir().join(format!("psboot-image-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
+        gz.write_all(b"ARM64 IMAGE").unwrap();
+        let gz = gz.finish().unwrap();
+        fs::write(dir.join("vmlinuz"), &gz).unwrap();
+        assert_eq!(fs::read(plain(&dir.join("vmlinuz"), &dir.join("a")).unwrap()).unwrap(), b"ARM64 IMAGE");
+        // zboot: the gzip data, then its size (which the header leaves out).
+        let mut z = vec![0u8; 64];
+        z[..2].copy_from_slice(b"MZ");
+        z[4..8].copy_from_slice(b"zimg");
+        z[8..12].copy_from_slice(&64u32.to_le_bytes());
+        z[12..16].copy_from_slice(&(gz.len() as u32).to_le_bytes());
+        z[24..28].copy_from_slice(b"gzip");
+        z.extend(&gz);
+        z.extend(11u32.to_le_bytes());
+        fs::write(dir.join("zboot"), &z).unwrap();
+        assert_eq!(fs::read(plain(&dir.join("zboot"), &dir.join("b")).unwrap()).unwrap(), b"ARM64 IMAGE");
+        fs::write(dir.join("bzImage"), b"MZ\0\0HdrS").unwrap();
+        assert_eq!(plain(&dir.join("bzImage"), &dir.join("c")).unwrap(), dir.join("bzImage"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "psboot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+psboot-bt.workspace = true
+psboot-core.workspace = true
+psboot-ui.workspace = true
+libc.workspace = true

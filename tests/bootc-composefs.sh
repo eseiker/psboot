@@ -6,7 +6,7 @@
 set -euo pipefail
 OUT="$(realpath -m "$1")"
 BASE="${BASE:-quay.io/fedora/fedora-bootc:45}"
-TAG=localhost/kboot-composefs
+TAG=localhost/psboot-composefs
 
 podman build -t "$TAG" -f - <<CONTAINERFILE
 FROM $BASE

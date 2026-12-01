@@ -6,15 +6,15 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/eseiker/kboot"
+repository = "https://github.com/eseiker/psboot"
 publish = false
 
 [workspace.dependencies]
-kboot = { path = "crates/kboot" }
-kboot-blk = { path = "crates/kboot-blk" }
-kboot-bt = { path = "crates/kboot-bt" }
-kboot-core = { path = "crates/kboot-core" }
-kboot-ui = { path = "crates/kboot-ui" }
+psboot = { path = "crates/psboot" }
+psboot-blk = { path = "crates/psboot-blk" }
+psboot-bt = { path = "crates/psboot-bt" }
+psboot-core = { path = "crates/psboot-core" }
+psboot-ui = { path = "crates/psboot-ui" }
 libc = "0.2"
 serde_json = "1"
 

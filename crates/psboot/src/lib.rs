@@ -1,0 +1,360 @@
+//! A kexec boot loader: finds the roots and their BLS entries, shows a menu
+//! when there is a screen, kexecs into the entry picked. What a machine
+//! needs on top is its [`Platform`].
+pub use psboot_bt as bt;
+pub use psboot_core::{MNT, bls, cmdline, disk, kexec, log, luks, lvm, modules, name, set_name};
+pub use psboot_ui as ui;
+
+use disk::Root;
+use std::cell::RefCell;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::exit;
+use std::thread::sleep;
+use std::time::Duration;
+
+pub fn fail(msg: impl std::fmt::Display) -> ! {
+    ui::quiet(false);
+    log!("{msg}");
+    // When it is init, its end panics the kernel, which does not wait for the console.
+    unsafe { libc::tcdrain(1) };
+    exit(1)
+}
+
+/// What the kernel command line asks of the boot loader: <prefix>.root=,
+/// .entry=, .menu=, .wait=, .shell; `pass` is for the entry's kernel.
+pub struct Opts {
+    pub root: Option<String>,
+    pub entry: Option<String>,
+    /// Seconds the boot menu waits; 0: no menu.
+    pub menu: u64,
+    pub wait: Option<u64>,
+    pub shell: bool,
+    pub pass: Vec<String>,
+}
+
+pub fn opts(prefix: &str) -> Opts {
+    let mut o = Opts { root: None, entry: None, menu: 8, wait: None, shell: false, pass: vec![] };
+    for arg in cmdline().split_whitespace() {
+        let (k, v) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
+        match (k.strip_prefix(prefix).and_then(|k| k.strip_prefix('.')), v) {
+            (Some("root"), Some(v)) => o.root = Some(v.into()),
+            (Some("entry"), Some(v)) => o.entry = Some(v.into()),
+            (Some("menu"), Some(v)) => o.menu = v.parse().unwrap_or(o.menu),
+            (Some("wait"), Some(v)) => o.wait = v.parse().ok(),
+            (Some("shell"), None) => o.shell = true,
+            _ => match (k, v) {
+                // "--" would hand the rest to systemd.
+                ("--" | "rw" | "ro" | "rootwait", None) => {}
+                (
+                    "root" | "rootflags" | "rootfstype" | "ostree" | "init" | "rdinit" | "initrd" | "BOOT_IMAGE",
+                    Some(_),
+                ) => {}
+                _ => o.pass.push(arg.into()),
+            },
+        }
+    }
+    o
+}
+
+/// The entry picked, about to be kexec'd.
+pub struct Boot {
+    pub dev: PathBuf,
+    /// How <prefix>.root= names the root.
+    pub spec: String,
+    pub id: String,
+    pub title: String,
+    pub kernel: PathBuf,
+    pub initrd: PathBuf,
+    /// The entry's own, then `extra`.
+    pub options: Vec<String>,
+    /// Kernel arguments from the boot loader's command line and the platform.
+    pub extra: Vec<String>,
+}
+
+/// What a machine adds. Every hook has a default that does nothing.
+pub trait Platform: Sync {
+    /// Kernel arguments are <prefix>.root= and so on.
+    fn prefix(&self) -> &'static str {
+        "psboot"
+    }
+
+    /// Over the menu.
+    fn title(&self) -> &str {
+        "psboot"
+    }
+
+    /// No menu this time, whatever the command line says.
+    fn no_menu(&self) -> bool {
+        false
+    }
+
+    /// Whether this initramfs has drivers for `group`: "menu" (screen and
+    /// input) or "bt" (Bluetooth adapters).
+    fn has_modules(&self, _group: &str) -> bool {
+        true
+    }
+
+    /// Loads them; returns the ones that failed.
+    fn load_modules(&self, _group: &str) -> Vec<String> {
+        vec![]
+    }
+
+    /// Pairings besides the BlueZ ones on the roots.
+    fn bt_keys(&self) -> Vec<bt::Key> {
+        vec![]
+    }
+
+    /// The root to boot when nothing is picked in the menu.
+    fn find_root(&self, o: &Opts) -> PathBuf {
+        find_root(o)
+    }
+
+    /// Every root found; returns kernel arguments for the entry, unless the
+    /// command line has them already.
+    fn scanned(&self, _roots: &[Root]) -> Vec<String> {
+        vec![]
+    }
+
+    /// The root is mounted on /mnt: change the entry, keep files there.
+    fn prepare(&self, _b: &mut Boot) {}
+
+    /// Last chance to boot it another way; returns when it does not.
+    fn before_kexec(&self, _b: &Boot) {}
+
+    /// Menu items under the entries.
+    fn menu_items(&self) -> Vec<String> {
+        vec![]
+    }
+
+    /// Item `i` of [`Platform::menu_items`] was picked.
+    fn menu_item(&self, i: usize) -> ! {
+        fail(format!("no menu item {i}"))
+    }
+}
+
+/// No platform: drivers built in, or modules for [`modules::autoload`].
+pub struct Generic;
+
+impl Platform for Generic {
+    /// Bluetooth HID is no device's driver.
+    fn load_modules(&self, group: &str) -> Vec<String> {
+        if group == "bt" {
+            modules::modprobe(&["hidp"]);
+        }
+        vec![]
+    }
+}
+
+/// <prefix>.root= when given, else the first root by its partition type;
+/// it may be on LVM, or in an encrypted volume it asks the passphrase of.
+pub fn find_root(o: &Opts) -> PathBuf {
+    let wait = o.wait.unwrap_or(30);
+    let mut asked = false;
+    for _ in 0..wait {
+        lvm::activate();
+        let dev = match &o.root {
+            Some(r) => disk::find(r),
+            None => disk::by_type(),
+        };
+        if let Some(d) = dev {
+            return d;
+        }
+        if !asked && !luks::locked().is_empty() {
+            asked = true;
+            if unlock(name()) {
+                continue;
+            }
+        }
+        sleep(Duration::from_secs(1));
+    }
+    if let Some(r) = &o.root
+        && let Some(d) = disk::by_type()
+    {
+        log!("no {r}; booting {} by its partition type", d.display());
+        return d;
+    }
+    fail(format!("no root found after {wait}s"))
+}
+
+/// Asks for a passphrase until a locked LUKS volume opens with it, then
+/// makes the logical volumes on what opened; false when none did.
+pub fn unlock(title: &str) -> bool {
+    let mut note = String::new();
+    for _ in 0..3 {
+        let locked = luks::locked();
+        if locked.is_empty() {
+            return false;
+        }
+        let names: Vec<String> = locked
+            .iter()
+            .map(|v| if v.label.is_empty() { v.dev.display().to_string() } else { v.label.clone() })
+            .collect();
+        let label = format!("Passphrase for {}", names.join(", "));
+        log!("{label}?");
+        let Some(pass) = ui::ask(title, &label, &note) else { return false };
+        let mut opened = false;
+        for v in &locked {
+            match v.open(pass.as_bytes()) {
+                Ok(o) => opened |= o,
+                Err(e) => log!("{}: {e}", v.dev.display()),
+            }
+        }
+        if opened {
+            lvm::activate();
+            return true;
+        }
+        log!("wrong passphrase");
+        note = "Wrong passphrase".into();
+    }
+    false
+}
+
+enum Pick {
+    Entry(PathBuf, String),
+    Unlock,
+    Default,
+}
+
+/// The boot menu: the root and entry number picked; `secs` None for no countdown.
+fn menu(p: &dyn Platform, roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick {
+    let mut items = vec![];
+    let mut at = vec![];
+    for r in roots {
+        for (n, e) in r.entries.iter().enumerate() {
+            items.push(ui::Item { title: e.title.clone(), root: r.name.clone(), look: e.look.clone() });
+            at.push((r.dev.clone(), (n + 1).to_string()));
+        }
+    }
+    let entries = items.len();
+    let locked = !luks::locked().is_empty();
+    if locked {
+        let look = ui::Look { name: "Locked".into(), color: Some(0x6b7280), icon: None };
+        items.push(ui::Item { title: "Unlock encrypted volumes".into(), root: String::new(), look });
+    }
+    if items.is_empty() {
+        return Pick::Default;
+    }
+    let ours = items.len();
+    items.extend(p.menu_items().into_iter().map(|title| ui::Item {
+        title,
+        root: String::new(),
+        look: ui::Look::default(),
+    }));
+    let default = roots.iter().take_while(|r| r.dev != dev).map(|r| r.entries.len()).sum::<usize>();
+    let kmsg = RefCell::new(bt::Kmsg::open());
+    let lockdown = kexec::locked_down().then(|| "Secure Boot: only signed kernels boot".to_string());
+    let notes = || {
+        let mut k = kmsg.borrow_mut();
+        k.read();
+        let (status, failed) = (bt::status(), bt::failed());
+        (!status.is_empty())
+            .then(|| format!("Bluetooth: {status}"))
+            .into_iter()
+            .chain(k.1.iter().filter(|_| failed).cloned())
+            .chain(bt::trace())
+            .chain(lockdown.clone())
+            .collect()
+    };
+    match ui::choose(p.title(), &items, default.min(entries.saturating_sub(1)), secs, &notes) {
+        ui::Choice::Boot(i) if i >= ours => p.menu_item(i - ours),
+        ui::Choice::Boot(i) if i >= entries => Pick::Unlock,
+        ui::Choice::Boot(i) => {
+            let (d, n) = at[i].clone();
+            Pick::Entry(d, n)
+        }
+        ui::Choice::Shell => fail("shell from the boot menu"),
+    }
+}
+
+/// Boots. Returns only by exiting, for the init to drop to a shell.
+pub fn run(p: &'static dyn Platform) -> ! {
+    let o = opts(p.prefix());
+    if kexec::locked_down() {
+        log!("locked down (Secure Boot): kexec boots only signed kernels");
+    }
+    let screen = (o.menu > 0 && o.entry.is_none() && !o.shell && !p.no_menu() && p.has_modules("menu"))
+        .then(|| ui::start(move || p.load_modules("menu")));
+    let pairings = p.bt_keys();
+    let mut dev = p.find_root(&o);
+    fs::create_dir_all(MNT).ok();
+    lvm::activate();
+    let mut stored = vec![];
+    let mut roots = disk::scan(&mut |m| stored.extend(bt::keys_bluez(m)));
+    let args = p.scanned(&roots);
+    let mut want = o.entry.clone().unwrap_or_else(|| "1".into());
+    if let Some(mut s) = screen {
+        let mut keys = pairings;
+        for k in stored {
+            if !keys.iter().any(|x| x.peer == k.peer) {
+                keys.push(k);
+            }
+        }
+        if p.has_modules("bt") {
+            bt::start(keys, move || p.load_modules("bt"));
+        }
+        let mut secs = Some(o.menu);
+        while s.up() {
+            match menu(p, &roots, &dev, secs) {
+                Pick::Entry(d, n) => {
+                    (dev, want) = (d, n);
+                    break;
+                }
+                Pick::Unlock => {
+                    if unlock(p.title()) {
+                        roots = disk::scan(&mut |_| {});
+                    }
+                    secs = None;
+                }
+                Pick::Default => break,
+            }
+        }
+    }
+    // A read-only device (LVM, LUKS) cannot replay a journal.
+    disk::mount(&dev, libc::MS_RDONLY)
+        .or_else(|_| disk::peek(&dev))
+        .unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
+    if o.shell {
+        fail(format!("{}.shell is set; root is mounted on /mnt", p.prefix()));
+    }
+
+    let list = bls::entries();
+    let (conf, e) = bls::pick(&list, &want).unwrap_or_else(|e| fail(format!("{e} on {}", dev.display())));
+    let (kernel, initrd) = bls::boot_files(conf, e).unwrap_or_else(|e| fail(e));
+    let mut options = bls::options(e);
+    let key = |a: &str| a.split_once('=').map_or(a, |(k, _)| k).to_string();
+    let given = |a: &String| o.pass.iter().any(|x| key(x) == key(a));
+    let mut extra = vec![];
+    for a in o.pass.iter().chain(args.iter().filter(|a| !given(a))) {
+        if !options.contains(a) && !extra.contains(a) {
+            extra.push(a.clone());
+        }
+    }
+    if !options.iter().chain(&extra).any(|a| a.starts_with("root=")) {
+        extra.extend(disk::gpt_auto_root(&dev));
+    }
+    options.extend(extra.iter().cloned());
+    let spec = roots.iter().find(|r| r.dev == dev).map_or_else(|| dev.display().to_string(), |r| r.spec.clone());
+    let mut b =
+        Boot { spec, id: bls::entry_id(conf, e), title: bls::title(conf, e), dev, kernel, initrd, options, extra };
+    p.prepare(&mut b);
+    p.before_kexec(&b);
+    log!("booting {}", b.title);
+    if !b.extra.is_empty() {
+        log!("extra kernel arguments: {}", b.extra.join(" "));
+    }
+    let initrd = luks::with_keys(&b.initrd).unwrap_or_else(|e| fail(format!("cannot add the passphrases: {e}")));
+    let err = kexec::exec(&b.kernel, &initrd, &b.options.join(" "), &bt::stop).unwrap_err();
+    let unsigned = matches!(
+        err.raw_os_error(),
+        Some(libc::EPERM | libc::EKEYREJECTED | libc::ENOKEY | libc::EBADMSG | libc::ENODATA)
+    );
+    if unsigned && kexec::locked_down() {
+        fail(format!(
+            "kexec refused {} ({err}): the kernel is locked down (Secure Boot) and loads only kernels signed by \
+             a key it trusts: built in, in the firmware's db, or in shim's MOK list",
+            b.kernel.display()
+        ));
+    }
+    fail(format!("kexec failed for {}: {err}", conf.display()))
+}
