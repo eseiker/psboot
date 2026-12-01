@@ -14,7 +14,14 @@
 # of its own enrolled: kboot's UKI and one entry signed with it, one not;
 # SHIM=<shimx64.efi> one more with that key in shim's MOK list. The
 # pointer run picks an entry with a click of QEMU's virtio tablet.
-# Usage: tests/kboot-qemu.sh <kboot, static> <dir with boot/vmlinuz-* and (usr/)lib/modules/*> <out>
+# KBOOT_OUT=<build/kboot.sh's out> adds two with its files, each picking
+# the second entry of a root on btrfs on NVMe, with drivers kboot loads
+# itself: "pc", where OVMF starts the UKI with its arguments as load options
+# (as efibootmgr --unicode gives them), keys on a USB keyboard; "board", its
+# kernel and initrd started without UEFI (on arm64 with a device tree, as
+# U-Boot would), no screen, the menu and keys on the serial console.
+# On arm64 (ARCH=aarch64, default: this machine's) OVMF is AAVMF; no BIOS, Secure Boot or LUKS runs.
+# Usage: tests/kboot-qemu.sh <kboot, static> <dir with boot/vmlinuz-* or (usr/)lib/modules/*/vmlinuz, and the modules> <out>
 # KVM=1 uses /dev/kvm.
 set -euo pipefail
 
@@ -27,8 +34,27 @@ W="$(mktemp -d)"
 trap 'kill "$(cat "$W/pid" 2>/dev/null)" 2>/dev/null || true; rm -rf "$W"' EXIT
 mkdir -p "$OUT"
 
-VMLINUZ="$(ls "$TREE"/boot/vmlinuz-* | head -1)"
-KVER="${VMLINUZ##*/vmlinuz-}"
+ARCH="${ARCH:-$(uname -m)}"
+first() { for f in "$@"; do [ -e "$f" ] && echo "$f" && return; done; }
+VMLINUZ="$(first "$TREE"/boot/vmlinuz-* "$TREE"/usr/lib/modules/*/vmlinuz)"
+KVER="$(basename "$(first "$TREE"/usr/lib/modules/* "$TREE"/lib/modules/*)")"
+# What QEMU's -kernel and the firmware start: arm64's Image.gz is no PE
+# file, and QEMU unpacks no zstd zboot image. Entries keep $VMLINUZ for kboot.
+KERNEL="$VMLINUZ" PE="$VMLINUZ"
+if [ "$ARCH" = aarch64 ]; then
+    KERNEL="$W/Image"
+    bash "$HERE/../build/unpack-kernel.sh" "$VMLINUZ" > "$KERNEL"
+    [ "$(dd if="$VMLINUZ" bs=1 skip=4 count=4 status=none | tr -d "\0")" = zimg ] || PE="$KERNEL"
+fi
+if [ "$ARCH" = aarch64 ]; then
+    EFI=aa64 BOOTEFI=BOOTAA64.EFI ROOT_TYPE=B921B045-1DF0-41C3-AF44-4C6F280D3FAE GPU=virtio-gpu-pci CON=ttyAMA0
+    # AAVMF 2025.11 hangs on an emulated -cpu max.
+    QEMU=(qemu-system-aarch64 -M virt -cpu cortex-a72)
+else
+    EFI=x64 BOOTEFI=BOOTX64.EFI ROOT_TYPE=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709 GPU=virtio-vga CON=ttyS0
+    QEMU=(qemu-system-x86_64)
+fi
+[ -n "${KVM:-}" ] && QEMU+=(-enable-kvm -cpu host)
 # Newer distributions keep modules in /usr/lib/modules.
 MODS="$TREE"
 [ -d "$TREE/usr/lib/modules/$KVER" ] && MODS="$TREE/usr"
@@ -42,9 +68,9 @@ base() {
 
 mkdir -p "$W/mods"
 i=0
-# vfat's default iocharset is a module on most distribution kernels.
+# vfat and its default iocharset are modules on most distribution kernels.
 # dm-crypt finds its ciphers by name, which needs no modprobe when they are loaded.
-for m in virtio-gpu virtio_input nls_iso8859-1 dm-crypt xts aesni-intel; do modprobe -S "$KVER" -d "$MODS" --show-depends $m 2>/dev/null; done |
+for m in virtio-gpu virtio_input vfat nls_iso8859-1 dm-crypt xts aesni-intel; do modprobe -S "$KVER" -d "$MODS" --show-depends $m 2>/dev/null || true; done |
     awk '$1 == "insmod" && !seen[$2]++' | while read -r _ ko _; do
     i=$((i + 1))
     case "$ko" in
@@ -97,7 +123,7 @@ cat > "$W/root/boot/loader/entries/test.conf" <<CONF
 title kboot test entry
 linux /boot/vmlinuz
 initrd /boot/final.img
-options console=ttyS0 kboot-test=final
+options console=$CON kboot-test=final
 CONF
 # Under Secure Boot: the same kernel unsigned, and signed with the test's
 # own key. Their names sort after test.conf.
@@ -108,7 +134,7 @@ if [ -n "${OVMF_SB:-}" ]; then
     sbattach --remove "$W/root/boot/vmlinuz-unsigned" > /dev/null
     sbsign --key "$W/db.key" --cert "$W/db.crt" --output "$W/root/boot/vmlinuz-own" "$W/root/boot/vmlinuz-unsigned" 2> /dev/null
     for k in unsigned own; do
-        printf '%s\n' "title $k kernel" "linux /boot/vmlinuz-$k" "initrd /boot/final.img" "options console=ttyS0 kboot-test=$k" \
+        printf '%s\n' "title $k kernel" "linux /boot/vmlinuz-$k" "initrd /boot/final.img" "options console=$CON kboot-test=$k" \
             > "$W/root/boot/loader/entries/0-$k.conf"
     done
 fi
@@ -119,8 +145,8 @@ mkfs.ext4 -q -L kroot -d "$W/root" "$W/root.img"
 # entry naming a UKI and giving no options, and a UKI of its own (type 2).
 uki() { # <out> <name> <version> <kboot-test value>
     printf '%s\n' ID=kboottest "PRETTY_NAME=\"$2\"" "VERSION_ID=$3" > "$W/osrel"
-    ukify build --linux "$VMLINUZ" --initrd "$W/final.img" --os-release "@$W/osrel" \
-        --cmdline "console=ttyS0 kboot-test=$4" --output "$1" > /dev/null
+    ukify build --efi-arch $EFI --linux "$PE" --initrd "$W/final.img" --os-release "@$W/osrel" \
+        --cmdline "console=$CON kboot-test=$4" --output "$1" > /dev/null
 }
 uki "$W/entry.efi" "kboot UKI entry" 1 uki-entry
 uki "$W/type2.efi" "kboot UKI type 2" 2 uki-type2
@@ -129,7 +155,7 @@ uki /EFI/bootc/entry.efi
 sort-key bootc-kboottest-0
 version 1
 CONF
-truncate -s 96M "$W/esp.img"
+truncate -s 256M "$W/esp.img"
 mkfs.vfat -n KESP "$W/esp.img" > /dev/null
 mmd -i "$W/esp.img" ::/EFI ::/EFI/Linux ::/EFI/bootc ::/loader ::/loader/entries
 mcopy -i "$W/esp.img" "$W/entry.efi" ::/EFI/bootc/entry.efi
@@ -153,7 +179,7 @@ if [ -n "${CRYPT:-}" ]; then
         --iter-time 200 --label kcrypt --key-file - "$loop"
     uuid="$($SUDO cryptsetup luksUUID "$loop")"
     printf '%s\n' "title kboot encrypted entry" "linux /boot/${VMLINUZ##*/}" "initrd /boot/final.img" \
-        "options console=ttyS0 kboot-test=crypt rd.luks.uuid=$uuid" > "$W/croot/boot/loader/entries/crypt.conf"
+        "options console=$CON kboot-test=crypt rd.luks.uuid=$uuid" > "$W/croot/boot/loader/entries/crypt.conf"
     printf %s "$PASS" | $SUDO cryptsetup open --key-file - "$loop" "$vg-crypt"
     $SUDO pvcreate -q "/dev/mapper/$vg-crypt"
     $SUDO vgcreate -q "$vg" "/dev/mapper/$vg-crypt"
@@ -171,12 +197,12 @@ fi
 uefi_disk() { # <kernel arguments>
     local sign=()
     [ -z "${SB:-}" ] || sign=(--secureboot-private-key "$W/db.key" --secureboot-certificate "$W/db.crt")
-    ukify build --linux "$VMLINUZ" --initrd "$W/kboot.img" --cmdline "$1" "${sign[@]}" --output "$W/kboot.efi" > /dev/null
+    ukify build --efi-arch $EFI --linux "$PE" --initrd "$W/kboot.img" --cmdline "$1" "${sign[@]}" --output "$W/kboot.efi" > /dev/null
     rm -f "$W/boot.img"
-    truncate -s 64M "$W/boot.img"
+    truncate -s 160M "$W/boot.img"
     mkfs.vfat -n KBOOT "$W/boot.img" > /dev/null
     mmd -i "$W/boot.img" ::/EFI ::/EFI/BOOT
-    local vars="${OVMF_VARS:-${OVMF%/*}/OVMF_VARS_4M.fd}" g=6b6f6f74-0000-4000-8000-000000000001
+    local g=6b6f6f74-0000-4000-8000-000000000001
     if [ "${SB:-}" = shim ]; then
         # Microsoft's keys start the distribution's shim, which starts kboot
         # by the test's key in its MOK list.
@@ -185,13 +211,21 @@ uefi_disk() { # <kernel arguments>
         virt-fw-vars -i "${OVMF%/*}/OVMF_VARS_4M.ms.fd" -o "$W/vars.fd" --add-mok $g "$W/db.crt" > /dev/null 2>&1
         return
     fi
-    mcopy -i "$W/boot.img" "$W/kboot.efi" ::/EFI/BOOT/BOOTX64.EFI
+    mcopy -i "$W/boot.img" "$W/kboot.efi" "::/EFI/BOOT/$BOOTEFI"
     if [ -n "${SB:-}" ]; then
-        virt-fw-vars -i "$vars" -o "$W/vars.fd" --set-pk $g "$W/db.crt" --add-kek $g "$W/db.crt" --add-db $g "$W/db.crt" \
+        virt-fw-vars -i "$(vars_in)" -o "$W/vars.fd" --set-pk $g "$W/db.crt" --add-kek $g "$W/db.crt" --add-db $g "$W/db.crt" \
             --sb > /dev/null 2>&1
     else
-        cp "$vars" "$W/vars.fd"
+        vars
     fi
+}
+
+vars_in() {
+    echo "${OVMF_VARS:-$(first "${OVMF%/*}"/OVMF_VARS_4M.fd "${OVMF%/*}"/AAVMF_VARS.fd)}"
+}
+
+vars() {
+    cp "$(vars_in)" "$W/vars.fd"
 }
 
 # kboot on a FAT partition of an MBR disk, started by SYSLINUX.
@@ -209,12 +243,46 @@ bios_disk() { # <kernel arguments>
     dd if="$SYSLINUX/mbr/mbr.bin" of="$W/boot.img" bs=440 count=1 conv=notrunc status=none
 }
 
-run() { # <name> <what the serial log must show at the end> <extra kernel arguments>; FW=uefi|bios: from a disk
-    local name="$1" want="$2" args="$3" ok=0 ui=fb n=0 boot
-    local cmdline="console=ttyS0 panic=-1 kboot.menu=6 $args"
+# A PC's disk: GPT, a btrfs root partition with two entries.
+pc_disk() {
+    mkdir -p "$W/pc/boot/loader/entries"
+    cp "$VMLINUZ" "$W/pc/boot/vmlinuz"
+    cp "$W/final.img" "$W/pc/boot/final.img"
+    for v in 1 2; do
+        printf '%s\n' "title kboot PC entry $v" "version $v" "linux /boot/vmlinuz" "initrd /boot/final.img" \
+            "options console=$CON kboot-test=pc-$v" > "$W/pc/boot/loader/entries/pc-$v.conf"
+    done
+    truncate -s 200M "$W/pcroot.img"
+    mkfs.btrfs -q -L pcroot --rootdir "$W/pc" "$W/pcroot.img"
+    truncate -s 256M "$W/pc.img"
+    printf 'label: gpt\nstart=2048, size=409600, type=%s\n' "$ROOT_TYPE" | sfdisk -q "$W/pc.img"
+    dd if="$W/pcroot.img" of="$W/pc.img" bs=512 seek=2048 conv=notrunc status=none
+}
+
+run() { # <name> <what the serial log must show at the end> <extra kernel arguments>; FW=uefi|bios: from a disk, FW=pc|board: KBOOT_OUT
+    local name="$1" want="$2" args="$3" ok=0 ui=fb n=0 boot keys="" gpu=(-device "$GPU") serial=(-serial "file:$W/serial")
+    local cmdline="console=$CON panic=-1 kboot.menu=6 $args"
+    local disks=(-drive "file=$W/root.img,format=raw,if=virtio" -drive "file=$W/esp.img,format=raw,if=virtio"
+        ${BOOTC_DISK:+-drive "file=$BOOTC_DISK,format=raw,if=virtio,snapshot=on"}
+        ${CRYPT:+-drive "file=$W/crypt.img,format=raw,if=virtio,snapshot=on"})
     [[ "$args" == *kboot.ui=kms* ]] && ui=kms
-    rm -f "$W/serial" "$W/qmp"
-    if [ -n "${FW:-}" ]; then
+    rm -f "$W/serial" "$W/qmp" "$W/console"
+    if [[ "${FW:-}" = pc || "${FW:-}" = board ]]; then
+        disks=(-drive "file=$W/pc.img,format=raw,if=none,id=pc" -device "nvme,drive=pc,serial=kboot")
+    fi
+    if [ "${FW:-}" = pc ]; then
+        vars
+        boot=(-kernel "$KBOOT_OUT/kboot-$ARCH.efi" -append "$cmdline"
+            -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF" -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd")
+        # No PS/2 keyboard: the keys go to the USB one. AAVMF's virtio-gpu has no framebuffer for the OS; ramfb has.
+        if [ "$ARCH" = aarch64 ]; then gpu=(-device ramfb); else disks+=(-machine i8042=off); fi
+        disks+=(-device qemu-xhci -device usb-kbd)
+        keys=right,ret
+    elif [ "${FW:-}" = board ]; then
+        boot=(-kernel "$KBOOT_OUT/kboot-$ARCH.linux" -initrd "$KBOOT_OUT/kboot-$ARCH.initrd" -append "$cmdline")
+        gpu=() ui=serial
+        serial=(-chardev "socket,id=con,path=$W/console,server=on,wait=off,logfile=$W/serial" -serial chardev:con)
+    elif [ -n "${FW:-}" ]; then
         boot=(-drive "file=$W/boot.img,format=raw,if=none,id=boot" -device "virtio-blk-pci,drive=boot,bootindex=0")
         if [ "$FW" = uefi ]; then
             uefi_disk "$cmdline"
@@ -227,35 +295,44 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
             bios_disk "$cmdline"
         fi
     else
-        boot=(-kernel "$VMLINUZ" -initrd "$W/kboot.img" -append "$cmdline")
+        boot=(-kernel "$KERNEL" -initrd "$W/kboot.img" -append "$cmdline")
     fi
-    qemu-system-x86_64 -m 2048 -smp 2 ${KVM:+-enable-kvm -cpu host} -no-reboot -display none -device virtio-vga \
-        -device virtio-tablet-pci \
-        -drive "file=$W/root.img,format=raw,if=virtio" -drive "file=$W/esp.img,format=raw,if=virtio" \
-        ${BOOTC_DISK:+-drive "file=$BOOTC_DISK,format=raw,if=virtio,snapshot=on"} \
-        ${CRYPT:+-drive "file=$W/crypt.img,format=raw,if=virtio,snapshot=on"} "${boot[@]}" \
-        -serial "file:$W/serial" -qmp "unix:$W/qmp,server,nowait" -pidfile "$W/pid" -daemonize
+    "${QEMU[@]}" -m 2048 -smp 2 -no-reboot -display none "${gpu[@]}" -device virtio-tablet-pci "${disks[@]}" "${boot[@]}" \
+        "${serial[@]}" -qmp "unix:$W/qmp,server,nowait" -pidfile "$W/pid" -daemonize
     # An entry given on the command line skips the menu.
-    [[ "$args" == *kboot.entry=* ]] || TYPE="${TYPE:-}" POINT="${POINT:-}" python3 "$HERE/qemu-shots.py" "$W/qmp" "$W/serial" "$OUT/$name" || ok=$?
+    if [ "$ui" = serial ]; then
+        python3 "$HERE/serial-keys.py" "$W/console" '\x1b[B\r' || ok=$?
+    elif [[ "$args" != *kboot.entry=* ]]; then
+        TYPE="${TYPE:-}" POINT="${POINT:-}" python3 "$HERE/qemu-shots.py" "$W/qmp" "$W/serial" "$OUT/$name" $keys || ok=$?
+    fi
     while kill -0 "$(cat "$W/pid" 2>/dev/null)" 2>/dev/null; do
         [ $((n += 1)) -lt 300 ] || { kill "$(cat "$W/pid")"; ok=timeout; }
         sleep 1
     done
     cp "$W/serial" "$OUT/$name.log"
-    [ $ok = 0 ] || { echo "$name: $ok"; sed "s/\x1b\[[0-9;]*[a-zA-Z]//g" "$W/serial" | grep -aE "kboot|Command line|panic|Failed|Timed out|root|composefs" | tail -40; return 1; }
-    [[ "$args" == *kboot.entry=* ]] || grep -q "kboot: menu through $ui" "$W/serial" ||
-        { echo "$name: the menu did not use $ui"; return 1; }
+    [ $ok = 0 ] || { echo "$name: $ok"; sed "s/\x1b\[[0-9;]*[a-zA-Z]//g" "$W/serial" | grep -aE "kboot|Command line|EFI|Bds|panic|Failed|Timed out|root|composefs|drm|fb" | tail -40; return 1; }
+    local menu="kboot: menu through $ui"
+    [ "$ui" = serial ] && menu="kboot: no screen; the boot menu on the serial console"
+    # Kernels without FB_DEVICE (Fedora's) have no /dev/fb0.
+    grep -q "kboot: no fb menu: No such file" "$W/serial" && [ "$ui" = fb ] && menu="kboot: menu through kms"
+    [[ "$args" == *kboot.entry=* ]] || grep -q "$menu" "$W/serial" ||
+        { echo "$name: the menu did not use $ui"; grep -a "kboot: \(no \|menu\)" "$W/serial"; return 1; }
     grep -qE "$want" "$W/serial" || { echo "$name: no '$want'"; grep -a "kboot:" "$W/serial"; tail -40 "$W/serial"; return 1; }
     echo "$name: $(grep -oE "$want" "$W/serial" | tail -1)"
 }
 
-run fb "KBOOT-QEMU-FINAL.*kboot-test=final" "kboot.root=LABEL=kroot"
-run kms "KBOOT-QEMU-FINAL.*kboot-test=final" "kboot.root=LABEL=kroot kboot.ui=kms"
+# arm64 (emulated: GitHub's arm runners have no KVM) only runs what differs
+# by architecture: a UKI's zboot kernel unpacked for kexec, and the pc and
+# board runs below.
 run uki "KBOOT-QEMU-FINAL.*kboot-test=uki-entry" "kboot.root=LABEL=KESP"
-# Any entry but the highlighted one.
-POINT=1 run pointer "KBOOT-QEMU-FINAL.*kboot-test=(own|unsigned|uki-entry|uki-type2)" "kboot.root=LABEL=kroot"
-run uki-type2 "KBOOT-QEMU-FINAL.*kboot-test=uki-type2" "kboot.root=LABEL=KESP kboot.entry=2"
-if [ -n "${OVMF:-}" ]; then
+if [ "$ARCH" != aarch64 ]; then
+    run fb "KBOOT-QEMU-FINAL.*kboot-test=final" "kboot.root=LABEL=kroot"
+    run kms "KBOOT-QEMU-FINAL.*kboot-test=final" "kboot.root=LABEL=kroot kboot.ui=kms"
+    # Any entry but the highlighted one.
+    POINT=1 run pointer "KBOOT-QEMU-FINAL.*kboot-test=(own|unsigned|uki-entry|uki-type2)" "kboot.root=LABEL=kroot"
+    run uki-type2 "KBOOT-QEMU-FINAL.*kboot-test=uki-type2" "kboot.root=LABEL=KESP kboot.entry=2"
+fi
+if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ]; then
     # fb0 and KMS both find virtio-gpu's output unlit after it took over from the firmware's.
     FW=uefi run uefi "KBOOT-QEMU-FINAL.*kboot-test=final" "kboot.root=LABEL=kroot"
     FW=uefi run uefi-kms "KBOOT-QEMU-FINAL.*kboot-test=final" "kboot.root=LABEL=kroot kboot.ui=kms"
@@ -282,6 +359,11 @@ if [ -n "${OVMF_SB:-}" ] && [ -n "${OVMF:-}" ]; then
     # SHIM=<shimx64.efi signed by Microsoft>: started through it, kboot
     # boots the distribution's kernel, whose CA shim hands on.
     [ -z "${SHIM:-}" ] || SB=shim FW=uefi run sb-shim "KBOOT-QEMU-FINAL.*kboot-test=final" "kboot.root=LABEL=kroot"
+fi
+if [ -n "${KBOOT_OUT:-}" ]; then
+    pc_disk
+    [ -z "${OVMF:-}" ] || FW=pc run pc "KBOOT-QEMU-FINAL.*kboot-test=pc-1" ""
+    FW=board run board "KBOOT-QEMU-FINAL.*kboot-test=pc-1" ""
 fi
 [ -z "${BOOTC_DISK:-}" ] && exit
 # kboot passes arguments it does not know on to the entry; the entry has

@@ -45,7 +45,7 @@ pub fn gpt_auto_root(dev: &Path) -> Option<String> {
         table
             .iter()
             .any(|e| Sysfs.partition(&disk, e.n).as_deref() == Some(dev))
-            .then(|| table.iter().find(|e| e.kind == gpt::ROOT_X86_64).map(|e| format!("root=PARTUUID={}", e.uuid)))?
+            .then(|| table.iter().find(|e| e.kind == gpt::ROOT).map(|e| format!("root=PARTUUID={}", e.uuid)))?
     })
 }
 

@@ -16,6 +16,7 @@ pub fn load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
             .status()?;
         return if st.success() { Ok(()) } else { Err(io::Error::other("kexec -l failed")) };
     }
+    let kernel = crate::image::plain(kernel, Path::new("/tmp/kboot"))?;
     let (k, i) = (File::open(kernel)?, File::open(initrd)?);
     let c = CString::new(cmdline).map_err(io::Error::other)?;
     let r = unsafe {

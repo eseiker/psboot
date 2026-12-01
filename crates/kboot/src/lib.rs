@@ -2,7 +2,7 @@
 //! when there is a screen, kexecs into the entry picked. What a machine
 //! needs on top is its [`Platform`].
 pub use kboot_bt as bt;
-pub use kboot_core::{MNT, bls, cmdline, disk, kexec, log, luks, lvm, name, set_name};
+pub use kboot_core::{MNT, bls, cmdline, disk, kexec, log, luks, lvm, modules, name, set_name};
 pub use kboot_ui as ui;
 
 use disk::Root;
@@ -133,10 +133,18 @@ pub trait Platform: Sync {
     }
 }
 
-/// No platform: any machine with its drivers built in.
+/// No platform: drivers built in, or modules for [`modules::autoload`].
 pub struct Generic;
 
-impl Platform for Generic {}
+impl Platform for Generic {
+    /// Bluetooth HID is no device's driver.
+    fn load_modules(&self, group: &str) -> Vec<String> {
+        if group == "bt" {
+            modules::modprobe(&["hidp"]);
+        }
+        vec![]
+    }
+}
 
 /// <prefix>.root= when given, else the first root by its partition type;
 /// it may be on LVM, or in an encrypted volume it asks the passphrase of.

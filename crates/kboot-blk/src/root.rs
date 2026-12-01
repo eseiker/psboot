@@ -1,7 +1,7 @@
 //! Finding a root: file systems by LABEL= and UUID=, GPT partitions by
 //! PARTLABEL= and PARTUUID=, then by partition type. Stage-1 and the
 //! payload each say where the disks are ([`Disks`]).
-use crate::gpt::{self, ESP, Entry, LINUX_DATA, ROOT_X86_64, XBOOTLDR};
+use crate::gpt::{self, ESP, Entry, LINUX_DATA, ROOT, XBOOTLDR};
 use crate::probe::{Fs, probe};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ pub const M2_ROOT: &str = "ps5root-m2";
 pub const M2_ESP: &str = "ps5esp-m2";
 
 /// Where BLS entries may be: /boot on its own first, then a root.
-pub const TYPES: [&str; 4] = [XBOOTLDR, ESP, ROOT_X86_64, LINUX_DATA];
+pub const TYPES: [&str; 4] = [XBOOTLDR, ESP, ROOT, LINUX_DATA];
 
 pub struct Part {
     pub dev: PathBuf,
@@ -158,8 +158,7 @@ mod tests {
         let img = std::env::temp_dir().join(format!("ps5-bootc-common-colocated-{}", std::process::id()));
         fs::File::create(&img).unwrap().set_len(64 << 20).unwrap();
         let mut c = Command::new("sfdisk").arg("--quiet").arg(&img).stdin(Stdio::piped()).spawn().unwrap();
-        let table =
-            format!("label: gpt\nsize=8MiB, type={ROOT_X86_64}\nsize=8MiB, type={ESP}\nsize=8MiB, type={ESP}\n");
+        let table = format!("label: gpt\nsize=8MiB, type={ROOT}\nsize=8MiB, type={ESP}\nsize=8MiB, type={ESP}\n");
         c.stdin.take().unwrap().write_all(table.as_bytes()).unwrap();
         assert!(c.wait().unwrap().success());
         let d = Image(img.clone());

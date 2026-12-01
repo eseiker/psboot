@@ -2,10 +2,12 @@
 keeps the last one before, checks it shows the menu's background colour.
 TYPE=<text> types it, then Enter, when kboot asks for a passphrase.
 POINT=1 points QEMU's tablet at the entry right of the highlighted one, and clicks.
-Usage: qemu-shots.py <qmp socket> <serial log> <out, without extension>"""
+With <key>,... it presses those keys once the menu has shown for a while.
+Usage: qemu-shots.py <qmp socket> <serial log> <out, without extension> [<keys>]"""
 import json, os, socket, struct, sys, time, zlib
 
 qmp, serial, out = sys.argv[1:4]
+keys = sys.argv[4] if len(sys.argv) > 4 else None
 for _ in range(100):
     if os.path.exists(qmp):
         break
@@ -81,6 +83,11 @@ while time.time() < end:
             os.replace(n, out + ".ppm")
             if pointing and click_next(w, h, px):
                 pointing = False
+            # The keyboard's driver comes after the menu's first picture.
+            if keys and menus == 4:
+                for k in keys.split(","):
+                    cmd("send-key", keys=[{"type": "qcode", "data": k}])
+                    time.sleep(0.3)
     time.sleep(0.5)
 else:
     sys.exit("no 'kboot: booting' in time")

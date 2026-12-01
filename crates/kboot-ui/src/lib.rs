@@ -9,7 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
@@ -60,17 +60,29 @@ pub fn start(load: impl FnOnce() -> Vec<String> + Send + 'static) -> Screen {
 }
 
 impl Screen {
-    /// Whether a TV shows the console.
+    /// Whether a TV shows the console, or it is a serial port.
     pub fn up(&mut self) -> bool {
         if let Some(t) = self.0.take() {
             self.1 = t.join().unwrap_or(false);
-            if !self.1 {
+            if !self.1 && serial() {
+                log!("no screen; the boot menu on the serial console");
+                self.1 = true;
+            } else if !self.1 {
                 quiet(false);
                 log!("no screen; no boot menu");
             }
         }
         self.1
     }
+}
+
+/// /dev/console is a serial port: the last console= is no virtual terminal.
+fn serial() -> bool {
+    let active = fs::read_to_string("/sys/class/tty/console/active").unwrap_or_default();
+    active
+        .split_whitespace()
+        .last()
+        .is_some_and(|c| !c.strip_prefix("tty").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
 }
 
 static QUIET: AtomicBool = AtomicBool::new(false);
@@ -82,7 +94,8 @@ pub fn quiet(on: bool) {
 }
 
 fn connected() -> bool {
-    Path::new("/sys/class/graphics/fb0").exists()
+    // A console on a framebuffer; a kernel without FB_DEVICE has no /proc/fb.
+    fs::read_to_string("/proc/fb").map_or(true, |s| !s.trim().is_empty())
         && fs::read_dir("/sys/class/drm")
             .into_iter()
             .flatten()
@@ -178,7 +191,60 @@ struct Dev {
     track: pointer::Track,
 }
 
-struct Inputs(Vec<Dev>);
+/// Keys from a terminal on a serial console.
+fn term_keys(b: &[u8]) -> Vec<Key> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        let k = match &b[i..] {
+            [0x1b, b'[' | b'O', c, ..] => {
+                i += 2;
+                match c {
+                    b'A' => Key::Up,
+                    b'B' => Key::Down,
+                    b'C' => Key::Right,
+                    b'D' => Key::Left,
+                    b'H' => Key::First,
+                    b'F' => Key::Last,
+                    _ => Key::Other,
+                }
+            }
+            [b'\r' | b'\n', ..] => Key::Boot,
+            [b'c', ..] => Key::Shell,
+            _ => Key::Other,
+        };
+        out.push(k);
+        i += 1;
+    }
+    out
+}
+
+/// The serial console, read a key at a time, and how it was before.
+struct Term(File, libc::termios);
+
+impl Term {
+    fn open() -> Option<Term> {
+        let f = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open("/dev/console").ok()?;
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(f.as_raw_fd(), &mut t) } != 0 {
+            return None;
+        }
+        let mut raw = t;
+        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+        raw.c_iflag &= !libc::ICRNL;
+        unsafe { libc::tcsetattr(f.as_raw_fd(), libc::TCSANOW, &raw) };
+        Some(Term(f, t))
+    }
+}
+
+impl Drop for Term {
+    fn drop(&mut self) {
+        unsafe { libc::tcsetattr(self.0.as_raw_fd(), libc::TCSANOW, &self.1) };
+    }
+}
+
+/// Event devices, and the serial console's keys for the menu.
+struct Inputs(Vec<Dev>, Option<Term>);
 
 impl Inputs {
     /// Opens event devices it does not have yet; true when there were new ones.
@@ -201,10 +267,24 @@ impl Inputs {
         new
     }
 
+    /// Keys typed on the serial console.
+    fn term(&mut self) -> Vec<Key> {
+        let mut b = [0u8; 64];
+        match &mut self.1 {
+            Some(t) => t.0.read(&mut b).map_or(vec![], |n| term_keys(&b[..n])),
+            None => vec![],
+        }
+    }
+
     /// Type, code, value; and what they did to the cursor.
     fn events(&mut self, wait: Duration, cur: &mut Cursor) -> (Vec<(u16, u16, i32)>, Vec<Act>) {
-        let mut fds: Vec<_> =
-            self.0.iter().map(|d| libc::pollfd { fd: d.file.as_raw_fd(), events: libc::POLLIN, revents: 0 }).collect();
+        let mut fds: Vec<_> = self
+            .0
+            .iter()
+            .map(|d| &d.file)
+            .chain(self.1.as_ref().map(|t| &t.0))
+            .map(|f| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 })
+            .collect();
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, wait.as_millis() as _) };
         let (mut out, mut acts) = (vec![], vec![]);
         self.0.retain_mut(|d| {
@@ -304,7 +384,7 @@ struct Out {
 }
 
 impl Out {
-    fn open(mut tty: File) -> Out {
+    fn open(tty: File) -> Out {
         let key = format!("{}.ui=", name());
         let ui = cmdline().split_whitespace().find_map(|a| a.strip_prefix(&key).map(String::from));
         let order: &[&str] = match ui.as_deref() {
@@ -332,6 +412,10 @@ impl Out {
             }
         }
         big_font(&tty);
+        Out::text(tty)
+    }
+
+    fn text(mut tty: File) -> Out {
         let _ = tty.write_all(b"\x1b[2J");
         Out { tty, pic: None }
     }
@@ -404,12 +488,13 @@ pub fn choose(
     secs: Option<u64>,
     notes: &dyn Fn() -> Vec<String>,
 ) -> Choice {
-    let Ok(tty) = OpenOptions::new().write(true).open(TTY) else {
+    let screen = connected();
+    let Ok(tty) = OpenOptions::new().write(true).open(if screen { TTY } else { "/dev/console" }) else {
         return Choice::Boot(default);
     };
-    let mut out = Out::open(tty);
+    let mut out = if screen { Out::open(tty) } else { Out::text(tty) };
     let mut cur = out.cursor();
-    let mut inputs = Inputs(vec![]);
+    let mut inputs = Inputs(vec![], serial().then(Term::open).flatten());
     inputs.scan();
     let (start, mut sel, mut counting) = (Instant::now(), default, secs.is_some());
     let mut shown = None;
@@ -439,7 +524,8 @@ pub fn choose(
                 _ => out.point(&cur),
             }
         }
-        for k in events.into_iter().filter_map(|(t, c, v)| key(t, c, v)) {
+        let typed = inputs.term();
+        for k in events.into_iter().filter_map(|(t, c, v)| key(t, c, v)).chain(typed) {
             counting = false;
             match k {
                 Key::Up => sel = out.step(sel, items.len(), false),
@@ -479,7 +565,7 @@ pub fn ask(title: &str, label: &str, note: &str) -> Option<String> {
 
 fn ask_screen(tty: File, title: &str, label: &str, note: &str) -> Option<String> {
     let mut out = Out::open(tty);
-    let mut inputs = Inputs(vec![]);
+    let mut inputs = Inputs(vec![], None);
     let mut no_cursor = Cursor::new(0, 0);
     let (mut s, mut shift, mut shown) = (String::new(), false, None);
     let done = loop {
@@ -548,6 +634,10 @@ mod tests {
         assert_eq!(key(1, 0x133, 1), Some(Key::Other));
         assert_eq!(key(3, 0x10, 1), Some(Key::Right));
         assert_eq!(key(1, 0x110, 1), None);
+        assert_eq!(
+            term_keys(b"\x1b[B\x1bOA\x1b[C\rcx"),
+            [Key::Down, Key::Up, Key::Right, Key::Boot, Key::Shell, Key::Other]
+        );
     }
 
     #[test]
