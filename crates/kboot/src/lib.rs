@@ -119,6 +119,16 @@ pub trait Platform: Sync {
 
     /// Last chance to boot it another way; returns when it does not.
     fn before_kexec(&self, _b: &Boot) {}
+
+    /// Menu items under the entries.
+    fn menu_items(&self) -> Vec<String> {
+        vec![]
+    }
+
+    /// Item `i` of [`Platform::menu_items`] was picked.
+    fn menu_item(&self, i: usize) -> ! {
+        fail(format!("no menu item {i}"))
+    }
 }
 
 /// No platform: any machine with its drivers built in.
@@ -164,6 +174,8 @@ fn menu(p: &dyn Platform, screen: ui::Screen, roots: &[Root], dev: &Path, secs: 
     if items.is_empty() {
         return None;
     }
+    let entries = items.len();
+    items.extend(p.menu_items().into_iter().map(|title| ui::Item { title, root: String::new() }));
     let default = roots.iter().take_while(|r| r.dev != dev).map(|r| r.entries.len()).sum::<usize>();
     let kmsg = RefCell::new(bt::Kmsg::open());
     let notes = || {
@@ -177,7 +189,8 @@ fn menu(p: &dyn Platform, screen: ui::Screen, roots: &[Root], dev: &Path, secs: 
             .chain(bt::trace())
             .collect()
     };
-    match ui::choose(p.title(), &items, default.min(items.len() - 1), secs, &notes) {
+    match ui::choose(p.title(), &items, default.min(entries - 1), secs, &notes) {
+        ui::Choice::Boot(i) if i >= entries => p.menu_item(i - entries),
         ui::Choice::Boot(i) => Some(at[i].clone()),
         ui::Choice::Shell => fail("shell from the boot menu"),
     }
