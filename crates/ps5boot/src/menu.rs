@@ -1,6 +1,6 @@
 //! The boot menu on the TV: amdgpu's console, input from evdev (USB
 //! keyboards, DualSense by cable or Bluetooth).
-use ps5_image::kmod;
+use ps5_common::kmod;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;

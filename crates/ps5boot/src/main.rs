@@ -1,6 +1,6 @@
 //! PS5 stage-1: finds the root, picks a BLS entry, kexecs into it (README).
 use boot_loader_spec::{BLSEntry, BLSValue};
-use ps5_image::root::{Disks, Fs, Part, Sysfs, probe};
+use ps5_common::root::{Disks, Fs, Part, Sysfs, probe};
 use std::cmp::Ordering;
 use std::ffi::CString;
 use std::fs::{self, File};
@@ -661,7 +661,7 @@ fn boot() {
                 keys.push(k);
             }
         }
-        bt::start(keys, || ps5_image::kmod::load("bt.list"));
+        bt::start(keys, || ps5_common::kmod::load("bt.list"));
         if let Some((d, n)) = menu(s, &roots, &dev, o.menu) {
             (dev, want) = (d, n);
         }

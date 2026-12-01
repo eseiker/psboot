@@ -2,4 +2,5 @@
 *.img
 *.img.xz
 *.elf
-payload/reinstall/deps/
+target/
+/payload/deps/
