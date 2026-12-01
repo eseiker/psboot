@@ -6,6 +6,7 @@
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { gzipSync, zstdCompressSync } from "node:zlib";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bundledBoot, openDisk } from "unkernel/node";
@@ -36,12 +37,20 @@ mkdirSync(join(root, "loader/entries"), { recursive: true });
 writeFileSync(join(root, "unkernel.wasm"), wasm);
 writeFileSync(join(root, "os.cpio"), cat(bundledBoot(kernel).initrd, cpio([`file test-init ${join(w, "test-init")} 755`])));
 writeFileSync(join(root, "vmlinuz"), "MZ not a kernel");
-const entry = (id, linux, test) =>
+// An arm64 kernel's header, and its initramfs as dracut makes it: an early
+// cpio, zstd, then gzip.
+const image = Buffer.alloc(64);
+image.write("ARM\x64", 0x38, "latin1");
+writeFileSync(join(root, "Image"), image);
+writeFileSync(join(root, "os.zst"),
+  cat(cpio(["dir early 755"]), zstdCompressSync(readFileSync(join(root, "os.cpio"))), Buffer.alloc(4), gzipSync(cpio(["dir late 755"]))));
+const entry = (id, linux, test, initrd = "os.cpio") =>
   writeFileSync(join(root, `loader/entries/${id}.conf`),
-    `title ${id}\nlinux /${linux}\ninitrd /os.cpio\noptions console=hvc0 rdinit=/test-init test=${test}\n`);
+    `title ${id}\nlinux /${linux}\ninitrd /${initrd}\noptions console=hvc0 rdinit=/test-init root=LABEL=psboot-test test=${test}\n`);
 entry("os", "unkernel.wasm", "os");
 entry("again", "unkernel.wasm", "again");
 entry("native", "vmlinuz", "native");
+entry("arm64", "Image", "arm64", "os.zst");
 execFileSync("mkfs.ext4", ["-q", "-L", "psboot-test", "-d", root, join(w, "disk.img"), "64M"]);
 
 async function run(id, until, display) {
@@ -76,10 +85,15 @@ const check = (ok, what) => (ok ? console.log(`\nok: ${what}`) : fails.push(what
 
 let r = await run("os");
 check(r.end.code === 0 && /booted: .*test=os/.test(r.out), "an entry is handed over and boots with its command line");
+check(/booted: .*root=\/dev\/wda /.test(r.out), "root= by its node, which udev does not name by label or UUID");
 check(r.boots.join() === "psboot,unkernel", "psboot, then the entry's kernel");
 
 r = await run("again", (_, boots) => boots.length === 3);
 check(r.boots.join() === "psboot,unkernel,psboot" && /test=again/.test(r.out), "a reboot there comes back to psboot");
+
+r = await run("arm64");
+check(r.boots.join() === "psboot,unkernel, for arm64 Linux" && /booted: .*test=arm64/.test(r.out),
+  "an arm64 kernel's entry boots on unkernel's kernel, with its zstd initramfs");
 
 r = await run("native", (out) => out.includes("will not boot it"));
 check(/will not boot it: no runtime here boots this kernel/.test(r.out) && r.boots.join() === "psboot",
