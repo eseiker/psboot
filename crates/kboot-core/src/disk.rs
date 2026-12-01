@@ -19,8 +19,14 @@ pub fn bootable(dev: &Path) -> bool {
     ok
 }
 
+/// The root spec names; when its entries are not on it (bootc's composefs
+/// backend), the XBOOTLDR or ESP on its disk that has them.
 pub fn find(spec: &str) -> Option<PathBuf> {
-    Sysfs.find(spec, &bootable)
+    let dev = Sysfs.find(spec, &bootable)?;
+    if bootable(&dev) {
+        return Some(dev);
+    }
+    Sysfs.colocated(&dev, &bootable).or(Some(dev))
 }
 
 /// The first root by its partition type: /boot on its own, ESP, root, Linux data.

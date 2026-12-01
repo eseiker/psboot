@@ -59,6 +59,21 @@ pub trait Disks {
         }
     }
 
+    /// The XBOOTLDR, else the ESP, that boots on the disk with dev on it:
+    /// where bootc's composefs backend puts the entries of the root on dev.
+    fn colocated(&self, dev: &Path, boots: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+        self.disks().into_iter().find_map(|(disk, sector)| {
+            let parts: Vec<(PathBuf, Entry)> =
+                gpt::table(&disk, sector).into_iter().filter_map(|e| Some((self.partition(&disk, e.n)?, e))).collect();
+            if !parts.iter().any(|(d, _)| d == dev) {
+                return None;
+            }
+            [XBOOTLDR, ESP]
+                .iter()
+                .find_map(|t| parts.iter().filter(|(_, e)| e.kind == *t).map(|(d, _)| d.clone()).find(|d| boots(d)))
+        })
+    }
+
     /// The first partition of [`TYPES`], in that order, that boots.
     fn by_type(&self, boots: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
         let parts = self.partitions();
@@ -113,5 +128,44 @@ impl Disks for Sysfs {
         let names =
             fs::read_dir(sys()).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
         ordered(names.collect()).into_iter().map(|d| Path::new("/dev").join(d)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    struct Image(PathBuf);
+
+    impl Disks for Image {
+        fn disks(&self) -> Vec<(PathBuf, u64)> {
+            vec![(self.0.clone(), 512)]
+        }
+        fn partition(&self, _: &Path, n: u32) -> Option<PathBuf> {
+            Some(PathBuf::from(format!("/fake/p{n}")))
+        }
+        fn devices(&self) -> Vec<PathBuf> {
+            vec![]
+        }
+    }
+
+    #[test]
+    fn colocated() {
+        let img = std::env::temp_dir().join(format!("ps5-common-colocated-{}", std::process::id()));
+        fs::File::create(&img).unwrap().set_len(64 << 20).unwrap();
+        let mut c = Command::new("sfdisk").arg("--quiet").arg(&img).stdin(Stdio::piped()).spawn().unwrap();
+        let table =
+            format!("label: gpt\nsize=8MiB, type={ROOT_X86_64}\nsize=8MiB, type={ESP}\nsize=8MiB, type={ESP}\n");
+        c.stdin.take().unwrap().write_all(table.as_bytes()).unwrap();
+        assert!(c.wait().unwrap().success());
+        let d = Image(img.clone());
+        let p = |n: u32| PathBuf::from(format!("/fake/p{n}"));
+        assert_eq!(d.colocated(&p(1), &|_| true), Some(p(2)));
+        assert_eq!(d.colocated(&p(1), &|x| x == p(3)), Some(p(3)));
+        assert_eq!(d.colocated(&p(1), &|_| false), None);
+        assert_eq!(d.colocated(Path::new("/fake/other"), &|_| true), None);
+        fs::remove_file(img).unwrap();
     }
 }
