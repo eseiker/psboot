@@ -95,12 +95,16 @@ pub fn quiet(on: bool) {
 
 fn connected() -> bool {
     // A console on a framebuffer; a kernel without FB_DEVICE has no /proc/fb.
-    fs::read_to_string("/proc/fb").map_or(true, |s| !s.trim().is_empty())
-        && fs::read_dir("/sys/class/drm")
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|c| fs::read_to_string(c.path().join("status")).is_ok_and(|s| s.trim() == "connected"))
+    let fb = fs::read_to_string("/proc/fb");
+    let drm: Vec<_> = fs::read_dir("/sys/class/drm").into_iter().flatten().flatten().map(|c| c.path()).collect();
+    if drm.iter().any(|c| fs::read_to_string(c.join("status")).is_ok_and(|s| s.trim() == "connected")) {
+        return fb.map_or(true, |s| !s.trim().is_empty());
+    }
+    // No DRM, and a framebuffer of a driver's own, not the firmware's a DRM
+    // driver will take over (a browser's: unkernel's kwfb).
+    let firmware = ["EFI VGA", "VESA VGA", "simple"];
+    !drm.iter().any(|c| c.join("dev").exists())
+        && fb.is_ok_and(|s| s.lines().any(|l| l.split_once(' ').is_some_and(|(_, n)| !firmware.contains(&n.trim()))))
 }
 
 #[repr(C)]
@@ -489,7 +493,9 @@ pub fn choose(
     notes: &dyn Fn() -> Vec<String>,
 ) -> Choice {
     let screen = connected();
-    let Ok(tty) = OpenOptions::new().write(true).open(if screen { TTY } else { "/dev/console" }) else {
+    // A screen without virtual terminals (unkernel's) has the console only.
+    let open = |p| OpenOptions::new().write(true).open(p);
+    let Ok(tty) = (if screen { open(TTY).or_else(|_| open("/dev/console")) } else { open("/dev/console") }) else {
         return Choice::Boot(default);
     };
     let mut out = if screen { Out::open(tty) } else { Out::text(tty) };

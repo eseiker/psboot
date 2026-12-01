@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>psboot</title>
+<link rel="stylesheet" href="xterm/xterm.css">
+<script src="xterm/xterm.js"></script>
+<style>
+  :root { --bg: #f6f7f9; --fg: #111827; --dim: #6b7280; --line: #d1d5db; --accent: #2563eb; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #0f1115; --fg: #e5e7eb; --dim: #9ca3af; --line: #374151; --accent: #60a5fa; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, sans-serif; }
+  main { max-width: 1040px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p { margin: 0 0 12px; color: var(--dim); }
+  form { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-bottom: 12px; }
+  button { font: inherit; padding: 6px 16px; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  #status { min-height: 1.5em; color: var(--dim); }
+  #screen { width: 100%; aspect-ratio: 16 / 10; background: #000; border-radius: 6px; display: block; outline: none; }
+  #term { margin-top: 12px; border-radius: 6px; overflow: hidden; background: #000; padding: 6px; }
+  [hidden] { display: none !important; }
+</style>
+<script type="importmap">{ "imports": { "unkernel": "./unkernel/web.mjs" } }</script>
+</head>
+<body>
+<main>
+  <h1>psboot</h1>
+  <p>psboot in <a href="https://github.com/pithings/unkernel">unkernel</a>, Linux compiled to WebAssembly: it finds the boot entries on the disks, shows its menu and boots the one picked, all in this tab.
+    <a href="https://github.com/eseiker/psboot">Source</a></p>
+  <form id="form">
+    <label><input type="radio" name="disk" value="demo" checked> Demo disk (Alpine, unkernel shell)</label>
+    <label><input type="radio" name="disk" value="files"> Disk images: <input type="file" id="files" multiple></label>
+    <button id="boot" type="submit">Boot</button>
+  </form>
+  <div id="status"></div>
+  <canvas id="screen" width="1024" height="640" tabindex="0" hidden></canvas>
+  <div id="term"></div>
+</main>
+<script type="module" src="./page.mjs"></script>
+</body>
+</html>
