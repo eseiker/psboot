@@ -1,6 +1,6 @@
-"""Screenshots of a QEMU screen until the guest's kboot says it is booting:
+"""Screenshots of a QEMU screen until the guest's psboot says it is booting:
 keeps the last one before, checks it shows the menu's background colour.
-TYPE=<text> types it, then Enter, when kboot asks for a passphrase.
+TYPE=<text> types it, then Enter, when psboot asks for a passphrase.
 POINT=1 points QEMU's tablet at the entry right of the highlighted one, and clicks.
 With <key>,... it presses those keys once the menu has shown for a while.
 Usage: qemu-shots.py <qmp socket> <serial log> <out, without extension> [<keys>]"""
@@ -64,9 +64,9 @@ typing = os.environ.get("TYPE", "")
 pointing = os.environ.get("POINT") == "1"
 while time.time() < end:
     log = open(serial, errors="replace").read() if os.path.exists(serial) else ""
-    if "kboot: booting" in log or "Kernel panic" in log:
+    if "psboot: booting" in log or "Kernel panic" in log:
         break
-    if typing and "kboot: Passphrase for" in log:
+    if typing and "psboot: Passphrase for" in log:
         # Once the prompt reads the keyboard.
         time.sleep(2)
         for c in typing:
@@ -90,7 +90,7 @@ while time.time() < end:
                     time.sleep(0.3)
     time.sleep(0.5)
 else:
-    sys.exit("no 'kboot: booting' in time")
+    sys.exit("no 'psboot: booting' in time")
 if os.path.exists(out + ".next.ppm"):
     # Without a menu, the last screen shows what was there instead.
     (os.remove if menus else lambda n: os.replace(n, out + ".ppm"))(out + ".next.ppm")

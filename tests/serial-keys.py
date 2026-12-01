@@ -1,4 +1,4 @@
-"""Types keys on a QEMU serial console once kboot's menu shows there, then
+"""Types keys on a QEMU serial console once psboot's menu shows there, then
 reads it until QEMU is gone.
 Usage: serial-keys.py <socket> <keys, with \\x escapes>"""
 import socket, sys, time

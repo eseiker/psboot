@@ -1,0 +1,381 @@
+#!/bin/bash
+# The psboot binary as a boot loader in QEMU: its menu as a picture on a
+# virtio GPU (fb0, then KMS), then a kexec into a BLS entry whose initrd
+# only says it got there; then the same from an ESP with unified kernel
+# images (a type 1 entry with `uki`, and one in EFI/Linux). Screenshots of
+# the menu land in <out>. BOOTC_DISK=<disk image> also boots that (bootc's
+# composefs backend with systemd-boot, from tests/bootc-composefs.sh) to
+# its root, and powers it off there. OVMF=<OVMF_CODE.fd> adds runs where
+# the firmware starts psboot as a UKI from an ESP, as on a UEFI PC.
+# SYSLINUX=<dir with mbr/mbr.bin> adds one where SeaBIOS starts it through
+# SYSLINUX from an MBR disk, as on a BIOS PC. CRYPT=1 adds a disk with LUKS2
+# and LVM in it (made with sudo); the passphrase is typed on the menu's
+# screen. OVMF_SB=<OVMF_CODE secboot.fd> adds Secure Boot runs, with a key
+# of its own enrolled: psboot's UKI and one entry signed with it, one not;
+# SHIM=<shimx64.efi> one more with that key in shim's MOK list. The
+# pointer run picks an entry with a click of QEMU's virtio tablet.
+# PSBOOT_OUT=<build/psboot.sh's out> adds two with its files, each picking
+# the second entry of a root on btrfs on NVMe, with drivers psboot loads
+# itself: "pc", where OVMF starts the UKI with its arguments as load options
+# (as efibootmgr --unicode gives them), keys on a USB keyboard; "board", its
+# kernel and initrd started without UEFI (on arm64 with a device tree, as
+# U-Boot would), no screen, the menu and keys on the serial console.
+# On arm64 (ARCH=aarch64, default: this machine's) OVMF is AAVMF; no BIOS, Secure Boot or LUKS runs.
+# Usage: tests/qemu.sh <psboot, static> <dir with boot/vmlinuz-* or (usr/)lib/modules/*/vmlinuz, and the modules> <out>
+# KVM=1 uses /dev/kvm.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+PSBOOT="$(realpath "$1")"
+TREE="$(realpath "$2")"
+OUT="$(realpath -m "$3")"
+BUSYBOX="${BUSYBOX:-$(command -v busybox)}"
+W="$(mktemp -d)"
+trap 'kill "$(cat "$W/pid" 2>/dev/null)" 2>/dev/null || true; rm -rf "$W"' EXIT
+mkdir -p "$OUT"
+
+ARCH="${ARCH:-$(uname -m)}"
+first() { for f in "$@"; do [ -e "$f" ] && echo "$f" && return; done; }
+VMLINUZ="$(first "$TREE"/boot/vmlinuz-* "$TREE"/usr/lib/modules/*/vmlinuz)"
+KVER="$(basename "$(first "$TREE"/usr/lib/modules/* "$TREE"/lib/modules/*)")"
+# What QEMU's -kernel and the firmware start: arm64's Image.gz is no PE
+# file, and QEMU unpacks no zstd zboot image. Entries keep $VMLINUZ for psboot.
+KERNEL="$VMLINUZ" PE="$VMLINUZ"
+if [ "$ARCH" = aarch64 ]; then
+    KERNEL="$W/Image"
+    bash "$HERE/../build/unpack-kernel.sh" "$VMLINUZ" > "$KERNEL"
+    [ "$(dd if="$VMLINUZ" bs=1 skip=4 count=4 status=none | tr -d "\0")" = zimg ] || PE="$KERNEL"
+fi
+if [ "$ARCH" = aarch64 ]; then
+    EFI=aa64 BOOTEFI=BOOTAA64.EFI ROOT_TYPE=B921B045-1DF0-41C3-AF44-4C6F280D3FAE GPU=virtio-gpu-pci CON=ttyAMA0
+    # AAVMF 2025.11 hangs on an emulated -cpu max.
+    QEMU=(qemu-system-aarch64 -M virt -cpu cortex-a72)
+else
+    EFI=x64 BOOTEFI=BOOTX64.EFI ROOT_TYPE=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709 GPU=virtio-vga CON=ttyS0
+    QEMU=(qemu-system-x86_64)
+fi
+[ -n "${KVM:-}" ] && QEMU+=(-enable-kvm -cpu host)
+# Newer distributions keep modules in /usr/lib/modules.
+MODS="$TREE"
+[ -d "$TREE/usr/lib/modules/$KVER" ] && MODS="$TREE/usr"
+depmod -b "$MODS" "$KVER"
+
+# Shared by both initrds: busybox and a console.
+base() {
+    printf '%s\n' "dir /bin 755" "dir /dev 755" "dir /proc 755" "dir /sys 755" "dir /mnt 755" "dir /lib 755" \
+        "nod /dev/console 600 c 5 1" "nod /dev/null 666 c 1 3" "file /bin/busybox $BUSYBOX 755" "slink /bin/sh busybox"
+}
+
+mkdir -p "$W/mods"
+i=0
+# vfat and its default iocharset are modules on most distribution kernels.
+# dm-crypt finds its ciphers by name, which needs no modprobe when they are loaded.
+for m in virtio-gpu virtio_input vfat nls_iso8859-1 dm-crypt xts aesni-intel; do modprobe -S "$KVER" -d "$MODS" --show-depends $m 2>/dev/null || true; done |
+    awk '$1 == "insmod" && !seen[$2]++' | while read -r _ ko _; do
+    i=$((i + 1))
+    case "$ko" in
+    *.zst) zstd -q -d -c "$ko" > "$W/mods/$(printf %02d $i).ko" ;;
+    *.xz) xz -d -c "$ko" > "$W/mods/$(printf %02d $i).ko" ;;
+    *) cp "$ko" "$W/mods/$(printf %02d $i).ko" ;;
+    esac
+done
+
+cat > "$W/init" <<'INIT'
+#!/bin/sh
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+for m in /lib/*.ko; do insmod "$m"; done
+exec /bin/psboot
+INIT
+{
+    base
+    echo "file /init $W/init 755"
+    echo "file /bin/psboot $PSBOOT 755"
+    for m in "$W"/mods/*.ko; do echo "file /lib/${m##*/} $m 644"; done
+} | python3 "$HERE/cpio.py" > "$W/psboot.img"
+
+cat > "$W/final" <<'INIT'
+#!/bin/sh
+/bin/busybox mount -t proc proc /proc
+# Kernel messages still on their way would split the line.
+echo 1 > /proc/sys/kernel/printk
+/bin/busybox sleep 1
+for k in /etc/cryptsetup-keys.d/*.key; do
+    [ -e "$k" ] && echo "PSBOOT-QEMU-KEY ${k##*/}=$(/bin/busybox cat "$k")"
+done
+echo "PSBOOT-QEMU-FINAL $(/bin/busybox cat /proc/cmdline)"
+# poweroff -f does not wait for the serial port to send it.
+/bin/busybox sleep 1
+/bin/busybox poweroff -f
+INIT
+{
+    base
+    echo "file /init $W/final 755"
+} | python3 "$HERE/cpio.py" > "$W/final.img"
+
+# The root: one BLS entry, kernel and initrd under /boot.
+mkdir -p "$W/root/boot/loader/entries"
+cp "$VMLINUZ" "$W/root/boot/vmlinuz"
+cp "$W/final.img" "$W/root/boot/final.img"
+cat > "$W/root/boot/loader/entries/test.conf" <<CONF
+title psboot test entry
+linux /boot/vmlinuz
+initrd /boot/final.img
+options console=$CON psboot-test=final
+CONF
+# Under Secure Boot: the same kernel unsigned, and signed with the test's
+# own key. Their names sort after test.conf.
+if [ -n "${OVMF_SB:-}" ]; then
+    openssl req -new -x509 -newkey rsa:2048 -nodes -days 7 -subj /CN=psboot-test \
+        -keyout "$W/db.key" -out "$W/db.crt" 2> /dev/null
+    cp "$VMLINUZ" "$W/root/boot/vmlinuz-unsigned"
+    sbattach --remove "$W/root/boot/vmlinuz-unsigned" > /dev/null
+    sbsign --key "$W/db.key" --cert "$W/db.crt" --output "$W/root/boot/vmlinuz-own" "$W/root/boot/vmlinuz-unsigned" 2> /dev/null
+    for k in unsigned own; do
+        printf '%s\n' "title $k kernel" "linux /boot/vmlinuz-$k" "initrd /boot/final.img" "options console=$CON psboot-test=$k" \
+            > "$W/root/boot/loader/entries/0-$k.conf"
+    done
+fi
+truncate -s 96M "$W/root.img"
+mkfs.ext4 -q -L kroot -d "$W/root" "$W/root.img"
+
+# The ESP, as bootc's composefs backend fills it for systemd-boot: a type 1
+# entry naming a UKI and giving no options, and a UKI of its own (type 2).
+uki() { # <out> <name> <version> <psboot-test value>
+    printf '%s\n' ID=psboottest "PRETTY_NAME=\"$2\"" "VERSION_ID=$3" > "$W/osrel"
+    ukify build --efi-arch $EFI --linux "$PE" --initrd "$W/final.img" --os-release "@$W/osrel" \
+        --cmdline "console=$CON psboot-test=$4" --output "$1" > /dev/null
+}
+uki "$W/entry.efi" "psboot UKI entry" 1 uki-entry
+uki "$W/type2.efi" "psboot UKI type 2" 2 uki-type2
+cat > "$W/bootc.conf" <<CONF
+uki /EFI/bootc/entry.efi
+sort-key bootc-psboottest-0
+version 1
+CONF
+truncate -s 256M "$W/esp.img"
+mkfs.vfat -n KESP "$W/esp.img" > /dev/null
+mmd -i "$W/esp.img" ::/EFI ::/EFI/Linux ::/EFI/bootc ::/loader ::/loader/entries
+mcopy -i "$W/esp.img" "$W/entry.efi" ::/EFI/bootc/entry.efi
+mcopy -i "$W/esp.img" "$W/type2.efi" ::/EFI/Linux/test.efi
+mcopy -i "$W/esp.img" "$W/bootc.conf" ::/loader/entries/bootc_psboottest-1-0.conf
+
+# A GPT disk, a LUKS2 volume on it, LVM in that: a root LV of two segments
+# with another LV between them, so that reading it crosses from one to the other.
+PASS="psboot test 42"
+if [ -n "${CRYPT:-}" ]; then
+    SUDO=
+    [ "$(id -u)" = 0 ] || SUDO=sudo
+    vg="psbootvg$$"
+    mkdir -p "$W/croot/boot/loader/entries"
+    cp "$VMLINUZ" "$W/final.img" "$W/croot/boot/"
+    truncate -s 192M "$W/crypt.img"
+    printf 'label: gpt\nstart=2048, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4\n' | sfdisk -q "$W/crypt.img"
+    # The partition, by its offset: containers may have no partition nodes.
+    loop="$($SUDO losetup -f --show -o $((2048 * 512)) "$W/crypt.img")"
+    printf %s "$PASS" | $SUDO cryptsetup luksFormat -q --type luks2 --pbkdf argon2id --pbkdf-memory 65536 \
+        --iter-time 200 --label kcrypt --key-file - "$loop"
+    uuid="$($SUDO cryptsetup luksUUID "$loop")"
+    printf '%s\n' "title psboot encrypted entry" "linux /boot/${VMLINUZ##*/}" "initrd /boot/final.img" \
+        "options console=$CON psboot-test=crypt rd.luks.uuid=$uuid" > "$W/croot/boot/loader/entries/crypt.conf"
+    printf %s "$PASS" | $SUDO cryptsetup open --key-file - "$loop" "$vg-crypt"
+    $SUDO pvcreate -q "/dev/mapper/$vg-crypt"
+    $SUDO vgcreate -q "$vg" "/dev/mapper/$vg-crypt"
+    $SUDO lvcreate -q -y -L 32M -n root "$vg"
+    $SUDO lvcreate -q -y -L 8M -n other "$vg"
+    $SUDO lvextend -q -L +32M "$vg/root"
+    $SUDO mkfs.ext4 -q -L croot -d "$W/croot" "/dev/$vg/root"
+    $SUDO vgchange -q -an "$vg"
+    $SUDO cryptsetup close "$vg-crypt"
+    $SUDO losetup -d "$loop"
+fi
+
+# psboot as a UKI on an ESP of its own, the firmware's default boot file;
+# with SB=1 signed with the test's key.
+uefi_disk() { # <kernel arguments>
+    local sign=()
+    [ -z "${SB:-}" ] || sign=(--secureboot-private-key "$W/db.key" --secureboot-certificate "$W/db.crt")
+    ukify build --efi-arch $EFI --linux "$PE" --initrd "$W/psboot.img" --cmdline "$1" "${sign[@]}" --output "$W/psboot.efi" > /dev/null
+    rm -f "$W/boot.img"
+    truncate -s 160M "$W/boot.img"
+    mkfs.vfat -n PSBOOT "$W/boot.img" > /dev/null
+    mmd -i "$W/boot.img" ::/EFI ::/EFI/BOOT
+    local g=6b6f6f74-0000-4000-8000-000000000001
+    if [ "${SB:-}" = shim ]; then
+        # Microsoft's keys start the distribution's shim, which starts psboot
+        # by the test's key in its MOK list.
+        mcopy -i "$W/boot.img" "$SHIM" ::/EFI/BOOT/BOOTX64.EFI
+        mcopy -i "$W/boot.img" "$W/psboot.efi" ::/EFI/BOOT/grubx64.efi
+        virt-fw-vars -i "${OVMF%/*}/OVMF_VARS_4M.ms.fd" -o "$W/vars.fd" --add-mok $g "$W/db.crt" > /dev/null 2>&1
+        return
+    fi
+    mcopy -i "$W/boot.img" "$W/psboot.efi" "::/EFI/BOOT/$BOOTEFI"
+    if [ -n "${SB:-}" ]; then
+        virt-fw-vars -i "$(vars_in)" -o "$W/vars.fd" --set-pk $g "$W/db.crt" --add-kek $g "$W/db.crt" --add-db $g "$W/db.crt" \
+            --sb > /dev/null 2>&1
+    else
+        vars
+    fi
+}
+
+vars_in() {
+    echo "${OVMF_VARS:-$(first "${OVMF%/*}"/OVMF_VARS_4M.fd "${OVMF%/*}"/AAVMF_VARS.fd)}"
+}
+
+vars() {
+    cp "$(vars_in)" "$W/vars.fd"
+}
+
+# psboot on a FAT partition of an MBR disk, started by SYSLINUX.
+bios_disk() { # <kernel arguments>
+    rm -f "$W/fat.img" "$W/boot.img"
+    truncate -s 63M "$W/fat.img"
+    mkfs.vfat -n PSBOOT -h 2048 "$W/fat.img" > /dev/null
+    syslinux --install "$W/fat.img"
+    printf '%s\n' "DEFAULT psboot" "LABEL psboot" "  LINUX /vmlinuz" "  INITRD /psboot.img" "  APPEND $1" > "$W/syslinux.cfg"
+    mcopy -i "$W/fat.img" "$VMLINUZ" ::/vmlinuz
+    mcopy -i "$W/fat.img" "$W/psboot.img" "$W/syslinux.cfg" ::/
+    truncate -s 64M "$W/boot.img"
+    printf 'label: dos\nstart=2048, type=c, bootable\n' | sfdisk -q "$W/boot.img"
+    dd if="$W/fat.img" of="$W/boot.img" bs=512 seek=2048 conv=notrunc status=none
+    dd if="$SYSLINUX/mbr/mbr.bin" of="$W/boot.img" bs=440 count=1 conv=notrunc status=none
+}
+
+# A PC's disk: GPT, a btrfs root partition with two entries.
+pc_disk() {
+    mkdir -p "$W/pc/boot/loader/entries"
+    cp "$VMLINUZ" "$W/pc/boot/vmlinuz"
+    cp "$W/final.img" "$W/pc/boot/final.img"
+    for v in 1 2; do
+        printf '%s\n' "title psboot PC entry $v" "version $v" "linux /boot/vmlinuz" "initrd /boot/final.img" \
+            "options console=$CON psboot-test=pc-$v" > "$W/pc/boot/loader/entries/pc-$v.conf"
+    done
+    truncate -s 200M "$W/pcroot.img"
+    mkfs.btrfs -q -L pcroot --rootdir "$W/pc" "$W/pcroot.img"
+    truncate -s 256M "$W/pc.img"
+    printf 'label: gpt\nstart=2048, size=409600, type=%s\n' "$ROOT_TYPE" | sfdisk -q "$W/pc.img"
+    dd if="$W/pcroot.img" of="$W/pc.img" bs=512 seek=2048 conv=notrunc status=none
+}
+
+run() { # <name> <what the serial log must show at the end> <extra kernel arguments>; FW=uefi|bios: from a disk, FW=pc|board: PSBOOT_OUT
+    local name="$1" want="$2" args="$3" ok=0 ui=fb n=0 boot keys="" gpu=(-device "$GPU") serial=(-serial "file:$W/serial")
+    local cmdline="console=$CON panic=-1 psboot.menu=6 $args"
+    local disks=(-drive "file=$W/root.img,format=raw,if=virtio" -drive "file=$W/esp.img,format=raw,if=virtio"
+        ${BOOTC_DISK:+-drive "file=$BOOTC_DISK,format=raw,if=virtio,snapshot=on"}
+        ${CRYPT:+-drive "file=$W/crypt.img,format=raw,if=virtio,snapshot=on"})
+    [[ "$args" == *psboot.ui=kms* ]] && ui=kms
+    rm -f "$W/serial" "$W/qmp" "$W/console"
+    if [[ "${FW:-}" = pc || "${FW:-}" = board ]]; then
+        disks=(-drive "file=$W/pc.img,format=raw,if=none,id=pc" -device "nvme,drive=pc,serial=psboot")
+    fi
+    if [ "${FW:-}" = pc ]; then
+        vars
+        boot=(-kernel "$PSBOOT_OUT/psboot-$ARCH.efi" -append "$cmdline"
+            -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF" -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd")
+        # No PS/2 keyboard: the keys go to the USB one. AAVMF's virtio-gpu has no framebuffer for the OS; ramfb has.
+        if [ "$ARCH" = aarch64 ]; then gpu=(-device ramfb); else disks+=(-machine i8042=off); fi
+        disks+=(-device qemu-xhci -device usb-kbd)
+        keys=right,ret
+    elif [ "${FW:-}" = board ]; then
+        boot=(-kernel "$PSBOOT_OUT/psboot-$ARCH.linux" -initrd "$PSBOOT_OUT/psboot-$ARCH.initrd" -append "$cmdline")
+        gpu=() ui=serial
+        serial=(-chardev "socket,id=con,path=$W/console,server=on,wait=off,logfile=$W/serial" -serial chardev:con)
+    elif [ -n "${FW:-}" ]; then
+        boot=(-drive "file=$W/boot.img,format=raw,if=none,id=boot" -device "virtio-blk-pci,drive=boot,bootindex=0")
+        if [ "$FW" = uefi ]; then
+            uefi_disk "$cmdline"
+            # Secure Boot's firmware keeps its variables in SMM.
+            [ -z "${SB:-}" ] || boot+=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on)
+            local code="$OVMF"
+            [ -z "${SB:-}" ] || code="$OVMF_SB"
+            boot+=(-drive "if=pflash,format=raw,unit=0,readonly=on,file=$code" -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd")
+        else
+            bios_disk "$cmdline"
+        fi
+    else
+        boot=(-kernel "$KERNEL" -initrd "$W/psboot.img" -append "$cmdline")
+    fi
+    "${QEMU[@]}" -m 2048 -smp 2 -no-reboot -display none "${gpu[@]}" -device virtio-tablet-pci "${disks[@]}" "${boot[@]}" \
+        "${serial[@]}" -qmp "unix:$W/qmp,server,nowait" -pidfile "$W/pid" -daemonize
+    # An entry given on the command line skips the menu.
+    if [ "$ui" = serial ]; then
+        python3 "$HERE/serial-keys.py" "$W/console" '\x1b[B\r' || ok=$?
+    elif [[ "$args" != *psboot.entry=* ]]; then
+        TYPE="${TYPE:-}" POINT="${POINT:-}" python3 "$HERE/qemu-shots.py" "$W/qmp" "$W/serial" "$OUT/$name" $keys || ok=$?
+    fi
+    while kill -0 "$(cat "$W/pid" 2>/dev/null)" 2>/dev/null; do
+        [ $((n += 1)) -lt 300 ] || { kill "$(cat "$W/pid")"; ok=timeout; }
+        sleep 1
+    done
+    cp "$W/serial" "$OUT/$name.log"
+    [ $ok = 0 ] || { echo "$name: $ok"; sed "s/\x1b\[[0-9;]*[a-zA-Z]//g" "$W/serial" | grep -aE "psboot|Command line|EFI|Bds|panic|Failed|Timed out|root|composefs|drm|fb" | tail -40; return 1; }
+    local menu="psboot: menu through $ui"
+    [ "$ui" = serial ] && menu="psboot: no screen; the boot menu on the serial console"
+    # Kernels without FB_DEVICE (Fedora's) have no /dev/fb0.
+    grep -q "psboot: no fb menu: No such file" "$W/serial" && [ "$ui" = fb ] && menu="psboot: menu through kms"
+    [[ "$args" == *psboot.entry=* ]] || grep -q "$menu" "$W/serial" ||
+        { echo "$name: the menu did not use $ui"; grep -a "psboot: \(no \|menu\)" "$W/serial"; return 1; }
+    grep -qE "$want" "$W/serial" || { echo "$name: no '$want'"; grep -a "psboot:" "$W/serial"; tail -40 "$W/serial"; return 1; }
+    echo "$name: $(grep -oE "$want" "$W/serial" | tail -1)"
+}
+
+# arm64 (emulated: GitHub's arm runners have no KVM) only runs what differs
+# by architecture: a UKI's zboot kernel unpacked for kexec, and the pc and
+# board runs below.
+run uki "PSBOOT-QEMU-FINAL.*psboot-test=uki-entry" "psboot.root=LABEL=KESP"
+if [ "$ARCH" != aarch64 ]; then
+    run fb "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
+    run kms "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.ui=kms"
+    # Any entry but the highlighted one.
+    POINT=1 run pointer "PSBOOT-QEMU-FINAL.*psboot-test=(own|unsigned|uki-entry|uki-type2)" "psboot.root=LABEL=kroot"
+    run uki-type2 "PSBOOT-QEMU-FINAL.*psboot-test=uki-type2" "psboot.root=LABEL=KESP psboot.entry=2"
+fi
+if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ]; then
+    # fb0 and KMS both find virtio-gpu's output unlit after it took over from the firmware's.
+    FW=uefi run uefi "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
+    FW=uefi run uefi-kms "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.ui=kms"
+    # The entry's kernel still has EFI runtime services after the kexec.
+    grep -aE "^\[ +[0-9.]+\] efi: EFI v" "$OUT/uefi.log" | tail -1
+    [ "$(grep -acE "^\[ +[0-9.]+\] efi: EFI v" "$OUT/uefi.log")" -ge 2 ] || { echo "uefi: no EFI after the kexec"; exit 1; }
+fi
+[ -n "${SYSLINUX:-}" ] && FW=bios run bios "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
+if [ -n "${CRYPT:-}" ]; then
+    # The root is in the LUKS volume: psboot asks for its passphrase, opens
+    # it and the LVs, and hands the passphrase to the entry's initrd.
+    TYPE="$PASS" run luks "PSBOOT-QEMU-FINAL.*psboot-test=crypt" "psboot.root=LABEL=croot"
+    grep -q "PSBOOT-QEMU-KEY luks-$uuid.key=$PASS" "$OUT/luks.log" || { echo "luks: no passphrase in the entry's initrd"; exit 1; }
+fi
+if [ -n "${OVMF_SB:-}" ] && [ -n "${OVMF:-}" ]; then
+    # Locked down: kexec takes a kernel signed with a key in the firmware's
+    # db and refuses an unsigned one. (Ubuntu's own kernel needs its CA from
+    # shim's MOK list, which this firmware does not have.)
+    SB=1 FW=uefi run sb-own "PSBOOT-QEMU-FINAL.*psboot-test=own" "psboot.root=LABEL=kroot psboot.entry=0-own"
+    grep -q "psboot: locked down" "$OUT/sb-own.log" || { echo "sb-own: not locked down"; exit 1; }
+    # Kernel messages printed from their own thread would split psboot's line.
+    SB=1 FW=uefi run sb-unsigned "kexec refused [^ ]*vmlinuz-unsigned" \
+        "psboot.root=LABEL=kroot psboot.entry=0-unsigned loglevel=1"
+    # SHIM=<shimx64.efi signed by Microsoft>: started through it, psboot
+    # boots the distribution's kernel, whose CA shim hands on.
+    [ -z "${SHIM:-}" ] || SB=shim FW=uefi run sb-shim "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
+fi
+if [ -n "${PSBOOT_OUT:-}" ]; then
+    pc_disk
+    [ -z "${OVMF:-}" ] || FW=pc run pc "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
+    FW=board run board "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
+fi
+[ -z "${BOOTC_DISK:-}" ] && exit
+# psboot passes arguments it does not know on to the entry; the entry has
+# no root=, psboot adds the one gpt-auto would find.
+bootc() { # <name>
+    run "$1" "Welcome to .*Fedora" "psboot.root=LABEL=EFI-SYSTEM systemd.unit=poweroff.target"
+    local log
+    log="$(sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' "$OUT/$1.log")"
+    grep -aE "psboot: extra|Command line:|bootc-root-setup|EXT4-fs|erofs|Power down" <<<"$log" | sed 's/digest=[^ ]*/digest=.../' | tail -12
+    grep -aqE "Command line:.*root=PARTUUID=.*composefs.digest=|Command line:.*composefs.digest=.*root=PARTUUID=" <<<"$log" ||
+        { echo "$1: no composefs.digest= and root= after the kexec"; return 1; }
+    grep -aq "Finished bootc-root-setup" <<<"$log" || { echo "$1: bootc-root-setup did not finish"; return 1; }
+}
+bootc bootc
+[ -z "${OVMF:-}" ] || FW=uefi bootc uefi-bootc

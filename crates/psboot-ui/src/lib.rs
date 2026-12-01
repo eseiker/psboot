@@ -1,0 +1,650 @@
+//! The boot menu: icons on the framebuffer or through KMS, else text on the
+//! console; input from evdev (keyboards, game pads by cable or Bluetooth,
+//! mice, touchpads).
+#![allow(clippy::too_many_arguments)]
+use pointer::{Act, Cursor};
+pub use psboot_core::icon::Look;
+use psboot_core::{cmdline, log, name};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle, sleep};
+use std::time::{Duration, Instant};
+
+mod fb;
+mod gfx;
+mod icons;
+mod kms;
+mod look;
+mod pointer;
+
+const TTY: &str = "/dev/tty0";
+const KDFONTOP: libc::Ioctl = 0x4b72;
+const EVIOCGRAB: libc::Ioctl = 0x4004_4590;
+
+pub struct Item {
+    pub title: String,
+    pub root: String,
+    pub look: Look,
+}
+
+pub enum Choice {
+    Boot(usize),
+    Shell,
+}
+
+/// The menu's modules, loading in the background.
+pub struct Screen(Option<JoinHandle<bool>>, bool);
+
+/// `load` loads the screen's and the input's drivers; it returns the ones that failed.
+pub fn start(load: impl FnOnce() -> Vec<String> + Send + 'static) -> Screen {
+    // Kernel messages would write over the menu.
+    quiet(true);
+    Screen(
+        Some(thread::spawn(move || {
+            for m in load() {
+                log!("could not load {m}");
+            }
+            (0..50).any(|_| {
+                connected() || {
+                    sleep(Duration::from_millis(100));
+                    false
+                }
+            })
+        })),
+        false,
+    )
+}
+
+impl Screen {
+    /// Whether a TV shows the console, or it is a serial port.
+    pub fn up(&mut self) -> bool {
+        if let Some(t) = self.0.take() {
+            self.1 = t.join().unwrap_or(false);
+            if !self.1 && serial() {
+                log!("no screen; the boot menu on the serial console");
+                self.1 = true;
+            } else if !self.1 {
+                quiet(false);
+                log!("no screen; no boot menu");
+            }
+        }
+        self.1
+    }
+}
+
+/// /dev/console is a serial port: the last console= is no virtual terminal.
+fn serial() -> bool {
+    let active = fs::read_to_string("/sys/class/tty/console/active").unwrap_or_default();
+    active
+        .split_whitespace()
+        .last()
+        .is_some_and(|c| !c.strip_prefix("tty").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+}
+
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+pub fn quiet(on: bool) {
+    if QUIET.swap(on, Ordering::Relaxed) != on {
+        let _ = fs::write("/proc/sys/kernel/printk", if on { "1" } else { "7" });
+    }
+}
+
+fn connected() -> bool {
+    // A console on a framebuffer; a kernel without FB_DEVICE has no /proc/fb.
+    fs::read_to_string("/proc/fb").map_or(true, |s| !s.trim().is_empty())
+        && fs::read_dir("/sys/class/drm")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|c| fs::read_to_string(c.path().join("status")).is_ok_and(|s| s.trim() == "connected"))
+}
+
+#[repr(C)]
+struct FontOp {
+    op: u32,
+    flags: u32,
+    width: u32,
+    height: u32,
+    charcount: u32,
+    data: *const u8,
+}
+
+/// A font that reads on a TV, when the kernel has it.
+fn big_font(tty: &File) {
+    let op = FontOp { op: 2, flags: 0, width: 0, height: 0, charcount: 0, data: c"TER16x32".as_ptr().cast() };
+    unsafe { libc::ioctl(tty.as_raw_fd(), KDFONTOP, &op) };
+}
+
+fn size(tty: &File) -> (usize, usize) {
+    let mut w: libc::winsize = unsafe { std::mem::zeroed() };
+    if unsafe { libc::ioctl(tty.as_raw_fd(), libc::TIOCGWINSZ, &mut w) } != 0 || w.ws_row == 0 {
+        return (25, 80);
+    }
+    (w.ws_row as usize, w.ws_col as usize)
+}
+
+#[derive(Debug, PartialEq)]
+enum Key {
+    Up,
+    Down,
+    Left,
+    Right,
+    First,
+    Last,
+    Boot,
+    Shell,
+    Other,
+}
+
+/// Linux input event codes.
+fn key(kind: u16, code: u16, value: i32) -> Option<Key> {
+    match (kind, code, value) {
+        // EV_ABS ABS_HAT0Y: the DualSense's d-pad.
+        (3, 0x11, -1) => Some(Key::Up),
+        (3, 0x11, 1) => Some(Key::Down),
+        (3, 0x10, -1) => Some(Key::Left),
+        (3, 0x10, 1) => Some(Key::Right),
+        // Mouse buttons click where the cursor is.
+        (1, 0x110..=0x117, _) => None,
+        // EV_KEY, pressed or repeated.
+        (1, _, 1 | 2) => Some(match code {
+            103 | 0x220 => Key::Up,
+            108 | 0x221 => Key::Down,
+            105 | 0x222 => Key::Left,
+            106 | 0x223 => Key::Right,
+            102 | 104 => Key::First,
+            107 | 109 => Key::Last,
+            // Enter, keypad Enter, cross, options.
+            28 | 96 | 0x130 | 0x13b => Key::Boot,
+            46 => Key::Shell,
+            _ => Key::Other,
+        }),
+        _ => None,
+    }
+}
+
+/// What a key types on a US keyboard.
+fn typed(code: u16, shift: bool) -> Option<char> {
+    let rows: [(u16, &str, &str); 4] = [
+        (2, "1234567890-=", "!@#$%^&*()_+"),
+        (16, "qwertyuiop[]", "QWERTYUIOP{}"),
+        (30, "asdfghjkl;'`", "ASDFGHJKL:\"~"),
+        (43, "\\zxcvbnm,./", "|ZXCVBNM<>?"),
+    ];
+    if code == 57 {
+        return Some(' ');
+    }
+    rows.iter().find_map(|&(first, plain, shifted)| {
+        let i = usize::from(code.checked_sub(first)?);
+        (if shift { shifted } else { plain }).chars().nth(i)
+    })
+}
+
+struct Dev {
+    path: PathBuf,
+    file: File,
+    kind: pointer::Kind,
+    track: pointer::Track,
+}
+
+/// Keys from a terminal on a serial console.
+fn term_keys(b: &[u8]) -> Vec<Key> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        let k = match &b[i..] {
+            [0x1b, b'[' | b'O', c, ..] => {
+                i += 2;
+                match c {
+                    b'A' => Key::Up,
+                    b'B' => Key::Down,
+                    b'C' => Key::Right,
+                    b'D' => Key::Left,
+                    b'H' => Key::First,
+                    b'F' => Key::Last,
+                    _ => Key::Other,
+                }
+            }
+            [b'\r' | b'\n', ..] => Key::Boot,
+            [b'c', ..] => Key::Shell,
+            _ => Key::Other,
+        };
+        out.push(k);
+        i += 1;
+    }
+    out
+}
+
+/// The serial console, read a key at a time, and how it was before.
+struct Term(File, libc::termios);
+
+impl Term {
+    fn open() -> Option<Term> {
+        let f = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open("/dev/console").ok()?;
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(f.as_raw_fd(), &mut t) } != 0 {
+            return None;
+        }
+        let mut raw = t;
+        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+        raw.c_iflag &= !libc::ICRNL;
+        unsafe { libc::tcsetattr(f.as_raw_fd(), libc::TCSANOW, &raw) };
+        Some(Term(f, t))
+    }
+}
+
+impl Drop for Term {
+    fn drop(&mut self) {
+        unsafe { libc::tcsetattr(self.0.as_raw_fd(), libc::TCSANOW, &self.1) };
+    }
+}
+
+/// Event devices, and the serial console's keys for the menu.
+struct Inputs(Vec<Dev>, Option<Term>);
+
+impl Inputs {
+    /// Opens event devices it does not have yet; true when there were new ones.
+    fn scan(&mut self) -> bool {
+        let mut new = false;
+        for e in fs::read_dir("/dev/input").into_iter().flatten().flatten() {
+            let p = e.path();
+            if !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event"))
+                || self.0.iter().any(|d| d.path == p)
+            {
+                continue;
+            }
+            if let Ok(f) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&p) {
+                // Keys stay out of the console underneath.
+                unsafe { libc::ioctl(f.as_raw_fd(), EVIOCGRAB, 1) };
+                self.0.push(Dev { path: p, kind: pointer::kind(&f), file: f, track: Default::default() });
+                new = true;
+            }
+        }
+        new
+    }
+
+    /// Keys typed on the serial console.
+    fn term(&mut self) -> Vec<Key> {
+        let mut b = [0u8; 64];
+        match &mut self.1 {
+            Some(t) => t.0.read(&mut b).map_or(vec![], |n| term_keys(&b[..n])),
+            None => vec![],
+        }
+    }
+
+    /// Type, code, value; and what they did to the cursor.
+    fn events(&mut self, wait: Duration, cur: &mut Cursor) -> (Vec<(u16, u16, i32)>, Vec<Act>) {
+        let mut fds: Vec<_> = self
+            .0
+            .iter()
+            .map(|d| &d.file)
+            .chain(self.1.as_ref().map(|t| &t.0))
+            .map(|f| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 })
+            .collect();
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, wait.as_millis() as _) };
+        let (mut out, mut acts) = (vec![], vec![]);
+        self.0.retain_mut(|d| {
+            let mut b = [0u8; 24 * 32];
+            match d.file.read(&mut b) {
+                Ok(n) => {
+                    for e in b[..n].chunks_exact(24) {
+                        let u = |i: usize| u16::from_ne_bytes([e[i], e[i + 1]]);
+                        let ev = (u(16), u(18), i32::from_ne_bytes(e[20..24].try_into().unwrap()));
+                        acts.extend(cur.event(d.kind, &mut d.track, ev));
+                        out.push(ev);
+                    }
+                    true
+                }
+                Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
+            }
+        });
+        (out, acts)
+    }
+}
+
+fn draw(tty: &mut File, title: &str, items: &[Item], sel: usize, left: Option<u64>, notes: &[String]) {
+    let (rows, cols) = size(tty);
+    let w = cols.saturating_sub(4).max(20);
+    let room = rows.saturating_sub(10 + notes.len()).max(1);
+    let top = sel.saturating_sub(room - 1).min(items.len().saturating_sub(room));
+    let fit = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+    let mut s = format!("\x1b[H\x1b[?25l\n  {title}\x1b[K\n\x1b[K\n");
+    let rw = items.iter().map(|i| i.root.chars().count()).max().unwrap_or(0).min(w / 3);
+    for (i, it) in items.iter().enumerate().skip(top).take(room) {
+        let line = format!(" {:<tw$}  {:>rw$} ", fit(&it.title, w - rw - 4), fit(&it.root, rw), tw = w - rw - 4);
+        let mark = if i == sel { "\x1b[7m" } else { "" };
+        s += &format!("  {mark}{line}\x1b[0m\x1b[K\n");
+    }
+    s += "\x1b[K\n";
+    s += &fit("  Arrows: choose   Enter, cross or options: boot   c: shell (keyboard)", cols);
+    s += "\x1b[K\n\x1b[K\n";
+    if let Some(l) = left {
+        s += &format!("  Booting the highlighted entry in {l} s.");
+    }
+    s += "\x1b[K\n\x1b[K\n";
+    for n in notes {
+        s += &format!("  {}\x1b[K\n", fit(n, cols.saturating_sub(4)));
+    }
+    s += "\x1b[J";
+    let _ = tty.write_all(s.as_bytes());
+}
+
+/// A picture's way to the screen.
+enum Pixels {
+    Fb(fb::Fb),
+    Kms(kms::Kms),
+}
+
+impl Pixels {
+    fn open(how: &str, tty: &File) -> io::Result<Pixels> {
+        match how {
+            "fb" => fb::Fb::open(tty).map(Pixels::Fb),
+            _ => kms::Kms::open().map(Pixels::Kms),
+        }
+    }
+
+    fn size(&self) -> (usize, usize) {
+        match self {
+            Pixels::Fb(f) => (f.w, f.h),
+            Pixels::Kms(k) => (k.w, k.h),
+        }
+    }
+
+    fn show(&mut self, c: &gfx::Canvas) {
+        match self {
+            Pixels::Fb(f) => f.show(c),
+            Pixels::Kms(k) => {
+                if let Err(e) = k.show(c) {
+                    log!("KMS menu: {e}");
+                }
+            }
+        }
+    }
+}
+
+struct Pic {
+    px: Pixels,
+    c: gfx::Canvas,
+    /// The menu without the cursor.
+    base: gfx::Canvas,
+    f: gfx::Fonts,
+    icons: look::Icons,
+    layout: look::Layout,
+}
+
+/// Where the menu goes: a picture on /dev/fb0, else through KMS, else text
+/// on the console; <name>.ui=kms tries KMS first, <name>.ui=text only text.
+struct Out {
+    tty: File,
+    pic: Option<Pic>,
+}
+
+impl Out {
+    fn open(tty: File) -> Out {
+        let key = format!("{}.ui=", name());
+        let ui = cmdline().split_whitespace().find_map(|a| a.strip_prefix(&key).map(String::from));
+        let order: &[&str] = match ui.as_deref() {
+            Some("text") => &[],
+            Some("kms") => &["kms", "fb"],
+            _ => &["fb", "kms"],
+        };
+        for how in order {
+            match Pixels::open(how, &tty) {
+                Ok(p) => {
+                    log!("menu through {how}");
+                    let (w, h) = p.size();
+                    let (c, base) = (gfx::Canvas::new(w, h), gfx::Canvas::new(w, h));
+                    let pic = Pic {
+                        px: p,
+                        c,
+                        base,
+                        f: gfx::Fonts::new(),
+                        icons: Default::default(),
+                        layout: Default::default(),
+                    };
+                    return Out { tty, pic: Some(pic) };
+                }
+                Err(e) => log!("no {how} menu: {e}"),
+            }
+        }
+        big_font(&tty);
+        Out::text(tty)
+    }
+
+    fn text(mut tty: File) -> Out {
+        let _ = tty.write_all(b"\x1b[2J");
+        Out { tty, pic: None }
+    }
+
+    /// A cursor for the picture's size.
+    fn cursor(&self) -> Cursor {
+        self.pic.as_ref().map_or(Cursor::new(0, 0), |p| Cursor::new(p.c.w, p.c.h))
+    }
+
+    fn draw(&mut self, title: &str, items: &[Item], sel: usize, left: Option<u64>, notes: &[String], cur: &Cursor) {
+        match &mut self.pic {
+            Some(p) => {
+                p.layout = look::frame(&mut p.base, &mut p.f, &mut p.icons, title, items, sel, left, notes);
+                self.point(cur);
+            }
+            None => draw(&mut self.tty, title, items, sel, left, notes),
+        }
+    }
+
+    /// The cursor moved.
+    fn point(&mut self, cur: &Cursor) {
+        if let Some(p) = &mut self.pic {
+            p.c.px.copy_from_slice(&p.base.px);
+            if cur.shown {
+                p.c.arrow(cur.x, cur.y, 1.6 * p.c.h as f32 / 1080.0);
+            }
+            p.px.show(&p.c);
+        }
+    }
+
+    fn hit(&self, cur: &Cursor) -> Option<usize> {
+        self.pic.as_ref().and_then(|p| p.layout.hit(cur.x, cur.y))
+    }
+
+    /// The entry above or below in the picture; the one before or after in the list.
+    fn step(&self, sel: usize, n: usize, down: bool) -> usize {
+        match &self.pic {
+            Some(p) => p.layout.step(sel, down),
+            None if down => (sel + 1).min(n - 1),
+            None => sel.saturating_sub(1),
+        }
+    }
+
+    fn prompt(&mut self, title: &str, label: &str, typed: usize, note: &str) {
+        match &mut self.pic {
+            Some(p) => {
+                look::prompt(&mut p.c, &mut p.f, title, label, typed, note);
+                p.px.show(&p.c);
+            }
+            None => {
+                let s = format!("\x1b[H\x1b[J\n  {title}\n\n  {label}\n\n  {}\n\n  {note}\n", "*".repeat(typed));
+                let _ = self.tty.write_all(s.as_bytes());
+            }
+        }
+    }
+
+    /// The console back, empty.
+    fn done(mut self) {
+        self.pic = None;
+        let _ = self.tty.write_all(b"\x1b[2J\x1b[H\x1b[?25h");
+    }
+}
+
+/// Shows the entries until one is picked, or `secs` go by without input (none: no countdown).
+/// `notes` gives the lines under them, asked again each second.
+pub fn choose(
+    title: &str,
+    items: &[Item],
+    default: usize,
+    secs: Option<u64>,
+    notes: &dyn Fn() -> Vec<String>,
+) -> Choice {
+    let screen = connected();
+    let Ok(tty) = OpenOptions::new().write(true).open(if screen { TTY } else { "/dev/console" }) else {
+        return Choice::Boot(default);
+    };
+    let mut out = if screen { Out::open(tty) } else { Out::text(tty) };
+    let mut cur = out.cursor();
+    let mut inputs = Inputs(vec![], serial().then(Term::open).flatten());
+    inputs.scan();
+    let (start, mut sel, mut counting) = (Instant::now(), default, secs.is_some());
+    let mut shown = None;
+    let pick = loop {
+        let left = counting.then(|| secs.unwrap_or(0).saturating_sub(start.elapsed().as_secs()));
+        if left == Some(0) {
+            break Choice::Boot(sel);
+        }
+        // Each second too, for the notes.
+        let now = (sel, left, start.elapsed().as_secs());
+        if shown != Some(now) {
+            out.draw(title, items, sel, left, &notes(), &cur);
+            shown = Some(now);
+        }
+        // A pad that just connected counts as input.
+        if inputs.scan() {
+            counting = false;
+        }
+        let mut pick = None;
+        let (events, acts) = inputs.events(Duration::from_millis(100), &mut cur);
+        if !acts.is_empty() {
+            counting = false;
+            // Pointing picks the entry under the cursor, clicking boots it.
+            match out.hit(&cur) {
+                Some(i) if acts.iter().any(|a| matches!(a, Act::Click)) => pick = Some(Choice::Boot(i)),
+                Some(i) if i != sel => sel = i,
+                _ => out.point(&cur),
+            }
+        }
+        let typed = inputs.term();
+        for k in events.into_iter().filter_map(|(t, c, v)| key(t, c, v)).chain(typed) {
+            counting = false;
+            match k {
+                Key::Up => sel = out.step(sel, items.len(), false),
+                Key::Down => sel = out.step(sel, items.len(), true),
+                Key::Left => sel = sel.saturating_sub(1),
+                Key::Right => sel = (sel + 1).min(items.len() - 1),
+                Key::First => sel = 0,
+                Key::Last => sel = items.len() - 1,
+                Key::Boot => pick = Some(Choice::Boot(sel)),
+                Key::Shell => pick = Some(Choice::Shell),
+                Key::Other => {}
+            }
+        }
+        if let Some(p) = pick {
+            break p;
+        }
+    };
+    out.done();
+    quiet(false);
+    pick
+}
+
+/// A passphrase typed on a keyboard: on the screen when there is one,
+/// else on the console; None for Esc.
+pub fn ask(title: &str, label: &str, note: &str) -> Option<String> {
+    if connected()
+        && let Ok(tty) = OpenOptions::new().write(true).open(TTY)
+    {
+        let was = QUIET.load(Ordering::Relaxed);
+        quiet(true);
+        let typed = ask_screen(tty, title, label, note);
+        quiet(was);
+        return typed;
+    }
+    ask_console(label, note)
+}
+
+fn ask_screen(tty: File, title: &str, label: &str, note: &str) -> Option<String> {
+    let mut out = Out::open(tty);
+    let mut inputs = Inputs(vec![], None);
+    let mut no_cursor = Cursor::new(0, 0);
+    let (mut s, mut shift, mut shown) = (String::new(), false, None);
+    let done = loop {
+        if shown != Some(s.len()) {
+            out.prompt(title, label, s.chars().count(), note);
+            shown = Some(s.len());
+        }
+        inputs.scan();
+        let mut done = None;
+        for (kind, code, v) in inputs.events(Duration::from_millis(100), &mut no_cursor).0 {
+            match (kind, code, v) {
+                (1, 42 | 54, _) => shift = v != 0,
+                (1, _, 0) | (0 | 2.., _, _) => {}
+                (1, 28 | 96, _) => done = Some(Some(std::mem::take(&mut s))),
+                (1, 1, _) => done = Some(None),
+                (1, 14, _) => drop(s.pop()),
+                (1, _, _) => s.extend(typed(code, shift)),
+            }
+        }
+        if let Some(d) = done {
+            break d;
+        }
+    };
+    out.done();
+    done
+}
+
+fn ask_console(label: &str, note: &str) -> Option<String> {
+    if !note.is_empty() {
+        println!("{note}");
+    }
+    print!("{label}: ");
+    let _ = io::stdout().flush();
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    let echo = unsafe { libc::tcgetattr(0, &mut t) } == 0;
+    if echo {
+        let mut quiet = t;
+        quiet.c_lflag &= !libc::ECHO;
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) };
+    }
+    let mut line = String::new();
+    let read = io::stdin().read_line(&mut line);
+    if echo {
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
+    }
+    println!();
+    match read {
+        Ok(n) if n > 0 => Some(line.trim_end_matches(['\n', '\r']).to_string()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys() {
+        assert_eq!(key(1, 108, 1), Some(Key::Down));
+        assert_eq!(key(1, 108, 2), Some(Key::Down));
+        assert_eq!(key(1, 108, 0), None);
+        assert_eq!(key(3, 0x11, -1), Some(Key::Up));
+        assert_eq!(key(3, 0x11, 0), None);
+        assert_eq!(key(3, 0x01, 200), None);
+        assert_eq!(key(1, 0x130, 1), Some(Key::Boot));
+        assert_eq!(key(1, 0x133, 1), Some(Key::Other));
+        assert_eq!(key(3, 0x10, 1), Some(Key::Right));
+        assert_eq!(key(1, 0x110, 1), None);
+        assert_eq!(
+            term_keys(b"\x1b[B\x1bOA\x1b[C\rcx"),
+            [Key::Down, Key::Up, Key::Right, Key::Boot, Key::Shell, Key::Other]
+        );
+    }
+
+    #[test]
+    fn keymap() {
+        let t = |codes: &[(u16, bool)]| codes.iter().filter_map(|&(c, s)| typed(c, s)).collect::<String>();
+        assert_eq!(t(&[(25, false), (31, false), (48, false), (24, false), (24, false), (20, false)]), "psboot");
+        assert_eq!(t(&[(2, true), (57, false), (11, false), (43, false), (43, true), (53, true)]), "! 0\\|?");
+        assert_eq!(t(&[(1, false), (28, false), (58, false)]), "");
+    }
+}
