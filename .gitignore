@@ -1,6 +1,4 @@
 /work/
 *.img
-*.img.xz
-*.elf
 target/
-/payload/deps/
+__pycache__/

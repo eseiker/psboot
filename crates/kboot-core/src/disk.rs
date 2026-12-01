@@ -1,9 +1,9 @@
 //! Roots: finding, mounting and listing them.
 use crate::{MNT, bls, dm, icon, log, lvm};
 use boot_loader_spec::BLSEntry;
-use ps5_bootc_common::gpt;
-use ps5_bootc_common::probe::{Fs, probe};
-use ps5_bootc_common::root::{Disks, Part, Sysfs};
+use kboot_blk::gpt;
+use kboot_blk::probe::{Fs, probe};
+use kboot_blk::root::{Disks, Part, Sysfs};
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;

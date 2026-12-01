@@ -1,7 +1,7 @@
 //! LVM2: logical volumes of linear and striped segments, made read-only
 //! from the volume group's text metadata, as `vgchange -ay` would.
 use crate::{dm, log};
-use ps5_bootc_common::root::{Disks, Sysfs};
+use kboot_blk::root::{Disks, Sysfs};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;

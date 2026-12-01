@@ -1,17 +1,10 @@
 //! Finding a root: file systems by LABEL= and UUID=, GPT partitions by
-//! PARTLABEL= and PARTUUID=, then by partition type. Stage-1 and the
-//! payload each say where the disks are ([`Disks`]).
+//! PARTLABEL= and PARTUUID=, then by partition type, on the disks a
+//! [`Disks`] names.
 use crate::gpt::{self, ESP, Entry, LINUX_DATA, ROOT, XBOOTLDR};
 use crate::probe::{Fs, probe};
 use std::fs;
 use std::path::{Path, PathBuf};
-
-/// The root of a USB drive: its partition's name, and its label unless the settings name one.
-pub const USB_ROOT: &str = "ps5root";
-/// The M.2 SSD's.
-pub const M2_ROOT: &str = "ps5root-m2";
-/// The M.2 SSD's ESP, for the composefs backend.
-pub const M2_ESP: &str = "ps5esp-m2";
 
 /// Where BLS entries may be: /boot on its own first, then a root.
 pub const TYPES: [&str; 4] = [XBOOTLDR, ESP, ROOT, LINUX_DATA];
@@ -89,11 +82,11 @@ pub trait Disks {
     }
 }
 
-/// Linux: /sys/class/block and /dev. USB drives before the SSD.
+/// Linux: /sys/class/block and /dev. NVMe last.
 pub struct Sysfs;
 
 fn sys() -> PathBuf {
-    PathBuf::from(std::env::var("PS5_ROOT_SYS").unwrap_or_else(|_| "/sys/class/block".into()))
+    PathBuf::from(std::env::var("KBOOT_SYS").unwrap_or_else(|_| "/sys/class/block".into()))
 }
 
 fn ordered(mut v: Vec<String>) -> Vec<String> {
@@ -155,7 +148,7 @@ mod tests {
 
     #[test]
     fn colocated() {
-        let img = std::env::temp_dir().join(format!("ps5-bootc-common-colocated-{}", std::process::id()));
+        let img = std::env::temp_dir().join(format!("kboot-colocated-{}", std::process::id()));
         fs::File::create(&img).unwrap().set_len(64 << 20).unwrap();
         let mut c = Command::new("sfdisk").arg("--quiet").arg(&img).stdin(Stdio::piped()).spawn().unwrap();
         let table = format!("label: gpt\nsize=8MiB, type={ROOT}\nsize=8MiB, type={ESP}\nsize=8MiB, type={ESP}\n");
