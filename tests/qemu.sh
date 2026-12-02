@@ -152,6 +152,8 @@ echo 1 > /proc/sys/kernel/printk
 for k in /etc/cryptsetup-keys.d/*.key; do
     [ -e "$k" ] && echo "PSBOOT-QEMU-KEY ${k##*/}=$(/bin/busybox cat "$k")"
 done
+[ -e /usr/lib/psboot/efivars ] &&
+    echo "PSBOOT-QEMU-EFIVARS $(/bin/busybox grep ExecStart= /etc/systemd/system/psboot-efivars-setup.service)"
 echo "PSBOOT-QEMU-FINAL $(/bin/busybox cat /proc/cmdline)"
 # poweroff -f does not wait for the serial port to send it.
 /bin/busybox sleep 1
@@ -440,11 +442,14 @@ fi
 [ -n "${SYSLINUX:-}" ] && FW=bios run bios "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
 if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
     # Started without UEFI, with the uefi addon's shim: U-Boot gives the entry
-    # UEFI, and psboot an init= that would keep its variables.
+    # UEFI, and its initrd the unit that would keep its variables.
     printf '%s\n' "dir /usr 755" "dir /usr/lib 755" "dir /usr/lib/psboot 755" \
-        "file /usr/lib/psboot/uboot-shim $UBOOT_SHIM 644" | t cpio > "$W/uefi.cpio"
+        "file /usr/lib/psboot/uboot-shim $UBOOT_SHIM 644" \
+        "file /usr/lib/psboot/efivars $HERE/../crates/psboot-build/src/efivars.sh 644" | t cpio > "$W/uefi.cpio"
     cat "$W/psboot.img" "$W/uefi.cpio" > "$W/psboot-uefi.img"
-    INITRD="$W/psboot-uefi.img" run uboot "PSBOOT-QEMU-FINAL.*psboot-test=final.* init=/boot/psboot/init" "psboot.root=LABEL=kroot"
+    INITRD="$W/psboot-uefi.img" run uboot "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
+    grep -aq "PSBOOT-QEMU-EFIVARS ExecStart=/bin/sh /usr/lib/psboot/efivars setup /boot/psboot" "$OUT/uboot.log" &&
+        ! grep -aq "PSBOOT-QEMU-FINAL.* init=" "$OUT/uboot.log" || { echo "uboot: no efivars unit in the initrd"; exit 1; }
     grep -aE "efi: EFI v.* by Das U-Boot" "$OUT/uboot.log" || { echo "uboot: no UEFI from U-Boot"; exit 1; }
 fi
 if [ -n "${CRYPT:-}" ]; then
