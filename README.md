@@ -189,6 +189,10 @@ without UEFI kexecs that shim with an ESP image holding the entry's kernel
 and initrd and `boot/psboot/ubootefi.var`, and U-Boot starts the kernel
 through its EFI stub with the same arguments. `psboot.uefi=0` boots without
 it; a root's own `boot/psboot/uboot-shim` goes first (to try another U-Boot).
+A root's `boot/psboot/once` holds arguments for the next boot only, for when
+the boot loader's command line is out of the OS's reach: `psboot.uefi=` there
+wins, the rest go to the kernel (and the shim). psboot removes it before
+booting, so a boot it breaks is not tried again.
 The OS has efivarfs and efibootmgr. To keep its variables, psboot writes
 `boot/psboot/init` and boots the entry with `init=` pointing at it
 (`/sysroot/boot/psboot/init` on bootc systems; the entry's own `init=` becomes
@@ -196,6 +200,12 @@ The OS has efivarfs and efibootmgr. To keep its variables, psboot writes
 real init. At shutdown, the unit copies the `VarToFile` variable, without its
 first 4 bytes, to `ubootefi.var` next to the script. The OS needs no changes;
 other inits than systemd have to copy the file themselves.
+
+A PS5 shows nothing until the OS's amdgpu does, so on a PS5 U-Boot shows its
+steps on the power LED (through the Salina's ICC, which the shim finds): blue
+(preboot), white (bootcmd), orange (ESP found), blue+white (blkmap created),
+blue+orange (ESP mapped), white+orange (EFI set up), all three (bootefi), off
+(no bootefi ran). A hang leaves the colour of the last step.
 
 ## In a browser
 

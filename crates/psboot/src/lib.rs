@@ -502,8 +502,9 @@ pub fn run(p: &'static dyn Platform) -> ! {
         let err = format!("built without handoff, for port {port}");
         fail(format!("cannot hand {} to the host: {err}", conf.display()))
     }
+    let (uefi, cmdline) = once(p, o.uefi, cmdline);
     let (kernel, initrd, cmdline) =
-        if o.uefi { through_uefi(&b.kernel, initrd, cmdline) } else { (b.kernel.clone(), initrd, cmdline) };
+        if uefi { through_uefi(&b.kernel, initrd, cmdline) } else { (b.kernel.clone(), initrd, cmdline) };
     let err = kexec::exec(&kernel, &initrd, &cmdline, &stop).unwrap_err();
     let unsigned = matches!(
         err.raw_os_error(),
@@ -517,6 +518,26 @@ pub fn run(p: &'static dyn Platform) -> ! {
         ));
     }
     fail(format!("kexec failed for {}: {err}", conf.display()))
+}
+
+/// The root's DIR/once (see psboot_core::efi::once) on top of `uefi` and
+/// `cmdline`: <prefix>.uefi= decides UEFI, the rest go to the kernel.
+fn once(p: &dyn Platform, mut uefi: bool, cmdline: String) -> (bool, String) {
+    let Some(args) = efi::once(Path::new(MNT)) else {
+        return (uefi, cmdline);
+    };
+    log!("{}/once for this boot: {args}", efi::DIR);
+    let mut out: Vec<&str> = cmdline.split_whitespace().collect();
+    let at = out.iter().position(|a| *a == "--").unwrap_or(out.len());
+    let mut more = vec![];
+    for a in args.split_whitespace() {
+        match a.strip_prefix(p.prefix()).and_then(|k| k.strip_prefix(".uefi=")) {
+            Some(v) => uefi = v != "0",
+            None => more.push(a),
+        }
+    }
+    out.splice(at..at, more);
+    (uefi, out.join(" "))
 }
 
 /// The U-Boot shim and an ESP image with the entry in it, when there is a
