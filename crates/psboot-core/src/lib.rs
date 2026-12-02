@@ -25,9 +25,13 @@ use std::sync::OnceLock;
 /// Where a root is mounted while it is looked at.
 pub const MNT: &str = "/mnt";
 
-/// What a payload that loads psboot from memory hands over, in the initramfs: Bluetooth pairings and Wi-Fi
-/// networks, in ps5-linux-loader's ps5-bt-sync.json layout ([`json`]).
-pub const HANDOFF: &str = "/psboot.json";
+/// Connections, in ps5-linux-loader's ps5-bt-sync.json layout with Wi-Fi networks added ([`json`]): this one
+/// in the initramfs is what a payload that loads psboot from memory hands over; [`CONNECTION`] on a disk.
+pub const HANDOFF: &str = "/psboot/connection.json";
+
+/// Below the file system with psboot/ (the OS's /boot, say): Bluetooth pairings exported from an OS by hand,
+/// and those made in the menu.
+pub const CONNECTION: &str = "psboot/connection.json";
 
 static NAME: OnceLock<&'static str> = OnceLock::new();
 

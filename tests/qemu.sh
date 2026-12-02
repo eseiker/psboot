@@ -92,7 +92,7 @@ mods "$W/mods" virtio-gpu virtio_input vfat nls_iso8859-1 dm-crypt xts aesni-int
 # HOSTAP=<dir with static wpa_supplicant and hostapd, from build/hostap.sh>:
 # the wifi run. mac80211_hwsim's two radios: an access point with DHCP and
 # HTTP on wlan1, set up by the initrd; psboot joins it on wlan0 with the
-# network handed over in memory (/psboot.json in its initramfs).
+# network handed over in memory (/psboot/connection.json in its initramfs).
 WIFI=()
 if [ -n "${HOSTAP:-}" ]; then
     HOSTAP="$(realpath "$HOSTAP")"
@@ -110,11 +110,11 @@ if [ -n "${HOSTAP:-}" ]; then
         rsn_pairwise=CCMP ieee80211w=1 "wpa_passphrase=psboot wifi 42" > "$W/hostapd.conf"
     printf '%s\n' "start 10.9.0.10" "end 10.9.0.20" "interface wlan1" "lease_file /tmp/leases" \
         "boot_file http://10.9.0.1/entries.txt" > "$W/udhcpd.conf"
-    echo '{"version": 2, "devices": [], "networks": [{"ssid": "psboot-test", "psk": "psboot wifi 42"}]}' > "$W/psboot.json"
+    echo '{"version": 2, "devices": [], "networks": [{"ssid": "psboot-test", "psk": "psboot wifi 42"}]}' > "$W/connection.json"
     WIFI=("dir /usr 755" "dir /usr/sbin 755" "dir /etc 755" "dir /etc/psboot 755" "dir /etc/psboot/features 755"
         "dir /tmp 755" "dir /lib/wifi 755" "file /usr/sbin/wpa_supplicant $HOSTAP/wpa_supplicant 755"
         "file /usr/sbin/hostapd $HOSTAP/hostapd 755" "file /etc/hostapd.conf $W/hostapd.conf 644"
-        "file /etc/udhcpd.conf $W/udhcpd.conf 644" "file /psboot.json $W/psboot.json 600")
+        "file /etc/udhcpd.conf $W/udhcpd.conf 644" "dir /psboot 755" "file /psboot/connection.json $W/connection.json 600")
     for m in "$W"/wifi/*.ko; do WIFI+=("file /lib/wifi/${m##*/} $m 644"); done
 fi
 

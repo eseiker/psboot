@@ -4,8 +4,9 @@
 //! on: `etc/psboot/features/<name>` names one and lists modules to load that
 //! no device asks for; kernel modules, firmware and other files come along.
 //! One made for another kernel is left out. Themes and icon packs in
-//! `psboot/themes/` and `psboot/icons/`, and the theme's name in
-//! `psboot/theme`, are copied to where the menu looks for them.
+//! `psboot/themes/` and `psboot/icons/`, the theme's name in
+//! `psboot/theme` and Bluetooth pairings in `psboot/connection.json` are
+//! copied to where psboot looks for them, /etc/psboot.
 use crate::{cpio, log};
 use std::fs;
 use std::io::{self, Read};
@@ -46,8 +47,8 @@ fn load_into(top: &Path, root: &Path, kver: &str) -> Vec<String> {
             }
         }
     }
-    // The theme's name, and Bluetooth pairings exported from an OS.
-    for f in ["theme", "bluetooth.json"] {
+    // The theme's name, and Bluetooth pairings.
+    for f in ["theme", "connection.json"] {
         let to = root.join("etc/psboot").join(f);
         if !to.exists() && fs::create_dir_all(root.join("etc/psboot")).is_ok() {
             let _ = fs::copy(top.join("psboot").join(f), to);

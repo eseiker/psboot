@@ -1,17 +1,15 @@
 //! A Bluetooth game pad in the menu. psboot reads no OS's pairings: it takes the ones the platform or a
-//! payload hands over in memory, ones exported from an OS to `psboot/bluetooth.json`, and keeps the ones made
-//! in the menu there, all in ps5-linux-loader's ps5-bt-sync.json layout.
+//! payload hands over in memory (/psboot/connection.json), ones exported from an OS by hand to
+//! `psboot/connection.json` on a disk, and keeps the ones made in the menu there.
 use crate::{Feature, Platform, bt, disk, log, ui};
-use psboot_core::HANDOFF;
 use psboot_core::disk::Root;
 use psboot_core::json::{Json, quote};
+use psboot_core::{CONNECTION, HANDOFF};
 use std::fs;
 use std::sync::Mutex;
 
 const COLOR: u32 = 0x2463b5;
 const HOLD: &str = "On a DualSense, hold Create and the PS button until the light blinks.";
-/// On the file system with psboot/; addons copy it to /etc/psboot.
-const STORE: &str = "bluetooth.json";
 
 pub struct Bluetooth {
     kmsg: Mutex<Option<bt::Kmsg>>,
@@ -72,7 +70,7 @@ impl Feature for Bluetooth {
         }
         let mut all = p.bt_keys();
         let read = |f: &str| keys(&fs::read_to_string(f).unwrap_or_default());
-        for k in read(HANDOFF).into_iter().chain(read(&format!("/etc/psboot/{STORE}"))) {
+        for k in read(HANDOFF).into_iter().chain(read(&format!("/etc/{CONNECTION}"))) {
             if !all.iter().any(|x| x.peer == k.peer) {
                 all.push(k);
             }
@@ -140,7 +138,7 @@ impl Feature for Bluetooth {
                     match r {
                         Ok(k) => {
                             let kept = disk::keep(&mut |dir| {
-                                let at = dir.join(STORE);
+                                let at = dir.join("connection.json");
                                 let old = fs::read_to_string(&at).unwrap_or_default();
                                 fs::write(&at, kept(&old, &k, &name(f)))
                             });
