@@ -373,7 +373,9 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
     if [[ "$args" == *psboot.entry=* ]]; then
         :
     elif [ "$ui" = serial ]; then
-        t serial-keys "$W/console" ${SERIAL_KEYS:-'\x1b[B\r'} || ok=$?
+        local keys
+        IFS='|' read -ra keys <<<"${SERIAL_KEYS:-\x1b[B\r}"
+        t serial-keys "$W/console" "${keys[@]}" || ok=$?
     else
         TYPE="${TYPE:-}" POINT="${POINT:-}" STEPS="${STEPS:-}" t qemu-shots "$W/qmp" "$W/serial" "$OUT/$name" $keys || ok=$?
     fi
@@ -400,7 +402,10 @@ run uki "PSBOOT-QEMU-FINAL.*psboot-test=uki-entry" "psboot.root=LABEL=KESP"
 grep -aq "psboot: addon test.psb" "$OUT/uki.log" && grep -aq "psboot: addon other.psb left out: its modules are for 0.0-other" "$OUT/uki.log" ||
     { echo "uki: addons"; grep -a "psboot: addon" "$OUT/uki.log"; exit 1; }
 if [ "$ARCH" != aarch64 ]; then
-    run fb "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
+    # C takes a command and shows its output; Esc goes back to the menu, which has no countdown then.
+    KEYS=c STEPS='psboot: Command?:=uname,ret;psboot: $ uname:ret;psboot: Command?:esc;psboot: Command?:ret' \
+        run fb "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
+    grep -aq 'psboot: \$ uname' "$OUT/fb.log" || { echo "fb: no command"; exit 1; }
     # E edits the entry's kernel arguments: some at the start, some at the end.
     KEYS=e STEPS="psboot: editing the kernel arguments:home,=psboot-test.first=1 ,end,= psboot-test.edited=1,ret" \
         run kms "PSBOOT-QEMU-FINAL psboot-test.first=1 .*psboot-test=final.* psboot-test.edited=1" \
@@ -466,8 +471,10 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
     [ -e "$PSBOOT_OUT/$MINIMAL.initrd" ] || MINIMAL=psboot-$ARCH
     pc_disk
     [ -z "${OVMF:-}" ] || FW=pc run pc "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
-    # C opens the shell, and leaving it goes back to the menu, without a countdown now.
-    SERIAL_KEYS="c dropping exit\n Arrows: \x1b[B\r" FW=board run board "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
+    # C takes commands and shows their output; sh opens the shell, and leaving it goes back to the menu,
+    # without a countdown now. SERIAL_KEYS: keys, then the text to wait for and the keys, and so on.
+    SERIAL_KEYS='c|Command|echo psboot $((6 * 7))\n|psboot 42|sh\n|dropping|exit\n|Arrows:|\x1b[B\r' \
+        FW=board run board "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
     grep -aq "psboot: dropping to a shell" "$OUT/board.log" || { echo "board: no shell"; exit 1; }
     grep -aq "psboot: addon psboot-$ARCH-bt.psb" "$OUT/board.log" ||
         { echo "board: no Bluetooth addon"; grep -a "psboot: addon" "$OUT/board.log"; exit 1; }

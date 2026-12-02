@@ -352,9 +352,9 @@ fn draw(tty: &mut File, title: &str, items: &[Item], sel: usize, left: Option<u6
     let keys = if back {
         "Arrows: choose   Enter or cross: pick   Esc or circle: back"
     } else if items.get(sel).is_some_and(|i| i.edit) {
-        "Arrows: choose   Enter, cross or options: boot   e or triangle: edit   c or square: shell"
+        "Arrows: choose   Enter, cross or options: boot   e or triangle: edit   c or square: commands"
     } else {
-        "Arrows: choose   Enter, cross or options: boot   c or square: shell"
+        "Arrows: choose   Enter, cross or options: boot   c or square: commands"
     };
     s += &fit(&format!("  {keys}"), cols);
     s += "\x1b[K\n\x1b[K\n";
@@ -543,6 +543,28 @@ impl Out {
         }
     }
 
+    /// Text to read, from row `first`; the first row shown and the rows a page holds.
+    fn page(&mut self, title: &str, head: &str, text: &str, first: usize) -> (usize, usize) {
+        match &mut self.pic {
+            Some(p) => {
+                let r =
+                    look::page(&mut p.base, &mut p.f, &mut p.cache, &p.theme, title, head, text, first, look::READING);
+                self.point(&Cursor::new(0, 0));
+                r
+            }
+            None => {
+                let (rows, _) = size(&self.tty);
+                let per = rows.saturating_sub(6).max(1);
+                let lines: Vec<&str> = text.lines().collect();
+                let first = first.min(lines.len().saturating_sub(per));
+                let shown = lines.iter().skip(first).take(per).map(|l| format!("  {l}\n")).collect::<String>();
+                let s = format!("\x1b[H\x1b[J\n  {title}: {head}\n\n{shown}");
+                let _ = self.tty.write_all(s.as_bytes());
+                (first, per)
+            }
+        }
+    }
+
     /// The console back, empty.
     fn done(mut self) {
         self.pic = None;
@@ -683,6 +705,49 @@ pub fn tell(title: &str, label: &str, note: &str) {
         .any(|&(kind, code, v)| kind == 1 && v == 1 && matches!(code, 1 | 28 | 96 | 158 | 0x130 | 0x131 | 0x13b))
     {
         inputs.scan();
+    }
+    out.done();
+    quiet(was);
+}
+
+/// Text to read on the screen, from its end, scrolled with the arrows or d-pad and a page at a time with
+/// L1 and R1, until Enter, Esc or a pad's button; on the console, only printed.
+pub fn show(title: &str, head: &str, text: &str) {
+    let tty = if connected() { OpenOptions::new().write(true).open(TTY).ok() } else { None };
+    let Some(tty) = tty else {
+        println!("{text}");
+        return;
+    };
+    let was = QUIET.load(Ordering::Relaxed);
+    quiet(true);
+    let mut out = Out::open(tty);
+    let mut inputs = Inputs(vec![], None);
+    let mut no_cursor = Cursor::new(0, 0);
+    let (mut first, mut dirty, mut per) = (usize::MAX, true, 1);
+    'read: loop {
+        if dirty {
+            (first, per) = out.page(title, head, text, first);
+            dirty = false;
+        }
+        inputs.scan();
+        for (kind, code, v) in inputs.events(Duration::from_millis(100), &mut no_cursor).0 {
+            let before = first;
+            match (kind, code, v) {
+                (1, _, 0) => {}
+                (1, 1 | 28 | 96 | 158 | 0x130 | 0x131 | 0x13b | 0x139, _) => break 'read,
+                // L1, Page Up; R1, Page Down.
+                (1, 0x136 | 104, _) => first = first.saturating_sub(per),
+                (1, 0x137 | 109, _) => first += per,
+                _ => match key(kind, code, v) {
+                    Some(Key::Up) => first = first.saturating_sub(1),
+                    Some(Key::Down) => first += 1,
+                    Some(Key::First) => first = 0,
+                    Some(Key::Last) => first = usize::MAX,
+                    _ => {}
+                },
+            }
+            dirty |= first != before;
+        }
     }
     out.done();
     quiet(was);

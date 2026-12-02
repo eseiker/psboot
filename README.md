@@ -26,8 +26,9 @@ PS5 stage-1 (`ps5boot`) is psboot with the PS5's part on top.
   boots that distribution's signed kernels. psboot says when it refuses one.
 - The menu: every root's entries as icons, the default one highlighted,
   picked with arrows and Enter, a mouse, a touchpad or a tablet; `c` or a
-  pad's square opens a shell (it needs a keyboard), and `exit` comes back to
-  the menu. `e` or a pad's triangle edits the entry's kernel arguments for
+  pad's square takes commands in the same prompt, each run by `sh` and its
+  output shown; `sh` opens a shell on the console instead, whose `exit`
+  comes back to the menu. `e` or a pad's triangle edits the entry's kernel arguments for
   this boot (not when locked down): typed on a keyboard or the one on the
   screen, the caret moved with the arrows, Home and End, or L1 and R1
   (L2 is Shift, R2 Enter, as on the PS5's keyboard). An entry's icon is `.VolumeIcon.png`, `.svg` or `.icns` at the

@@ -219,9 +219,14 @@ pub fn frame(
     let keys: &[Hint] = if back {
         &[("dpad", "← →", "choose"), ("cross", "Enter", "pick"), ("circle", "Esc", "back")]
     } else if items.get(sel).is_some_and(|i| i.edit) {
-        &[("dpad", "← →", "choose"), ("cross", "Enter", "start"), ("triangle", "E", "edit"), ("square", "C", "shell")]
+        &[
+            ("dpad", "← →", "choose"),
+            ("cross", "Enter", "start"),
+            ("triangle", "E", "edit"),
+            ("square", "C", "commands"),
+        ]
     } else {
-        &[("dpad", "← →", "choose"), ("cross", "Enter", "start"), ("square", "C", "shell")]
+        &[("dpad", "← →", "choose"), ("cross", "Enter", "start"), ("square", "C", "commands")]
     };
     hints(c, f, t, mid, foot, s, keys);
     // The picked entry in full: its name in the row may be cut short.
@@ -364,8 +369,60 @@ pub const TYPING: &[Hint] = &[("cross", "", "type"), ("R2", "Enter", "OK"), ("ci
 /// The same for text to change, with a caret to move.
 pub const EDITING: &[Hint] =
     &[("cross", "", "type"), ("L1 R1", "← →", "move"), ("R2", "Enter", "OK"), ("circle", "Esc", "back")];
+/// Text to read.
+pub const READING: &[Hint] = &[("dpad", "↑ ↓", "scroll"), ("L1 R1", "", "page"), ("cross", "Enter", "OK")];
 /// A message to read.
 pub const TELL: &[Hint] = &[("cross", "Enter", "OK"), ("circle", "Esc", "back")];
+
+/// `text` in rows of `max` wide.
+fn wrap(f: &mut Fonts, size: f32, text: &str, max: f32) -> Vec<String> {
+    let mut rows = vec![];
+    for l in text.lines() {
+        let (mut row, mut w) = (String::new(), 0.0);
+        for c in l.replace('\t', "    ").chars().filter(|c| !c.is_control()) {
+            let a = f.width(false, size, c.encode_utf8(&mut [0; 4]));
+            if w + a > max && !row.is_empty() {
+                rows.push(std::mem::take(&mut row));
+                w = 0.0;
+            }
+            row.push(c);
+            w += a;
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+/// `text` under `title` and `head`, from row `first` (past the end: its last page). Returns the first row
+/// shown and the rows a page holds.
+pub fn page(
+    c: &mut Canvas,
+    f: &mut Fonts,
+    cache: &mut Cache,
+    t: &Theme,
+    title: &str,
+    head: &str,
+    text: &str,
+    first: usize,
+    keys: &[Hint],
+) -> (usize, usize) {
+    let s = c.h as f32 / 1080.0;
+    let (w, mid) = (c.w as f32, c.w as f32 / 2.0);
+    let bw = (1600.0 * s).min(w * 0.9);
+    cache.background(c, t);
+    centre(c, f, true, 34.0 * s, mid, 80.0 * s, t.text, title, bw);
+    centre(c, f, true, 26.0 * s, mid, 130.0 * s, t.dim, head, bw);
+    let foot = c.h as f32 - 48.0 * s;
+    hints(c, f, t, mid, foot, s, keys);
+    let (size, line, top) = (24.0 * s, 34.0 * s, 190.0 * s);
+    let rows = wrap(f, size, text, bw);
+    let per = (((foot - 60.0 * s - top) / line) as usize).max(1);
+    let first = first.min(rows.len().saturating_sub(per));
+    for (i, r) in rows.iter().skip(first).take(per).enumerate() {
+        f.text(c, false, size, mid - bw / 2.0, top + line * i as f32, t.text, r);
+    }
+    (first, per)
+}
 
 /// As much of `s` as fits in `max` around char `at`, with … where it is cut; and `at` in it.
 fn window(f: &mut Fonts, size: f32, s: &str, at: usize, max: f32) -> (String, usize) {

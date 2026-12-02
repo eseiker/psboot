@@ -16,10 +16,15 @@ pub use psboot_ui as ui;
 use disk::Root;
 use std::fs;
 use std::io;
+use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::exit;
+use std::process::{Command, Stdio, exit};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::thread;
 use std::thread::sleep;
 use std::time::Duration;
+use std::time::Instant;
 
 pub fn fail(msg: impl std::fmt::Display) -> ! {
     ui::quiet(false);
@@ -329,6 +334,7 @@ enum Pick {
     /// The same, its kernel arguments to change first.
     Edit(PathBuf, String),
     Unlock,
+    Commands,
     Feature(&'static dyn Feature),
     Again,
     Default,
@@ -390,7 +396,7 @@ fn menu(p: &dyn Platform, roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick
             let (d, n) = at[i].clone();
             Pick::Edit(d, n)
         }
-        ui::Choice::Shell => fail("shell from the boot menu"),
+        ui::Choice::Shell => Pick::Commands,
         ui::Choice::Back => Pick::Again,
     }
 }
@@ -473,6 +479,10 @@ pub fn run(p: &'static dyn Platform) -> ! {
                     roots.extend(f.picked(p, p.title()));
                     secs = None;
                 }
+                Pick::Commands => {
+                    commands(p.title());
+                    secs = None;
+                }
                 Pick::Again => secs = None,
                 Pick::Default => break,
             }
@@ -533,6 +543,81 @@ pub fn run(p: &'static dyn Platform) -> ! {
         ));
     }
     fail(format!("kexec failed for {}: {err}", conf.display()))
+}
+
+/// Commands typed in the menu, each run by sh and its output shown, until Esc or `exit`; `sh` leaves
+/// psboot for the shell on the console.
+fn commands(title: &str) {
+    let note = "sh opens a shell on the console; Esc goes back";
+    loop {
+        log!("Command?");
+        let Some(cmd) = ui::ask_text(title, "Command", note) else { return };
+        let cmd = cmd.trim();
+        let out = match cmd {
+            "" => continue,
+            "exit" => return,
+            "sh" => fail("shell from the boot menu"),
+            _ if cmd == "cd" || cmd.starts_with("cd ") => {
+                let dir = cmd[2..].trim();
+                std::env::set_current_dir(if dir.is_empty() { "/" } else { dir }).err().map(|e| e.to_string())
+            }
+            _ => Some({
+                let _b = ui::busy(title, &format!("$ {cmd}"), "");
+                command(cmd)
+            }),
+        };
+        log!("$ {cmd}");
+        ui::show(title, &format!("$ {cmd}"), &out.unwrap_or_default());
+    }
+}
+
+/// What `cmd` writes, and how it ended if not well; stopped after 30 s.
+fn command(cmd: &str) -> String {
+    let child = Command::new("sh")
+        .args(["-c", &format!("exec 2>&1\n{cmd}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .process_group(0)
+        .spawn();
+    let mut c = match child {
+        Ok(c) => c,
+        Err(e) => return format!("sh: {e}"),
+    };
+    let (tx, rx) = channel();
+    let mut so = c.stdout.take().unwrap();
+    thread::spawn(move || {
+        let mut b = [0; 4096];
+        while let Ok(n @ 1..) = so.read(&mut b) {
+            if tx.send(b[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let (end, mut out, mut ended, mut how) = (Instant::now() + Duration::from_secs(30), vec![], None, String::new());
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(b) => out.extend(b),
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if ended.is_none() {
+            if let Ok(Some(s)) = c.try_wait() {
+                ended = Some(Instant::now());
+                how = s.code().filter(|&c| c != 0).map(|c| format!("(exit status {c})")).unwrap_or_default();
+            } else if Instant::now() > end {
+                unsafe { libc::kill(-(c.id() as i32), libc::SIGKILL) };
+                let _ = c.wait();
+                (ended, how) = (Some(Instant::now()), "(stopped after 30 s)".into());
+            }
+        }
+        // What it left running may hold the output open.
+        if ended.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) {
+            break;
+        }
+    }
+    let out = String::from_utf8_lossy(&out[out.len().saturating_sub(256 << 10)..]).into_owned();
+    let out = [out.trim_end(), &how].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+    if out.is_empty() { "(no output)".into() } else { out }
 }
 
 /// A read-only device (LVM, LUKS) cannot replay a journal.
