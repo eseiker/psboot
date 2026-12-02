@@ -408,8 +408,10 @@ if [ -n "${HOSTAP:-}" ]; then
     run wifi "PSBOOT-QEMU-FINAL.*psboot-test=wifi-2" "psboot.root=net psboot.entry=wifi-2 psboot-test.wifi"
     grep -aE "psboot: (Wi-Fi|network)" "$OUT/wifi.log"
     # The access point has another passphrase now: Wi-Fi from the menu, the network, the passphrase, the second entry.
-    # The corner's last icons: Wi-Fi, then power.
-    KEYS=end,left,ret TYPE="psboot menu 42" STEPS="psboot: Wi-Fi networks:ret;psboot: network: entries from:end,left,left,ret" \
+    # The corner's last icons: Wi-Fi, then power; with CRYPT, Unlock follows the entries.
+    last=end,left,left
+    [ -z "${CRYPT:-}" ] || last+=,left
+    KEYS=end,left,ret TYPE="psboot menu 42" STEPS="psboot: Wi-Fi networks:ret;psboot: network: entries from:$last,ret" \
         run wifi-menu "PSBOOT-QEMU-FINAL.*psboot-test=wifi-[12]" "psboot.root=LABEL=kroot psboot-test.wifi=menu"
     grep -aE "psboot: (Wi-Fi|network|Passphrase)" "$OUT/wifi-menu.log"
 fi
