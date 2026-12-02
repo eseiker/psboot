@@ -414,8 +414,6 @@ if [ -n "${HOSTAP:-}" ]; then
     KEYS=end,ret TYPE="psboot menu 42" STEPS="psboot: Wi-Fi networks:ret;psboot: network: entries from:end,left,ret" \
         run wifi-menu "PSBOOT-QEMU-FINAL.*psboot-test=wifi-[12]" "psboot.root=LABEL=kroot psboot-test.wifi=menu"
     grep -aE "psboot: (Wi-Fi|network|Passphrase)" "$OUT/wifi-menu.log"
-    # Kept on the ESP, by psboot only.
-    grep -aq "psboot: Wi-Fi: psboot keeps psboot-test" "$OUT/wifi-menu.log"
 fi
 if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ]; then
     # fb0 and KMS both find virtio-gpu's output unlit after it took over from the firmware's.
