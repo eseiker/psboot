@@ -69,6 +69,15 @@ async function blob(base, layer, count) {
 const ascii = (b, at, n) => new TextDecoder().decode(b.subarray(at, at + n)).replace(/\0.*$/s, "");
 const number = (b, at, n) =>
   b[at] & 0x80 ? b.subarray(at + 1, at + n).reduce((v, x) => v * 256 + x, b[at] & 0x7f) : parseInt(ascii(b, at, n).trim() || "0", 8);
+// busybox tar takes a header with no name (as ostree's pax headers have)
+// for the end of the archive: name it.
+const named = (h) => {
+  if (h[0]) return h;
+  h.set(new TextEncoder().encode("PaxHeader"));
+  h.fill(0x20, 148, 156);
+  h.set(new TextEncoder().encode(`${h.subarray(0, 512).reduce((a, x) => a + x, 0).toString(8).padStart(6, "0")}\0`), 148);
+  return h;
+};
 const norm = (p) => p.replace(/^(\.?\/)+/, "").replace(/\/+$/, "");
 
 /**
@@ -137,7 +146,7 @@ export function filter(state) {
             const path = /(?:^|\n)\d+ path=([^\n]*)\n/.exec(new TextDecoder().decode(data));
             if (path) name = path[1];
           }
-          if (type !== "g") pending.push(b.slice(o, o + 512 + padded));
+          if (type !== "g") pending.push(named(b.slice(o, o + 512 + padded)));
           o += 512 + padded;
           continue;
         }

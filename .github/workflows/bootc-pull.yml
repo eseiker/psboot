@@ -31,39 +31,5 @@ jobs:
             cargo build --locked --release -p psboot --target aarch64-unknown-linux-musl
           cargo build --locked -q -p psboot-test
           cd web && npm ci --no-audit --no-fund
-      - name: Diagnose (temporary)
-        continue-on-error: true
-        run: |
-          command -v busybox || sudo apt-get install -y -q busybox
-          cat > diag.mjs <<'EOF'
-          // Temporary: which tar header does busybox refuse?
-          import { execFileSync } from "node:child_process";
-          import { gunzipSync } from "node:zlib";
-          import { manifest } from "./web/container.mjs";
-          const [ref, which] = process.argv.slice(2);
-          const f0 = fetch;
-          globalThis.fetch = (u, o = {}) => f0(u, { ...o, headers: { ...o.headers, origin: "http://localhost" } });
-          const img = await manifest("https://psboot-registry.eseiker.workers.dev", ref);
-          const l = [...img.layers].reverse()[which - 1];
-          const tar = gunzipSync(Buffer.from(await (await fetch(`${img.base}/blobs/${l.digest}`)).arrayBuffer()));
-          let bb = "";
-          try { execFileSync("busybox", ["tar", "-tvf", "-"], { input: tar, maxBuffer: 1 << 30, stdio: ["pipe", "pipe", "pipe"] }); } catch (e) { bb = e.stdout.toString(); console.log("busybox:", e.stderr.toString().trim()); }
-          const listed = bb.trim().split("\n").length;
-          console.log("busybox last:", bb.trim().split("\n").slice(-2).join(" | "));
-          let o = 0, n = 0;
-          const s = (a, b) => tar.subarray(a, b).toString("latin1").replace(/\0.*$/s, "");
-          while (o + 512 <= tar.length) {
-            const h = tar.subarray(o, o + 512);
-            if (h.every((x) => !x)) { o += 512; continue; }
-            const sizeField = h.subarray(124, 136);
-            const size = sizeField[0] & 0x80 ? Number(sizeField.subarray(4).readBigUInt64BE()) : parseInt(s(o + 124, o + 136).trim() || "0", 8);
-            const type = String.fromCharCode(h[156] || 0x30);
-            if (!"xLKg".includes(type)) n++;
-            if (n >= listed - 2 && n <= listed + 3)
-              console.log(JSON.stringify({ n, o, type, size, sizeHex: sizeField.toString("hex"), name: s(o, o + 100), link: s(o + 157, o + 257), magic: tar.subarray(o + 257, o + 265).toString("hex"), mode: s(o + 100, o + 108), uid: tar.subarray(o + 108, o + 116).toString("hex"), mtime: tar.subarray(o + 136, o + 148).toString("hex"), data: "xLK".includes(type) ? s(o + 512, o + 512 + Math.min(size, 300)) : undefined }));
-            o += 512 + Math.ceil(size / 512) * 512;
-          }
-          EOF
-          node diag.mjs ${{ matrix.image }} ${{ contains(matrix.image, 'fedora') && 13 || 15 }}
       - name: Pulled onto a disk, then psboot boots it to a login prompt
         run: node web/login.mjs target/aarch64-unknown-linux-musl/release/psboot ${{ matrix.image }} 50

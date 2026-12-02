@@ -35,7 +35,7 @@ mkdir /r
 for a in $(cat /proc/cmdline); do case $a in root=*) r=\${a#root=} ;; esac; done
 mount -o ro "$r" /r
 echo "etc: $(ls /r/etc | tr '\\n' ' ')keep=$(cat /r/etc/keep) x: $(ls /r/opt/x | tr '\\n' ' ')$(grep ^root: /r/etc/shadow)"
-echo "big: $(sha256sum /r/opt/big | cut -c1-16)"
+echo "big: $(sha256sum /r/opt/big | cut -c1-16) $(cat $(find /r/opt/long -name name))"
 echo "booted: $(cat /proc/cmdline)"
 poweroff -f
 `);
@@ -56,7 +56,17 @@ put("upper", "opt/x/b", "b\n");
 // Many zstd blocks, which reach the stream in many chunks.
 const big = Buffer.concat(Array.from({ length: 12288 }, (_, i) => createHash("sha256").update(String(i)).digest()).flatMap((d) => [d, Buffer.from(d.toString("hex"))]));
 put("upper", "opt/big", big);
-const tar = (dir) => execFileSync("tar", ["--numeric-owner", "--owner=0", "--group=0", "-C", join(w, dir), "-cf", "-", "."], { maxBuffer: 1 << 28 });
+put("upper", `opt/${"long/".repeat(30)}name`, "long\n");
+const tar = (dir, ...opts) => execFileSync("tar", [...opts, "--numeric-owner", "--owner=0", "--group=0", "-C", join(w, dir), "-cf", "-", "."], { maxBuffer: 1 << 28 });
+// pax headers with no name, as ostree writes them.
+const unnamed = (t) => {
+  for (let o = 0; o + 512 <= t.length; o += 512 + Math.ceil(parseInt(t.toString("latin1", o + 124, o + 136), 8) / 512) * 512 || 512) {
+    if (t[o + 156] !== 0x78) continue;
+    t.fill(0, o, o + 100).fill(0x20, o + 148, o + 156);
+    t.write(`${t.subarray(o, o + 512).reduce((a, x) => a + x, 0).toString(8).padStart(6, "0")}\0`, o + 148, "latin1");
+  }
+  return t;
+};
 
 // The registry: an index with an amd64 and an arm64 image.
 const blobs = new Map();
@@ -67,7 +77,7 @@ const add = (type, data) => {
 };
 const layers = [
   add("application/vnd.oci.image.layer.v1.tar+gzip", gzipSync(tar("lower"))),
-  add("application/vnd.oci.image.layer.v1.tar+zstd", zstdCompressSync(tar("upper"))),
+  add("application/vnd.oci.image.layer.v1.tar+zstd", zstdCompressSync(unnamed(tar("upper", "--format=pax")))),
 ];
 const config = add("application/vnd.oci.image.config.v1+json", Buffer.from("{}"));
 const arm64 = add("application/vnd.oci.image.manifest.v1+json",
@@ -101,6 +111,7 @@ try {
 }
 server.close();
 check(pulled === arm64.digest, "pull unpacks the arm64 image of an index onto the disk");
+if (!pulled) (console.log(`\nFAILED: ${fails.join("; ")}`), process.exit(1));
 
 console.log("\n=== boot");
 out = "";
@@ -109,6 +120,7 @@ check(/booted: .*root=\/dev\/wda rw enforcing=0/.test(out), "psboot boots the en
 check(/etc: keep new shadow keep=upper /.test(out), "upper layers win, and .wh. files remove what is below");
 check(/x: b root::20000:/.test(out), "an opaque directory hides what is below; root has no password");
 check(out.includes(`big: ${createHash("sha256").update(big).digest("hex").slice(0, 16)}`), "a zstd layer of many blocks unpacks intact");
+check(/big: \S+ long/.test(out), "a pax header with no name gives a long path");
 
 rmSync(w, { recursive: true, force: true });
 if (fails.length) {
