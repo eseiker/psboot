@@ -31,5 +31,35 @@ jobs:
             cargo build --locked --release -p psboot --target aarch64-unknown-linux-musl
           cargo build --locked -q -p psboot-test
           cd web && npm ci --no-audit --no-fund
+      - name: Diagnose (temporary)
+        continue-on-error: true
+        run: |
+          command -v busybox || sudo apt-get install -y -q busybox
+          cat > diag.mjs <<'EOF'
+          // Temporary: where does a layer go wrong? Hash, filter, and list each with GNU tar and busybox.
+          import { execFileSync } from "node:child_process";
+          import { createHash } from "node:crypto";
+          import { writeFileSync } from "node:fs";
+          import { gunzipSync } from "node:zlib";
+          import { filter, manifest, newState } from "./web/container.mjs";
+          const [ref, upto] = process.argv.slice(2);
+          const proxy = "https://psboot-registry.eseiker.workers.dev";
+          const f0 = fetch;
+          globalThis.fetch = (u, o = {}) => f0(u, { ...o, headers: { ...o.headers, origin: "http://localhost" } });
+          const img = await manifest(proxy, ref);
+          const layers = [...img.layers].reverse();
+          const state = newState();
+          const list = (args, b) => { try { return execFileSync(args[0], args.slice(1), { input: b, maxBuffer: 1 << 30, stdio: ["pipe", "pipe", "pipe"] }).toString().split("\n").length - 1; } catch (e) { return `FAIL ${e.stderr}`.trim(); } };
+          for (let i = 0; i < +upto; i++) {
+            const l = layers[i];
+            const raw = Buffer.from(await (await fetch(`${img.base}/blobs/${l.digest}`)).arrayBuffer());
+            const hash = `sha256:${createHash("sha256").update(raw).digest("hex")}`;
+            const tar = gunzipSync(raw);
+            const out = Buffer.from(await new Response(new Blob([tar]).stream().pipeThrough(filter(state))).arrayBuffer());
+            writeFileSync(`/tmp/l${i + 1}.tar`, out);
+            console.log(`layer ${i + 1}: ${raw.length}/${l.size} bytes, digest ${hash === l.digest ? "ok" : "BAD"}; raw gnu ${list(["tar", "-tf", "-"], tar)} busybox ${list(["busybox", "tar", "-tf", "-"], tar)}; filtered ${out.length} gnu ${list(["tar", "-tf", "-"], out)} busybox ${list(["busybox", "tar", "-tf", "-"], out)}`);
+          }
+          EOF
+          node diag.mjs ${{ matrix.image }} 20
       - name: Pulled onto a disk, then psboot boots it to a login prompt
         run: node web/login.mjs target/aarch64-unknown-linux-musl/release/psboot ${{ matrix.image }} 50
