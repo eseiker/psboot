@@ -616,14 +616,10 @@ fn once(p: &dyn Platform, mut uefi: bool, cmdline: String) -> (bool, String) {
 /// The U-Boot shim and an ESP image with the entry in it, when there is a
 /// shim (see psboot_core::efi); else the entry's own kernel and initrd.
 fn through_uefi(kernel: &Path, initrd: PathBuf, cmdline: String) -> (PathBuf, PathBuf, String) {
-    match efi::wrap(Path::new(MNT), kernel, &initrd, Path::new("/tmp/psboot-esp.img")) {
-        Ok(Some((shim, esp))) => {
-            log!("booting through UEFI: {} with the entry on an ESP", shim.display());
-            let cmdline = efi::init(Path::new(MNT), &cmdline).unwrap_or_else(|e| {
-                log!("cannot write {}/init ({e}); the EFI variables will not be saved", efi::DIR);
-                cmdline
-            });
-            (shim, esp, cmdline)
+    match efi::wrap(Path::new(MNT), kernel, &initrd, &cmdline, Path::new("/tmp/psboot-esp.img")) {
+        Ok(Some(b)) => {
+            log!("booting through UEFI: {} with the entry on an ESP", b.shim.display());
+            (b.shim, b.esp, b.cmdline)
         }
         Ok(None) => (kernel.to_path_buf(), initrd, cmdline),
         Err(e) => {
