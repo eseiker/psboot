@@ -11,6 +11,7 @@ pub use dhcp::Lease;
 use std::fs;
 use std::io;
 use std::net::Ipv4Addr;
+use std::path::Path;
 use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -34,18 +35,21 @@ pub fn lease() -> Option<(String, Lease)> {
     LEASE.lock().ok()?.clone()
 }
 
-/// Ethernet and Wi-Fi interfaces of devices, not bridges or tunnels, that
-/// nothing else has given an address.
+/// Ethernet and Wi-Fi interfaces, not bridges or tunnels; a paravirtual
+/// one (unkernel's) has no device in sysfs.
+fn ethernet(p: &Path) -> bool {
+    fs::read_to_string(p.join("type")).is_ok_and(|t| t.trim() == "1")
+        && !p.join("bridge").exists()
+        && !p.join("tun_flags").exists()
+}
+
+/// The Ethernet and Wi-Fi interfaces nothing else has given an address.
 fn links() -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir("/sys/class/net")
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| {
-            let p = e.path();
-            let read = |f: &str| fs::read_to_string(p.join(f)).unwrap_or_default();
-            read("type").trim() == "1" && p.join("device").exists()
-        })
+        .filter(|e| ethernet(&e.path()))
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|i| !addressed(i))
         .collect();
@@ -62,10 +66,7 @@ pub fn wired() -> Option<String> {
         .filter(|e| {
             let p = e.path();
             let read = |f: &str| fs::read_to_string(p.join(f)).unwrap_or_default();
-            read("type").trim() == "1"
-                && p.join("device").exists()
-                && !p.join("wireless").exists()
-                && read("carrier").trim() == "1"
+            ethernet(&p) && !p.join("wireless").exists() && read("carrier").trim() == "1"
         })
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();

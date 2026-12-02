@@ -1,7 +1,8 @@
-// psboot in unkernel under Node: it finds entries on an ext4 disk and hands
-// the one asked for to the host, which boots it; a reboot there comes back
-// to psboot; a kernel no runtime takes is refused; with a display, psboot's
-// menu draws on it. Needs mkfs.ext4, cargo.
+// psboot in unkernel under Node: it finds entries on an ext4 disk, or on an
+// HTTP server the host answers for, and hands the one asked for to the host,
+// which boots it; a reboot there comes back to psboot; a kernel no runtime
+// takes is refused; with a display, psboot's menu draws on it. Needs
+// mkfs.ext4, cargo.
 // Usage: node test.mjs <psboot for aarch64, static>
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -9,7 +10,7 @@ import { tmpdir } from "node:os";
 import { gzipSync, zstdCompressSync } from "node:zlib";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { bundledBoot, openDisk } from "unkernel/node";
+import { bundledBoot, fetchRoutes, openDisk } from "unkernel/node";
 import { boot } from "./host.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
@@ -51,20 +52,29 @@ entry("os", "unkernel.wasm", "os");
 entry("again", "unkernel.wasm", "again");
 entry("native", "vmlinuz", "native");
 entry("arm64", "Image.gz", "arm64", "os.zst");
+writeFileSync(join(root, "entries.txt"), "loader/entries/os.conf\n");
 execFileSync("mkfs.ext4", ["-q", "-L", "psboot-test", "-d", root, join(w, "disk.img"), "64M"]);
 
-async function run(id, until, display) {
-  console.log(`\n=== ${id ?? "menu"}`);
+// The disk's files over HTTP, as a chunked body (no Content-Length).
+const served = fetchRoutes(undefined, {
+  "psboot.test": (req) => new Response(readFileSync(join(root, new URL(req.url).pathname))),
+});
+
+async function run(id, until, display, net) {
+  console.log(`\n=== ${id ?? "menu"}${net ? " from the network" : ""}`);
   let out = "";
   const boots = [];
   const modes = [];
   const end = await boot({
     kernel,
     stage1,
-    cmdline: `psboot.root=LABEL=psboot-test ${id ? `psboot.entry=${id}` : "psboot.menu=1"}`,
+    cmdline: `${net ? "psboot.url=http://psboot.test/entries.txt psboot.root=net" : "psboot.root=LABEL=psboot-test"} ${
+      id ? `psboot.entry=${id}` : "psboot.menu=1"
+    }`,
     opts: {
       memoryMiB: 256,
-      disks: [await openDisk(join(w, "disk.img"), { readOnly: true })],
+      disks: net ? [] : [await openDisk(join(w, "disk.img"), { readOnly: true })],
+      ...(net && { net: served }),
       ...(display && { display: { width: 640, height: 400 }, onDisplay: (m) => modes.push(`${boots.at(-1)}:${!!m}`) }),
     },
     attach(vm, what) {
@@ -87,6 +97,10 @@ let r = await run("os");
 check(r.end.code === 0 && /booted: .*test=os/.test(r.out), "an entry is handed over and boots with its command line");
 check(/booted: .*root=\/dev\/wda /.test(r.out), "root= by its node, which udev does not name by label or UUID");
 check(r.boots.join() === "psboot,unkernel", "psboot, then the entry's kernel");
+
+r = await run("os", null, false, true);
+check(r.boots.join() === "psboot,unkernel" && /network: entries from/.test(r.out) && /booted: .*test=os/.test(r.out),
+  "an entry from an HTTP server boots, with no disks");
 
 r = await run("again", (_, boots) => boots.length === 3);
 check(r.boots.join() === "psboot,unkernel,psboot" && /test=again/.test(r.out), "a reboot there comes back to psboot");

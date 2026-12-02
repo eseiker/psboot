@@ -1,8 +1,8 @@
 #!/bin/bash
-# The page in <out>: web/, unkernel's SDK, psboot's stage 1, and the sample
-# disks in samples.json, which the page gives psboot: a boot disk for
-# unkernel's distros (from its release) and Alpine for arm64 with its own
-# kernel (alpine-arm64.sh). Run `npm ci` in web/ first.
+# The page in <out>: web/, unkernel's SDK, psboot's stage 1, network entries
+# for unkernel's distros (from its release), and the sample disks in
+# samples.json: Alpine for arm64 with its own kernel (alpine-arm64.sh).
+# Run `npm ci` in web/ first.
 # Usage: web/build.sh <psboot for aarch64, static> <out>
 #   (needs sfdisk, mkfs.ext4, curl, node, cargo, podman with arm64 emulation)
 set -euo pipefail
@@ -44,13 +44,17 @@ gpt() {
     dd if="$1" of="$2" bs=1M seek=1 conv=notrunc status=none
 }
 
-# unkernel's distros on one boot disk, unkernel.img: an entry for each
-# (web.image= names the distro image the page attaches when it boots) and
-# one for the base shell.
-R="$W/unkernel"
-mkdir -p "$R/loader/entries"
-cp "$UNKERNEL/dist/unkernel.wasm" "$W/base.cpio" "$R/"
-entry() { printf 'title %s\nversion %s\nlinux /unkernel.wasm\ninitrd /base.cpio\noptions console=hvc0 rdinit=/init%s\n' "$2" "$3" "$4" > "$R/loader/entries/$1.conf"; }
+# unkernel's distros as network entries (entries.txt, which psboot reads
+# from the page over HTTP): one for each (web.image= names the distro image
+# the page attaches when it boots) and one for the base shell.
+mkdir -p "$OUT/loader/entries"
+cp "$W/base.cpio" "$OUT/"
+: > "$OUT/entries.txt"
+entry() {
+    printf 'title %s\nversion %s\nlinux /unkernel/unkernel.wasm\ninitrd /base.cpio\noptions console=hvc0 rdinit=/init%s\n' \
+        "$2" "$3" "$4" > "$OUT/loader/entries/$1.conf"
+    echo "loader/entries/$1.conf" >> "$OUT/entries.txt"
+}
 for name in alpine debian; do
     title=$name; [ "$name" = alpine ] && title="Alpine Linux"; [ "$name" = debian ] && title=Debian
     read -r file sum version < <(node -p "const d = require('$W/distros.json').distros.find((d) => d.name === '$name');
@@ -60,13 +64,11 @@ for name in alpine debian; do
     entry "$name" "$title" "$version" " web.image=samples/$file"
 done
 entry shell "unkernel shell" 0 " kw.root=base"
-ext4 "$R" psboot-unkernel "$W/unkernel.ext4"
-gpt "$W/unkernel.ext4" "$S/unkernel.img" psboot-unkernel 0FC63DAF-8483-4772-8E79-3D69D8477DE4
 
 # Alpine for arm64, with its own kernel and initramfs.
 mkdir "$W/arm64"
 bash "$HERE/alpine-arm64.sh" "$W/arm64"
 gpt "$W/arm64/root.ext4" "$S/alpine-arm64.img" alpine-arm64 B921B045-1DF0-41C3-AF44-4C6F280D3FAE
 
-echo '["samples/unkernel.img", "samples/alpine-arm64.img"]' > "$OUT/samples.json"
+echo '["samples/alpine-arm64.img"]' > "$OUT/samples.json"
 ls -lR "$OUT"
