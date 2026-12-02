@@ -24,7 +24,7 @@ fn keys(text: &str) -> Vec<bt::Key> {
     j.list("devices").iter().filter_map(key).collect()
 }
 
-/// `old` with `k` in place of the pad's pairing before.
+/// `old` with `k` in place of the pad's pairing before; its networks as they were.
 fn kept(old: &str, k: &bt::Key, name: &str) -> String {
     let entry = |peer: &str, name: &str, kind: u8, key: &str| {
         format!("{{\"peer\": {}, \"name\": {}, \"type\": {kind}, \"key\": {}}}", quote(peer), quote(name), quote(key))
@@ -40,7 +40,16 @@ fn kept(old: &str, k: &bt::Key, name: &str) -> String {
         })
         .collect();
     devs.push(entry(&peer, name, k.kind, &bt::hex(k)));
-    format!("{{\"version\": 2, \"devices\": [\n  {}\n]}}\n", devs.join(",\n  "))
+    let nets: Vec<String> = j
+        .iter()
+        .flat_map(|j| j.list("networks"))
+        .filter_map(|n| {
+            let psk = n.str("psk").map(|p| format!(", \"psk\": {}", quote(p))).unwrap_or_default();
+            Some(format!("{{\"ssid\": {}{psk}}}", quote(n.str("ssid")?)))
+        })
+        .collect();
+    let nets = if nets.is_empty() { String::new() } else { format!(",\n\"networks\": [\n  {}\n]", nets.join(",\n  ")) };
+    format!("{{\"version\": 2, \"devices\": [\n  {}\n]{nets}}}\n", devs.join(",\n  "))
 }
 
 impl Bluetooth {
@@ -169,12 +178,14 @@ mod tests {
 
     #[test]
     fn store() {
-        let loader = r#"{"version":2,"adapter":null,"devices":[{"peer":"A0:5A:5E:01:02:03","name":"Wireless Controller","class":9480,"type":4,"key":"00112233445566778899AABBCCDDEEFF"},{"peer": "bad","key":"00"}],"skipped":0}"#;
+        let loader = r#"{"version":2,"adapter":null,"devices":[{"peer":"A0:5A:5E:01:02:03","name":"Wireless Controller","class":9480,"type":4,"key":"00112233445566778899AABBCCDDEEFF"},{"peer": "bad","key":"00"}],"skipped":0,
+            "networks":[{"ssid":"Home","psk":"a\"b"},{"ssid":"Cafe"}]}"#;
         let k = keys(loader);
         assert_eq!((k.len(), k[0].peer[5], k[0].val[15]), (1, 0xa0, 0xff));
         let new = bt::Key { peer: k[0].peer, kind: 5, val: [0xab; 16] };
         let text = kept(&kept(loader, &new, "Pad \"1\""), &bt::Key { peer: [1; 6], ..new.clone() }, "Other");
         assert_eq!(keys(&text), [new.clone(), bt::Key { peer: [1; 6], ..new }]);
         assert!(text.contains(r#""name": "Pad \"1\"""#), "{text}");
+        assert!(text.contains(r#"{"ssid": "Home", "psk": "a\"b"},"#) && text.contains(r#"{"ssid": "Cafe"}"#), "{text}");
     }
 }

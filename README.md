@@ -96,10 +96,10 @@ that loads it from memory hands over in its initramfs,
  "networks": [{"ssid": "Home", "psk": "correct horse"}, {"ssid": "Cafe"}]}
 ```
 
-Pairings may also be exported from an OS, by hand, to
-`psboot/connection.json` on the file system with the addons (`/boot/psboot/`
-to an OS that mounts it on /boot); psboot takes only its `devices`. On
-Linux, as root:
+The same file may also be put, by hand, in `psboot/connection.json` on the
+file system with the addons (`/boot/psboot/` to an OS that mounts it on
+/boot); psboot never writes networks there. To export pairings on Linux, as
+root:
 
 ```sh
 for f in /var/lib/bluetooth/*/*/info; do
@@ -122,7 +122,7 @@ one more root. The entries' `linux` and `initrd` are relative to the list
 too, and are fetched when one boots; `psboot.root=net` boots one without
 the disks' menu. Plain HTTP: under Secure Boot kexec still checks the
 kernel's signature. With the Wi-Fi addon too it joins the Wi-Fi networks
-(WPA2, WPA3, open) handed over in `/psboot/connection.json`; the Wi-Fi icon, there
+(WPA2, WPA3, open) in a `connection.json`; the Wi-Fi icon, there
 while no cable is in, lists the networks around and asks for a passphrase
 on a keyboard, then shows the network's entries.
 

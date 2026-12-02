@@ -1,11 +1,11 @@
 //! Wi-Fi for network boot: wpa_supplicant (from the wifi addon) on each
-//! wireless interface, with the networks a payload handed over in memory,
-//! or one picked in the menu; nothing is read from or kept on a disk. DHCP
-//! and the rest are the network's.
+//! wireless interface, with the networks a payload handed over in memory or
+//! a psboot/connection.json on a disk holds, or one picked in the menu, which
+//! is not kept. DHCP and the rest are the network's.
 use crate::{Feature, Platform, log, network, ui};
-use psboot_core::HANDOFF;
 use psboot_core::disk::Root;
 use psboot_core::json::Json;
+use psboot_core::{CONNECTION, HANDOFF};
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -35,7 +35,7 @@ pub struct Wifi {
 
 pub static WIFI: Wifi = Wifi { running: Mutex::new(vec![]) };
 
-/// The networks a payload handed over in memory: `{"networks": [{"ssid": .., "psk": ..}]}` (no psk: open).
+/// The networks in a connection.json: `{"networks": [{"ssid": .., "psk": ..}]}` (no psk: open).
 fn known(text: &str) -> Vec<Known> {
     let Some(j) = Json::parse(text) else { return vec![] };
     let net = |n: &Json| Some(Known { ssid: n.str("ssid")?.as_bytes().to_vec(), psk: n.str("psk").map(String::from) });
@@ -336,7 +336,12 @@ impl Feature for Wifi {
             log!("Wi-Fi: no wpa_supplicant");
             return;
         }
-        let known = known(&fs::read_to_string(HANDOFF).unwrap_or_default());
+        let mut known = known(&fs::read_to_string(HANDOFF).unwrap_or_default());
+        for k in self::known(&fs::read_to_string(format!("/etc/{CONNECTION}")).unwrap_or_default()) {
+            if !known.iter().any(|x| x.ssid == k.ssid) {
+                known.push(k);
+            }
+        }
         // Drivers load as the disks are scanned, and take a moment for their firmware.
         let end = Instant::now() + Duration::from_secs(3);
         let mut links = wireless();

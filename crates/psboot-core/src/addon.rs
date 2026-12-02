@@ -5,7 +5,7 @@
 //! no device asks for; kernel modules, firmware and other files come along.
 //! One made for another kernel is left out. Themes and icon packs in
 //! `psboot/themes/` and `psboot/icons/`, the theme's name in
-//! `psboot/theme` and Bluetooth pairings in `psboot/connection.json` are
+//! `psboot/theme` and pairings and networks in `psboot/connection.json` are
 //! copied to where psboot looks for them, /etc/psboot.
 use crate::{cpio, log};
 use std::fs;

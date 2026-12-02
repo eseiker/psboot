@@ -29,8 +29,8 @@ pub const MNT: &str = "/mnt";
 /// in the initramfs is what a payload that loads psboot from memory hands over; [`CONNECTION`] on a disk.
 pub const HANDOFF: &str = "/psboot/connection.json";
 
-/// Below the file system with psboot/ (the OS's /boot, say): Bluetooth pairings exported from an OS by hand,
-/// and those made in the menu.
+/// Below the file system with psboot/ (the OS's /boot, say): pairings and networks put there by hand, and the
+/// pairings made in the menu.
 pub const CONNECTION: &str = "psboot/connection.json";
 
 static NAME: OnceLock<&'static str> = OnceLock::new();
