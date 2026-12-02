@@ -122,6 +122,9 @@ pub fn esp(files: &[(&str, PathBuf)], out: &Path) -> io::Result<()> {
         size += fs::metadata(p)?.len();
     }
     let sectors = size.div_ceil(1 << 20) * 2048;
+    if let Some(d) = out.parent() {
+        fs::create_dir_all(d)?;
+    }
     let mut f = File::options().read(true).write(true).create(true).truncate(true).open(out)?;
     f.set_len((START + sectors) * 512)?;
     let mut mbr = [0u8; 512];
@@ -190,7 +193,7 @@ mod tests {
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("k"), vec![7u8; 3 << 20]).unwrap();
         fs::write(d.join("i"), b"initrd").unwrap();
-        let img = d.join("esp.img");
+        let img = d.join("tmp/esp.img");
         esp(&[("vmlinuz", d.join("k")), ("initrd.img", d.join("i"))], &img).unwrap();
         let raw = fs::read(&img).unwrap();
         assert_eq!((raw[450], &raw[510..512]), (0xef, &[0x55, 0xaa][..]));
