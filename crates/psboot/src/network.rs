@@ -153,7 +153,7 @@ impl Feature for Network {
             (Some(i), None) => format!("{i}: no address yet"),
             (None, _) => "No cable".into(),
         };
-        let look = Look::system("network", "Wired network", COLOR);
+        let look = Look::system("wired", "Wired network", COLOR);
         Some(ui::Item { title: "Wired network".into(), root, look, tool: true, off: wired.is_none() })
     }
 

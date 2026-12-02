@@ -469,11 +469,10 @@ mod tests {
             ("Fedora Linux 43 (ostree:0)", "SSD", look("Fedora Linux", None, Some(&png))),
             ("Arch Linux", "SSD", look("Arch Linux", Some(0x1793d1), None)),
             ("Fedora Linux 43", "Network", Look::system("network", "Network", 0x2f7d6d)),
-            ("Back to the PS5 OS", "", Look::default()),
         ]
         .into_iter()
         .map(|(t, r, look)| Item { title: t.into(), root: r.into(), look, ..Default::default() })
-        .chain([("Wi-Fi", "wifi"), ("Bluetooth", "bluetooth")].map(|(t, id)| Item {
+        .chain([("Wi-Fi", "wifi"), ("Bluetooth", "bluetooth"), ("Power", "power")].map(|(t, id)| Item {
             title: t.into(),
             root: "Not connected".into(),
             look: Look::system(id, t, 0x2463b5),
@@ -495,7 +494,7 @@ mod tests {
         let (x, y, w, h) = l.cells[1].unwrap();
         assert_eq!(l.hit(x + w / 2.0, y + h / 2.0), Some(1));
         assert_eq!(l.hit(1.0, 1.0), None);
-        assert_eq!((l.step(1, true), l.step(1, false)), (2, 6));
+        assert_eq!((l.step(1, true), l.step(1, false)), (2, 5));
         c.arrow(x + w / 2.0, y + h / 2.0, 1.6);
         if let Some(p) = std::env::var_os("PSBOOT_UI_PPM") {
             let mut out = std::fs::File::create(p).unwrap();
