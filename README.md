@@ -85,6 +85,11 @@ in the initramfs instead, and `FIRMWARE=1` puts the firmware its drivers name
 in the addon, for machines with no OS on the disks. The Wi-Fi addon takes
 `WPA_SUPPLICANT=<static wpa_supplicant>`, which `build/hostap.sh` builds.
 
+A pad an OS on the disks paired (BlueZ) connects when its PS button is
+pressed. The menu's Bluetooth item pairs one in pairing mode (Create and PS
+held on a DualSense); the OS that boots gets the pairing in its BlueZ
+store, so the pad works there too.
+
 With the network addon psboot also boots from an HTTP server, as PXE
 would: it takes an address by DHCP on the first link with a cable,
 fetches a list of BLS entry files, one a line, from `psboot.url=<URL>` (or

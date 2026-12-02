@@ -1,8 +1,7 @@
 //! SDP: the pad's records (client) and the host's (server).
-use super::sock::{BTPROTO_L2CAP, accept, check, l2cap_addr, listen, recv, send, sock, timeout};
+use super::sock::{accept, connect, listen, recv, send};
 use super::trace::note;
 use std::io;
-use std::os::fd::AsRawFd;
 use std::thread;
 
 pub const PSM_SDP: u16 = 1;
@@ -18,18 +17,24 @@ pub enum De {
     Other,
 }
 
-pub fn de(b: &[u8]) -> Option<(De, &[u8])> {
-    let (&h, rest) = b.split_first()?;
+/// A data element's header length and body length.
+fn head(b: &[u8]) -> Option<(usize, usize)> {
+    let &h = b.first()?;
     let (kind, size) = (h >> 3, h & 7);
-    let n = |k: usize| rest.get(..k).map(|x| x.iter().fold(0usize, |a, &v| a << 8 | v as usize));
-    let (len, rest) = match size {
-        _ if kind == 0 => (0, rest),
-        0..=4 => (1 << size, rest),
-        5 => (n(1)?, &rest[1..]),
-        6 => (n(2)?, &rest[2..]),
-        _ => (n(4)?, &rest[4..]),
-    };
-    let (v, rest) = (rest.get(..len)?, &rest[len..]);
+    let n = |k: usize| b.get(1..1 + k).map(|x| x.iter().fold(0usize, |a, &v| a << 8 | v as usize));
+    Some(match size {
+        _ if kind == 0 => (1, 0),
+        0..=4 => (1, 1 << size),
+        5 => (2, n(1)?),
+        6 => (3, n(2)?),
+        _ => (5, n(4)?),
+    })
+}
+
+pub fn de(b: &[u8]) -> Option<(De, &[u8])> {
+    let (h, len) = head(b)?;
+    let kind = b[0] >> 3;
+    let (v, rest) = (b.get(h..h + len)?, &b[h + len..]);
     let d = match kind {
         1 | 5 if len <= 8 => De::Uint(v.iter().fold(0, |a, &x| a << 8 | x as u64)),
         3 if matches!(len, 2 | 4 | 16) => De::Uuid(v[..len.min(4)].iter().fold(0, |a, &x| a << 8 | x as u32)),
@@ -48,13 +53,18 @@ pub fn de(b: &[u8]) -> Option<(De, &[u8])> {
     Some((d, rest))
 }
 
+/// Attribute `id` of a record.
+pub fn get(rec: &De, id: u64) -> Option<&De> {
+    match rec {
+        De::List(a) => a.chunks(2).find(|p| p.len() == 2 && p[0] == De::Uint(id)).map(|p| &p[1]),
+        _ => None,
+    }
+}
+
 /// Attribute `id` of the first record that has it.
 pub fn attr(records: &De, id: u64) -> Option<&De> {
     let De::List(recs) = records else { return None };
-    recs.iter().find_map(|r| match r {
-        De::List(a) => a.chunks(2).find(|p| p.len() == 2 && p[0] == De::Uint(id)).map(|p| &p[1]),
-        _ => None,
-    })
+    recs.iter().find_map(|r| get(r, id))
 }
 
 pub fn uint(d: Option<&De>) -> u64 {
@@ -64,12 +74,28 @@ pub fn uint(d: Option<&De>) -> u64 {
     }
 }
 
+/// The records of an answer, each as its bytes.
+pub fn split(all: &[u8]) -> Vec<&[u8]> {
+    let mut out = vec![];
+    let Some((h, len)) = head(all) else { return out };
+    let mut b = all.get(h..h + len).unwrap_or_default();
+    while let Some((h, len)) = head(b)
+        && b.len() >= h + len
+    {
+        out.push(&b[..h + len]);
+        b = &b[h + len..];
+    }
+    out
+}
+
 /// Every attribute of the records with service class `uuid`.
 pub fn sdp(peer: [u8; 6], uuid: u16) -> io::Result<De> {
-    let fd = sock(libc::SOCK_SEQPACKET, BTPROTO_L2CAP)?;
-    timeout(&fd, 5);
-    let a = l2cap_addr(PSM_SDP, peer);
-    check(unsafe { libc::connect(fd.as_raw_fd(), a.as_ptr().cast(), a.len() as _) })?;
+    de(&sdp_raw(peer, uuid)?).map(|(d, _)| d).ok_or_else(|| io::Error::other("bad SDP response"))
+}
+
+/// The answer as it came: a sequence of records.
+pub fn sdp_raw(peer: [u8; 6], uuid: u16) -> io::Result<Vec<u8>> {
+    let fd = connect(PSM_SDP, peer)?;
     let bad = || io::Error::other("bad SDP response");
     let (mut all, mut cont, mut tid) = (vec![], vec![0u8], 0u16);
     loop {
@@ -93,7 +119,7 @@ pub fn sdp(peer: [u8; 6], uuid: u16) -> io::Result<De> {
         all.extend_from_slice(r.get(7..7 + count).ok_or_else(bad)?);
         cont = r.get(7 + count..).filter(|c| !c.is_empty() && c.len() == 1 + c[0] as usize).ok_or_else(bad)?.to_vec();
         if cont == [0] {
-            return de(&all).map(|(d, _)| d).ok_or_else(bad);
+            return Ok(all);
         }
     }
 }

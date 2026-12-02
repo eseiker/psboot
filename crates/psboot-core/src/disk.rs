@@ -150,8 +150,18 @@ pub fn remount_rw() -> bool {
 }
 
 pub fn remount_rw_at(at: &CStr) -> bool {
-    let r = unsafe { libc::mount(std::ptr::null(), at.as_ptr(), std::ptr::null(), libc::MS_REMOUNT, std::ptr::null()) };
-    r == 0
+    remount(at, 0)
+}
+
+/// Back to read-only, written out.
+pub fn remount_ro() -> bool {
+    unsafe { libc::sync() };
+    remount(c"/mnt", libc::MS_RDONLY)
+}
+
+fn remount(at: &CStr, flags: libc::c_ulong) -> bool {
+    let (null, f) = (std::ptr::null(), libc::MS_REMOUNT | flags);
+    unsafe { libc::mount(null, at.as_ptr(), null, f, std::ptr::null()) == 0 }
 }
 
 pub struct Root {
