@@ -105,7 +105,7 @@ that loads it from memory hands over in its initramfs,
 
 The same file may also be put, by hand, in `psboot/connection.json` on the
 file system with the addons (`/boot/psboot/` to an OS that mounts it on
-/boot); psboot never writes networks there. To export pairings on Linux, as
+/boot); psboot never writes there and makes no pairings of its own. To export pairings on Linux, as
 root:
 
 ```sh
@@ -116,10 +116,8 @@ for f in /var/lib/bluetooth/*/*/info; do
 done | paste -sd, - | sed 's/.*/{"version": 2, "devices": [&]}/' > /boot/psboot/connection.json
 ```
 
-A paired pad connects when its PS button is pressed. The Bluetooth icon in
-the menu's corner pairs one in pairing mode (Create and PS held on a
-DualSense), and psboot keeps that pairing in `psboot/connection.json`. A
-Wi-Fi passphrase typed in the menu is for that boot only.
+A paired pad connects when its PS button is pressed. A Wi-Fi passphrase
+typed in the menu is for that boot only.
 
 With the network addon psboot also boots from an HTTP server, as PXE
 would: it takes an address by DHCP on the first link with a cable,
