@@ -1,19 +1,25 @@
 //! Wi-Fi for network boot: wpa_supplicant (from the wifi addon) on each
 //! wireless interface, with the networks the OSes on the disks know
 //! (NetworkManager and iwd) and the NetworkManager files in `psboot/wifi/`
-//! on any file system; DHCP and the rest are the network's.
-use crate::{Feature, Platform, log, network};
+//! on any file system, or one picked in the menu; DHCP and the rest are the
+//! network's.
+use crate::{Feature, Platform, log, network, ui};
+use psboot_core::disk::Root;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const SUPPLICANT: &str = "/usr/sbin/wpa_supplicant";
 const CONF: &str = "/run/psboot-wifi.conf";
+const CTRL: &str = "/run/wpa_supplicant";
+const COLOR: u32 = 0x2463b5;
 
 /// A network: its SSID, and a passphrase or a 64-digit hex key (none: open).
 #[derive(Debug, PartialEq, Clone)]
@@ -102,9 +108,9 @@ fn known(top: &Path) -> Vec<Known> {
 
 /// wpa_supplicant's configuration for them: SAE (WPA3) where a passphrase allows, else WPA2.
 fn conf(known: &[Known]) -> String {
-    let mut s = String::from("ctrl_interface=/run/wpa_supplicant\n");
+    let mut s = format!("ctrl_interface={CTRL}\n");
     for k in known {
-        let ssid: String = k.ssid.iter().map(|b| format!("{b:02x}")).collect();
+        let ssid = hex(&k.ssid);
         let key = match &k.psk {
             None => "key_mgmt=NONE".to_string(),
             Some(p) if p.len() == 64 && p.bytes().all(|b| b.is_ascii_hexdigit()) => {
@@ -134,6 +140,229 @@ fn wireless() -> Vec<String> {
     v
 }
 
+/// wpa_supplicant's control socket for an interface.
+struct Ctrl(UnixDatagram, PathBuf);
+
+impl Ctrl {
+    fn open(i: &str) -> io::Result<Ctrl> {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let me = PathBuf::from(format!("/run/psboot-wpa-{}", N.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_file(&me);
+        let c = Ctrl(UnixDatagram::bind(&me)?, me);
+        c.0.connect(Path::new(CTRL).join(i))?;
+        Ok(c)
+    }
+
+    /// A command's reply; empty when there is none.
+    fn ask(&self, cmd: &str) -> String {
+        let mut b = vec![0; 65536];
+        let _ = self.0.set_read_timeout(Some(Duration::from_secs(3)));
+        match self.0.send(cmd.as_bytes()).and_then(|_| self.0.recv(&mut b)) {
+            Ok(n) => String::from_utf8_lossy(&b[..n]).into_owned(),
+            Err(_) => String::new(),
+        }
+    }
+
+    /// The first event with one of `want` in it, within `secs`; after ATTACH.
+    fn wait(&self, want: &[&str], secs: u64) -> Option<String> {
+        let end = Instant::now() + Duration::from_secs(secs);
+        let mut b = vec![0; 4096];
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.0.set_read_timeout(Some(left)).is_err() {
+                return None;
+            }
+            let n = self.0.recv(&mut b).ok()?;
+            let e = String::from_utf8_lossy(&b[..n]);
+            if want.iter().any(|w| e.contains(w)) {
+                return Some(e.into_owned());
+            }
+        }
+    }
+
+    /// Drops the events so far.
+    fn drain(&self) {
+        let mut b = vec![0; 4096];
+        let _ = self.0.set_nonblocking(true);
+        while self.0.recv(&mut b).is_ok() {}
+        let _ = self.0.set_nonblocking(false);
+    }
+
+    /// The network it is connected to.
+    fn connected(&self) -> Option<Vec<u8>> {
+        let st = self.ask("STATUS");
+        let get = |k: &str| st.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('='));
+        (get("wpa_state") == Some("COMPLETED")).then(|| unescape(get("ssid").unwrap_or_default()))
+    }
+
+    /// The id of the network it has for `ssid`.
+    fn listed(&self, ssid: &[u8]) -> Option<String> {
+        self.ask("LIST_NETWORKS").lines().skip(1).find_map(|l| {
+            let mut f = l.split('\t');
+            let id = f.next()?;
+            (unescape(f.next()?) == ssid).then(|| id.to_string())
+        })
+    }
+
+    fn set(&self, id: &str, k: &str, v: &str) -> bool {
+        self.ask(&format!("SET_NETWORK {id} {k} {v}")).starts_with("OK")
+    }
+}
+
+impl Drop for Ctrl {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.1);
+    }
+}
+
+/// An SSID as wpa_supplicant prints it: \\, \", \e, \n, \r, \t and \xNN escaped.
+fn unescape(s: &str) -> Vec<u8> {
+    let (b, mut out, mut i) = (s.as_bytes(), vec![], 0);
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            i += 1;
+            match b[i] {
+                b'x' if let Some(v) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) => {
+                    out.push(v);
+                    i += 2;
+                }
+                b'e' => out.push(0x1b),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                c => out.push(c),
+            }
+        } else {
+            out.push(b[i]);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A network a scan found: "WPA3", "WPA2", or open (None).
+#[derive(Debug, PartialEq)]
+struct Seen {
+    ssid: Vec<u8>,
+    signal: i32,
+    kind: Option<&'static str>,
+}
+
+/// SCAN_RESULTS: the networks it can join, the strongest first, each once.
+fn seen(results: &str) -> Vec<Seen> {
+    let mut v: Vec<Seen> = results
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let [_, _, signal, flags, ssid] = l.splitn(5, '\t').collect::<Vec<_>>()[..] else { return None };
+            let kind = if flags.contains("SAE") {
+                Some("WPA3")
+            } else if flags.contains("PSK") {
+                Some("WPA2")
+            } else if ["WPA", "RSN", "WEP", "OWE"].iter().any(|k| flags.contains(k)) {
+                return None;
+            } else {
+                None
+            };
+            Some(Seen { ssid: unescape(ssid), signal: signal.parse().unwrap_or(-100), kind })
+        })
+        .filter(|s| !s.ssid.is_empty() && !s.ssid.contains(&0))
+        .collect();
+    v.sort_by_key(|s| -s.signal);
+    let mut had = vec![];
+    v.retain(|s| {
+        !had.contains(&s.ssid) && {
+            had.push(s.ssid.clone());
+            true
+        }
+    });
+    v
+}
+
+fn name(ssid: &[u8]) -> String {
+    String::from_utf8_lossy(ssid).into_owned()
+}
+
+impl Wifi {
+    /// The interface the menu's picks go to.
+    fn first(&self) -> Option<String> {
+        self.running.lock().unwrap().first().map(|r| r.0.clone())
+    }
+
+    /// Connects to `s`, asking its passphrase when it has none or the one it has is wrong.
+    fn join(&self, c: &Ctrl, ev: &Ctrl, s: &Seen, title: &str) -> bool {
+        let n = name(&s.ssid);
+        if c.connected().as_deref() == Some(&s.ssid[..]) {
+            return true;
+        }
+        let (mut id, mut added, mut note) = (c.listed(&s.ssid), false, String::new());
+        for _ in 0..5 {
+            if id.is_none() || !note.is_empty() {
+                let key = match s.kind {
+                    Some(_) => {
+                        let label = format!("Passphrase for {n}");
+                        log!("{label}?");
+                        let Some(p) = ui::ask(title, &label, &note) else { break };
+                        if !(8..=63).contains(&p.len()) {
+                            note = "A passphrase has 8 to 63 characters".into();
+                            continue;
+                        }
+                        vec![
+                            ("psk", format!("\"{p}\"")),
+                            ("key_mgmt", "WPA-PSK WPA-PSK-SHA256 SAE".into()),
+                            ("ieee80211w", "1".into()),
+                        ]
+                    }
+                    None => vec![("key_mgmt", "NONE".into())],
+                };
+                let i = match id.take() {
+                    Some(i) => i,
+                    None => {
+                        added = true;
+                        c.ask("ADD_NETWORK").trim().to_string()
+                    }
+                };
+                let ok = c.set(&i, "ssid", &hex(&s.ssid)) && key.iter().all(|(k, v)| c.set(&i, k, v));
+                id = Some(i);
+                if !ok {
+                    log!("Wi-Fi: wpa_supplicant did not take {n}");
+                    break;
+                }
+            }
+            let Some(i) = &id else { break };
+            let _b = ui::busy(title, &format!("Connecting to {n}…"));
+            ev.drain();
+            c.ask(&format!("SELECT_NETWORK {i}"));
+            let e = ev.wait(&["CTRL-EVENT-CONNECTED", "CTRL-EVENT-SSID-TEMP-DISABLED"], 20).unwrap_or_default();
+            if e.contains("CTRL-EVENT-CONNECTED") {
+                log!("Wi-Fi: connected to {n}");
+                return true;
+            }
+            // A wrong SAE (WPA3) password shows as a failed connection.
+            note = match (e.contains("WRONG_KEY"), e.is_empty() || s.kind.is_none()) {
+                (true, _) => "Wrong passphrase",
+                (false, false) => "Could not connect: is the passphrase right?",
+                (false, true) => "Could not connect",
+            }
+            .into();
+            let why = e.split_whitespace().find(|w| w.starts_with("reason=")).unwrap_or("no answer");
+            log!("Wi-Fi: {n}: {note} ({why})");
+            if s.kind.is_none() {
+                break;
+            }
+        }
+        if let Some(i) = id.filter(|_| added) {
+            c.ask(&format!("REMOVE_NETWORK {i}"));
+        }
+        c.ask("ENABLE_NETWORK all");
+        false
+    }
+}
+
 impl Feature for Wifi {
     fn name(&self) -> &'static str {
         "wifi"
@@ -152,11 +381,11 @@ impl Feature for Wifi {
         if !p.has_modules("wifi") {
             return;
         }
-        let known = self.known.lock().unwrap().clone();
-        if known.is_empty() || !Path::new(SUPPLICANT).exists() {
-            log!("Wi-Fi: {}", if known.is_empty() { "no network known" } else { "no wpa_supplicant" });
+        if !Path::new(SUPPLICANT).exists() {
+            log!("Wi-Fi: no wpa_supplicant");
             return;
         }
+        let known = self.known.lock().unwrap().clone();
         // Drivers load as the disks are scanned, and take a moment for their firmware.
         let end = Instant::now() + Duration::from_secs(3);
         let mut links = wireless();
@@ -190,8 +419,61 @@ impl Feature for Wifi {
                 Err(e) => log!("Wi-Fi: {e}"),
             }
         }
-        if !self.running.lock().unwrap().is_empty() {
+        if !known.is_empty() && !self.running.lock().unwrap().is_empty() {
             network::NET.bring_up(p);
+        }
+    }
+
+    fn item(&self) -> Option<ui::Item> {
+        let i = self.first()?;
+        let root = Ctrl::open(&i).ok().and_then(|c| c.connected()).map_or_else(|| "Not connected".into(), |s| name(&s));
+        Some(ui::Item { title: "Wi-Fi".into(), root, look: ui::Look::system("wifi", "Wi-Fi", COLOR) })
+    }
+
+    /// The networks around, until one is joined or Esc; then the network's entries.
+    fn picked(&self, p: &'static dyn Platform, title: &str) -> Vec<Root> {
+        let Some(i) = self.first() else { return vec![] };
+        let (Ok(c), Ok(ev)) = (Ctrl::open(&i), Ctrl::open(&i)) else {
+            log!("Wi-Fi: no control socket for {i}");
+            return vec![];
+        };
+        ev.ask("ATTACH");
+        let notes = || ["Choose a Wi-Fi network".to_string()].into_iter().chain(self.notes()).collect();
+        loop {
+            let found = {
+                let _b = ui::busy(title, "Looking for Wi-Fi networks…");
+                ev.drain();
+                // FAIL-BUSY: it is scanning already.
+                c.ask("SCAN");
+                ev.wait(&["CTRL-EVENT-SCAN-RESULTS"], 10);
+                seen(&c.ask("SCAN_RESULTS"))
+            };
+            let found: Vec<Seen> = found.into_iter().take(15).collect();
+            let mut items: Vec<ui::Item> = found
+                .iter()
+                .map(|s| ui::Item {
+                    title: name(&s.ssid),
+                    root: s.kind.unwrap_or("Open").into(),
+                    look: ui::Look::system("wifi", &name(&s.ssid), COLOR),
+                })
+                .collect();
+            log!("Wi-Fi networks: {}", items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>().join(", "));
+            let again = items.len();
+            let look = ui::Look::system("refresh", "Search again", 0x6b7280);
+            items.push(ui::Item { title: "Search again".into(), root: String::new(), look });
+            match ui::choose(title, &items, 0, None, &notes, true) {
+                ui::Choice::Boot(k) if k == again => {}
+                ui::Choice::Boot(k) => {
+                    if self.join(&c, &ev, &found[k], title) {
+                        let _b = ui::busy(
+                            title,
+                            &format!("Connected to {}; looking for boot entries…", name(&found[k].ssid)),
+                        );
+                        return network::NET.retry(p);
+                    }
+                }
+                _ => return vec![],
+            }
         }
     }
 
@@ -201,8 +483,14 @@ impl Feature for Wifi {
             .unwrap()
             .iter()
             .map(|(i, _)| {
-                let up = fs::read_to_string(format!("/sys/class/net/{i}/operstate")).is_ok_and(|s| s.trim() == "up");
-                format!("Wi-Fi: {i} {}", if up { "connected" } else { "connecting" })
+                let c = Ctrl::open(i).ok();
+                match c.as_ref().and_then(|c| c.connected()) {
+                    Some(s) => format!("Wi-Fi: {}", name(&s)),
+                    None if c.is_some_and(|c| c.ask("LIST_NETWORKS").lines().count() > 1) => {
+                        format!("Wi-Fi: {i} connecting")
+                    }
+                    None => format!("Wi-Fi: {i} not connected"),
+                }
             })
             .collect()
     }
@@ -233,6 +521,19 @@ mod tests {
         assert!(c.contains("ssid=486f6d65204e6574\n\tpsk=\"correct horse\"\n\tkey_mgmt=WPA-PSK WPA-PSK-SHA256 SAE"));
         assert!(c.contains("ssid=4869\n\tkey_mgmt=NONE"));
         assert!(!c.contains("426164"));
+    }
+
+    #[test]
+    fn scan() {
+        assert_eq!(unescape(r#"caf\xc3\xa9 \\ \"x\""#), "café \\ \"x\"".as_bytes());
+        let r = "bssid / frequency / signal level / flags / ssid\n\
+            02:00:00:00:01:00\t2412\t-60\t[WPA2-PSK-CCMP][ESS]\tHome\n\
+            02:00:00:00:02:00\t2412\t-40\t[WPA2-PSK+SAE-CCMP][ESS]\tHome\n\
+            02:00:00:00:03:00\t2437\t-50\t[ESS]\tCafe\n\
+            02:00:00:00:04:00\t2437\t-30\t[WPA2-EAP-CCMP][ESS]\tWork\n\
+            02:00:00:00:05:00\t2437\t-30\t[ESS]\t\n";
+        let s = |ssid: &str, signal, kind| Seen { ssid: ssid.into(), signal, kind };
+        assert_eq!(seen(r), [s("Home", -40, Some("WPA3")), s("Cafe", -50, None)]);
     }
 
     #[test]

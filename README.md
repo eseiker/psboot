@@ -94,7 +94,9 @@ too, and are fetched when one boots; `psboot.root=net` boots one without
 the disks' menu. Plain HTTP: under Secure Boot kexec still checks the
 kernel's signature. With the Wi-Fi addon too it joins the Wi-Fi networks
 (WPA2, WPA3, open) the OSes on the disks know from NetworkManager or iwd,
-or NetworkManager files in `psboot/wifi/` next to the addons.
+or NetworkManager files in `psboot/wifi/` next to the addons; the menu's
+Wi-Fi item lists the networks around and asks for a passphrase on a
+keyboard, then shows the network's entries.
 
 ```
 psboot.url=http://10.0.0.1/psboot/entries.txt

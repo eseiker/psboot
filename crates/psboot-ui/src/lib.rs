@@ -35,6 +35,8 @@ pub struct Item {
 pub enum Choice {
     Boot(usize),
     Shell,
+    /// Esc or circle, when [`choose`] was asked to go back.
+    Back,
 }
 
 /// The menu's modules, loading in the background.
@@ -142,6 +144,7 @@ enum Key {
     Last,
     Boot,
     Shell,
+    Back,
     Other,
 }
 
@@ -166,6 +169,8 @@ fn key(kind: u16, code: u16, value: i32) -> Option<Key> {
             // Enter, keypad Enter, cross, options.
             28 | 96 | 0x130 | 0x13b => Key::Boot,
             46 => Key::Shell,
+            // Esc, circle, Back.
+            1 | 0x131 | 158 => Key::Back,
             _ => Key::Other,
         }),
         _ => None,
@@ -216,6 +221,7 @@ fn term_keys(b: &[u8]) -> Vec<Key> {
             }
             [b'\r' | b'\n', ..] => Key::Boot,
             [b'c', ..] => Key::Shell,
+            [0x1b] => Key::Back,
             _ => Key::Other,
         };
         out.push(k);
@@ -311,7 +317,7 @@ impl Inputs {
     }
 }
 
-fn draw(tty: &mut File, title: &str, items: &[Item], sel: usize, left: Option<u64>, notes: &[String]) {
+fn draw(tty: &mut File, title: &str, items: &[Item], sel: usize, left: Option<u64>, notes: &[String], back: bool) {
     let (rows, cols) = size(tty);
     let w = cols.saturating_sub(4).max(20);
     let room = rows.saturating_sub(10 + notes.len()).max(1);
@@ -325,7 +331,12 @@ fn draw(tty: &mut File, title: &str, items: &[Item], sel: usize, left: Option<u6
         s += &format!("  {mark}{line}\x1b[0m\x1b[K\n");
     }
     s += "\x1b[K\n";
-    s += &fit("  Arrows: choose   Enter, cross or options: boot   c: shell (keyboard)", cols);
+    let keys = if back {
+        "Arrows: choose   Enter or cross: pick   Esc or circle: back"
+    } else {
+        "Arrows: choose   Enter, cross or options: boot   c: shell (keyboard)"
+    };
+    s += &fit(&format!("  {keys}"), cols);
     s += "\x1b[K\n\x1b[K\n";
     if let Some(l) = left {
         s += &format!("  Booting the highlighted entry in {l} s.");
@@ -433,7 +444,7 @@ impl Out {
         self.pic.as_ref().map_or(Cursor::new(0, 0), |p| Cursor::new(p.c.w, p.c.h))
     }
 
-    /// `left`: seconds left, of how many.
+    /// `left`: seconds left, of how many; `back`: Esc goes back.
     fn draw(
         &mut self,
         title: &str,
@@ -441,15 +452,16 @@ impl Out {
         sel: usize,
         left: Option<(u64, u64)>,
         notes: &[String],
+        back: bool,
         cur: &Cursor,
     ) {
         match &mut self.pic {
             Some(p) => {
                 let (c, f, cache, t) = (&mut p.base, &mut p.f, &mut p.cache, &p.theme);
-                p.layout = look::frame(c, f, cache, t, title, items, sel, left, notes);
+                p.layout = look::frame(c, f, cache, t, title, items, sel, left, notes, back);
                 self.point(cur);
             }
-            None => draw(&mut self.tty, title, items, sel, left.map(|l| l.0), notes),
+            None => draw(&mut self.tty, title, items, sel, left.map(|l| l.0), notes, back),
         }
     }
 
@@ -477,14 +489,18 @@ impl Out {
         }
     }
 
-    fn prompt(&mut self, title: &str, label: &str, typed: usize, note: &str) {
+    /// `typed`: the dots so far; None: no field, a message only.
+    fn prompt(&mut self, title: &str, label: &str, typed: Option<usize>, note: &str) {
         match &mut self.pic {
             Some(p) => {
                 look::prompt(&mut p.c, &mut p.f, &mut p.cache, &p.theme, title, label, typed, note);
                 p.px.show(&p.c);
             }
             None => {
-                let s = format!("\x1b[H\x1b[J\n  {title}\n\n  {label}\n\n  {}\n\n  {note}\n", "*".repeat(typed));
+                let s = format!(
+                    "\x1b[H\x1b[J\n  {title}\n\n  {label}\n\n  {}\n\n  {note}\n",
+                    "*".repeat(typed.unwrap_or(0))
+                );
                 let _ = self.tty.write_all(s.as_bytes());
             }
         }
@@ -498,13 +514,14 @@ impl Out {
 }
 
 /// Shows the entries until one is picked, or `secs` go by without input (none: no countdown).
-/// `notes` gives the lines under them, asked again each second.
+/// `notes` gives the lines under them, asked again each second; with `back`, Esc returns [`Choice::Back`].
 pub fn choose(
     title: &str,
     items: &[Item],
     default: usize,
     secs: Option<u64>,
     notes: &dyn Fn() -> Vec<String>,
+    back: bool,
 ) -> Choice {
     let screen = connected();
     // A screen without virtual terminals (unkernel's) has the console only.
@@ -526,7 +543,7 @@ pub fn choose(
         // Each second too, for the notes.
         let now = (sel, left, start.elapsed().as_secs());
         if shown != Some(now) {
-            out.draw(title, items, sel, left.map(|l| (l, secs.unwrap_or(0))), &notes(), &cur);
+            out.draw(title, items, sel, left.map(|l| (l, secs.unwrap_or(0))), &notes(), back, &cur);
             shown = Some(now);
         }
         // A pad that just connected counts as input.
@@ -556,6 +573,8 @@ pub fn choose(
                 Key::Last => sel = items.len() - 1,
                 Key::Boot => pick = Some(Choice::Boot(sel)),
                 Key::Shell => pick = Some(Choice::Shell),
+                Key::Back if back => pick = Some(Choice::Back),
+                Key::Back => {}
                 Key::Other => {}
             }
         }
@@ -566,6 +585,30 @@ pub fn choose(
     out.done();
     quiet(false);
     pick
+}
+
+/// A message on the screen, or the console, while something takes a while; gone when dropped.
+pub struct Busy(Option<(Out, bool)>);
+
+pub fn busy(title: &str, text: &str) -> Busy {
+    log!("{text}");
+    let tty = if connected() { OpenOptions::new().write(true).open(TTY).ok() } else { None };
+    Busy(tty.map(|tty| {
+        let was = QUIET.load(Ordering::Relaxed);
+        quiet(true);
+        let mut out = Out::open(tty);
+        out.prompt(title, text, None, "");
+        (out, was)
+    }))
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        if let Some((o, was)) = self.0.take() {
+            o.done();
+            quiet(was);
+        }
+    }
 }
 
 /// A passphrase typed on a keyboard: on the screen when there is one,
@@ -590,7 +633,7 @@ fn ask_screen(tty: File, title: &str, label: &str, note: &str) -> Option<String>
     let (mut s, mut shift, mut shown) = (String::new(), false, None);
     let done = loop {
         if shown != Some(s.len()) {
-            out.prompt(title, label, s.chars().count(), note);
+            out.prompt(title, label, Some(s.chars().count()), note);
             shown = Some(s.len());
         }
         inputs.scan();
@@ -652,6 +695,8 @@ mod tests {
         assert_eq!(key(3, 0x01, 200), None);
         assert_eq!(key(1, 0x130, 1), Some(Key::Boot));
         assert_eq!(key(1, 0x133, 1), Some(Key::Other));
+        assert_eq!((key(1, 1, 1), key(1, 0x131, 1)), (Some(Key::Back), Some(Key::Back)));
+        assert_eq!(term_keys(b"\x1b"), [Key::Back]);
         assert_eq!(key(3, 0x10, 1), Some(Key::Right));
         assert_eq!(key(1, 0x110, 1), None);
         assert_eq!(

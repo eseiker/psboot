@@ -192,6 +192,16 @@ pub trait Feature: Sync {
     /// The roots are scanned and the menu is up.
     fn start(&self, _p: &'static dyn Platform) {}
 
+    /// A menu item under the entries, while it has something to offer.
+    fn item(&self) -> Option<ui::Item> {
+        None
+    }
+
+    /// Its item was picked, in the menu titled `title`; the roots it brought.
+    fn picked(&self, _p: &'static dyn Platform, _title: &str) -> Vec<Root> {
+        vec![]
+    }
+
     /// Lines under the menu.
     fn notes(&self) -> Vec<String> {
         vec![]
@@ -303,6 +313,8 @@ pub fn unlock(title: &str) -> bool {
 enum Pick {
     Entry(PathBuf, String),
     Unlock,
+    Feature(&'static dyn Feature),
+    Again,
     Default,
 }
 
@@ -322,6 +334,13 @@ fn menu(p: &dyn Platform, roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick
         let look = ui::Look::system("locked", "Locked", 0x6b7280);
         items.push(ui::Item { title: "Unlock encrypted volumes".into(), root: String::new(), look });
     }
+    let mut feats = vec![];
+    for f in features() {
+        if let Some(it) = f.item() {
+            items.push(it);
+            feats.push(*f);
+        }
+    }
     if items.is_empty() {
         return Pick::Default;
     }
@@ -334,14 +353,19 @@ fn menu(p: &dyn Platform, roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick
     let default = roots.iter().take_while(|r| r.dev != dev).map(|r| r.entries.len()).sum::<usize>();
     let lockdown = kexec::locked_down().then(|| "Secure Boot: only signed kernels boot".to_string());
     let notes = || features().iter().flat_map(|f| f.notes()).chain(lockdown.clone()).collect();
-    match ui::choose(p.title(), &items, default.min(entries.saturating_sub(1)), secs, &notes) {
+    // Nothing to count down to.
+    let secs = secs.filter(|_| entries > 0);
+    let first = entries + usize::from(locked);
+    match ui::choose(p.title(), &items, default.min(entries.saturating_sub(1)), secs, &notes, false) {
         ui::Choice::Boot(i) if i >= ours => p.menu_item(i - ours),
+        ui::Choice::Boot(i) if i >= first => Pick::Feature(feats[i - first]),
         ui::Choice::Boot(i) if i >= entries => Pick::Unlock,
         ui::Choice::Boot(i) => {
             let (d, n) = at[i].clone();
             Pick::Entry(d, n)
         }
         ui::Choice::Shell => fail("shell from the boot menu"),
+        ui::Choice::Back => Pick::Again,
     }
 }
 
@@ -390,6 +414,11 @@ pub fn run(p: &'static dyn Platform) -> ! {
                     }
                     secs = None;
                 }
+                Pick::Feature(f) => {
+                    roots.extend(f.picked(p, p.title()));
+                    secs = None;
+                }
+                Pick::Again => secs = None,
                 Pick::Default => break,
             }
         }

@@ -2,6 +2,7 @@
 //! shows the menu (a background that is not the console's black). TYPE=<text> types it, then Enter, when psboot asks
 //! for a passphrase. POINT=1 points QEMU's tablet at the entry right of the highlighted one (the classic theme's blue
 //! tile), and clicks. With <key>,... it presses those keys once the menu has shown for a while.
+//! STEPS=<text>:<key>,...;... presses each step's keys once the serial log shows its text, in order.
 
 use crate::Result;
 use crate::qmp::Qmp;
@@ -24,6 +25,8 @@ pub fn run(qmp: &str, serial: &str, out: &str, keys: Option<&str>) -> Result {
     let (next, last) = (format!("{out}.next.ppm"), format!("{out}.ppm"));
     let mut typing = std::env::var("TYPE").unwrap_or_default();
     let mut pointing = std::env::var("POINT").is_ok_and(|p| p == "1");
+    let steps = std::env::var("STEPS").unwrap_or_default();
+    let mut steps = steps.split(';').filter_map(|s| s.rsplit_once(':')).peekable();
     let (mut shots, mut menus) = (0, 0);
     let end = Instant::now() + Duration::from_secs(600);
     loop {
@@ -43,6 +46,16 @@ pub fn run(qmp: &str, serial: &str, out: &str, keys: Option<&str>) -> Result {
             }
             q.key("ret")?;
             typing.clear();
+        }
+        if let Some((text, keys)) = steps.peek().filter(|s| log.contains(s.0)) {
+            println!("{out}: {text}: {keys}");
+            // Once the menu reads the keyboard.
+            sleep(Duration::from_secs(2));
+            for k in keys.split(',') {
+                q.key(k)?;
+                sleep(Duration::from_millis(300));
+            }
+            steps.next();
         }
         if q.cmd("screendump", json!({"filename": next})).is_ok() {
             shots += 1;

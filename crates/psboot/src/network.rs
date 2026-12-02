@@ -30,12 +30,30 @@ pub struct Network(Mutex<State>);
 pub static NET: Network =
     Network(Mutex::new(State { p: None, url: None, wait: Duration::ZERO, done: None, started: false, base: None }));
 
+#[cfg_attr(not(feature = "wifi"), allow(dead_code))]
 impl Network {
     /// Starts it now (Wi-Fi is connecting), if it has not started.
     pub fn bring_up(&self, p: &'static dyn Platform) {
         let mut s = self.0.lock().unwrap();
         s.p.get_or_insert(p);
         start(&mut s);
+    }
+
+    /// Starts it again if it gave up (a Wi-Fi network was just picked), and its roots once up.
+    pub fn retry(&self, p: &'static dyn Platform) -> Vec<Root> {
+        // The first look may find it gave up before.
+        for _ in 0..2 {
+            {
+                let mut s = self.0.lock().unwrap();
+                (s.p, s.wait) = (Some(p), Duration::from_secs(30));
+                start(&mut s);
+            }
+            let r = self.roots();
+            if !r.is_empty() || self.0.lock().unwrap().started {
+                return r;
+            }
+        }
+        vec![]
     }
 }
 
@@ -99,9 +117,14 @@ impl Feature for Network {
             }
             Ok(Err(e)) => {
                 log!("network: {e}");
+                self.0.lock().unwrap().started = false;
                 vec![]
             }
-            Err(_) => vec![],
+            // Still trying: a later look.
+            Err(_) => {
+                self.0.lock().unwrap().done = Some(rx);
+                vec![]
+            }
         }
     }
 

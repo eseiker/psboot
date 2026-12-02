@@ -116,6 +116,7 @@ pub fn frame(
     sel: usize,
     left: Option<(u64, u64)>,
     notes: &[String],
+    back: bool,
 ) -> Layout {
     let s = c.h as f32 / 1080.0;
     let (w, mid) = (c.w as f32, c.w as f32 / 2.0);
@@ -134,7 +135,12 @@ pub fn frame(
     top = top.max((70.0 + 32.0 * notes.len() as f32) * s);
 
     let foot = c.h as f32 - 48.0 * s;
-    centre(c, f, false, 22.0 * s, mid, foot, t.dim, "← →  choose      Enter or click  start      C  shell", w);
+    let keys = if back {
+        "← →  choose      Enter or click  pick      Esc  back"
+    } else {
+        "← →  choose      Enter or click  start      C  shell"
+    };
+    centre(c, f, false, 22.0 * s, mid, foot, t.dim, keys, w);
     // The picked entry in full: its name in the row may be cut short.
     let detail = foot - 64.0 * s;
     if let Some(it) = items.get(sel) {
@@ -244,7 +250,7 @@ fn layout(width: f32, icon: f32, n: usize, top: f32, bottom: f32, sel: usize) ->
     Layout { cells, icon: (icon * k).round() as usize }
 }
 
-/// A passphrase being typed, one dot per character.
+/// A passphrase being typed, one dot per character; with `typed` None, `label` alone.
 pub fn prompt(
     c: &mut Canvas,
     f: &mut Fonts,
@@ -252,7 +258,7 @@ pub fn prompt(
     t: &Theme,
     title: &str,
     label: &str,
-    typed: usize,
+    typed: Option<usize>,
     note: &str,
 ) {
     let s = c.h as f32 / 1080.0;
@@ -261,13 +267,14 @@ pub fn prompt(
     cache.background(c, t);
     centre(c, f, true, 34.0 * s, mid, 330.0 * s, t.text, title, bw);
     centre(c, f, false, 28.0 * s, mid, 400.0 * s, t.text, label, bw);
+    let Some(typed) = typed else { return };
     let (x, y, h) = (mid - bw / 2.0, 440.0 * s, 72.0 * s);
     c.rounded(x, y, bw, h, h / 2.0, t.selection, t.selection_alpha);
     c.outline(x, y, bw, h, h / 2.0, 2.0 * s, t.selection, (t.selection_alpha * 2.5).min(1.0));
     let dots = f.fit(true, 34.0 * s, &"•".repeat(typed), bw - 60.0 * s);
     f.text(c, true, 34.0 * s, x + 32.0 * s, y + h / 2.0 + 12.0 * s, t.text, &dots);
     centre(c, f, false, 24.0 * s, mid, 580.0 * s, t.dim, note, bw);
-    let keys = "Type the passphrase on a keyboard      Enter  unlock      Esc  skip";
+    let keys = "Type the passphrase on a keyboard      Enter  OK      Esc  skip";
     centre(c, f, false, 22.0 * s, mid, c.h as f32 - 48.0 * s, t.dim, keys, w);
 }
 
@@ -323,7 +330,7 @@ mod tests {
             None => Theme::default(),
         };
         let mut cache = Cache::default();
-        let l = frame(&mut c, &mut f, &mut cache, &t, "ps5-bootc", &items, 1, Some((5, 8)), &notes);
+        let l = frame(&mut c, &mut f, &mut cache, &t, "ps5-bootc", &items, 1, Some((5, 8)), &notes, false);
         let (x, y, w, h) = l.cells[1].unwrap();
         assert_eq!(l.hit(x + w / 2.0, y + h / 2.0), Some(1));
         assert_eq!(l.hit(1.0, 1.0), None);
