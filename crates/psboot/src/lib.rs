@@ -44,7 +44,7 @@ fn by_node(options: &mut [String]) {
 }
 
 /// What the kernel command line asks of the boot loader: <prefix>.root=,
-/// .entry=, .menu=, .wait=, .shell, .handoff=vsock:<port>, .url=; `pass`
+/// .entry=, .menu=, .wait=, .shell, .handoff=vsock:<port>, .url=, .uefi=0; `pass`
 /// is for the entry's kernel.
 pub struct Opts {
     pub root: Option<String>,
@@ -57,12 +57,23 @@ pub struct Opts {
     pub handoff: Option<u32>,
     /// A list of BLS entries on an HTTP server; `<prefix>.root=net` boots one without waiting for disks.
     pub url: Option<String>,
+    /// Booting through U-Boot's UEFI (psboot_core::efi) is allowed.
+    pub uefi: bool,
     pub pass: Vec<String>,
 }
 
 pub fn opts(prefix: &str) -> Opts {
-    let mut o =
-        Opts { root: None, entry: None, menu: 8, wait: None, shell: false, handoff: None, url: None, pass: vec![] };
+    let mut o = Opts {
+        root: None,
+        entry: None,
+        menu: 8,
+        wait: None,
+        shell: false,
+        handoff: None,
+        url: None,
+        uefi: true,
+        pass: vec![],
+    };
     for arg in cmdline().split_whitespace() {
         let (k, v) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
         match (k.strip_prefix(prefix).and_then(|k| k.strip_prefix('.')), v) {
@@ -73,6 +84,7 @@ pub fn opts(prefix: &str) -> Opts {
             (Some("shell"), None) => o.shell = true,
             (Some("handoff"), Some(v)) => o.handoff = v.strip_prefix("vsock:").and_then(|p| p.parse().ok()),
             (Some("url"), Some(v)) => o.url = Some(v.into()),
+            (Some("uefi"), Some(v)) => o.uefi = v != "0",
             _ => match (k, v) {
                 // "--" would hand the rest to systemd.
                 ("--" | "rw" | "ro" | "rootwait", None) => {}
@@ -490,7 +502,8 @@ pub fn run(p: &'static dyn Platform) -> ! {
         let err = format!("built without handoff, for port {port}");
         fail(format!("cannot hand {} to the host: {err}", conf.display()))
     }
-    let (kernel, initrd, cmdline) = through_uefi(&b.kernel, initrd, cmdline);
+    let (kernel, initrd, cmdline) =
+        if o.uefi { through_uefi(&b.kernel, initrd, cmdline) } else { (b.kernel.clone(), initrd, cmdline) };
     let err = kexec::exec(&kernel, &initrd, &cmdline, &stop).unwrap_err();
     let unsigned = matches!(
         err.raw_os_error(),
@@ -506,8 +519,8 @@ pub fn run(p: &'static dyn Platform) -> ! {
     fail(format!("kexec failed for {}: {err}", conf.display()))
 }
 
-/// The U-Boot shim and an ESP image with the entry in it, when the root has
-/// the shim (see psboot_core::efi); else the entry's own kernel and initrd.
+/// The U-Boot shim and an ESP image with the entry in it, when there is a
+/// shim (see psboot_core::efi); else the entry's own kernel and initrd.
 fn through_uefi(kernel: &Path, initrd: PathBuf, cmdline: String) -> (PathBuf, PathBuf, String) {
     match efi::wrap(Path::new(MNT), kernel, &initrd, Path::new("/tmp/psboot-esp.img")) {
         Ok(Some((shim, esp))) => {

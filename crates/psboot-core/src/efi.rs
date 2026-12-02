@@ -12,18 +12,22 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-/// Where a root keeps the shim (uboot-shim) and ubootefi.var.
+/// Where a root keeps ubootefi.var, init and maybe its own uboot-shim.
 pub const DIR: &str = "boot/psboot";
+/// The uefi addon's shim, for kernels that no UEFI (or only U-Boot's) started.
+pub const BUILTIN: &str = "/usr/lib/psboot/uboot-shim";
+/// U-Boot's variable holding all the others.
+const VAR_TO_FILE: &str = "VarToFile-b2ac5fc9-92b7-4acd-aeac-11e818c3130c";
 /// First sector of the ESP in the image.
 const START: u64 = 2048;
 
-/// The shim and the ESP image for the entry, when `root` has the shim.
+/// The shim and the ESP image for the entry, when there is a shim: the
+/// root's own, else BUILTIN.
 pub fn wrap(root: &Path, kernel: &Path, initrd: &Path, out: &Path) -> io::Result<Option<(PathBuf, PathBuf)>> {
     let dir = root.join(DIR);
-    let shim = dir.join("uboot-shim");
-    if !shim.is_file() {
+    let Some(shim) = shim(root) else {
         return Ok(None);
-    }
+    };
     let mut files = vec![("vmlinuz", kernel.to_path_buf()), ("initrd.img", initrd.to_path_buf())];
     let vars = dir.join("ubootefi.var");
     if vars.is_file() {
@@ -31,6 +35,36 @@ pub fn wrap(root: &Path, kernel: &Path, initrd: &Path, out: &Path) -> io::Result
     }
     esp(&files, out)?;
     Ok(Some((shim, out.to_path_buf())))
+}
+
+fn shim(root: &Path) -> Option<PathBuf> {
+    let own = root.join(DIR).join("uboot-shim");
+    if own.is_file() {
+        return Some(own);
+    }
+    let builtin = Path::new(BUILTIN);
+    (builtin.is_file() && !real_uefi()).then(|| builtin.into())
+}
+
+/// Whether this kernel has firmware UEFI, not U-Boot's from an earlier boot
+/// (kexec hands the runtime services on).
+fn real_uefi() -> bool {
+    if !Path::new("/sys/firmware/efi").exists() {
+        return false;
+    }
+    let var = Path::new("/sys/firmware/efi/efivars").join(VAR_TO_FILE);
+    if !var.exists() {
+        unsafe {
+            libc::mount(
+                c"efivarfs".as_ptr(),
+                c"/sys/firmware/efi/efivars".as_ptr(),
+                c"efivarfs".as_ptr(),
+                0,
+                std::ptr::null(),
+            )
+        };
+    }
+    !var.exists()
 }
 
 const INIT: &str = include_str!("efi-init.sh");
@@ -42,6 +76,7 @@ pub fn init(root: &Path, cmdline: &str) -> io::Result<String> {
     let path = root.join(DIR).join("init");
     if fs::read(&path).ok().as_deref() != Some(INIT.as_bytes()) {
         writable(root, || {
+            fs::create_dir_all(root.join(DIR))?;
             fs::write(&path, INIT)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
         })?;

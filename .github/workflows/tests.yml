@@ -47,7 +47,7 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-x86 busybox-static e2fsprogs btrfs-progs zstd kmod \
             cpio systemd-ukify systemd-boot-efi dosfstools mtools ovmf syslinux syslinux-common \
             cryptsetup-bin lvm2 sbsigntool python3-virt-firmware shim-signed libnl-3-dev libnl-genl-3-dev libssl-dev libzstd-dev zlib1g-dev \
-            pkg-config >/dev/null
+            pkg-config bison flex libgnutls28-dev uuid-dev >/dev/null
           image="$(apt-cache depends linux-image-generic | awk '/Depends: linux-image-[0-9]/ {print $2}')"
           mkdir -p work/debs work/kernel && cd work/debs
           apt-get download -qq "$image" "${image/image/modules}"
@@ -64,14 +64,15 @@ jobs:
         run: |
           RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release -p psboot --target x86_64-unknown-linux-gnu
           bash build/hostap.sh work/hostap
+          sh uefi/build.sh work/uboot-shim
           mkdir -p work/fedora/usr/lib
           sudo cp -r "$(sudo podman image mount quay.io/fedora/fedora-bootc:45)/usr/lib/modules" work/fedora/usr/lib/
           sudo chown -R "$USER" work/fedora
-          WPA_SUPPLICANT=work/hostap/wpa_supplicant \
+          WPA_SUPPLICANT=work/hostap/wpa_supplicant UBOOT_SHIM=work/uboot-shim \
             cargo run -q --locked -p psboot-build -- target/x86_64-unknown-linux-gnu/release/psboot work/fedora work/psboot
       - name: psboot boots entries through its menu (fb0, KMS), UKIs from an ESP, the bootc install, LUKS and LVM; started by UEFI, with Secure Boot, and BIOS; PC, board; over wired and Wi-Fi networks
         run: |
-          KVM=1 HOSTAP=work/hostap BOOTC_DISK=work/bootc.img OVMF=/usr/share/OVMF/OVMF_CODE_4M.fd SYSLINUX=/usr/lib/syslinux CRYPT=1 \
+          KVM=1 HOSTAP=work/hostap UBOOT_SHIM=work/uboot-shim BOOTC_DISK=work/bootc.img OVMF=/usr/share/OVMF/OVMF_CODE_4M.fd SYSLINUX=/usr/lib/syslinux CRYPT=1 \
             OVMF_SB=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd SHIM=/usr/lib/shim/shimx64.efi.signed.latest \
             PSBOOT_OUT=work/psboot bash tests/qemu.sh target/x86_64-unknown-linux-gnu/release/psboot work/kernel work/shots
       - uses: actions/upload-artifact@v4

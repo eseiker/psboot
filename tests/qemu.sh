@@ -24,6 +24,7 @@
 # "net", the same with entries, kernel and initrd from an HTTP server named
 # by DHCP's boot file, the wired drivers from an addon on the disk.
 # HOSTAP=<build/hostap.sh's out> adds a network boot over Wi-Fi (mac80211_hwsim, hostapd, WPA3).
+# UBOOT_SHIM=<uefi/build.sh's out> adds one through U-Boot's UEFI, psboot started without any.
 # On arm64 (ARCH=aarch64, default: this machine's) OVMF is AAVMF; no BIOS, Secure Boot or LUKS runs.
 # Usage: tests/qemu.sh <psboot, static> <dir with boot/vmlinuz-* or (usr/)lib/modules/*/vmlinuz, and the modules> <out>
 # KVM=1 uses /dev/kvm.
@@ -361,7 +362,7 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
             bios_disk "$cmdline"
         fi
     else
-        boot=(-kernel "$KERNEL" -initrd "$W/psboot.img" -append "$cmdline")
+        boot=(-kernel "$KERNEL" -initrd "${INITRD:-$W/psboot.img}" -append "$cmdline")
     fi
     # NET=<URL>: a NIC whose DHCP server gives that as the boot file; the wifi run has no NIC.
     [ -z "${NET:-}" ] || disks+=(-nic "user,model=virtio-net-pci,bootfile=$NET")
@@ -429,6 +430,15 @@ if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ]; then
     [ "$(grep -acE "^\[ +[0-9.]+\] efi: EFI v" "$OUT/uefi.log")" -ge 2 ] || { echo "uefi: no EFI after the kexec"; exit 1; }
 fi
 [ -n "${SYSLINUX:-}" ] && FW=bios run bios "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
+if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
+    # Started without UEFI, with the uefi addon's shim: U-Boot gives the entry
+    # UEFI, and psboot an init= that would keep its variables.
+    printf '%s\n' "dir /usr 755" "dir /usr/lib 755" "dir /usr/lib/psboot 755" \
+        "file /usr/lib/psboot/uboot-shim $UBOOT_SHIM 644" | t cpio > "$W/uefi.cpio"
+    cat "$W/psboot.img" "$W/uefi.cpio" > "$W/psboot-uefi.img"
+    INITRD="$W/psboot-uefi.img" run uboot "PSBOOT-QEMU-FINAL.*psboot-test=final.* init=/boot/psboot/init" "psboot.root=LABEL=kroot"
+    grep -aE "efi: EFI v.* by Das U-Boot" "$OUT/uboot.log" || { echo "uboot: no UEFI from U-Boot"; exit 1; }
+fi
 if [ -n "${CRYPT:-}" ]; then
     # The root is in the LUKS volume: psboot asks for its passphrase, opens
     # it and the LVs, and hands the passphrase to the entry's initrd.

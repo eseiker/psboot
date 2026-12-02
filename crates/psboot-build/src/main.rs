@@ -9,7 +9,7 @@
 //! ARCH=x86_64|aarch64 (default: this machine's); BUSYBOX=<static busybox>; WITH=<features in the
 //! initramfs, comma-separated>; FIRMWARE=1: the features' firmware from the tree's (usr/)lib/firmware,
 //! else psboot reads it from the disk; UKIFY_ARGS: more ukify arguments (signing); WPA_SUPPLICANT=<static
-//! wpa_supplicant> (build/hostap.sh) for the wifi addon.
+//! wpa_supplicant> (build/hostap.sh) for the wifi addon; UBOOT_SHIM=<uboot-shim> (uefi/build.sh) for the uefi one.
 //! psboot-build kernel <vmlinuz> <out>: arm64's plain Image, which U-Boot's booti and QEMU's -kernel take.
 use psboot_core::cpio::{self, Entry};
 use std::collections::{BTreeMap, BTreeSet};
@@ -119,6 +119,8 @@ const FEATURES: &[Set] = &[
         always: &[],
         bins: &[("WPA_SUPPLICANT", "usr/sbin/wpa_supplicant")],
     },
+    // UEFI for kernels started without it: U-Boot behind a bzImage header (uefi/build.sh).
+    Set { name: "uefi", dirs: &[], always: &[], bins: &[("UBOOT_SHIM", "usr/lib/psboot/uboot-shim")] },
 ];
 
 /// Base modules by name: SCSI's own (not its many host drivers) and the

@@ -180,10 +180,12 @@ BLS entry's `devicetree` is not used. The board needs Fedora's kernel to
 support it.
 
 On a machine with no UEFI at all (a BIOS PC, a PS5), the OS can still get one
-from U-Boot: put a U-Boot built as a bzImage shim at
-`boot/psboot/uboot-shim` on its root. psboot then kexecs the shim with
-an ESP image holding the entry's kernel and initrd and `boot/psboot/ubootefi.var`,
-and U-Boot starts the kernel through its EFI stub with the same arguments.
+from U-Boot. The `uefi` addon (`UBOOT_SHIM=<uboot-shim>`, from
+`uefi/build.sh`) has U-Boot behind a bzImage header; with it, psboot started
+without UEFI kexecs that shim with an ESP image holding the entry's kernel
+and initrd and `boot/psboot/ubootefi.var`, and U-Boot starts the kernel
+through its EFI stub with the same arguments. `psboot.uefi=0` boots without
+it; a root's own `boot/psboot/uboot-shim` goes first (to try another U-Boot).
 The OS has efivarfs and efibootmgr. To keep its variables, psboot writes
 `boot/psboot/init` and boots the entry with `init=` pointing at it
 (`/sysroot/boot/psboot/init` on bootc systems; the entry's own `init=` becomes
