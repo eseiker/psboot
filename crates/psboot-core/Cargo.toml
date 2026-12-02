@@ -18,6 +18,7 @@ aes = { version = "0.9", optional = true }
 argon2 = { version = "0.6", default-features = false, features = ["parallel", "alloc"], optional = true }
 base64ct = { version = "1", features = ["alloc"], optional = true }
 boot-loader-spec = "0.1.5"
+fatfs = { version = "0.3.6", default-features = false, features = ["std", "alloc"] }
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 libc.workspace = true
 pbkdf2 = { version = "0.13", optional = true }

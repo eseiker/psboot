@@ -10,7 +10,7 @@ mod wifi;
 
 #[cfg(feature = "bt")]
 pub use psboot_bt as bt;
-pub use psboot_core::{MNT, addon, bls, cmdline, disk, kexec, log, luks, lvm, modules, name, set_name};
+pub use psboot_core::{MNT, addon, bls, cmdline, disk, efi, kexec, log, luks, lvm, modules, name, set_name};
 pub use psboot_ui as ui;
 
 use disk::Root;
@@ -490,7 +490,8 @@ pub fn run(p: &'static dyn Platform) -> ! {
         let err = format!("built without handoff, for port {port}");
         fail(format!("cannot hand {} to the host: {err}", conf.display()))
     }
-    let err = kexec::exec(&b.kernel, &initrd, &cmdline, &stop).unwrap_err();
+    let (kernel, initrd) = through_uefi(&b.kernel, initrd);
+    let err = kexec::exec(&kernel, &initrd, &cmdline, &stop).unwrap_err();
     let unsigned = matches!(
         err.raw_os_error(),
         Some(libc::EPERM | libc::EKEYREJECTED | libc::ENOKEY | libc::EBADMSG | libc::ENODATA)
@@ -503,4 +504,20 @@ pub fn run(p: &'static dyn Platform) -> ! {
         ));
     }
     fail(format!("kexec failed for {}: {err}", conf.display()))
+}
+
+/// The U-Boot shim and an ESP image with the entry in it, when the root has
+/// the shim (see psboot_core::efi); else the entry's own kernel and initrd.
+fn through_uefi(kernel: &Path, initrd: PathBuf) -> (PathBuf, PathBuf) {
+    match efi::wrap(Path::new(MNT), kernel, &initrd, Path::new("/tmp/psboot-esp.img")) {
+        Ok(Some(w)) => {
+            log!("booting through UEFI: {} with the entry on an ESP", w.0.display());
+            w
+        }
+        Ok(None) => (kernel.to_path_buf(), initrd),
+        Err(e) => {
+            log!("cannot make the ESP image ({e}); booting without UEFI");
+            (kernel.to_path_buf(), initrd)
+        }
+    }
 }
