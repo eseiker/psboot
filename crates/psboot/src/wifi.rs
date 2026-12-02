@@ -3,7 +3,7 @@
 //! (NetworkManager and iwd) and the NetworkManager files in `psboot/wifi/`
 //! on any file system, or one picked in the menu; DHCP and the rest are the
 //! network's.
-use crate::{Feature, Platform, log, network, ui};
+use crate::{Feature, Platform, disk, log, network, ui};
 use psboot_core::disk::Root;
 use std::fs;
 use std::io::{self, Write};
@@ -104,6 +104,31 @@ fn known(top: &Path) -> Vec<Known> {
     let files = vars.flat_map(|v| dirs(v.join("lib/iwd")));
     out.extend(files.filter_map(|f| iwd(&f.file_name()?.to_string_lossy(), &read(&f)?)));
     out
+}
+
+/// A network joined from the menu, as a NetworkManager file in psboot/wifi, which [`known`] reads.
+fn keep(ssid: &[u8], psk: Option<&str>) {
+    let (file, text) = nm_file(ssid, psk);
+    let r = disk::keep(&mut |dir| {
+        fs::create_dir_all(dir.join("wifi"))?;
+        fs::write(dir.join("wifi").join(&file), &text)
+    });
+    match r {
+        Ok(()) => log!("Wi-Fi: psboot keeps {}", name(ssid)),
+        Err(e) => log!("Wi-Fi: cannot keep {}: {e}", name(ssid)),
+    }
+}
+
+/// Its name and text.
+fn nm_file(ssid: &[u8], psk: Option<&str>) -> (String, String) {
+    let file: String =
+        ssid.iter().map(|&b| if b.is_ascii_alphanumeric() || b == b'-' { b as char } else { '_' }).collect();
+    let bytes: String = ssid.iter().map(|b| format!("{b};")).collect();
+    let mut text = format!("[connection]\nid={}\ntype=wifi\n\n[wifi]\nssid={bytes}\n", name(ssid));
+    if let Some(p) = psk {
+        text += &format!("\n[wifi-security]\nkey-mgmt=wpa-psk\npsk={p}\n");
+    }
+    (format!("{file}.nmconnection"), text)
 }
 
 /// wpa_supplicant's configuration for them: SAE (WPA3) where a passphrase allows, else WPA2.
@@ -300,6 +325,8 @@ impl Wifi {
             return true;
         }
         let (mut id, mut added, mut note) = (c.listed(&s.ssid), false, String::new());
+        // What was set here, for psboot to keep: the passphrase, or none for an open network.
+        let mut set: Option<Option<String>> = None;
         for _ in 0..5 {
             if id.is_none() || !note.is_empty() {
                 let key = match s.kind {
@@ -311,13 +338,18 @@ impl Wifi {
                             note = "A passphrase has 8 to 63 characters".into();
                             continue;
                         }
-                        vec![
+                        let key = vec![
                             ("psk", format!("\"{p}\"")),
                             ("key_mgmt", "WPA-PSK WPA-PSK-SHA256 SAE".into()),
                             ("ieee80211w", "1".into()),
-                        ]
+                        ];
+                        set = Some(Some(p));
+                        key
                     }
-                    None => vec![("key_mgmt", "NONE".into())],
+                    None => {
+                        set = Some(None);
+                        vec![("key_mgmt", "NONE".into())]
+                    }
                 };
                 let i = match id.take() {
                     Some(i) => i,
@@ -340,6 +372,9 @@ impl Wifi {
             let e = ev.wait(&["CTRL-EVENT-CONNECTED", "CTRL-EVENT-SSID-TEMP-DISABLED"], 20).unwrap_or_default();
             if e.contains("CTRL-EVENT-CONNECTED") {
                 log!("Wi-Fi: connected to {n}");
+                if let Some(psk) = set {
+                    keep(&s.ssid, psk.as_deref());
+                }
                 return true;
             }
             // A wrong SAE (WPA3) password shows as a failed connection.
@@ -514,6 +549,14 @@ impl Feature for Wifi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kept() {
+        let (file, text) = nm_file("Café 5G".as_bytes(), Some("pass word"));
+        assert_eq!(file, "Caf___5G.nmconnection");
+        assert_eq!(nm(&text), Some(Known { ssid: "Café 5G".into(), psk: Some("pass word".into()) }));
+        assert_eq!(nm(&nm_file(b"open", None).1), Some(Known { ssid: b"open".into(), psk: None }));
+    }
 
     #[test]
     fn files() {

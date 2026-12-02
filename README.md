@@ -87,8 +87,9 @@ in the addon, for machines with no OS on the disks. The Wi-Fi addon takes
 
 A pad an OS on the disks paired (BlueZ) connects when its PS button is
 pressed. The menu's Bluetooth item pairs one in pairing mode (Create and PS
-held on a DualSense); the OS that boots gets the pairing in its BlueZ
-store, so the pad works there too.
+held on a DualSense). psboot only reads what the OSes have: what it learns
+in the menu, a pairing or a Wi-Fi network and its passphrase, it keeps in
+`psboot/bluetooth` and `psboot/wifi/` on the file system with the addons.
 
 With the network addon psboot also boots from an HTTP server, as PXE
 would: it takes an address by DHCP on the first link with a cable,

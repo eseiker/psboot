@@ -3,7 +3,7 @@
 //! connections, and the pad's two HID channels go to hidp, where
 //! hid-playstation picks it up. The pad connects on its own when its PS
 //! button is pressed, as to any host that has its keys. A pad in pairing
-//! mode pairs from the menu; its keys then go to the OS that boots.
+//! mode pairs from the menu.
 mod hid;
 mod keys;
 mod kmsg;
@@ -11,12 +11,12 @@ mod sdp;
 mod sock;
 mod trace;
 
-pub use keys::{Key, Paired, keys_bluez, save_bluez};
+pub use keys::{Key, keep_psboot, keys_bluez, keys_psboot};
 pub use kmsg::Kmsg;
 pub use trace::trace;
 
 use hid::add;
-use sdp::{sdp_raw, sdp_server, split};
+use sdp::sdp_server;
 use sock::{Mgmt, accept, connect, listen, recv, timeout};
 use std::fs;
 use std::io;
@@ -37,8 +37,7 @@ static PEERS: Mutex<Vec<[u8; 6]>> = Mutex::new(vec![]);
 static PADS: Mutex<Vec<[u8; 6]>> = Mutex::new(vec![]);
 /// Channels hidp holds, of pads connected from here.
 static KEPT: Mutex<Vec<OwnedFd>> = Mutex::new(vec![]);
-static ADAPTER: Mutex<Option<[u8; 6]>> = Mutex::new(None);
-static NEW: Mutex<Vec<Paired>> = Mutex::new(vec![]);
+static READY: AtomicBool = AtomicBool::new(false);
 
 /// For the menu: what Bluetooth is doing.
 pub fn status() -> String {
@@ -80,17 +79,12 @@ pub fn start<F: Fn() -> Vec<String> + Send + Copy + 'static>(keys: Vec<Key>, loa
 
 /// Whether the adapter is up.
 pub fn ready() -> bool {
-    ADAPTER.lock().is_ok_and(|a| a.is_some())
+    READY.load(Ordering::Relaxed)
 }
 
 /// How many pads are connected.
 pub fn pads() -> usize {
     PADS.lock().map_or(0, |p| p.len())
-}
-
-/// Pairings made here.
-pub fn paired() -> Vec<Paired> {
-    NEW.lock().map(|n| n.clone()).unwrap_or_default()
 }
 
 /// An address as printed: AA:BB:...
@@ -197,9 +191,8 @@ fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
     }
     m.cmd(0x0007, index, &[1])?; // Connectable
     m.cmd(0x0005, index, &[1])?; // Powered
-    let a = address(&m, index);
-    *ADAPTER.lock().unwrap() = a.or(Some([0; 6]));
-    let a = a.map_or("?".into(), show);
+    READY.store(true, Ordering::Relaxed);
+    let a = address(&m, index).map_or("?".into(), show);
     let paired: Vec<String> = keys.iter().map(|k| show(k.peer)).collect();
     set(match paired.is_empty() {
         true => format!("no pairings yet (adapter {a})"),
@@ -343,7 +336,7 @@ pub fn discover(secs: u64) -> io::Result<Vec<Found>> {
 }
 
 /// Pairs with a device in pairing mode and connects it as a pad.
-pub fn pair(f: &Found) -> io::Result<()> {
+pub fn pair(f: &Found) -> io::Result<Key> {
     let (m, index) = adapter()?;
     let peer = f.addr;
     PEERS.lock().unwrap().push(peer);
@@ -368,17 +361,10 @@ pub fn pair(f: &Found) -> io::Result<()> {
         (5, _) => return Err(io::Error::other("authentication failed")),
         (s, _) => return Err(io::Error::other(format!("pairing failed: status {s:#04x}"))),
     };
-    let records = [0x1124, 0x1200]
-        .iter()
-        .filter_map(|&u| sdp_raw(peer, u).ok())
-        .flat_map(|a| split(&a).into_iter().map(<[u8]>::to_vec).collect::<Vec<_>>())
-        .collect();
-    let adapter = ADAPTER.lock().unwrap().unwrap_or_default();
-    NEW.lock().unwrap().push(Paired { adapter, key, name: f.name.clone(), class: f.class, records });
     // It may open its HID channels itself; else they are opened from here, as bluetoothd does.
     for _ in 0..10 {
         if PADS.lock().unwrap().contains(&peer) {
-            return Ok(());
+            return Ok(key);
         }
         sleep(Duration::from_millis(200));
     }
@@ -389,7 +375,7 @@ pub fn pair(f: &Found) -> io::Result<()> {
         Err(e) => return Err(e),
     }
     KEPT.lock().unwrap().extend([c, i]);
-    Ok(())
+    Ok(key)
 }
 
 #[cfg(test)]

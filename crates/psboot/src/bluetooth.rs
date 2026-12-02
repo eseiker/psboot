@@ -1,16 +1,19 @@
-//! A Bluetooth game pad in the menu, paired with the OS on a root (BlueZ),
-//! by the platform, or from the menu.
+//! A Bluetooth game pad in the menu, paired with an OS on a root (BlueZ,
+//! read only), by the platform, or from the menu (kept in psboot/bluetooth).
 use crate::{Feature, Platform, bt, disk, log, ui};
 use psboot_core::disk::Root;
+use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 const COLOR: u32 = 0x2463b5;
 const HOLD: &str = "On a DualSense, hold Create and the PS button until the light blinks.";
-const KEPT: &str = "The OS you start keeps the pairing.";
+const STORE: &str = "bluetooth";
 
 pub struct Bluetooth {
-    stored: Mutex<Vec<bt::Key>>,
+    /// The newest key of each pad.
+    stored: Mutex<Vec<(bt::Key, SystemTime)>>,
     kmsg: Mutex<Option<bt::Kmsg>>,
 }
 
@@ -22,7 +25,14 @@ impl Feature for Bluetooth {
     }
 
     fn scanning(&self, root: &Path) {
-        self.stored.lock().unwrap().extend(bt::keys_bluez(root));
+        let mut stored = self.stored.lock().unwrap();
+        for (k, when) in bt::keys_bluez(root).into_iter().chain(bt::keys_psboot(&root.join("psboot").join(STORE))) {
+            match stored.iter_mut().find(|(s, _)| s.peer == k.peer) {
+                Some(s) if s.1 < when => *s = (k, when),
+                Some(_) => {}
+                None => stored.push((k, when)),
+            }
+        }
     }
 
     fn start(&self, p: &'static dyn Platform) {
@@ -30,7 +40,7 @@ impl Feature for Bluetooth {
             return;
         }
         let mut keys = p.bt_keys();
-        for k in self.stored.lock().unwrap().drain(..) {
+        for (k, _) in self.stored.lock().unwrap().drain(..) {
             if !keys.iter().any(|x| x.peer == k.peer) {
                 keys.push(k);
             }
@@ -99,8 +109,18 @@ impl Feature for Bluetooth {
                         bt::pair(f)
                     };
                     match r {
-                        Ok(()) => {
-                            ui::tell(title, &format!("{} is connected", name(f)), KEPT);
+                        Ok(k) => {
+                            let kept = disk::keep(&mut |dir| {
+                                let at = dir.join(STORE);
+                                let old = fs::read_to_string(&at).unwrap_or_default();
+                                fs::write(&at, bt::keep_psboot(&old, &k, &name(f)))
+                            });
+                            let note = match kept {
+                                Ok(()) => "psboot keeps the pairing.".to_string(),
+                                Err(e) => format!("psboot cannot keep the pairing: {e}"),
+                            };
+                            log!("Bluetooth: {} paired; {note}", bt::show(k.peer));
+                            ui::tell(title, &format!("{} is connected", name(f)), &note);
                             return vec![];
                         }
                         Err(e) => ui::tell(title, &format!("Could not pair with {}", name(f)), &e.to_string()),
@@ -109,26 +129,6 @@ impl Feature for Bluetooth {
                 _ => return vec![],
             }
         }
-    }
-
-    /// Pairings made here, into the OS's BlueZ store.
-    fn booting(&self, root: &Path) {
-        let new = bt::paired();
-        if new.is_empty() {
-            return;
-        }
-        if !disk::remount_rw() {
-            log!("Bluetooth: {} is read-only; the OS will not know the new pad", root.display());
-            return;
-        }
-        for p in &new {
-            match bt::save_bluez(root, p) {
-                Ok(0) => log!("Bluetooth: no var/lib to keep {} in", bt::show(p.key.peer)),
-                Ok(_) => log!("Bluetooth: {} paired for the OS too", bt::show(p.key.peer)),
-                Err(e) => log!("Bluetooth: cannot keep {}: {e}", bt::show(p.key.peer)),
-            }
-        }
-        disk::remount_ro();
     }
 
     fn notes(&self) -> Vec<String> {

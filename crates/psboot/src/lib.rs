@@ -207,9 +207,6 @@ pub trait Feature: Sync {
         vec![]
     }
 
-    /// The root to boot is mounted on `root`: what the OS keeps from here.
-    fn booting(&self, _root: &Path) {}
-
     /// The entry's kernel is loaded; the kexec is next.
     fn stop(&self) {}
 }
@@ -453,7 +450,6 @@ pub fn run(p: &'static dyn Platform) -> ! {
     let spec = roots.iter().find(|r| r.dev == dev).map_or_else(|| dev.display().to_string(), |r| r.spec.clone());
     let mut b =
         Boot { spec, id: bls::entry_id(conf, e), title: bls::title(conf, e), dev, kernel, initrd, options, extra };
-    features().iter().for_each(|f| f.booting(Path::new(MNT)));
     p.prepare(&mut b);
     p.before_kexec(&b);
     log!("booting {}", b.title);
