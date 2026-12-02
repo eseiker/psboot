@@ -1,8 +1,7 @@
 //! Wi-Fi for network boot: wpa_supplicant (from the wifi addon) on each
 //! wireless interface, with the networks the OSes on the disks know
-//! (NetworkManager and iwd) and the NetworkManager files in `psboot/wifi/`
-//! on any file system, or one picked in the menu; DHCP and the rest are the
-//! network's.
+//! (NetworkManager and iwd) and those in the initramfs (a payload's), or
+//! one picked in the menu; DHCP and the rest are the network's.
 use crate::{Feature, Platform, log, network, ui};
 use psboot_core::disk::Root;
 use std::fs;
@@ -98,7 +97,7 @@ fn known(top: &Path) -> Vec<Known> {
     let vars = [top.join("var")].into_iter().chain(osdirs.iter().map(|os| os.join("var")));
     let read = |p: &Path| fs::read_to_string(p).ok().filter(|_| fs::metadata(p).is_ok_and(|m| m.len() < 65536));
     let mut out = vec![];
-    for d in etcs.map(|e| e.join("NetworkManager/system-connections")).chain([top.join("psboot/wifi")]) {
+    for d in etcs.map(|e| e.join("NetworkManager/system-connections")) {
         out.extend(dirs(d).iter().filter_map(|f| nm(&read(f)?)));
     }
     let files = vars.flat_map(|v| dirs(v.join("lib/iwd")));

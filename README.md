@@ -89,9 +89,9 @@ A pad an OS on the disks paired (BlueZ) connects when its PS button is
 pressed. The menu's Bluetooth item pairs one in pairing mode (Create and PS
 held on a DualSense). psboot only reads what the OSes have; it keeps a
 pairing made in the menu in `psboot/bluetooth` on the file system with the
-addons. Wi-Fi passphrases typed in the menu are not kept: a payload that
-loads psboot from memory can add the networks it knows to the initramfs, in
-`etc/NetworkManager/system-connections/`.
+addons. Nothing of Wi-Fi is kept on a disk: a passphrase typed in the menu
+is for that boot, and a payload that loads psboot from memory can add the
+networks it knows to the initramfs.
 
 With the network addon psboot also boots from an HTTP server, as PXE
 would: it takes an address by DHCP on the first link with a cable,
@@ -102,7 +102,7 @@ too, and are fetched when one boots; `psboot.root=net` boots one without
 the disks' menu. Plain HTTP: under Secure Boot kexec still checks the
 kernel's signature. With the Wi-Fi addon too it joins the Wi-Fi networks
 (WPA2, WPA3, open) the OSes on the disks know from NetworkManager or iwd,
-or NetworkManager files in `psboot/wifi/` next to the addons; the menu's
+or the initramfs has in `etc/NetworkManager/system-connections/`; the menu's
 Wi-Fi item lists the networks around and asks for a passphrase on a
 keyboard, then shows the network's entries.
 

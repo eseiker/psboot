@@ -146,7 +146,7 @@ pub fn umount(at: &CStr) {
     unsafe { libc::umount(at.as_ptr()) };
 }
 
-/// File systems with a psboot/ directory (addons, themes, Wi-Fi networks), found by [`scan`]: where psboot keeps
+/// File systems with a psboot/ directory (addons, themes), found by [`scan`]: where psboot keeps
 /// what it learns, and only there.
 static OWN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
