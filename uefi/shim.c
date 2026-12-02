@@ -169,7 +169,7 @@ static void cmdline(u8 *bp) {
     } else if (same(cb + i, "uboot.stop=", 11)) {
       i += 11;
       // One string: an array of pointers would need relocating.
-      const char *at = "shim uboot esp efi vmlinuz bootefi fallback ";
+      const char *at = "shim uboot esp efi vmlinuz bootefi fallback bootcmd ";
       for (u32 k = 1; *at; k++) {
         u64 l = 0;
         while (at[l] != ' ') l++;
@@ -219,11 +219,11 @@ u64 shim_main(u8 *bp, u8 *ub, u8 *ub_end) {
     if (ty == 1) ram(a, e); else range(a, e - a, ty);
   }
   *(u32 *)(t + rec + 4) = len - rec; nrec++;
-  // No COM1 (the PS5 has none): its LSR reads 0xff, which U-Boot takes as a key
+  // No COM1 (never on the PS5): its LSR reads 0xff, which U-Boot takes as a key
   // press that stops autoboot. Give U-Boot a UART in RAM that never has input.
   u8 lsr; __asm__ volatile("inb %w1, %0" : "=a"(lsr) : "Nd"(0x3fd));
   u32 *nu = (u32 *)NOUART; zero(nu, 32); nu[5] = 0x60;  // LSR: transmitter empty
-  if (lsr == 0xff) { p32(0xf); p32(32); p32(2); p32(NOUART); p32(115200); p32(4); p32(1843200); p32(0); }
+  if (lsr == 0xff || BP(0x23c, u32) == 5) { p32(0xf); p32(32); p32(2); p32(NOUART); p32(115200); p32(4); p32(1843200); p32(0); }
   else { p32(0xf); p32(32); p32(1); p32(0x3f8); p32(115200); p32(1); p32(1843200); p32(0); }
   nrec++;
   u64 rsdp = BP(0x070, u64); if (!rsdp) rsdp = find_rsdp();

@@ -200,7 +200,7 @@ other inits than systemd have to copy the file themselves.
 A PS5 shows nothing until the OS's amdgpu does. To find where it stops,
 `uboot.stop=<where>` with `uboot.icc=<BAR2>,<BAR4>` of its Salina (104d:9107)
 has the shim reboot it into the PS5 OS at that point: `shim` (before U-Boot),
-`uboot` (after its init), `esp` (ESP mapped), `efi` (EFI set up), `vmlinuz`,
+`uboot` (after its init), `bootcmd` (autoboot started), `esp` (ESP mapped), `efi` (EFI set up), `vmlinuz`,
 `bootefi` (all loaded) or `fallback` (no `bootefi` ran).
 
 ## In a browser
