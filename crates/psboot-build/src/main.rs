@@ -31,6 +31,8 @@ struct Set {
     always: &'static [&'static str],
     /// Programs: the variable naming the file, and where it goes.
     bins: &'static [(&'static str, &'static str)],
+    /// Files that come with psboot: where they go, and their bytes.
+    files: &'static [(&'static str, &'static [u8])],
 }
 
 const BASE: &[&str] = &[
@@ -76,7 +78,7 @@ const BASE_ARM: &[&str] = &[
     "drivers/usb/phy",
 ];
 const FEATURES: &[Set] = &[
-    Set { name: "bt", dirs: &["drivers/bluetooth", "net/bluetooth"], always: &["hidp"], bins: &[] },
+    Set { name: "bt", dirs: &["drivers/bluetooth", "net/bluetooth"], always: &["hidp"], bins: &[], files: &[] },
     // Wired: the common PC and board adapters, USB ones and VMs'; all of drivers/net/ethernet is 15 MB.
     Set {
         name: "net",
@@ -98,6 +100,7 @@ const FEATURES: &[Set] = &[
         ],
         always: &["af_packet"],
         bins: &[],
+        files: &[],
     },
     // Wi-Fi: the common PC, USB and board chips' drivers, and wpa_supplicant.
     Set {
@@ -118,9 +121,16 @@ const FEATURES: &[Set] = &[
         ],
         always: &[],
         bins: &[("WPA_SUPPLICANT", "usr/sbin/wpa_supplicant")],
+        files: &[],
     },
     // UEFI for kernels started without it: U-Boot behind a bzImage header (uefi/build.sh).
-    Set { name: "uefi", dirs: &[], always: &[], bins: &[("UBOOT_SHIM", "usr/lib/psboot/uboot-shim")] },
+    Set {
+        name: "uefi",
+        dirs: &[],
+        always: &[],
+        bins: &[("UBOOT_SHIM", "usr/lib/psboot/uboot-shim")],
+        files: &[("usr/lib/psboot/efivars", include_bytes!("efivars.sh"))],
+    },
 ];
 
 /// Base modules by name: SCSI's own (not its many host drivers) and the
@@ -265,6 +275,9 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
                     f if f.is_empty() => eprintln!("{}: no {var}, no {to}", s.name),
                     f => add(to, Some(s.name), &fs::read(&f).map_err(|e| format!("{f}: {e}"))?)?,
                 }
+            }
+            for (to, b) in s.files {
+                add(to, Some(s.name), b)?;
             }
         }
         sizes.push((what.unwrap_or("base"), mods.len()));

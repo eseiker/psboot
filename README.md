@@ -193,13 +193,16 @@ A root's `boot/psboot/once` holds arguments for the next boot only, for when
 the boot loader's command line is out of the OS's reach: `psboot.uefi=` there
 wins, the rest go to the kernel (and the shim). psboot removes it before
 booting, so a boot it breaks is not tried again.
-The OS has efivarfs and efibootmgr. To keep its variables, psboot writes
-`boot/psboot/init` and boots the entry with `init=` pointing at it
-(`/sysroot/boot/psboot/init` on bootc systems; the entry's own `init=` becomes
-`psboot.init=`). That script adds a systemd unit in `/run` and then starts the
-real init. At shutdown, the unit copies the `VarToFile` variable, without its
-first 4 bytes, to `ubootefi.var` next to the script. The OS needs no changes;
-other inits than systemd have to copy the file themselves.
+The OS has efivarfs and efibootmgr. To keep its variables, psboot adds the
+addon's `efivars` script and a unit to the initrd on the ESP; psboot writes
+nothing to the root for it. systemd in the initrd runs it, and it puts a unit
+in `/run` that, at shutdown, copies the `VarToFile` variable, without its
+first 4 bytes, to the root's `boot/psboot/ubootefi.var`
+(`/sysroot/boot/psboot` on bootc systems). The OS needs no changes. For an
+initrd without systemd, put that script (`crates/psboot-build/src/efivars.sh`)
+at the root's `boot/psboot/init`: when it is there, psboot boots the entry
+with `init=` pointing at it instead (the entry's own `init=` becomes
+`psboot.init=`), and it adds the unit before starting the real init.
 
 A PS5 shows nothing until the OS's amdgpu does, so on a PS5 U-Boot shows its
 steps on the power LED (through the Salina's ICC, which the shim finds): blue

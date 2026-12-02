@@ -3,38 +3,86 @@
 //! U-Boot bzImage shim gets as its initrd. U-Boot keeps its variables in
 //! ubootefi.var on that ESP and starts /vmlinuz with /initrd.img and the
 //! command line the shim was given. The booted system writes its VarToFile
-//! variable back to DIR/ubootefi.var: DIR/init, its init=, has systemd do
-//! that at shutdown.
+//! variable back to DIR/ubootefi.var at shutdown: the uefi addon's EFIVARS,
+//! added to the initrd, has systemd do that. A root's own DIR/init is used
+//! instead, as init=, when it has one (an initrd without systemd).
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+
+use crate::cpio::{self, Entry};
 
 /// Where a root keeps ubootefi.var, init and maybe its own uboot-shim.
 pub const DIR: &str = "boot/psboot";
 /// The uefi addon's shim, for kernels that no UEFI (or only U-Boot's) started.
 pub const BUILTIN: &str = "/usr/lib/psboot/uboot-shim";
+/// The uefi addon's script that saves the variables (psboot-build's efivars.sh).
+pub const EFIVARS: &str = "/usr/lib/psboot/efivars";
 /// U-Boot's variable holding all the others.
 const VAR_TO_FILE: &str = "VarToFile-b2ac5fc9-92b7-4acd-aeac-11e818c3130c";
 /// First sector of the ESP in the image.
 const START: u64 = 2048;
 
-/// The shim and the ESP image for the entry, when there is a shim: the
-/// root's own, else BUILTIN.
-pub fn wrap(root: &Path, kernel: &Path, initrd: &Path, out: &Path) -> io::Result<Option<(PathBuf, PathBuf)>> {
+/// The shim, the ESP image and the command line for the entry, when there is
+/// a shim: the root's own, else BUILTIN.
+pub fn wrap(root: &Path, kernel: &Path, initrd: &Path, cmdline: &str, out: &Path) -> io::Result<Option<Boot>> {
     let dir = root.join(DIR);
     let Some(shim) = shim(root) else {
         return Ok(None);
     };
-    let mut files = vec![("vmlinuz", kernel.to_path_buf()), ("initrd.img", initrd.to_path_buf())];
+    // bootc systems see their root file system at /sysroot.
+    let sysroot = cmdline.split_whitespace().any(|a| a.starts_with("ostree=") || a.starts_with("composefs="));
+    let seen = format!("{}/{DIR}", if sysroot { "/sysroot" } else { "" });
+    let (cmdline, more) = if dir.join("init").is_file() {
+        (with_init(cmdline, &seen), vec![])
+    } else {
+        let saver = fs::read(EFIVARS).map(|s| saver(&s, &seen, fs::metadata(initrd).map_or(0, |m| m.len())));
+        (cmdline.to_string(), saver.unwrap_or_default())
+    };
+    let mut files = vec![("vmlinuz", kernel.to_path_buf(), vec![]), ("initrd.img", initrd.to_path_buf(), more)];
     let vars = dir.join("ubootefi.var");
     if vars.is_file() {
-        files.push(("ubootefi.var", vars));
+        files.push(("ubootefi.var", vars, vec![]));
     }
     esp(&files, out)?;
-    Ok(Some((shim, out.to_path_buf())))
+    Ok(Some(Boot { shim, esp: out.to_path_buf(), cmdline }))
+}
+
+pub struct Boot {
+    pub shim: PathBuf,
+    pub esp: PathBuf,
+    pub cmdline: String,
+}
+
+/// A cpio for after an initrd `len` bytes long: `script` and a unit that has
+/// systemd in the initrd run `script setup seen`, which installs the unit
+/// saving the variables to `seen` (DIR as the booted system sees it) in /run.
+fn saver(script: &[u8], seen: &str, len: u64) -> Vec<u8> {
+    let unit = format!(
+        "[Unit]\nDescription=Have psboot-efivars.service save U-Boot's EFI variables\nDefaultDependencies=no\n\
+         Before=initrd.target\n\n[Service]\nType=oneshot\nExecStart=/bin/sh {EFIVARS} setup {seen}\n"
+    );
+    let d = |n| Entry::new(n, cpio::DIR | 0o755, &[]);
+    let mut b = vec![0; (len.next_multiple_of(4) - len) as usize];
+    b.extend(cpio::write([
+        d("usr"),
+        d("usr/lib"),
+        d("usr/lib/psboot"),
+        Entry::new(&EFIVARS[1..], cpio::FILE | 0o755, script),
+        d("etc"),
+        d("etc/systemd"),
+        d("etc/systemd/system"),
+        d("etc/systemd/system/initrd.target.wants"),
+        Entry::new("etc/systemd/system/psboot-efivars-setup.service", cpio::FILE | 0o644, unit.as_bytes()),
+        Entry::new(
+            "etc/systemd/system/initrd.target.wants/psboot-efivars-setup.service",
+            cpio::LINK | 0o777,
+            b"../psboot-efivars-setup.service",
+        ),
+    ]));
+    b
 }
 
 fn shim(root: &Path) -> Option<PathBuf> {
@@ -81,29 +129,16 @@ pub fn once(root: &Path) -> Option<String> {
     Some(args.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
-const INIT: &str = include_str!("efi-init.sh");
-
-/// `cmdline` with DIR/init as its init=, the entry's own init= kept as
-/// psboot.init=. Writes DIR/init when it is not INIT yet, remounting `root`
-/// read-write for that.
-pub fn init(root: &Path, cmdline: &str) -> io::Result<String> {
-    let path = root.join(DIR).join("init");
-    if fs::read(&path).ok().as_deref() != Some(INIT.as_bytes()) {
-        writable(root, || {
-            fs::create_dir_all(root.join(DIR))?;
-            fs::write(&path, INIT)?;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
-        })?;
-    }
+/// `cmdline` with `seen`/init as its init=, the entry's own init= kept as
+/// psboot.init=.
+fn with_init(cmdline: &str, seen: &str) -> String {
     let mut args: Vec<String> = cmdline
         .split_whitespace()
         .map(|a| a.strip_prefix("init=").map_or_else(|| a.to_string(), |i| format!("psboot.init={i}")))
         .collect();
-    // bootc systems see their root file system at /sysroot.
-    let sysroot = args.iter().any(|a| a.starts_with("ostree=") || a.starts_with("composefs="));
     let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
-    args.insert(at, format!("init={}/{DIR}/init", if sysroot { "/sysroot" } else { "" }));
-    Ok(args.join(" "))
+    args.insert(at, format!("init={seen}/init"));
+    args.join(" ")
 }
 
 /// Runs `f` with `root` mounted read-write, when it is mounted read-only.
@@ -129,11 +164,11 @@ fn writable(root: &Path, f: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
 }
 
 /// An MBR disk image with one ESP (type 0xef, which U-Boot takes as the
-/// system partition) holding `files` in its root.
-pub fn esp(files: &[(&str, PathBuf)], out: &Path) -> io::Result<()> {
+/// system partition) holding `files` in its root, each a file's bytes and more.
+pub fn esp(files: &[(&str, PathBuf, Vec<u8>)], out: &Path) -> io::Result<()> {
     let mut size = 8 << 20;
-    for (_, p) in files {
-        size += fs::metadata(p)?.len();
+    for (_, p, more) in files {
+        size += fs::metadata(p)?.len() + more.len() as u64;
     }
     let sectors = size.div_ceil(1 << 20) * 2048;
     if let Some(d) = out.parent() {
@@ -153,8 +188,10 @@ pub fn esp(files: &[(&str, PathBuf)], out: &Path) -> io::Result<()> {
     let mut part = Part::new(f)?;
     fatfs::format_volume(&mut part, fatfs::FormatVolumeOptions::new().volume_label(*b"PSBOOT-ESP "))?;
     let fat = fatfs::FileSystem::new(part, fatfs::FsOptions::new())?;
-    for (name, p) in files {
-        io::copy(&mut File::open(p)?, &mut fat.root_dir().create_file(name)?)?;
+    for (name, p, more) in files {
+        let mut f = fat.root_dir().create_file(name)?;
+        io::copy(&mut File::open(p)?, &mut f)?;
+        f.write_all(more)?;
     }
     fat.unmount()
 }
@@ -208,7 +245,7 @@ mod tests {
         fs::write(d.join("k"), vec![7u8; 3 << 20]).unwrap();
         fs::write(d.join("i"), b"initrd").unwrap();
         let img = d.join("tmp/esp.img");
-        esp(&[("vmlinuz", d.join("k")), ("initrd.img", d.join("i"))], &img).unwrap();
+        esp(&[("vmlinuz", d.join("k"), vec![]), ("initrd.img", d.join("i"), b"+more".to_vec())], &img).unwrap();
         let raw = fs::read(&img).unwrap();
         assert_eq!((raw[450], &raw[510..512]), (0xef, &[0x55, 0xaa][..]));
         let fat = fatfs::FileSystem::new(
@@ -218,7 +255,7 @@ mod tests {
         .unwrap();
         let mut got = vec![];
         fat.root_dir().open_file("initrd.img").unwrap().read_to_end(&mut got).unwrap();
-        assert_eq!(got, b"initrd");
+        assert_eq!(got, b"initrd+more");
         assert_eq!(fat.root_dir().open_file("vmlinuz").unwrap().seek(SeekFrom::End(0)).unwrap(), 3 << 20);
         fs::remove_dir_all(&d).unwrap();
     }
@@ -235,18 +272,27 @@ mod tests {
 
     #[test]
     fn init_is_the_wrapper() {
-        let d = std::env::temp_dir().join(format!("psboot-init-{}", std::process::id()));
-        fs::create_dir_all(d.join(DIR)).unwrap();
         assert_eq!(
-            init(&d, "root=/dev/vda rw init=/lib/sd -- single").unwrap(),
+            with_init("root=/dev/vda rw init=/lib/sd -- single", "/boot/psboot"),
             "root=/dev/vda rw psboot.init=/lib/sd init=/boot/psboot/init -- single"
         );
-        assert_eq!(
-            init(&d, "ostree=/ostree/boot.1/x/0").unwrap(),
-            "ostree=/ostree/boot.1/x/0 init=/sysroot/boot/psboot/init"
+    }
+
+    #[test]
+    fn saver_follows_the_initrd() {
+        let b = saver(b"script", "/sysroot/boot/psboot", 5);
+        assert_eq!(&b[..3], &[0; 3]);
+        let e = cpio::read(&b[3..]).unwrap();
+        let file = |n: &str| e.iter().find(|e| e.name == n).map(|e| (e.mode, e.data));
+        assert_eq!(file("usr/lib/psboot/efivars"), Some((cpio::FILE | 0o755, &b"script"[..])));
+        let unit = file("etc/systemd/system/psboot-efivars-setup.service").unwrap().1;
+        assert!(
+            String::from_utf8_lossy(unit)
+                .contains("ExecStart=/bin/sh /usr/lib/psboot/efivars setup /sysroot/boot/psboot\n")
         );
-        assert_eq!(fs::read_to_string(d.join(DIR).join("init")).unwrap(), INIT);
-        assert_eq!(fs::metadata(d.join(DIR).join("init")).unwrap().permissions().mode() & 0o777, 0o755);
-        fs::remove_dir_all(&d).unwrap();
+        assert_eq!(
+            file("etc/systemd/system/initrd.target.wants/psboot-efivars-setup.service"),
+            Some((cpio::LINK | 0o777, &b"../psboot-efivars-setup.service"[..]))
+        );
     }
 }
