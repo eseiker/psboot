@@ -157,7 +157,11 @@ $("form").addEventListener("submit", async (e) => {
       kernel,
       stage1,
       disksFor,
-      cmdline: $("samples").checked ? "psboot.url=http://psboot.web/entries.txt" : "",
+      // A pulled image's disk has no partition type to be found by: the newest is the default.
+      cmdline: [
+        $("samples").checked && "psboot.url=http://psboot.web/entries.txt",
+        pulled.length && `psboot.root=LABEL=${saved().at(-1).label}`,
+      ].filter(Boolean).join(" "),
       opts: {
         net,
         memoryMiB: pulled.length ? 2048 : 512,

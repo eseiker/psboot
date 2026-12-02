@@ -48,6 +48,7 @@ else {
 const end = await boot({
   kernel,
   stage1,
+  cmdline: existsSync(what) ? "" : "psboot.root=LABEL=psb-login",
   opts: { memoryMiB: 2048, disks: [disk] },
   attach(v, what) {
     vm = v;
