@@ -44,9 +44,10 @@ static void ram(u64 a, u64 e) {
 // (104d:9107): there the PS5 reboots into its own OS, the only sign a PS5
 // gives before the OS draws a picture. Where, in order: shim (before U-Boot),
 // uboot (its preboot), esp (ESP mapped), efi (EFI set up by setenv -e),
-// vmlinuz (kernel loaded), bootefi (all loaded), fallback (no bootefi ran).
-// 0x4a0: ICC doorbell, 0x4a8: ICC mailbox, 0x4b0: the stop (1..7), 0x4b8:
-// this code's copy at ICC_FN, for U-Boot's go.
+// vmlinuz (kernel loaded), bootefi (all loaded), fallback (no bootefi ran),
+// bootcmd (autoboot started). U-Boot also sets the power LED on its way
+// (icc_led). 0x4a0: ICC doorbell, 0x4a8: ICC mailbox, 0x4b0: the stop,
+// 0x4b8 and 0x4e0: icc_reboot and icc_led at ICC_FN, for U-Boot's go.
 #define ICC_DB 0x4a0
 #define ICC_MB 0x4a8
 #define ICC_STOP 0x4b0
@@ -71,18 +72,19 @@ static ICC int icc_take(u64 db, u64 mb) {
   return (type & 0x4000) != 0;
 }
 
-// A 32-byte query: service, type, then data bytes d0..d4; waits up to 2 s
-// for the reply when asked to.
-static ICC void icc_send(u64 db, u64 mb, u16 id, u8 svc, u16 type, u64 data, int wait) {
-  u8 m[32];
-  for (int i = 0; i < 32; i++) ((volatile u8 *)m)[i] = 0;
-  m[0] = 0x42; m[1] = svc; m[2] = type; m[3] = type >> 8; m[4] = 3; m[6] = id; m[7] = id >> 8; m[8] = 32;
-  for (int i = 0; i < 8; i++) m[12 + i] = data >> (8 * i);
+// A query: service, type, then n data bytes; waits up to 2 s for the reply
+// when asked to.
+static ICC void icc_send(u64 db, u64 mb, u16 id, u8 svc, u16 type, const u8 *d, u32 n, int wait) {
+  u8 m[64];
+  u32 l = 12 + n < 32 ? 32 : 12 + n;
+  for (u32 i = 0; i < l; i++) ((volatile u8 *)m)[i] = 0;
+  m[0] = 0x42; m[1] = svc; m[2] = type; m[3] = type >> 8; m[4] = 3; m[6] = id; m[7] = id >> 8; m[8] = l;
+  for (u32 i = 0; i < n; i++) ((volatile u8 *)m)[12 + i] = d[i];
   u16 sum = 0;
-  for (int i = 0; i < 32; i++) sum += m[i];
+  for (u32 i = 0; i < l; i++) sum += m[i];
   m[10] = sum; m[11] = sum >> 8;
   R16(mb + 0x7f4) = 0;
-  for (int i = 0; i < 32; i++) R8(mb + i) = m[i];
+  for (u32 i = 0; i < l; i++) R8(mb + i) = m[i];
   R16(mb + 0x7f0) = 1;
   R32(db + 4) = 1;
   for (int t = 0; wait && t < 2000 && !icc_take(db, mb); t++) icc_ms(1);
@@ -92,11 +94,30 @@ static ICC void icc_send(u64 db, u64 mb, u16 id, u8 svc, u16 type, u64 data, int
 ICC void icc_reboot(void) {
   __asm__ volatile("cli");
   u64 db = *(u64 *)ICC_DB, mb = *(u64 *)ICC_MB;
+  u8 d[5] = {0, 0, 0, 0, 0};
   for (int t = 0; t < 20; t++) { icc_take(db, mb); icc_ms(1); }
-  icc_send(db, mb, 0x7001, 2, 0x10, 0x0000, 1);
-  icc_send(db, mb, 0x7002, 2, 0x10, 0x0001, 1);
-  icc_send(db, mb, 0x7003, 4, 1, 0x0100020100UL, 0);  // reboot, depth 2, hand 1
+  icc_send(db, mb, 0x7001, 2, 0x10, d, 5, 1);
+  d[0] = 1;
+  icc_send(db, mb, 0x7002, 2, 0x10, d, 5, 1);
+  d[0] = 0; d[1] = 1; d[2] = 2; d[3] = 0; d[4] = 1;  // reboot, depth 2, hand 1
+  icc_send(db, mb, 0x7003, 4, 1, d, 5, 0);
   for (;;) __asm__ volatile("hlt");
+}
+
+// U-Boot's "go ${led} <1..7>": the power LED's blue (1), white (2) and
+// orange (4) on or off, as Linux's ps5_led_set_raw.
+ICC long icc_led(int argc, char **argv) {
+  u64 db = *(u64 *)ICC_DB, mb = *(u64 *)ICC_MB;
+  u32 c = argc > 1 ? argv[1][0] - '0' : 0;
+  u8 d[25];
+  d[0] = 3; d[1] = d[2] = d[3] = 0;
+  for (u32 i = 0; i < 3; i++) {
+    u8 *z = d + 4 + 7 * i;
+    z[0] = 0x10 + i; z[1] = 1; z[2] = 2; z[3] = c & (1 << i) ? 0xff : 0; z[4] = 5; z[5] = c ? 3 : 4; z[6] = 0;
+  }
+  for (int t = 0; t < 5; t++) { icc_take(db, mb); icc_ms(1); }
+  icc_send(db, mb, 0x7010 + c, 9, 0x20, d, 25, 1);
+  return 0;
 }
 extern u8 icc_start[], icc_end[];
 
@@ -159,7 +180,7 @@ static void cmdline(u8 *bp) {
     if ((!i || cb[i - 1] == ' ') && same(cb + i, "ps5boot.entry=", 14))
       for (i += 14, on = 0; i < cn && cb[i] != ' ' && on < 255; i++) os[on++] = cb[i];
   os[on] = 0;
-  *(u64 *)ICC_DB = *(u64 *)ICC_MB = *(u64 *)ICC_STOP = *(u64 *)ICC_GO = 0;
+  *(u64 *)ICC_DB = *(u64 *)ICC_MB = *(u64 *)ICC_STOP = *(u64 *)ICC_GO = *(u64 *)0x4e0 = 0;
   u32 stop = 0;
   for (u64 i = 0; i < cn; i++) {
     if (i && cb[i - 1] != ' ') continue;
@@ -182,6 +203,7 @@ static void cmdline(u8 *bp) {
     *(u32 *)ICC_STOP = stop;
     mmove((void *)ICC_FN, icc_start, icc_end - icc_start);
     *(u64 *)ICC_GO = ICC_FN + ((u8 *)icc_reboot - icc_start);
+    *(u64 *)0x4e0 = ICC_FN + ((u8 *)icc_led - icc_start);
   }
   *(u64 *)0x4d0 = (u64)cb; *(u64 *)0x4d8 = cn;
   *(u64 *)0x4c0 = ONESHOT; *(u64 *)0x4c8 = on ? (on + 1) * 2 : 0;
