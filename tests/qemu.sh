@@ -373,9 +373,9 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
     if [[ "$args" == *psboot.entry=* ]]; then
         :
     elif [ "$ui" = serial ]; then
-        local keys
-        IFS='|' read -ra keys <<<"${SERIAL_KEYS:-\x1b[B\r}"
-        t serial-keys "$W/console" "${keys[@]}" || ok=$?
+        local sk
+        IFS='|' read -ra sk <<<"${SERIAL_KEYS:-\x1b[B\r}"
+        t serial-keys "$W/console" "${sk[@]}" || ok=$?
     else
         TYPE="${TYPE:-}" POINT="${POINT:-}" STEPS="${STEPS:-}" t qemu-shots "$W/qmp" "$W/serial" "$OUT/$name" $keys || ok=$?
     fi
