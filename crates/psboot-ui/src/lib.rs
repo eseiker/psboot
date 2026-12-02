@@ -2,6 +2,7 @@
 //! console; input from evdev (keyboards, game pads by cable or Bluetooth,
 //! mice, touchpads).
 #![allow(clippy::too_many_arguments)]
+use osk::{Osk, Press};
 use pointer::{Act, Cursor};
 pub use psboot_core::icon::Look;
 use psboot_core::{cmdline, log, name};
@@ -19,6 +20,7 @@ mod gfx;
 mod icons;
 mod kms;
 mod look;
+mod osk;
 mod pointer;
 pub mod theme;
 
@@ -30,6 +32,8 @@ pub struct Item {
     pub title: String,
     pub root: String,
     pub look: Look,
+    /// In the row of small icons under the entries (Wi-Fi, Bluetooth).
+    pub tool: bool,
 }
 
 pub enum Choice {
@@ -391,6 +395,8 @@ struct Pic {
     cache: look::Cache,
     theme: theme::Theme,
     layout: look::Layout,
+    /// The keyboard's keys on the screen.
+    keys: Vec<(f32, f32, f32, f32)>,
 }
 
 /// Where the menu goes: a picture on /dev/fb0, else through KMS, else text
@@ -424,6 +430,7 @@ impl Out {
                         cache: Default::default(),
                         theme,
                         layout: Default::default(),
+                        keys: vec![],
                     };
                     return Out { tty, pic: Some(pic) };
                 }
@@ -490,11 +497,11 @@ impl Out {
     }
 
     /// `typed`: the dots so far; None: no field, a message only.
-    fn prompt(&mut self, title: &str, label: &str, typed: Option<usize>, note: &str) {
+    fn prompt(&mut self, title: &str, label: &str, typed: Option<usize>, note: &str, osk: Option<&Osk>, cur: &Cursor) {
         match &mut self.pic {
             Some(p) => {
-                look::prompt(&mut p.c, &mut p.f, &mut p.cache, &p.theme, title, label, typed, note);
-                p.px.show(&p.c);
+                p.keys = look::prompt(&mut p.base, &mut p.f, &mut p.cache, &p.theme, title, label, typed, note, osk);
+                self.point(cur);
             }
             None => {
                 let s = format!(
@@ -597,7 +604,7 @@ pub fn busy(title: &str, text: &str) -> Busy {
         let was = QUIET.load(Ordering::Relaxed);
         quiet(true);
         let mut out = Out::open(tty);
-        out.prompt(title, text, None, "");
+        out.prompt(title, text, None, "", None, &Cursor::new(0, 0));
         (out, was)
     }))
 }
@@ -609,6 +616,31 @@ impl Drop for Busy {
             quiet(was);
         }
     }
+}
+
+/// A message on the screen until Enter, Esc or a pad's button; on the console, only logged.
+pub fn tell(title: &str, label: &str, note: &str) {
+    log!("{label}");
+    if !connected() {
+        return;
+    }
+    let Ok(tty) = OpenOptions::new().write(true).open(TTY) else { return };
+    let was = QUIET.load(Ordering::Relaxed);
+    quiet(true);
+    let mut out = Out::open(tty);
+    out.prompt(title, label, None, note, None, &Cursor::new(0, 0));
+    let mut inputs = Inputs(vec![], None);
+    let mut no_cursor = Cursor::new(0, 0);
+    while !inputs
+        .events(Duration::from_millis(100), &mut no_cursor)
+        .0
+        .iter()
+        .any(|&(kind, code, v)| kind == 1 && v == 1 && matches!(code, 1 | 28 | 96 | 158 | 0x130 | 0x131 | 0x13b))
+    {
+        inputs.scan();
+    }
+    out.done();
+    quiet(was);
 }
 
 /// A passphrase typed on a keyboard: on the screen when there is one,
@@ -629,23 +661,71 @@ pub fn ask(title: &str, label: &str, note: &str) -> Option<String> {
 fn ask_screen(tty: File, title: &str, label: &str, note: &str) -> Option<String> {
     let mut out = Out::open(tty);
     let mut inputs = Inputs(vec![], None);
-    let mut no_cursor = Cursor::new(0, 0);
-    let (mut s, mut shift, mut shown) = (String::new(), false, None);
+    let mut cur = out.cursor();
+    let (mut s, mut shift, mut osk, mut dirty) = (String::new(), false, Osk::default(), true);
     let done = loop {
-        if shown != Some(s.len()) {
-            out.prompt(title, label, Some(s.chars().count()), note);
-            shown = Some(s.len());
+        if dirty {
+            out.prompt(title, label, Some(s.chars().count()), note, Some(&osk), &cur);
+            dirty = false;
         }
         inputs.scan();
-        let mut done = None;
-        for (kind, code, v) in inputs.events(Duration::from_millis(100), &mut no_cursor).0 {
-            match (kind, code, v) {
-                (1, 42 | 54, _) => shift = v != 0,
-                (1, _, 0) | (0 | 2.., _, _) => {}
-                (1, 28 | 96, _) => done = Some(Some(std::mem::take(&mut s))),
-                (1, 1, _) => done = Some(None),
-                (1, 14, _) => drop(s.pop()),
-                (1, _, _) => s.extend(typed(code, shift)),
+        let (mut done, mut press) = (None, false);
+        let (events, acts) = inputs.events(Duration::from_millis(100), &mut cur);
+        if !acts.is_empty() {
+            let hit = out.pic.as_ref().and_then(|p| {
+                p.keys.iter().position(|&(x, y, w, h)| cur.x >= x && cur.x < x + w && cur.y >= y && cur.y < y + h)
+            });
+            match hit {
+                Some(i) if acts.iter().any(|a| matches!(a, Act::Click)) => {
+                    osk.select(i);
+                    press = true;
+                }
+                _ => out.point(&cur),
+            }
+        }
+        for (kind, code, v) in events {
+            dirty |= match (kind, code, v) {
+                (1, 42 | 54, _) => {
+                    shift = v != 0;
+                    false
+                }
+                (1, 0x110..=0x117, _) | (1, _, 0) => false,
+                // Enter, options.
+                (1, 28 | 96 | 0x13b, _) => {
+                    done = Some(Some(std::mem::take(&mut s)));
+                    false
+                }
+                // Esc, circle, Back.
+                (1, 1 | 0x131 | 158, _) => {
+                    done = Some(None);
+                    false
+                }
+                // Backspace, square.
+                (1, 14 | 0x134, _) => s.pop().is_some(),
+                // Cross.
+                (1, 0x130, _) => {
+                    press = true;
+                    false
+                }
+                // L1, R1.
+                (1, 0x136 | 0x137, _) => {
+                    osk.shift = !osk.shift;
+                    true
+                }
+                (1, c, _) if typed(c, shift).is_some() => {
+                    s.extend(typed(c, shift));
+                    true
+                }
+                _ => key(kind, code, v).map(|k| osk.step(&k)).is_some(),
+            };
+        }
+        if press {
+            dirty = true;
+            match osk.press() {
+                Press::Char(c) => s.push(c),
+                Press::Delete => drop(s.pop()),
+                Press::Done => done = Some(Some(std::mem::take(&mut s))),
+                Press::Shift => {}
             }
         }
         if let Some(d) = done {

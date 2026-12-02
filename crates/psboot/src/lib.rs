@@ -324,41 +324,37 @@ fn menu(p: &dyn Platform, roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick
     let mut at = vec![];
     for r in roots {
         for (n, e) in r.entries.iter().enumerate() {
-            items.push(ui::Item { title: e.title.clone(), root: r.name.clone(), look: e.look.clone() });
+            items.push(ui::Item { title: e.title.clone(), root: r.name.clone(), look: e.look.clone(), tool: false });
             at.push((r.dev.clone(), (n + 1).to_string()));
         }
     }
     let entries = items.len();
-    let locked = !luks::locked().is_empty();
-    if locked {
+    if !luks::locked().is_empty() {
         let look = ui::Look::system("locked", "Locked", 0x6b7280);
-        items.push(ui::Item { title: "Unlock encrypted volumes".into(), root: String::new(), look });
-    }
-    let mut feats = vec![];
-    for f in features() {
-        if let Some(it) = f.item() {
-            items.push(it);
-            feats.push(*f);
-        }
-    }
-    if items.is_empty() {
-        return Pick::Default;
+        items.push(ui::Item { title: "Unlock encrypted volumes".into(), root: String::new(), look, tool: false });
     }
     let ours = items.len();
+    let (feats, tools): (Vec<&'static dyn Feature>, Vec<ui::Item>) =
+        features().iter().filter_map(|f| Some((*f, f.item()?))).unzip();
+    if ours == 0 && tools.is_empty() {
+        return Pick::Default;
+    }
     items.extend(p.menu_items().into_iter().map(|title| ui::Item {
         title,
         root: String::new(),
         look: ui::Look::default(),
+        tool: false,
     }));
+    let first = items.len();
+    items.extend(tools);
     let default = roots.iter().take_while(|r| r.dev != dev).map(|r| r.entries.len()).sum::<usize>();
     let lockdown = kexec::locked_down().then(|| "Secure Boot: only signed kernels boot".to_string());
     let notes = || features().iter().flat_map(|f| f.notes()).chain(lockdown.clone()).collect();
     // Nothing to count down to.
     let secs = secs.filter(|_| entries > 0);
-    let first = entries + usize::from(locked);
     match ui::choose(p.title(), &items, default.min(entries.saturating_sub(1)), secs, &notes, false) {
-        ui::Choice::Boot(i) if i >= ours => p.menu_item(i - ours),
         ui::Choice::Boot(i) if i >= first => Pick::Feature(feats[i - first]),
+        ui::Choice::Boot(i) if i >= ours => p.menu_item(i - ours),
         ui::Choice::Boot(i) if i >= entries => Pick::Unlock,
         ui::Choice::Boot(i) => {
             let (d, n) = at[i].clone();

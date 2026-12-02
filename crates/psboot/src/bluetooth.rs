@@ -1,6 +1,7 @@
 //! A Bluetooth game pad in the menu, paired with the OS on a root (BlueZ)
 //! or by the platform.
-use crate::{Feature, Platform, bt};
+use crate::{Feature, Platform, bt, ui};
+use psboot_core::disk::Root;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -32,6 +33,30 @@ impl Feature for Bluetooth {
         }
         *self.kmsg.lock().unwrap() = Some(bt::Kmsg::open());
         bt::start(keys, move || p.load_modules("bt"));
+    }
+
+    fn item(&self) -> Option<ui::Item> {
+        self.kmsg.lock().unwrap().as_ref()?;
+        let s = bt::status();
+        let root = if bt::failed() {
+            "Not connected"
+        } else if s.ends_with("connected") {
+            "Connected"
+        } else if s.starts_with("no pairings") {
+            "No pad paired"
+        } else {
+            "Waiting for a pad"
+        };
+        let look = ui::Look::system("bluetooth", "Bluetooth", 0x2463b5);
+        Some(ui::Item { title: "Bluetooth".into(), root: root.into(), look, tool: true })
+    }
+
+    /// What it is doing, and the trace when it went wrong.
+    fn picked(&self, _p: &'static dyn Platform, title: &str) -> Vec<Root> {
+        let lines = self.notes();
+        let (first, rest) = lines.split_first().map_or(("Bluetooth", &[][..]), |(f, r)| (f.as_str(), r));
+        ui::tell(title, first, &rest.join("\n"));
+        vec![]
     }
 
     fn notes(&self) -> Vec<String> {

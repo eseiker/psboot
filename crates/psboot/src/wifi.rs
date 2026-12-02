@@ -427,7 +427,7 @@ impl Feature for Wifi {
     fn item(&self) -> Option<ui::Item> {
         let i = self.first()?;
         let root = Ctrl::open(&i).ok().and_then(|c| c.connected()).map_or_else(|| "Not connected".into(), |s| name(&s));
-        Some(ui::Item { title: "Wi-Fi".into(), root, look: ui::Look::system("wifi", "Wi-Fi", COLOR) })
+        Some(ui::Item { title: "Wi-Fi".into(), root, look: ui::Look::system("wifi", "Wi-Fi", COLOR), tool: true })
     }
 
     /// The networks around, until one is joined or Esc; then the network's entries.
@@ -455,12 +455,13 @@ impl Feature for Wifi {
                     title: name(&s.ssid),
                     root: s.kind.unwrap_or("Open").into(),
                     look: ui::Look::system("wifi", &name(&s.ssid), COLOR),
+                    tool: false,
                 })
                 .collect();
             log!("Wi-Fi networks: {}", items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>().join(", "));
             let again = items.len();
             let look = ui::Look::system("refresh", "Search again", 0x6b7280);
-            items.push(ui::Item { title: "Search again".into(), root: String::new(), look });
+            items.push(ui::Item { title: "Search again".into(), root: String::new(), look, tool: true });
             match ui::choose(title, &items, 0, None, &notes, true) {
                 ui::Choice::Boot(k) if k == again => {}
                 ui::Choice::Boot(k) => {

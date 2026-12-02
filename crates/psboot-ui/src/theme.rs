@@ -2,7 +2,7 @@
 //! /usr/share/psboot/themes/<name>/theme.toml; what it leaves out is the
 //! built-in theme's. Icons for an entry's ids come from the theme's
 //! `icons/`, then the packs it names in /usr/share/psboot/icons, then the
-//! built-in ones (network, wifi, refresh, locked).
+//! built-in ones (network, wifi, bluetooth, refresh, locked).
 use psboot_core::addon::SHARE;
 use psboot_core::{cmdline, log, name};
 use std::collections::HashMap;
@@ -164,6 +164,9 @@ fn builtin(id: &str) -> Option<&'static str> {
         }
         "wifi" => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5ab0f0"/><stop offset="1" stop-color="#2463b5"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><g fill="none" stroke="#fff" stroke-width="8" stroke-linecap="round"><path d="M30 56a48 48 0 0 1 68 0"/><path d="M41 68a32 32 0 0 1 46 0"/><path d="M52 80a16 16 0 0 1 24 0"/></g><circle cx="64" cy="92" r="6" fill="#fff"/></svg>"##
+        }
+        "bluetooth" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5ab0f0"/><stop offset="1" stop-color="#2463b5"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><path d="M44 46l40 36-20 18V28l20 18-40 36" fill="none" stroke="#fff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/></svg>"##
         }
         "refresh" => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8b929c"/><stop offset="1" stop-color="#4b5058"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><path d="M88 52a28 28 0 1 0 4 22" fill="none" stroke="#fff" stroke-width="8" stroke-linecap="round"/><path d="M96 34v24H72z" fill="#fff"/></svg>"##

@@ -4,6 +4,7 @@
 use crate::Item;
 use crate::gfx::{Canvas, Fonts};
 use crate::icons::{self, Sprite};
+use crate::osk::{self, Osk};
 use crate::theme::{Selection, Theme};
 
 /// Where the entries are: a box for each one on the screen.
@@ -40,26 +41,21 @@ impl Layout {
 #[derive(Default)]
 pub struct Cache {
     bg: Option<Canvas>,
-    size: usize,
-    got: Vec<Option<Option<Sprite>>>,
+    /// Each item's icon, and its size.
+    got: Vec<Option<(usize, Option<Sprite>)>>,
 }
 
 impl Cache {
     fn icon(&mut self, i: usize, it: &Item, t: &Theme, size: usize) -> Option<&Sprite> {
-        if self.size != size {
-            self.got.clear();
-            self.size = size;
-        }
         if self.got.len() <= i {
             self.got.resize_with(i + 1, || None);
         }
-        self.got[i]
-            .get_or_insert_with(|| {
-                let own = it.look.icon.as_deref().filter(|_| it.look.own);
-                let b = own.map(Vec::from).or_else(|| t.icon(&it.look.ids)).or_else(|| it.look.icon.clone());
-                b.and_then(|b| icons::decode(&b, size))
-            })
-            .as_ref()
+        if self.got[i].as_ref().is_none_or(|g| g.0 != size) {
+            let own = it.look.icon.as_deref().filter(|_| it.look.own);
+            let b = own.map(Vec::from).or_else(|| t.icon(&it.look.ids)).or_else(|| it.look.icon.clone());
+            self.got[i] = Some((size, b.and_then(|b| icons::decode(&b, size))));
+        }
+        self.got[i].as_ref().and_then(|g| g.1.as_ref())
     }
 
     /// The theme's background on `c`.
@@ -105,6 +101,8 @@ const NAME_AT: f32 = 1.4;
 const ROOT_AT: f32 = 1.62;
 const BUTTON_AT: f32 = 2.0;
 const CELL: (f32, f32) = (1.7, 2.26);
+/// A small icon's cell (Wi-Fi, Bluetooth), in its sizes: its name's baseline, the cell's width and height.
+const TOOL: (f32, f32, f32) = (1.45, 2.0, 1.6);
 
 pub fn frame(
     c: &mut Canvas,
@@ -153,10 +151,42 @@ pub fn frame(
         f.text(c, false, 24.0 * s, x, detail, t.dim, &root);
     }
 
-    let l = layout(w, t.icon * s, items.len(), top, detail - 50.0 * s, sel);
+    // The entries in rows, the small icons in one under them.
+    let (tools, main): (Vec<usize>, Vec<usize>) = (0..items.len()).partition(|&i| items[i].tool);
+    let small = (0.4 * t.icon * s).round();
+    let bottom = detail - 50.0 * s - if tools.is_empty() { 0.0 } else { small * TOOL.2 + 40.0 * s };
+    let at = main.iter().position(|&i| i == sel).unwrap_or(0);
+    let entries = layout(w, t.icon * s, main.len(), top, bottom, at);
+    let mut cells = vec![None; items.len()];
+    for (k, &i) in main.iter().enumerate() {
+        cells[i] = entries.cells[k];
+    }
+    let tw = small * TOOL.1;
+    for (k, &i) in tools.iter().enumerate() {
+        let x = mid - tw * tools.len() as f32 / 2.0 + k as f32 * tw;
+        cells[i] = Some((x, bottom + 30.0 * s, tw, small * TOOL.2));
+    }
+    let l = Layout { cells, icon: entries.icon };
     let icon = l.icon as f32;
     for (i, (it, cell)) in items.iter().zip(&l.cells).enumerate() {
-        let Some((cx, cy, cw, _)) = *cell else { continue };
+        let Some((cx, cy, cw, ch)) = *cell else { continue };
+        if it.tool {
+            let on = i == sel;
+            if on {
+                c.rounded(cx + 0.1 * small, cy, cw - 0.2 * small, ch, 0.2 * small, t.selection, t.selection_alpha);
+            }
+            let (ix, iy) = (cx + (cw - small) / 2.0, cy + 0.12 * small);
+            match cache.icon(i, it, t, small as usize) {
+                Some(sp) => {
+                    let (sx, sy) = (ix + (small - sp.w as f32) / 2.0, iy + (small - sp.h as f32) / 2.0);
+                    c.sprite(sp, sx.round() as i64, sy.round() as i64)
+                }
+                None => letter(c, f, it, ix, iy, small),
+            }
+            let color = if on { t.text } else { t.dim };
+            centre(c, f, on, (0.3 * small).max(16.0 * s), cx + cw / 2.0, cy + TOOL.0 * small, color, &it.title, cw);
+            continue;
+        }
         let (on, m) = (i == sel, cx + cw / 2.0);
         let (ix, iy) = (m - icon / 2.0, cy + ICON_AT * icon);
         if on {
@@ -250,7 +280,8 @@ fn layout(width: f32, icon: f32, n: usize, top: f32, bottom: f32, sel: usize) ->
     Layout { cells, icon: (icon * k).round() as usize }
 }
 
-/// A passphrase being typed, one dot per character; with `typed` None, `label` alone.
+/// A passphrase being typed, one dot per character, and a keyboard on the
+/// screen with `osk`; with `typed` None, `label` alone. Returns the keys' boxes.
 pub fn prompt(
     c: &mut Canvas,
     f: &mut Fonts,
@@ -260,22 +291,56 @@ pub fn prompt(
     label: &str,
     typed: Option<usize>,
     note: &str,
-) {
+    osk: Option<&Osk>,
+) -> Vec<(f32, f32, f32, f32)> {
     let s = c.h as f32 / 1080.0;
     let (w, mid) = (c.w as f32, c.w as f32 / 2.0);
     let bw = (900.0 * s).min(w * 0.9);
+    // Room for the keyboard under it.
+    let top = if osk.is_some() { 200.0 } else { 330.0 } * s;
     cache.background(c, t);
-    centre(c, f, true, 34.0 * s, mid, 330.0 * s, t.text, title, bw);
-    centre(c, f, false, 28.0 * s, mid, 400.0 * s, t.text, label, bw);
-    let Some(typed) = typed else { return };
-    let (x, y, h) = (mid - bw / 2.0, 440.0 * s, 72.0 * s);
+    centre(c, f, true, 34.0 * s, mid, top, t.text, title, bw);
+    centre(c, f, false, 28.0 * s, mid, top + 70.0 * s, t.text, label, bw);
+    let Some(typed) = typed else {
+        for (i, l) in note.lines().enumerate() {
+            centre(c, f, false, 24.0 * s, mid, top + (130.0 + 36.0 * i as f32) * s, t.dim, l, bw);
+        }
+        return vec![];
+    };
+    let (x, y, h) = (mid - bw / 2.0, top + 110.0 * s, 72.0 * s);
     c.rounded(x, y, bw, h, h / 2.0, t.selection, t.selection_alpha);
     c.outline(x, y, bw, h, h / 2.0, 2.0 * s, t.selection, (t.selection_alpha * 2.5).min(1.0));
     let dots = f.fit(true, 34.0 * s, &"•".repeat(typed), bw - 60.0 * s);
     f.text(c, true, 34.0 * s, x + 32.0 * s, y + h / 2.0 + 12.0 * s, t.text, &dots);
-    centre(c, f, false, 24.0 * s, mid, 580.0 * s, t.dim, note, bw);
-    let keys = "Type the passphrase on a keyboard      Enter  OK      Esc  skip";
+    centre(c, f, false, 24.0 * s, mid, y + h + 68.0 * s, t.dim, note, bw);
+    let keys = match osk {
+        Some(_) => {
+            "Keyboard: type, Enter OK, Esc skip      Pad: cross key, square delete, L1 shift, options OK, circle skip"
+        }
+        None => "Type the passphrase on a keyboard      Enter  OK      Esc  skip",
+    };
     centre(c, f, false, 22.0 * s, mid, c.h as f32 - 48.0 * s, t.dim, keys, w);
+    let Some(osk) = osk else { return vec![] };
+    let unit = (bw / osk::WIDTH).min(80.0 * s);
+    let (x0, y0, kh, gap) = (mid - unit * osk::WIDTH / 2.0, y + h + 120.0 * s, unit * 0.86, unit * 0.12);
+    let here = osk.at();
+    osk.caps()
+        .iter()
+        .map(|k| {
+            let (kx, ky, kw) = (x0 + k.x * unit + gap / 2.0, y0 + k.row as f32 * unit, k.w * unit - gap);
+            let on = k.row == here.row && k.x == here.x;
+            let lit = k.label == "Shift" && osk.shift;
+            let alpha =
+                if on { (t.selection_alpha * 3.0).min(1.0) } else { t.selection_alpha * if lit { 2.0 } else { 0.8 } };
+            c.rounded(kx, ky, kw, kh, 10.0 * s, t.selection, alpha);
+            if on {
+                c.outline(kx, ky, kw, kh, 10.0 * s, 2.5 * s, t.text, 0.9);
+            }
+            let size = if k.label.chars().count() > 1 { 22.0 } else { 30.0 } * s;
+            centre(c, f, on, size, kx + kw / 2.0, ky + kh / 2.0 + size * 0.36, t.text, &k.label, kw);
+            (kx, ky, kw, kh)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -318,7 +383,13 @@ mod tests {
             ("Back to the PS5 OS", "", Look::default()),
         ]
         .into_iter()
-        .map(|(t, r, look)| Item { title: t.into(), root: r.into(), look })
+        .map(|(t, r, look)| Item { title: t.into(), root: r.into(), look, tool: false })
+        .chain([("Wi-Fi", "wifi"), ("Bluetooth", "bluetooth")].map(|(t, id)| Item {
+            title: t.into(),
+            root: String::new(),
+            look: Look::system(id, t, 0x2463b5),
+            tool: true,
+        }))
         .collect();
         let notes =
             ["Bluetooth: connected to DualSense Wireless Controller".to_string(), "Network: eth0: 192.168.7.20".into()];
@@ -334,7 +405,7 @@ mod tests {
         let (x, y, w, h) = l.cells[1].unwrap();
         assert_eq!(l.hit(x + w / 2.0, y + h / 2.0), Some(1));
         assert_eq!(l.hit(1.0, 1.0), None);
-        assert_eq!((l.step(1, true), l.step(1, false)), (2, 0));
+        assert_eq!((l.step(1, true), l.step(1, false)), (6, 0));
         c.arrow(x + w / 2.0, y + h / 2.0, 1.6);
         if let Some(p) = std::env::var_os("PSBOOT_UI_PPM") {
             let mut out = std::fs::File::create(p).unwrap();
