@@ -4,7 +4,7 @@
 //! `icons/`, then the packs it names in /usr/share/psboot/icons, then the
 //! built-in ones (network, wired, wifi, bluetooth, refresh/restart, power, locked).
 use psboot_core::addon::SHARE;
-use psboot_core::{cmdline, log, name};
+use psboot_core::{log, option};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -87,8 +87,7 @@ fn color(s: &str) -> Option<u32> {
 impl Theme {
     /// The one the command line or /etc/psboot/theme names, else the built-in one.
     pub fn load() -> Theme {
-        let key = format!("{}.theme=", name());
-        let want = cmdline().split_whitespace().rev().find_map(|a| a.strip_prefix(&key).map(String::from));
+        let want = option("theme");
         let want = want.or_else(|| fs::read_to_string("/etc/psboot/theme").ok().map(|s| s.trim().to_string()));
         let Some(want) = want.filter(|w| !w.is_empty() && !w.contains('/')) else { return Theme::default() };
         let dir = Path::new("/").join(SHARE).join("themes").join(&want);

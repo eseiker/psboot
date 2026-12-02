@@ -81,7 +81,8 @@ pub fn opts(prefix: &str) -> Opts {
     };
     for arg in cmdline().split_whitespace() {
         let (k, v) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
-        match (k.strip_prefix(prefix).and_then(|k| k.strip_prefix('.')), v) {
+        let own = k.strip_prefix(prefix).and_then(|k| k.strip_prefix('.'));
+        match (own.or_else(|| k.strip_prefix("psboot.")), v) {
             (Some("root"), Some(v)) => o.root = Some(v.into()),
             (Some("entry"), Some(v)) => o.entry = Some(v.into()),
             (Some("menu"), Some(v)) => o.menu = v.parse().unwrap_or(o.menu),
@@ -603,7 +604,7 @@ fn once(p: &dyn Platform, mut uefi: bool, cmdline: String) -> (bool, String) {
     let at = out.iter().position(|a| *a == "--").unwrap_or(out.len());
     let mut more = vec![];
     for a in args.split_whitespace() {
-        match a.strip_prefix(p.prefix()).and_then(|k| k.strip_prefix(".uefi=")) {
+        match [p.prefix(), "psboot"].iter().find_map(|x| a.strip_prefix(x)?.strip_prefix(".uefi=")) {
             Some(v) => uefi = v != "0",
             None => more.push(a),
         }

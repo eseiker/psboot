@@ -5,7 +5,7 @@
 use osk::{Osk, Press};
 use pointer::{Act, Cursor};
 pub use psboot_core::icon::Look;
-use psboot_core::{cmdline, log, name};
+use psboot_core::{log, option};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -424,8 +424,7 @@ struct Out {
 
 impl Out {
     fn open(tty: File) -> Out {
-        let key = format!("{}.ui=", name());
-        let ui = cmdline().split_whitespace().rev().find_map(|a| a.strip_prefix(&key).map(String::from));
+        let ui = option("ui");
         let order: &[&str] = match ui.as_deref() {
             Some("text") => &[],
             Some("kms") => &["kms", "fb"],

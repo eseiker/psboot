@@ -23,7 +23,7 @@ boot: boots them (not under Secure Boot).
 
 set: shows psboot/config, words read after the kernel command line on every start.
 set <word>...: puts words in it for this boot: psboot's options (menu=, entry=, theme=, ui=, uefi=...; \
-the prefix is added) or kernel arguments for every entry (not under Secure Boot). A word replaces the one \
+psboot. is added) or kernel arguments for every entry (not under Secure Boot). A word replaces the one \
 with the same key.
 unset <key>...: takes words out of it for this boot.
 save: writes it to psboot/config on the disk it came from.
@@ -33,7 +33,7 @@ sh: leaves for a shell on the console; its exit comes back to the menu.
 help: this.
 exit, or Esc: back to the menu.";
 
-/// psboot's options, which `set` gives the prefix.
+/// psboot's options, which `set` gives `psboot.`.
 const OPTIONS: &[&str] = &["root", "entry", "menu", "wait", "shell", "url", "uefi", "theme", "ui"];
 
 /// What `root`, `linux` and `initrd` set.
@@ -126,10 +126,10 @@ pub fn run(p: &'static dyn Platform, o: &Opts) {
                 Err(e) => e,
             },
             "boot" => t.boot(p, o),
-            "set" => set(p, rest),
+            "set" => set(rest),
             "unset" => {
                 let gone: Vec<&str> =
-                    rest.split_whitespace().filter(|k| config::unset(&word_of(p, k)) || config::unset(k)).collect();
+                    rest.split_whitespace().filter(|k| config::unset(&word_of(k)) || config::unset(k)).collect();
                 format!("{} taken out", if gone.is_empty() { "nothing".into() } else { gone.join(" ") })
             }
             "save" => match config::save() {
@@ -157,15 +157,15 @@ pub fn run(p: &'static dyn Platform, o: &Opts) {
     }
 }
 
-/// `w` with the prefix when it is one of psboot's options.
-fn word_of(p: &dyn Platform, w: &str) -> String {
+/// `w` with `psboot.` when it is one of psboot's options.
+fn word_of(w: &str) -> String {
     let k = w.split_once('=').map_or(w, |(k, _)| k);
-    if OPTIONS.contains(&k) { format!("{}.{w}", p.prefix()) } else { w.into() }
+    if OPTIONS.contains(&k) { format!("psboot.{w}") } else { w.into() }
 }
 
-fn set(p: &dyn Platform, words: &str) -> String {
-    for w in words.split_whitespace().map(|w| word_of(p, w)) {
-        if kexec::locked_down() && !w.starts_with(&format!("{}.", p.prefix())) {
+fn set(words: &str) -> String {
+    for w in words.split_whitespace().map(word_of) {
+        if kexec::locked_down() && !w.starts_with("psboot.") {
             return format!("{w}: Secure Boot: no kernel arguments");
         }
         if let Err(e) = config::set(&w) {
