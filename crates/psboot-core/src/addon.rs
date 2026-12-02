@@ -1,4 +1,4 @@
-//! Addons: cpio archives, zstd or not, in `psboot/addons/` on a file system
+//! Addons: `.psb` files, cpio archives (zstd or not), in `psboot/addons/` on a file system
 //! psboot looks at (the ESP it came from, the PS5's FAT), unpacked into its
 //! root, or put in the initramfs when it is made. An addon turns features
 //! on: `etc/psboot/features/<name>` names one and lists modules to load that
@@ -36,7 +36,7 @@ fn load_into(top: &Path, root: &Path, kver: &str) -> Vec<String> {
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.to_str().is_some_and(|s| s.ends_with(".cpio") || s.ends_with(".cpio.zst")))
+        .filter(|p| p.extension().is_some_and(|e| e == "psb"))
         .collect();
     files.sort();
     for d in ["themes", "icons"] {
@@ -75,6 +75,9 @@ fn load_into(top: &Path, root: &Path, kver: &str) -> Vec<String> {
 fn unpack(f: &Path, root: &Path, kver: &str) -> io::Result<()> {
     let b = fs::read(f)?;
     let b = if b.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) { unzstd(&b)? } else { b };
+    if !b.starts_with(b"070701") {
+        return Err(io::Error::other("not a cpio archive"));
+    }
     let entries = cpio::read(&b)?;
     let other = entries.iter().find_map(|e| {
         let k = e.name.trim_start_matches('/').strip_prefix("lib/modules/")?.split('/').next()?;
@@ -137,14 +140,15 @@ mod tests {
             Entry::new("lib/modules/6.1.0/kernel/r8169.ko", FILE | 0o644, ko),
         ]);
         let z = ruzstd::encoding::compress_to_vec(&net[..], ruzstd::encoding::CompressionLevel::Fastest);
-        fs::write(top.join(DIR).join("10-net.cpio.zst"), z).unwrap();
+        fs::write(top.join(DIR).join("10-net.psb"), z).unwrap();
         let old = cpio::write([Entry::new("lib/modules/5.0.0/kernel/x.ko", FILE | 0o644, ko)]);
-        fs::write(top.join(DIR).join("20-old.cpio"), old).unwrap();
+        fs::write(top.join(DIR).join("20-old.psb"), old).unwrap();
         fs::write(top.join(DIR).join("README"), "not an addon").unwrap();
+        fs::write(top.join(DIR).join("30-junk.psb"), "not one either").unwrap();
         fs::create_dir_all(top.join("psboot/themes/dark/icons")).unwrap();
         fs::write(top.join("psboot/themes/dark/icons/fedora.svg"), "<svg/>").unwrap();
         fs::write(top.join("psboot/theme"), "dark\n").unwrap();
-        assert_eq!(load_into(&top, &root, "6.1.0"), ["10-net.cpio.zst"]);
+        assert_eq!(load_into(&top, &root, "6.1.0"), ["10-net.psb"]);
         assert_eq!(fs::read(root.join("lib/modules/6.1.0/kernel/r8169.ko")).unwrap(), ko);
         assert!(!root.join("lib/modules/5.0.0").exists());
         assert!(root.join(SHARE).join("themes/dark/icons/fedora.svg").exists());

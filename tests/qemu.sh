@@ -19,7 +19,7 @@
 # the second entry of a root on btrfs on NVMe, with drivers psboot loads
 # itself and the Bluetooth addon on that root: "pc", where OVMF starts the UKI with its arguments as load options
 # (as efibootmgr --unicode gives them), keys on a USB keyboard; "board", its
-# kernel and initrd started without UEFI (on arm64 with a device tree, as
+# kernel and minimal initrd (psboot-<arch>-minimal.initrd when there is one) started without UEFI (on arm64 with a device tree, as
 # U-Boot would), no screen, the menu and keys on the serial console; and
 # "net", the same with entries, kernel and initrd from an HTTP server named
 # by DHCP's boot file, the wired drivers from an addon on the disk.
@@ -222,10 +222,10 @@ mcopy -i "$W/esp.img" "$W/type2.efi" ::/EFI/Linux/test.efi
 mcopy -i "$W/esp.img" "$W/bootc.conf" ::/loader/entries/bootc_psboottest-1-0.conf
 # Addons: one to unpack, one for another kernel to leave out.
 printf '%s\n' "dir etc 755" "dir etc/psboot 755" "dir etc/psboot/features 755" \
-    "file etc/psboot/features/qemu $W/osrel 644" | t cpio | zstd -q > "$W/test.cpio.zst"
-echo "file lib/modules/0.0-other/x.ko $W/osrel 644" | t cpio > "$W/other.cpio"
+    "file etc/psboot/features/qemu $W/osrel 644" | t cpio | zstd -q > "$W/test.psb"
+echo "file lib/modules/0.0-other/x.ko $W/osrel 644" | t cpio > "$W/other.psb"
 mmd -i "$W/esp.img" ::/psboot ::/psboot/addons ::/psboot/themes ::/psboot/themes/classic
-mcopy -i "$W/esp.img" "$W/test.cpio.zst" "$W/other.cpio" ::/psboot/addons/
+mcopy -i "$W/esp.img" "$W/test.psb" "$W/other.psb" ::/psboot/addons/
 mcopy -i "$W/esp.img" "$HERE/../themes/classic/theme.toml" ::/psboot/themes/classic/
 
 # A GPT disk, a LUKS2 volume on it, LVM in that: a root LV of two segments
@@ -312,7 +312,7 @@ bios_disk() { # <kernel arguments>
 # A PC's disk: GPT, a btrfs root partition with two entries and an addon.
 pc_disk() {
     mkdir -p "$W/pc/boot/loader/entries" "$W/pc/psboot/addons"
-    cp "$PSBOOT_OUT/psboot-$ARCH-bt.cpio.zst" "$PSBOOT_OUT/psboot-$ARCH-net.cpio.zst" "$W/pc/psboot/addons/"
+    cp "$PSBOOT_OUT/psboot-$ARCH-bt.psb" "$PSBOOT_OUT/psboot-$ARCH-net.psb" "$W/pc/psboot/addons/"
     cp "$VMLINUZ" "$W/pc/boot/vmlinuz"
     cp "$W/final.img" "$W/pc/boot/final.img"
     for v in 1 2; do
@@ -346,7 +346,7 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
         disks+=(-device qemu-xhci -device usb-kbd)
         keys=right,ret
     elif [ "${FW:-}" = board ]; then
-        boot=(-kernel "$PSBOOT_OUT/psboot-$ARCH.linux" -initrd "$PSBOOT_OUT/psboot-$ARCH.initrd" -append "$cmdline")
+        boot=(-kernel "$PSBOOT_OUT/psboot-$ARCH.linux" -initrd "$PSBOOT_OUT/$MINIMAL.initrd" -append "$cmdline")
         gpu=() ui=serial
         serial=(-chardev "socket,id=con,path=$W/console,server=on,wait=off,logfile=$W/serial" -serial chardev:con)
     elif [ -n "${FW:-}" ]; then
@@ -397,7 +397,7 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
 # by architecture: a UKI's zboot kernel unpacked for kexec, and the pc and
 # board runs below.
 run uki "PSBOOT-QEMU-FINAL.*psboot-test=uki-entry" "psboot.root=LABEL=KESP"
-grep -aq "psboot: addon test.cpio.zst" "$OUT/uki.log" && grep -aq "psboot: addon other.cpio left out: its modules are for 0.0-other" "$OUT/uki.log" ||
+grep -aq "psboot: addon test.psb" "$OUT/uki.log" && grep -aq "psboot: addon other.psb left out: its modules are for 0.0-other" "$OUT/uki.log" ||
     { echo "uki: addons"; grep -a "psboot: addon" "$OUT/uki.log"; exit 1; }
 if [ "$ARCH" != aarch64 ]; then
     run fb "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
@@ -459,10 +459,12 @@ if [ -n "${OVMF_SB:-}" ] && [ -n "${OVMF:-}" ]; then
     [ -z "${SHIM:-}" ] || SB=shim FW=uefi run sb-shim "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
 fi
 if [ -n "${PSBOOT_OUT:-}" ]; then
+    MINIMAL=psboot-$ARCH-minimal
+    [ -e "$PSBOOT_OUT/$MINIMAL.initrd" ] || MINIMAL=psboot-$ARCH
     pc_disk
     [ -z "${OVMF:-}" ] || FW=pc run pc "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
     FW=board run board "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
-    grep -aq "psboot: addon psboot-$ARCH-bt.cpio.zst" "$OUT/board.log" ||
+    grep -aq "psboot: addon psboot-$ARCH-bt.psb" "$OUT/board.log" ||
         { echo "board: no Bluetooth addon"; grep -a "psboot: addon" "$OUT/board.log"; exit 1; }
     # Network boot: the wired drivers from the addon on the disk, the
     # entries and then the second one's kernel and initrd over HTTP.

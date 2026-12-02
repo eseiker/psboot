@@ -1,13 +1,13 @@
 //! Makes psboot's images from a distribution's kernel and modules:
 //! `psboot-<arch>.initrd` (psboot, busybox, the base drivers), an addon
-//! `psboot-<arch>-<feature>.cpio.zst` for each feature that is not in it,
-//! `psboot-<arch>.linux` and the UKI `psboot-<arch>.efi`. The base
+//! `psboot-<arch>-<feature>.psb` (a cpio archive, zstd) for each feature
+//! that is not in it, `psboot-<arch>.linux` and the UKI `psboot-<arch>.efi`. The base
 //! initramfs' modules.dep and modules.alias name every addon's modules too,
 //! so psboot loads them once an addon is unpacked.
 //!
 //! Usage: psboot-build <psboot, static> <tree with (usr/)lib/modules/<kver>> <out> [<kernel arguments>]
 //! ARCH=x86_64|aarch64 (default: this machine's); BUSYBOX=<static busybox>; WITH=<features in the
-//! initramfs, comma-separated>; FIRMWARE=1: the features' firmware from the tree's (usr/)lib/firmware,
+//! initramfs, comma-separated>; NAME=<the initrd's and UKI's name, psboot-<arch> by default>; FIRMWARE=1: the features' firmware from the tree's (usr/)lib/firmware,
 //! else psboot reads it from the disk; UKIFY_ARGS: more ukify arguments (signing); WPA_SUPPLICANT=<static
 //! wpa_supplicant> (build/hostap.sh) for the wifi addon; UBOOT_SHIM=<uboot-shim> (uefi/build.sh) for the uefi one.
 //! psboot-build kernel <vmlinuz> <out>: arm64's plain Image, which U-Boot's booti and QEMU's -kernel take.
@@ -253,6 +253,11 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
                 }
             }
         }
+        // One that is only a program, without it.
+        if let Some(s) = set.filter(|s| s.dirs.is_empty() && s.bins.iter().all(|(v, _)| env(v).is_empty())) {
+            eprintln!("{}: no {}, no addon", s.name, s.bins.iter().map(|b| b.0).collect::<Vec<_>>().join(", "));
+            continue;
+        }
         if let Some(s) = set {
             add(&format!("etc/psboot/features/{}", s.name), Some(s.name), (s.always.join("\n") + "\n").as_bytes())?;
             for (var, to) in s.bins {
@@ -329,10 +334,11 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
         println!("{}: {} KiB", to.display(), fs::metadata(to).map_or(0, |m| m.len() / 1024));
         Ok(())
     };
-    let initrd = out.join(format!("psboot-{arch}.initrd"));
+    let name = Some(env("NAME")).filter(|n| !n.is_empty()).unwrap_or(format!("psboot-{arch}"));
+    let initrd = out.join(format!("{name}.initrd"));
     pack(&entries, &initrd)?;
     for (f, list) in &addons {
-        pack(list, &out.join(format!("psboot-{arch}-{f}.cpio.zst")))?;
+        pack(list, &out.join(format!("psboot-{arch}-{f}.psb")))?;
     }
     for (what, n) in sizes {
         println!("{what}: {n} modules{}", if with.iter().any(|w| w == what) { ", in the initramfs" } else { "" });
@@ -360,7 +366,7 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
         u.args(["--cmdline", cmdline]);
     }
     u.arg("--os-release").arg(format!("ID=psboot\nNAME=psboot\nPRETTY_NAME=\"psboot ({kver})\"\n"));
-    u.args(ukify_args.split_whitespace()).arg("--output").arg(out.join(format!("psboot-{arch}.efi")));
+    u.args(ukify_args.split_whitespace()).arg("--output").arg(out.join(format!("{name}.efi")));
     run(u.stdout(Stdio::null()))
 }
 

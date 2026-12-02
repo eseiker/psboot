@@ -34,17 +34,20 @@ PS5 stage-1 (`ps5boot`) is psboot with the PS5's part on top.
 
 ## Use it
 
-`ghcr.io/eseiker/psboot:latest` holds, for x86_64 and arm64, what
-`psboot-build` (`crates/psboot-build`) makes from Fedora's kernel (from
-fedora-bootc): `psboot-<arch>.efi`, a unified kernel image for UEFI,
-`psboot-<arch>.linux` with `psboot-<arch>.initrd` for anything that starts a
-kernel itself (SYSLINUX, U-Boot), and the addons
-`psboot-<arch>-bt.cpio.zst` (Bluetooth), `psboot-<arch>-net.cpio.zst`
-(wired network) and `psboot-<arch>-wifi.cpio.zst` (Wi-Fi, with
-wpa_supplicant). The initramfs has psboot and the modules for
-disks, USB, input and file systems (on arm64 also SoC USB, PHYs, clocks and
-the like), which psboot loads as devices show up. Firmware comes from an OS
-on the disks: with the menu up, psboot points the kernel at the first
+The [nightly release](https://github.com/eseiker/psboot/releases/tag/nightly)
+and `ghcr.io/eseiker/psboot:latest`, both replaced on each push to main,
+hold for x86_64 and arm64 what `psboot-build` (`crates/psboot-build`) makes
+from Fedora's kernel (from fedora-bootc): `psboot-<arch>.efi`, a unified
+kernel image for UEFI, `psboot-<arch>.linux` with `psboot-<arch>.initrd`
+for anything that starts a kernel itself (SYSLINUX, U-Boot), the same
+minimal as `psboot-<arch>-minimal.efi` and `psboot-<arch>-minimal.initrd`,
+and the addons `psboot-<arch>-bt.psb` (Bluetooth), `psboot-<arch>-net.psb`
+(wired network), `psboot-<arch>-wifi.psb` (Wi-Fi, with wpa_supplicant) and,
+on x86_64, `psboot-x86_64-uefi.psb` (U-Boot's UEFI). The minimal initramfs
+has psboot and the modules for disks, USB, input and file systems (on arm64
+also SoC USB, PHYs, clocks and the like), which psboot loads as devices
+show up; the other has Bluetooth, wired network and Wi-Fi too. Firmware
+comes from an OS on the disks: with the menu up, psboot points the kernel at the first
 `(usr/)lib/firmware` it finds. Secure Boot has to be off for these unsigned
 images.
 
@@ -72,16 +75,16 @@ That puts it first in the boot order; `efibootmgr --bootnum <n>
 is added to the entry's). Copy a new `psboot.efi` over the old one to
 update it.
 
-Addons turn features on without a new image: `psboot/addons/*.cpio` or
-`*.cpio.zst` on any file system psboot looks at (the ESP next to
+Addons turn features on without a new image: `psboot/addons/*.psb` (cpio
+archives, zstd or not) on any file system psboot looks at (the ESP next to
 `psboot.efi`, say) are unpacked into its root while it scans the disks, and
 it loads the drivers they bring for the devices there are.
 `etc/psboot/features/<name>` in one turns that feature on and lists the
 modules to load that no device asks for (`hidp` for `bt`). An addon whose
 `lib/modules/<version>` is not the running kernel's is left out. For the
-Bluetooth pad in the menu, copy `psboot-<arch>-bt.cpio.zst` to
+Bluetooth pad in the menu with the minimal image, copy `psboot-<arch>-bt.psb` to
 `psboot/addons/` next to `psboot.efi`. `WITH=bt psboot-build ...` puts it
-in the initramfs instead, and `FIRMWARE=1` puts the firmware its drivers name
+in the initramfs instead (`NAME=` names the initramfs and UKI), and `FIRMWARE=1` puts the firmware its drivers name
 in the addon, for machines with no OS on the disks. The Wi-Fi addon takes
 `WPA_SUPPLICANT=<static wpa_supplicant>`, which `build/hostap.sh` builds.
 

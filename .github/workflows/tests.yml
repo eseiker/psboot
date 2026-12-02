@@ -68,8 +68,10 @@ jobs:
           mkdir -p work/fedora/usr/lib
           sudo cp -r "$(sudo podman image mount quay.io/fedora/fedora-bootc:45)/usr/lib/modules" work/fedora/usr/lib/
           sudo chown -R "$USER" work/fedora
-          WPA_SUPPLICANT=work/hostap/wpa_supplicant UBOOT_SHIM=work/uboot-shim \
-            cargo run -q --locked -p psboot-build -- target/x86_64-unknown-linux-gnu/release/psboot work/fedora work/psboot
+          export WPA_SUPPLICANT=work/hostap/wpa_supplicant UBOOT_SHIM=work/uboot-shim
+          # Minimal (the base, and every feature as an addon), then the default (bt, net and wifi in it).
+          NAME=psboot-x86_64-minimal cargo run -q --locked -p psboot-build -- target/x86_64-unknown-linux-gnu/release/psboot work/fedora work/psboot
+          WITH=bt,net,wifi cargo run -q --locked -p psboot-build -- target/x86_64-unknown-linux-gnu/release/psboot work/fedora work/psboot
       - name: psboot boots entries through its menu (fb0, KMS), UKIs from an ESP, the bootc install, LUKS and LVM; started by UEFI, with Secure Boot, and BIOS; PC, board; over wired and Wi-Fi networks
         run: |
           KVM=1 HOSTAP=work/hostap UBOOT_SHIM=work/uboot-shim BOOTC_DISK=work/bootc.img OVMF=/usr/share/OVMF/OVMF_CODE_4M.fd SYSLINUX=/usr/lib/syslinux CRYPT=1 \
@@ -108,8 +110,9 @@ jobs:
         run: |
           RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release -p psboot --target aarch64-unknown-linux-gnu
           bash build/hostap.sh work/hostap
-          WPA_SUPPLICANT=work/hostap/wpa_supplicant \
-            cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-gnu/release/psboot work/fedora work/psboot
+          export WPA_SUPPLICANT=work/hostap/wpa_supplicant
+          NAME=psboot-aarch64-minimal cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-gnu/release/psboot work/fedora work/psboot
+          WITH=bt,net,wifi cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-gnu/release/psboot work/fedora work/psboot
       - name: psboot boots entries (Fedora's zboot kernel) through its menu, UKIs from an ESP; started by UEFI; PC, board
         run: |
           OVMF=/usr/share/AAVMF/AAVMF_CODE.fd PSBOOT_OUT=work/psboot \
@@ -169,7 +172,7 @@ jobs:
       - id: deploy
         uses: actions/deploy-pages@v4
 
-  # ghcr.io/<owner>/psboot:latest on main: psboot-<arch>.efi, .linux, .initrd.
+  # ghcr.io/<owner>/psboot:latest on main: psboot-<arch>.efi, .linux, .initrd, the minimal ones and the addons.
   push:
     needs: [crates, qemu, qemu-arm]
     if: github.event_name == 'push'
@@ -189,6 +192,36 @@ jobs:
           ls -l psboot
           sudo podman artifact add "$image" psboot/*
           sudo podman artifact push "$image"
+
+  # The nightly release, replaced on each push to main: the same files.
+  nightly:
+    needs: [crates, qemu, qemu-arm]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-26.04
+    concurrency:
+      group: nightly
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: psboot-*64
+          merge-multiple: true
+          path: psboot
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -l psboot
+          cat > notes.md <<EOF
+          psboot from main at ${GITHUB_SHA::7}, on fedora-bootc's kernel; replaced on each push to main.
+
+          - \`psboot-<arch>.efi\` (UKI), \`psboot-<arch>.linux\` + \`psboot-<arch>.initrd\`: Bluetooth, wired network and Wi-Fi in it.
+          - \`psboot-<arch>-minimal.efi\`, \`psboot-<arch>-minimal.initrd\` (with the same \`.linux\`): disks, USB, input and file systems only.
+          - \`psboot-<arch>-<feature>.psb\`: addons, in \`psboot/addons/\` next to either (\`uefi\`, U-Boot's UEFI: x86_64 only).
+          EOF
+          gh release delete nightly --cleanup-tag --yes 2>/dev/null || true
+          gh release create nightly psboot/* --prerelease --target "$GITHUB_SHA" --title "psboot nightly" --notes-file notes.md
 
   # bootc's composefs backend installs systemd-boot this way; psboot machines have no EFI.
   bootctl-no-efi:
