@@ -1,5 +1,5 @@
 // The page: unkernel's display and console for psboot and what it boots.
-import { checkSupport, domCodeToLinux, openDistroDisk, openHttpDisk } from "unkernel";
+import { checkSupport, domCodeToLinux, fetchRoutes, openDistroDisk, openHttpDisk } from "unkernel";
 import { boot } from "./host.mjs";
 
 const $ = (id) => document.getElementById(id);
@@ -61,9 +61,17 @@ const fileDisk = (f) => ({
   },
 });
 
-// psboot gets the sample disks (samples.json, from build.sh) and the files
-// picked; an entry's web.image= is unkernel's distro image to attach when it
-// boots. They are read over HTTP as they are used.
+// With the samples, psboot gets the sample disks (samples.json, from
+// build.sh) and network entries (entries.txt) from http://psboot.web/, which
+// is this page's directory; an entry's web.image= is unkernel's distro image
+// to attach when it boots. All are read over HTTP as they are used.
+const net = fetchRoutes(undefined, {
+  "psboot.web": async (req) => {
+    const r = await fetch(new URL(new URL(req.url).pathname.slice(1), location.href));
+    const b = await r.arrayBuffer();
+    return new Response(b, { status: r.status, headers: { "content-length": String(b.byteLength) } });
+  },
+});
 async function disks() {
   const urls = $("samples").checked ? await fetch("samples.json").then((r) => r.json()) : [];
   const d = [...urls.map((u) => openHttpDisk(u, { persist: false })), ...[...$("files").files].map(fileDisk)];
@@ -89,7 +97,9 @@ $("form").addEventListener("submit", async (e) => {
       kernel,
       stage1,
       disksFor,
+      cmdline: $("samples").checked ? "psboot.url=http://psboot.web/entries.txt" : "",
       opts: {
+        net,
         memoryMiB: 512,
         disks: d,
         display: { width: 1024, height: 640 },
