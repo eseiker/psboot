@@ -1,0 +1,32 @@
+# By hand: arm64 bootc images pulled through the registry proxy onto a
+# disk, as the page does, and booted by psboot in unkernel (web/login.mjs).
+name: bootc-pull
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pull:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [quay.io/fedora/fedora-bootc:45, quay.io/centos-bootc/centos-bootc:stream10]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: psboot
+        run: |
+          rustup target add aarch64-unknown-linux-musl
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+            cargo build --locked --release -p psboot --target aarch64-unknown-linux-musl
+          cargo build --locked -q -p psboot-test
+          cd web && npm ci --no-audit --no-fund
+      - name: Pulled onto a disk, then psboot boots it to a login prompt
+        run: node web/login.mjs target/aarch64-unknown-linux-musl/release/psboot ${{ matrix.image }} 50

@@ -1,8 +1,8 @@
 #!/bin/bash
-# The page in <out>: web/, unkernel's SDK, psboot's stage 1, network entries
-# for unkernel's distros (from its release), and the sample disks in
-# samples.json: Alpine for arm64 with its own kernel (alpine-arm64.sh).
-# Run `npm ci` in web/ first.
+# The page in <out>: web/, unkernel's SDK, psboot's stage 1, the stage that
+# unpacks container images (pull.cpio), network entries for unkernel's
+# distros (from its release), and the sample disks in samples.json: Alpine
+# for arm64 with its own kernel (alpine-arm64.sh). Run `npm ci` in web/ first.
 # Usage: web/build.sh <psboot for aarch64, static> <out>
 #   (needs sfdisk, mkfs.ext4, curl, node, cargo, podman with arm64 emulation)
 set -euo pipefail
@@ -18,12 +18,14 @@ trap 'rm -rf "$W"' EXIT
 mkdir -p "$OUT/unkernel" "$OUT/samples" "$OUT/xterm" "$OUT/fzstd"
 cp "$HERE"/node_modules/@xterm/xterm/{lib/xterm.js,css/xterm.css} "$OUT/xterm/"
 cp "$HERE"/node_modules/fzstd/esm/index.mjs "$OUT/fzstd/"
-cp "$HERE"/{index.html,page.mjs,host.mjs} "$OUT/"
+cp "$HERE"/{index.html,page.mjs,host.mjs,container.mjs} "$OUT/"
 cp "$UNKERNEL"/dist/*.mjs "$UNKERNEL"/dist/*.wasm "$OUT/unkernel/"
 cp -r "$UNKERNEL/dist/_chunks" "$OUT/unkernel/"
 rm -f "$OUT"/unkernel/{,_chunks/}*.d.mts
 printf 'file psboot-init %s 755\nfile bin/psboot %s 755\n' "$HERE/psboot-init" "$PSBOOT" |
     cargo run -q --locked --manifest-path "$HERE/../Cargo.toml" -p psboot-test -- cpio > "$OUT/stage1.cpio"
+printf 'file pull %s 755\nfile pull-dhcp %s 755\n' "$HERE/pull" "$HERE/pull-dhcp" |
+    cargo run -q --locked --manifest-path "$HERE/../Cargo.toml" -p psboot-test -- cpio > "$OUT/pull.cpio"
 
 S="$OUT/samples"
 REL="https://github.com/pithings/unkernel/releases/download/v$VERSION"
