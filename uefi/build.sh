@@ -1,0 +1,45 @@
+#!/bin/sh
+# build.sh <out>: uboot-shim, U-Boot (coreboot64 payload, UEFI) behind a
+# bzImage header, so anything that boots a Linux kernel on x86_64 boots it.
+# UBOOT=<U-Boot tree> uses that tree as it is; else U-Boot at u-boot.rev,
+# with u-boot.patch, is fetched into a temporary directory.
+set -eu
+out=$(realpath "$1")
+here=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+if [ -z "${UBOOT:-}" ]; then
+  UBOOT=$work/u-boot
+  git init -q "$UBOOT"
+  git -C "$UBOOT" fetch -q --depth 1 https://github.com/u-boot/u-boot "$(cat "$here/u-boot.rev")"
+  git -C "$UBOOT" checkout -q FETCH_HEAD
+  git -C "$UBOOT" apply "$here/u-boot.patch"
+  cp "$here/psboot_defconfig" "$UBOOT/configs/"
+  make -s -C "$UBOOT" psboot_defconfig
+  make -s -C "$UBOOT" -j"$(nproc)" u-boot.bin
+fi
+cd "$work"
+cp "$here"/*.S "$here"/*.c "$here"/*.h "$here"/*.ld .
+cp "$UBOOT/u-boot.bin" .
+gcc -c -O2 -ffreestanding -fPIE -fvisibility=hidden -fno-strict-aliasing -mno-red-zone -mgeneral-regs-only \
+  -fno-stack-protector -fno-asynchronous-unwind-tables -fno-delete-null-pointer-checks \
+  -Wno-stringop-overflow --param=min-pagesize=0 shim.c -o shim.o
+gcc -c head.S -o head.o
+ld -T shim.ld -static -z noexecstack --no-warn-rwx-segments head.o shim.o -o shim.elf
+objcopy -O binary shim.elf shim.bin
+gcc -c setup.S -o setup.o
+ld -Ttext=0 -static setup.o -o setup.elf
+objcopy -O binary -j .text setup.elf setup.bin
+end=$((0x$(nm shim.elf | awk '$3=="_end"{print $1}')))
+# Loaded at 0x100000 (ps5-linux-loader, BIOS loaders) or 0x200000 (kexec): stay below RESV.
+[ $((0x200000 + end)) -le $((0x800000)) ] || { echo "shim too big: overlaps RESV" >&2; exit 1; }
+# The header's syssize (16-byte units) and init_size, little-endian.
+le32() {
+  printf "$(printf '\\%03o\\%03o\\%03o\\%03o' $(($2 & 255)) $(($2 >> 8 & 255)) $(($2 >> 16 & 255)) $(($2 >> 24 & 255)))" |
+    dd of=setup.bin bs=1 seek=$(($1)) conv=notrunc status=none
+}
+sects=$(od -An -tu1 -j $((0x1f1)) -N1 setup.bin | tr -d ' ')
+[ "$(stat -c %s setup.bin)" = $(((sects + 1) * 512)) ] || { echo "setup.bin: size does not match setup_sects" >&2; exit 1; }
+le32 0x1f4 $((($(stat -c %s shim.bin) + 15) / 16))
+le32 0x260 $(((end + 0xfff) & ~0xfff))
+cat setup.bin shim.bin > "$out"
