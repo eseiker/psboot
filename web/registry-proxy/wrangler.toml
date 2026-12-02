@@ -1,0 +1,7 @@
+# Deploy: npx wrangler deploy (in this directory). ORIGINS: the pages that may use it.
+name = "psboot-registry"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+
+[vars]
+ORIGINS = "https://eseiker.github.io"
