@@ -48,7 +48,7 @@ impl Feature for Bluetooth {
             "Waiting for a pad"
         };
         let look = ui::Look::system("bluetooth", "Bluetooth", 0x2463b5);
-        Some(ui::Item { title: "Bluetooth".into(), root: root.into(), look, tool: true })
+        Some(ui::Item { title: "Bluetooth".into(), root: root.into(), look, tool: true, ..Default::default() })
     }
 
     /// What it is doing, and the trace when it went wrong.

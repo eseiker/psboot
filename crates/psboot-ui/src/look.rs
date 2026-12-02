@@ -41,8 +41,8 @@ impl Layout {
 #[derive(Default)]
 pub struct Cache {
     bg: Option<Canvas>,
-    /// Each item's icon, and its size.
-    got: Vec<Option<(usize, Option<Sprite>)>>,
+    /// Each item's icon, its size and whether it is grey.
+    got: Vec<Option<(usize, bool, Option<Sprite>)>>,
 }
 
 impl Cache {
@@ -50,12 +50,16 @@ impl Cache {
         if self.got.len() <= i {
             self.got.resize_with(i + 1, || None);
         }
-        if self.got[i].as_ref().is_none_or(|g| g.0 != size) {
+        if self.got[i].as_ref().is_none_or(|g| (g.0, g.1) != (size, it.off)) {
             let own = it.look.icon.as_deref().filter(|_| it.look.own);
             let b = own.map(Vec::from).or_else(|| t.icon(&it.look.ids)).or_else(|| it.look.icon.clone());
-            self.got[i] = Some((size, b.and_then(|b| icons::decode(&b, size))));
+            let mut sp = b.and_then(|b| icons::decode(&b, size));
+            if let Some(sp) = sp.as_mut().filter(|_| it.off) {
+                grey(sp);
+            }
+            self.got[i] = Some((size, it.off, sp));
         }
-        self.got[i].as_ref().and_then(|g| g.1.as_ref())
+        self.got[i].as_ref().and_then(|g| g.2.as_ref())
     }
 
     /// The theme's background on `c`.
@@ -69,6 +73,15 @@ impl Cache {
             self.bg = Some(b);
         }
         c.px.copy_from_slice(&self.bg.as_ref().unwrap().px);
+    }
+}
+
+/// Grey and a little faded, for what is not connected.
+fn grey(s: &mut Sprite) {
+    for p in &mut s.px {
+        let ch = |sh: u32| (*p >> sh) & 0xff;
+        let l = (ch(16) * 77 + ch(8) * 150 + ch(0) * 29) / 256 * 7 / 10;
+        *p = (ch(24) * 7 / 10) << 24 | l << 16 | l << 8 | l;
     }
 }
 
@@ -86,6 +99,70 @@ fn letter(c: &mut Canvas, f: &mut Fonts, it: &Item, x: f32, y: f32, size: f32) {
     let fs = size * 0.46;
     let w = f.width(true, fs, &t);
     f.text(c, true, fs, x + (size - w) / 2.0, y + size / 2.0 + fs * 0.36, 0xffffff, &t);
+}
+
+/// A pad's button (a shape, or a name on a pill), a key, and what they do.
+pub type Hint<'a> = (&'a str, &'a str, &'a str);
+
+/// The pad's buttons as they look on it.
+fn button_svg(name: &str, color: u32) -> Option<String> {
+    let shape = match name {
+        "cross" => r#"<path d="M11 11l10 10M21 11L11 21" stroke-width="2.6"/>"#,
+        "circle" => r#"<circle cx="16" cy="16" r="5.5" stroke-width="2.4"/>"#,
+        "square" => r#"<rect x="11" y="11" width="10" height="10" stroke-width="2.4"/>"#,
+        "triangle" => r#"<path d="M16 9.5l6.5 11h-13z" stroke-width="2.4" stroke-linejoin="round"/>"#,
+        "dpad" => r#"<path d="M13 6h6v7h7v6h-7v7h-6v-7H6v-6h7z" fill="currentColor" stroke="none"/>"#,
+        _ => return None,
+    };
+    let ring = if name == "dpad" { "" } else { r#"<circle cx="16" cy="16" r="14" stroke-width="1.8"/>"# };
+    Some(format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" color="#{color:06x}"><g fill="none" stroke="#{color:06x}">{ring}{shape}</g></svg>"##
+    ))
+}
+
+/// A button at `x`, its middle at `y`; how wide it is. Drawn only with `c`.
+fn button_glyph(c: Option<&mut Canvas>, f: &mut Fonts, name: &str, x: f32, y: f32, size: f32, color: u32) -> f32 {
+    if name.is_empty() {
+        return 0.0;
+    }
+    if let Some(svg) = button_svg(name, color) {
+        if let Some((c, sp)) = c.zip(icons::decode(svg.as_bytes(), size as usize)) {
+            c.sprite(&sp, x.round() as i64, (y - size / 2.0).round() as i64);
+        }
+        return size;
+    }
+    // L1, Options: the name on a pill.
+    let fs = size * 0.5;
+    let w = f.width(true, fs, name) + size * 0.6;
+    if let Some(c) = c {
+        c.outline(x, y - size * 0.4, w, size * 0.8, size * 0.4, (size * 0.06).max(1.5), color, 0.9);
+        f.text(c, true, fs, x + size * 0.3, y + fs * 0.36, color, name);
+    }
+    w
+}
+
+/// The hints along the bottom, centred on `mid`, their baseline at `y`.
+fn hints(c: &mut Canvas, f: &mut Fonts, t: &Theme, mid: f32, y: f32, s: f32, hints: &[Hint]) {
+    let (size, fs, gap) = (30.0 * s, 22.0 * s, 10.0 * s);
+    let draw = |mut c: Option<&mut Canvas>, f: &mut Fonts, x0: f32| {
+        let mut x = x0;
+        for (i, (pad, key, what)) in hints.iter().enumerate() {
+            if i > 0 {
+                x += 40.0 * s;
+            }
+            let g = button_glyph(c.as_deref_mut(), f, pad, x, y - fs * 0.36, size, t.dim);
+            x += g + if g > 0.0 { gap } else { 0.0 };
+            for (text, bold) in [(*key, true), (*what, false)].into_iter().filter(|p| !p.0.is_empty()) {
+                if let Some(c) = c.as_deref_mut() {
+                    f.text(c, bold, fs, x, y, if bold { t.text } else { t.dim }, text);
+                }
+                x += f.width(bold, fs, text) + gap;
+            }
+        }
+        x - gap - x0
+    };
+    let w = draw(None, f, 0.0);
+    draw(Some(c), f, mid - w / 2.0);
 }
 
 /// `s` centred on `cx`.
@@ -133,12 +210,12 @@ pub fn frame(
     top = top.max((70.0 + 32.0 * notes.len() as f32) * s);
 
     let foot = c.h as f32 - 48.0 * s;
-    let keys = if back {
-        "← →  choose      Enter or click  pick      Esc  back"
+    let keys: &[Hint] = if back {
+        &[("dpad", "← →", "choose"), ("cross", "Enter", "pick"), ("circle", "Esc", "back")]
     } else {
-        "← →  choose      Enter or click  start      C  shell"
+        &[("dpad", "← →", "choose"), ("cross", "Enter", "start"), ("", "C", "shell")]
     };
-    centre(c, f, false, 22.0 * s, mid, foot, t.dim, keys, w);
+    hints(c, f, t, mid, foot, s, keys);
     // The picked entry in full: its name in the row may be cut short.
     let detail = foot - 64.0 * s;
     if let Some(it) = items.get(sel) {
@@ -184,7 +261,15 @@ pub fn frame(
                 None => letter(c, f, it, ix, iy, small),
             }
             let color = if on { t.text } else { t.dim };
-            centre(c, f, on, (0.3 * small).max(16.0 * s), cx + cw / 2.0, cy + TOOL.0 * small, color, &it.title, cw);
+            // The icon says what it is; under it, what it is connected to.
+            let label = if it.off {
+                ""
+            } else if it.root.is_empty() {
+                &it.title
+            } else {
+                &it.root
+            };
+            centre(c, f, on, (0.3 * small).max(16.0 * s), cx + cw / 2.0, cy + TOOL.0 * small, color, label, cw);
             continue;
         }
         let (on, m) = (i == sel, cx + cw / 2.0);
@@ -280,8 +365,14 @@ fn layout(width: f32, icon: f32, n: usize, top: f32, bottom: f32, sel: usize) ->
     Layout { cells, icon: (icon * k).round() as usize }
 }
 
+/// Typing with the keyboard on the screen; the keys show the rest of the pad.
+pub const TYPING: &[Hint] = &[("cross", "", "type"), ("Options", "Enter", "OK"), ("circle", "Esc", "skip")];
+/// A message to read.
+pub const TELL: &[Hint] = &[("cross", "Enter", "OK"), ("circle", "Esc", "back")];
+
 /// A passphrase being typed, one dot per character, and a keyboard on the
-/// screen with `osk`; with `typed` None, `label` alone. Returns the keys' boxes.
+/// screen with `osk`; with `typed` None, `label` and `note` alone. `keys`
+/// along the bottom. Returns the keyboard's keys' boxes.
 pub fn prompt(
     c: &mut Canvas,
     f: &mut Fonts,
@@ -292,6 +383,7 @@ pub fn prompt(
     typed: Option<usize>,
     note: &str,
     osk: Option<&Osk>,
+    keys: &[Hint],
 ) -> Vec<(f32, f32, f32, f32)> {
     let s = c.h as f32 / 1080.0;
     let (w, mid) = (c.w as f32, c.w as f32 / 2.0);
@@ -301,6 +393,7 @@ pub fn prompt(
     cache.background(c, t);
     centre(c, f, true, 34.0 * s, mid, top, t.text, title, bw);
     centre(c, f, false, 28.0 * s, mid, top + 70.0 * s, t.text, label, bw);
+    hints(c, f, t, mid, c.h as f32 - 48.0 * s, s, keys);
     let Some(typed) = typed else {
         for (i, l) in note.lines().enumerate() {
             centre(c, f, false, 24.0 * s, mid, top + (130.0 + 36.0 * i as f32) * s, t.dim, l, bw);
@@ -313,13 +406,6 @@ pub fn prompt(
     let dots = f.fit(true, 34.0 * s, &"•".repeat(typed), bw - 60.0 * s);
     f.text(c, true, 34.0 * s, x + 32.0 * s, y + h / 2.0 + 12.0 * s, t.text, &dots);
     centre(c, f, false, 24.0 * s, mid, y + h + 68.0 * s, t.dim, note, bw);
-    let keys = match osk {
-        Some(_) => {
-            "Keyboard: type, Enter OK, Esc skip      Pad: cross key, square delete, L1 shift, options OK, circle skip"
-        }
-        None => "Type the passphrase on a keyboard      Enter  OK      Esc  skip",
-    };
-    centre(c, f, false, 22.0 * s, mid, c.h as f32 - 48.0 * s, t.dim, keys, w);
     let Some(osk) = osk else { return vec![] };
     let unit = (bw / osk::WIDTH).min(80.0 * s);
     let (x0, y0, kh, gap) = (mid - unit * osk::WIDTH / 2.0, y + h + 120.0 * s, unit * 0.86, unit * 0.12);
@@ -337,7 +423,18 @@ pub fn prompt(
                 c.outline(kx, ky, kw, kh, 10.0 * s, 2.5 * s, t.text, 0.9);
             }
             let size = if k.label.chars().count() > 1 { 22.0 } else { 30.0 } * s;
-            centre(c, f, on, size, kx + kw / 2.0, ky + kh / 2.0 + size * 0.36, t.text, &k.label, kw);
+            // The wide keys show their pad button too.
+            let pad = match k.press {
+                osk::Press::Shift => "L1",
+                osk::Press::Char(' ') => "triangle",
+                osk::Press::Delete => "square",
+                osk::Press::Done => "Options",
+                osk::Press::Char(_) => "",
+            };
+            let (lw, gw) = (f.width(on, size, &k.label), button_glyph(None, f, pad, 0.0, 0.0, kh * 0.45, t.dim));
+            let lx = kx + (kw - lw - if gw > 0.0 { gw + 10.0 * s } else { 0.0 }) / 2.0;
+            f.text(c, on, size, lx, ky + kh / 2.0 + size * 0.36, t.text, &k.label);
+            button_glyph(Some(c), f, pad, lx + lw + 10.0 * s, ky + kh / 2.0, kh * 0.45, t.dim);
             (kx, ky, kw, kh)
         })
         .collect()
@@ -383,12 +480,13 @@ mod tests {
             ("Back to the PS5 OS", "", Look::default()),
         ]
         .into_iter()
-        .map(|(t, r, look)| Item { title: t.into(), root: r.into(), look, tool: false })
+        .map(|(t, r, look)| Item { title: t.into(), root: r.into(), look, ..Default::default() })
         .chain([("Wi-Fi", "wifi"), ("Bluetooth", "bluetooth")].map(|(t, id)| Item {
             title: t.into(),
-            root: String::new(),
+            root: "Not connected".into(),
             look: Look::system(id, t, 0x2463b5),
             tool: true,
+            off: id == "wifi",
         }))
         .collect();
         let notes =

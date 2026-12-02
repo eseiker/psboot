@@ -334,7 +334,7 @@ impl Wifi {
                 }
             }
             let Some(i) = &id else { break };
-            let _b = ui::busy(title, &format!("Connecting to {n}…"));
+            let _b = ui::busy(title, &format!("Connecting to {n}…"), "");
             ev.drain();
             c.ask(&format!("SELECT_NETWORK {i}"));
             let e = ev.wait(&["CTRL-EVENT-CONNECTED", "CTRL-EVENT-SSID-TEMP-DISABLED"], 20).unwrap_or_default();
@@ -426,8 +426,14 @@ impl Feature for Wifi {
 
     fn item(&self) -> Option<ui::Item> {
         let i = self.first()?;
-        let root = Ctrl::open(&i).ok().and_then(|c| c.connected()).map_or_else(|| "Not connected".into(), |s| name(&s));
-        Some(ui::Item { title: "Wi-Fi".into(), root, look: ui::Look::system("wifi", "Wi-Fi", COLOR), tool: true })
+        let on = Ctrl::open(&i).ok().and_then(|c| c.connected());
+        Some(ui::Item {
+            title: "Wi-Fi".into(),
+            root: on.as_deref().map_or_else(|| "Not connected".into(), name),
+            look: ui::Look::system("wifi", "Wi-Fi", COLOR),
+            tool: true,
+            off: on.is_none(),
+        })
     }
 
     /// The networks around, until one is joined or Esc; then the network's entries.
@@ -441,7 +447,7 @@ impl Feature for Wifi {
         let notes = || ["Choose a Wi-Fi network".to_string()].into_iter().chain(self.notes()).collect();
         loop {
             let found = {
-                let _b = ui::busy(title, "Looking for Wi-Fi networks…");
+                let _b = ui::busy(title, "Looking for Wi-Fi networks…", "");
                 ev.drain();
                 // FAIL-BUSY: it is scanning already.
                 c.ask("SCAN");
@@ -455,13 +461,13 @@ impl Feature for Wifi {
                     title: name(&s.ssid),
                     root: s.kind.unwrap_or("Open").into(),
                     look: ui::Look::system("wifi", &name(&s.ssid), COLOR),
-                    tool: false,
+                    ..Default::default()
                 })
                 .collect();
             log!("Wi-Fi networks: {}", items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>().join(", "));
             let again = items.len();
             let look = ui::Look::system("refresh", "Search again", 0x6b7280);
-            items.push(ui::Item { title: "Search again".into(), root: String::new(), look, tool: true });
+            items.push(ui::Item { title: "Search again".into(), look, tool: true, ..Default::default() });
             match ui::choose(title, &items, 0, None, &notes, true) {
                 ui::Choice::Boot(k) if k == again => {}
                 ui::Choice::Boot(k) => {
@@ -469,6 +475,7 @@ impl Feature for Wifi {
                         let _b = ui::busy(
                             title,
                             &format!("Connected to {}; looking for boot entries…", name(&found[k].ssid)),
+                            "",
                         );
                         return network::NET.retry(p);
                     }

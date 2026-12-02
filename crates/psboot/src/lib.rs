@@ -324,14 +324,19 @@ fn menu(p: &dyn Platform, roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick
     let mut at = vec![];
     for r in roots {
         for (n, e) in r.entries.iter().enumerate() {
-            items.push(ui::Item { title: e.title.clone(), root: r.name.clone(), look: e.look.clone(), tool: false });
+            items.push(ui::Item {
+                title: e.title.clone(),
+                root: r.name.clone(),
+                look: e.look.clone(),
+                ..Default::default()
+            });
             at.push((r.dev.clone(), (n + 1).to_string()));
         }
     }
     let entries = items.len();
     if !luks::locked().is_empty() {
         let look = ui::Look::system("locked", "Locked", 0x6b7280);
-        items.push(ui::Item { title: "Unlock encrypted volumes".into(), root: String::new(), look, tool: false });
+        items.push(ui::Item { title: "Unlock encrypted volumes".into(), look, ..Default::default() });
     }
     let ours = items.len();
     let (feats, tools): (Vec<&'static dyn Feature>, Vec<ui::Item>) =
@@ -339,12 +344,7 @@ fn menu(p: &dyn Platform, roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick
     if ours == 0 && tools.is_empty() {
         return Pick::Default;
     }
-    items.extend(p.menu_items().into_iter().map(|title| ui::Item {
-        title,
-        root: String::new(),
-        look: ui::Look::default(),
-        tool: false,
-    }));
+    items.extend(p.menu_items().into_iter().map(|title| ui::Item { title, ..Default::default() }));
     let first = items.len();
     items.extend(tools);
     let default = roots.iter().take_while(|r| r.dev != dev).map(|r| r.entries.len()).sum::<usize>();

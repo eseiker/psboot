@@ -28,12 +28,15 @@ const TTY: &str = "/dev/tty0";
 const KDFONTOP: libc::Ioctl = 0x4b72;
 const EVIOCGRAB: libc::Ioctl = 0x4004_4590;
 
+#[derive(Default)]
 pub struct Item {
     pub title: String,
     pub root: String,
     pub look: Look,
     /// In the row of small icons under the entries (Wi-Fi, Bluetooth).
     pub tool: bool,
+    /// Grey: not connected.
+    pub off: bool,
 }
 
 pub enum Choice {
@@ -497,10 +500,20 @@ impl Out {
     }
 
     /// `typed`: the dots so far; None: no field, a message only.
-    fn prompt(&mut self, title: &str, label: &str, typed: Option<usize>, note: &str, osk: Option<&Osk>, cur: &Cursor) {
+    fn prompt(
+        &mut self,
+        title: &str,
+        label: &str,
+        typed: Option<usize>,
+        note: &str,
+        osk: Option<&Osk>,
+        cur: &Cursor,
+        keys: &[look::Hint],
+    ) {
         match &mut self.pic {
             Some(p) => {
-                p.keys = look::prompt(&mut p.base, &mut p.f, &mut p.cache, &p.theme, title, label, typed, note, osk);
+                p.keys =
+                    look::prompt(&mut p.base, &mut p.f, &mut p.cache, &p.theme, title, label, typed, note, osk, keys);
                 self.point(cur);
             }
             None => {
@@ -597,14 +610,14 @@ pub fn choose(
 /// A message on the screen, or the console, while something takes a while; gone when dropped.
 pub struct Busy(Option<(Out, bool)>);
 
-pub fn busy(title: &str, text: &str) -> Busy {
+pub fn busy(title: &str, text: &str, note: &str) -> Busy {
     log!("{text}");
     let tty = if connected() { OpenOptions::new().write(true).open(TTY).ok() } else { None };
     Busy(tty.map(|tty| {
         let was = QUIET.load(Ordering::Relaxed);
         quiet(true);
         let mut out = Out::open(tty);
-        out.prompt(title, text, None, "", None, &Cursor::new(0, 0));
+        out.prompt(title, text, None, note, None, &Cursor::new(0, 0), &[]);
         (out, was)
     }))
 }
@@ -628,7 +641,7 @@ pub fn tell(title: &str, label: &str, note: &str) {
     let was = QUIET.load(Ordering::Relaxed);
     quiet(true);
     let mut out = Out::open(tty);
-    out.prompt(title, label, None, note, None, &Cursor::new(0, 0));
+    out.prompt(title, label, None, note, None, &Cursor::new(0, 0), look::TELL);
     let mut inputs = Inputs(vec![], None);
     let mut no_cursor = Cursor::new(0, 0);
     while !inputs
@@ -665,7 +678,7 @@ fn ask_screen(tty: File, title: &str, label: &str, note: &str) -> Option<String>
     let (mut s, mut shift, mut osk, mut dirty) = (String::new(), false, Osk::default(), true);
     let done = loop {
         if dirty {
-            out.prompt(title, label, Some(s.chars().count()), note, Some(&osk), &cur);
+            out.prompt(title, label, Some(s.chars().count()), note, Some(&osk), &cur, look::TYPING);
             dirty = false;
         }
         inputs.scan();
@@ -702,6 +715,11 @@ fn ask_screen(tty: File, title: &str, label: &str, note: &str) -> Option<String>
                 }
                 // Backspace, square.
                 (1, 14 | 0x134, _) => s.pop().is_some(),
+                // Triangle.
+                (1, 0x133, _) => {
+                    s.push(' ');
+                    true
+                }
                 // Cross.
                 (1, 0x130, _) => {
                     press = true;
