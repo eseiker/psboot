@@ -3,8 +3,7 @@
  *   flat segments, paging off, esi = boot_params.
  * offset 0x200: 64-bit entry (kexec_file_load, ps5-linux-loader):
  *   rsi = boot_params, paging on, identity map. */
-#include "layout.h"
-	.section .text.head, "ax"
+	.pushsection .text.head, "ax"
 	.code32
 	.globl _start
 _start:
@@ -73,6 +72,17 @@ entry64:
 	cld
 	mov	%rsi, %r15
 	lea	stack_top(%rip), %rsp
+	/* Rust calls memcpy and the like through the GOT, which holds link-time
+	 * addresses (shim.ld links at 0): add the load address. */
+	lea	_start(%rip), %rax
+	lea	got_start(%rip), %rdi
+	lea	got_end(%rip), %rcx
+2:	cmp	%rcx, %rdi
+	jae	3f
+	add	%rax, (%rdi)
+	add	$8, %rdi
+	jmp	2b
+3:
 	/* The loader's map may cover only RAM (kexec): map everything first,
 	 * from a table inside this image, before touching reserved memory. */
 	lea	early_pt(%rip), %rdi
@@ -82,11 +92,9 @@ entry64:
 	call	idmap
 	mov	%rax, %cr3
 	mov	%r15, %rdi
-	lea	uboot(%rip), %rsi
-	lea	uboot_end(%rip), %rdx
 	call	shim_main		/* returns CR3 */
 	mov	%rax, %cr3
-	lgdt	GDT_DESC
+	lgdt	{gdt_desc}
 	pushq	$0x48
 	lea	1f(%rip), %rax
 	pushq	%rax
@@ -97,17 +105,13 @@ entry64:
 	mov	%eax, %ss
 	mov	%eax, %fs
 	mov	%eax, %gs
-	mov	$RESV + RESV_SIZE, %rsp
+	mov	${stack}, %rsp
 	xor	%ebp, %ebp
-	mov	$UBOOT, %eax
+	mov	${uboot}, %eax
 	jmp	*%rax
 
-	.section .rodata.uboot, "a"
-	.balign 16
-uboot:	.incbin "u-boot.bin"
-uboot_end:
-
-	.section .bss
+	.popsection
+	.pushsection .bss, "aw", @nobits
 	.balign 4096
 early_pt:
 	.space 0xa000
@@ -116,3 +120,4 @@ boot_pt:
 	.balign 16
 	.space 0x4000
 stack_top:
+	.popsection

@@ -2,7 +2,8 @@
 # build.sh <out>: uboot-shim, U-Boot (coreboot64 payload, UEFI) behind a
 # bzImage header, so anything that boots a Linux kernel on x86_64 boots it.
 # UBOOT=<U-Boot tree> uses that tree as it is; else U-Boot at u-boot.rev,
-# with u-boot.patch, is fetched into a temporary directory.
+# with u-boot.patch, is fetched into a temporary directory. PS5=1 builds
+# for the PS5 (src/ps5.rs). Needs Rust's x86_64-unknown-none target.
 set -eu
 out=$(realpath "$1")
 here=$(cd "$(dirname "$0")" && pwd)
@@ -18,16 +19,16 @@ if [ -z "${UBOOT:-}" ]; then
   make -s -C "$UBOOT" psboot_defconfig
   make -s -C "$UBOOT" -j"$(nproc)" u-boot.bin
 fi
+UBOOT_BIN=$(realpath "$UBOOT/u-boot.bin") cargo build -q --release --locked --target x86_64-unknown-none \
+  --manifest-path "$here/Cargo.toml" --target-dir "$work/target" ${PS5:+--features ps5}
 cd "$work"
-cp "$here"/*.S "$here"/*.c "$here"/*.h "$here"/*.ld .
-cp "$UBOOT/u-boot.bin" .
-gcc -c -O2 -ffreestanding -fPIE -fvisibility=hidden -fno-strict-aliasing -mno-red-zone -mgeneral-regs-only \
-  -fno-stack-protector -fno-asynchronous-unwind-tables -fno-delete-null-pointer-checks \
-  -Wno-stringop-overflow --param=min-pagesize=0 shim.c -o shim.o
-gcc -c head.S -o head.o
-ld -T shim.ld -static -z noexecstack --no-warn-rwx-segments head.o shim.o -o shim.elf
+ld -T "$here/shim.ld" -static -z noexecstack --no-warn-rwx-segments --gc-sections -u _start \
+  target/x86_64-unknown-none/release/libuboot_shim.a -o shim.elf
+# Linked at 0 and loaded anywhere: only the GOT (head.s fixes it) may hold addresses.
+bad=$(readelf -SW shim.elf | awk '$8 ~ /A/ && $2 !~ /^\.(text|rodata|got|bss)$/ {print $2}')
+[ -z "$bad" ] || { echo "shim.elf: unexpected $bad" >&2; exit 1; }
 objcopy -O binary shim.elf shim.bin
-gcc -c setup.S -o setup.o
+gcc -c "$here/setup.S" -o setup.o
 ld -Ttext=0 -static setup.o -o setup.elf
 objcopy -O binary -j .text setup.elf setup.bin
 end=$((0x$(nm shim.elf | awk '$3=="_end"{print $1}')))
