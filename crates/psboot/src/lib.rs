@@ -120,7 +120,7 @@ pub trait Platform: Sync {
     }
 
     /// Whether this initramfs has drivers for `group`: "menu" (screen and
-    /// input) or "bt" (Bluetooth adapters).
+    /// input), "bt" (Bluetooth adapters), "net" or "wifi".
     fn has_modules(&self, _group: &str) -> bool {
         true
     }
@@ -130,7 +130,7 @@ pub trait Platform: Sync {
         vec![]
     }
 
-    /// Pairings besides the BlueZ ones on the roots.
+    /// Pairings besides those in a connection.json.
     #[cfg(feature = "bt")]
     fn bt_keys(&self) -> Vec<bt::Key> {
         vec![]

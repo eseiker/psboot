@@ -129,8 +129,11 @@ if grep -q psboot-test.wifi /proc/cmdline; then
     for m in /lib/wifi/*.ko; do insmod "$m"; done
     ip link set lo up
     ip addr add 10.9.0.1/24 dev wlan1
-    # A passphrase no disk knows: picked in the menu.
-    grep -q psboot-test.wifi=menu /proc/cmdline && sed -i "s/^wpa_passphrase=.*/wpa_passphrase=psboot menu 42/" /etc/hostapd.conf
+    # Hidden, with a passphrase no disk knows: typed in the menu.
+    if grep -q psboot-test.wifi=menu /proc/cmdline; then
+        sed -i "s/^wpa_passphrase=.*/wpa_passphrase=psboot menu 42/" /etc/hostapd.conf
+        echo ignore_broadcast_ssid=1 >> /etc/hostapd.conf
+    fi
     hostapd -B /etc/hostapd.conf > /dev/null
     udhcpd /etc/udhcpd.conf
     httpd -p 10.9.0.1:80 -h /srv
@@ -407,11 +410,13 @@ if [ -n "${HOSTAP:-}" ]; then
     # Wi-Fi: the entries, kernel and initrd from the access point's HTTP server, named by its DHCP's boot file.
     run wifi "PSBOOT-QEMU-FINAL.*psboot-test=wifi-2" "psboot.root=net psboot.entry=wifi-2 psboot-test.wifi"
     grep -aE "psboot: (Wi-Fi|network)" "$OUT/wifi.log"
-    # The access point has another passphrase now: Wi-Fi from the menu, the network, the passphrase, the second entry.
-    # The corner's last icons: Wi-Fi, then power; with CRYPT, Unlock follows the entries.
+    # The access point is hidden and has another passphrase now: Wi-Fi from the menu, Other network (the last, then
+    # the refresh icon), its name, the passphrase, the second entry. The corner's last icons: Wi-Fi, then power; with
+    # CRYPT, Unlock follows the entries.
     last=end,left,left
     [ -z "${CRYPT:-}" ] || last+=,left
-    KEYS=end,left,ret TYPE="psboot menu 42" STEPS="psboot: Wi-Fi networks:ret;psboot: network: entries from:$last,ret" \
+    KEYS=end,left,ret TYPE="psboot menu 42" \
+        STEPS="psboot: Wi-Fi networks:end,left,ret;psboot: Network name?:=psboot-test,ret;psboot: network: entries from:$last,ret" \
         run wifi-menu "PSBOOT-QEMU-FINAL.*psboot-test=wifi-[12]" "psboot.root=LABEL=kroot psboot-test.wifi=menu"
     grep -aE "psboot: (Wi-Fi|network|Passphrase)" "$OUT/wifi-menu.log"
 fi
