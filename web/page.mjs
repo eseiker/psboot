@@ -61,13 +61,30 @@ const fileDisk = (f) => ({
   },
 });
 
+// The sample disks (samples.json, from build.sh) first, the first one picked.
+let samples = [];
+fetch("samples.json")
+  .then((r) => r.json())
+  .then((list) => {
+    samples = list;
+    $("disk").prepend(...list.map((x, i) => new Option(x.title, i)));
+    $("disk").value = "0";
+    picked();
+  })
+  .catch((e) => status(`No sample disks: ${e.message}`));
+const picked = () => ($("files").hidden = $("disk").value !== "files");
+$("disk").addEventListener("change", picked);
+picked();
+
 async function disks() {
-  if (new FormData($("form")).get("disk") === "files") {
+  if ($("disk").value === "files") {
     const files = [...$("files").files];
     if (!files.length) throw new Error("pick one or more disk images");
     return files.map(fileDisk);
   }
-  return [await openHttpDisk("demo/boot.img", { persist: false }), await openDistroDisk("demo/alpine.erofs")];
+  // unkernel's distro images (.erofs) are disks of their own.
+  const urls = samples[$("disk").value].disks;
+  return Promise.all(urls.map((u) => (u.endsWith(".erofs") ? openDistroDisk(u) : openHttpDisk(u, { persist: false }))));
 }
 
 $("form").addEventListener("submit", async (e) => {

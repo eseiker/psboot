@@ -37,11 +37,11 @@ mkdirSync(join(root, "loader/entries"), { recursive: true });
 writeFileSync(join(root, "unkernel.wasm"), wasm);
 writeFileSync(join(root, "os.cpio"), cat(bundledBoot(kernel).initrd, cpio([`file test-init ${join(w, "test-init")} 755`])));
 writeFileSync(join(root, "vmlinuz"), "MZ not a kernel");
-// An arm64 kernel's header, and its initramfs as dracut makes it: an early
+// An arm64 kernel's header, gzipped, and its initramfs as dracut makes it: an early
 // cpio, zstd, then gzip.
 const image = Buffer.alloc(64);
 image.write("ARM\x64", 0x38, "latin1");
-writeFileSync(join(root, "Image"), image);
+writeFileSync(join(root, "Image.gz"), gzipSync(image));
 writeFileSync(join(root, "os.zst"),
   cat(cpio(["dir early 755"]), zstdCompressSync(readFileSync(join(root, "os.cpio"))), Buffer.alloc(4), gzipSync(cpio(["dir late 755"]))));
 const entry = (id, linux, test, initrd = "os.cpio") =>
@@ -50,7 +50,7 @@ const entry = (id, linux, test, initrd = "os.cpio") =>
 entry("os", "unkernel.wasm", "os");
 entry("again", "unkernel.wasm", "again");
 entry("native", "vmlinuz", "native");
-entry("arm64", "Image", "arm64", "os.zst");
+entry("arm64", "Image.gz", "arm64", "os.zst");
 execFileSync("mkfs.ext4", ["-q", "-L", "psboot-test", "-d", root, join(w, "disk.img"), "64M"]);
 
 async function run(id, until, display) {

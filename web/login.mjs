@@ -1,6 +1,6 @@
-// psboot in unkernel finds a bootc disk's default entry and hands it over;
+// psboot in unkernel finds a disk's default entry and hands it over;
 // the host boots it on unkernel's kernel, until a login prompt.
-// Usage: node bootc.mjs <psboot for aarch64, static> <disk.img> <minutes>
+// Usage: node login.mjs <psboot for aarch64, static> <disk.img> <minutes>
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -19,7 +19,7 @@ const t0 = Date.now();
 const s = () => ((Date.now() - t0) / 1000).toFixed(0);
 let vm, ok = false;
 const timer = setTimeout(() => {
-  console.error(`\n[bootc] stopped after ${minutes} min`);
+  console.error(`\n[login] stopped after ${minutes} min`);
   vm?.stop();
 }, minutes * 60000);
 const end = await boot({
@@ -28,14 +28,14 @@ const end = await boot({
   opts: { memoryMiB: 2048, disks: [await openDisk(disk, { readOnly: false })] },
   attach(v, what) {
     vm = v;
-    console.error(`\n[bootc] ${what} at ${s()} s`);
+    console.error(`\n[login] ${what} at ${s()} s`);
     let tail = "";
     v.onOutput((x) => {
       process.stdout.write(x);
       tail = (tail + new TextDecoder().decode(x)).slice(-300);
       if (/dropping to a shell|Entering emergency mode/.test(tail)) v.stop();
       if (/login: $/.test(tail)) {
-        console.error(`\n[bootc] login prompt at ${s()} s`);
+        console.error(`\n[login] login prompt at ${s()} s`);
         ok = true;
         v.stop();
       }
@@ -43,5 +43,5 @@ const end = await boot({
   },
 });
 clearTimeout(timer);
-console.error(`[bootc] ${JSON.stringify(end)} at ${s()} s`);
+console.error(`[login] ${JSON.stringify(end)} at ${s()} s`);
 process.exitCode = ok ? 0 : 1;
