@@ -360,10 +360,10 @@ fn layout(width: f32, icon: f32, n: usize, top: f32, bottom: f32, sel: usize) ->
 }
 
 /// Typing with the keyboard on the screen; the keys show the rest of the pad.
-pub const TYPING: &[Hint] = &[("cross", "", "type"), ("Options", "Enter", "OK"), ("circle", "Esc", "back")];
+pub const TYPING: &[Hint] = &[("cross", "", "type"), ("R2", "Enter", "OK"), ("circle", "Esc", "skip")];
 /// The same for text to change, with a caret to move.
 pub const EDITING: &[Hint] =
-    &[("cross", "", "type"), ("L2 R2", "← →", "move"), ("Options", "Enter", "OK"), ("circle", "Esc", "back")];
+    &[("cross", "", "type"), ("L1 R1", "← →", "move"), ("R2", "Enter", "OK"), ("circle", "Esc", "back")];
 /// A message to read.
 pub const TELL: &[Hint] = &[("cross", "Enter", "OK"), ("circle", "Esc", "back")];
 
@@ -450,10 +450,10 @@ pub fn prompt(
             let size = if k.label.chars().count() > 1 { 22.0 } else { 30.0 } * s;
             // The wide keys show their pad button too.
             let pad = match k.press {
-                osk::Press::Shift => "L1",
+                osk::Press::Shift => "L2",
                 osk::Press::Char(' ') => "triangle",
                 osk::Press::Delete => "square",
-                osk::Press::Done => "Options",
+                osk::Press::Done => "R2",
                 osk::Press::Char(_) => "",
             };
             let (lw, gw) = (f.width(on, size, &k.label), button_glyph(None, f, pad, 0.0, 0.0, kh * 0.45, t.dim));

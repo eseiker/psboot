@@ -770,8 +770,8 @@ fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool, text
                     false
                 }
                 (1, 0x110..=0x117, _) | (1, _, 0) => false,
-                // Enter, options.
-                (1, 28 | 96 | 0x13b, _) => {
+                // Enter, options, R2.
+                (1, 28 | 96 | 0x13b | 0x139, _) => {
                     done = Some(Some(std::mem::take(&mut s)));
                     false
                 }
@@ -792,12 +792,12 @@ fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool, text
                     put(&mut s, &mut at, ' ');
                     true
                 }
-                // The caret: arrows, Home, End on a keyboard; L2, R2 on a pad.
-                (1, 105 | 0x138, _) => {
+                // The caret: arrows, Home, End on a keyboard; L1, R1 on a pad.
+                (1, 105 | 0x136, _) => {
                     at = at.saturating_sub(1);
                     true
                 }
-                (1, 106 | 0x139, _) => {
+                (1, 106 | 0x137, _) => {
                     at = (at + 1).min(s.chars().count());
                     true
                 }
@@ -814,8 +814,8 @@ fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool, text
                     press = true;
                     false
                 }
-                // L1, R1.
-                (1, 0x136 | 0x137, _) => {
+                // L2.
+                (1, 0x138, _) => {
                     osk.shift = !osk.shift;
                     true
                 }
