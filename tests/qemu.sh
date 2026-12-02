@@ -373,7 +373,9 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
     if [[ "$args" == *psboot.entry=* ]]; then
         :
     elif [ "$ui" = serial ]; then
-        t serial-keys "$W/console" '\x1b[B\r' || ok=$?
+        local sk
+        IFS='|' read -ra sk <<<"${SERIAL_KEYS:-\x1b[B\r}"
+        t serial-keys "$W/console" "${sk[@]}" || ok=$?
     else
         TYPE="${TYPE:-}" POINT="${POINT:-}" STEPS="${STEPS:-}" t qemu-shots "$W/qmp" "$W/serial" "$OUT/$name" $keys || ok=$?
     fi
@@ -400,8 +402,14 @@ run uki "PSBOOT-QEMU-FINAL.*psboot-test=uki-entry" "psboot.root=LABEL=KESP"
 grep -aq "psboot: addon test.psb" "$OUT/uki.log" && grep -aq "psboot: addon other.psb left out: its modules are for 0.0-other" "$OUT/uki.log" ||
     { echo "uki: addons"; grep -a "psboot: addon" "$OUT/uki.log"; exit 1; }
 if [ "$ARCH" != aarch64 ]; then
-    run fb "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
-    run kms "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.ui=kms"
+    # C takes a command and shows its output; Esc goes back to the menu, which has no countdown then.
+    KEYS=c STEPS='psboot: Command?:=uname,ret;psboot: $ uname:ret;psboot: Command?:esc;psboot: Command?:ret' \
+        run fb "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
+    grep -aq 'psboot: \$ uname' "$OUT/fb.log" || { echo "fb: no command"; exit 1; }
+    # E edits the entry's kernel arguments: some at the start, some at the end.
+    KEYS=e STEPS="psboot: editing the kernel arguments:home,=psboot-test.first=1 ,end,= psboot-test.edited=1,ret" \
+        run kms "PSBOOT-QEMU-FINAL psboot-test.first=1 .*psboot-test=final.* psboot-test.edited=1" \
+        "psboot.root=LABEL=kroot psboot.ui=kms"
     # Any entry but the highlighted one; the theme from the ESP, whose tile it looks for.
     POINT=1 run pointer "PSBOOT-QEMU-FINAL.*psboot-test=(own|unsigned|uki-entry|uki-type2)" "psboot.root=LABEL=kroot psboot.theme=classic"
     grep -aq "psboot: themes: classic" "$OUT/pointer.log" || { echo "pointer: no theme from the ESP"; exit 1; }
@@ -463,7 +471,17 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
     [ -e "$PSBOOT_OUT/$MINIMAL.initrd" ] || MINIMAL=psboot-$ARCH
     pc_disk
     [ -z "${OVMF:-}" ] || FW=pc run pc "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
-    FW=board run board "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
+    # C takes commands and shows their output; sh opens the shell, and leaving it goes back to the menu,
+    # without a countdown now; there set and save write psboot/config (the net run below boots with it), and
+    # GRUB's commands boot the kernel typed. SERIAL_KEYS: keys, then the text to wait for and the keys, and so on.
+    SERIAL_KEYS="c|Command|echo psboot \$((6 * 7))\\n|psboot 42|sh\\n|dropping|exit\\n|Arrows:|c|Command|"
+    SERIAL_KEYS+="set wait=1 psboot-test.config=1\\n|psboot: \$ set|save\\n|psboot: \$ save|"
+    SERIAL_KEYS+="root LABEL=pcroot\\n|psboot: \$ root|linux /boot/vmlinuz console=$CON psboot-test=typed\\n|"
+    SERIAL_KEYS+="psboot: \$ linux|initrd /boot/final.img\\n|psboot: \$ initrd|boot\\n"
+    FW=board run board "PSBOOT-QEMU-FINAL console=$CON psboot-test=typed" ""
+    unset SERIAL_KEYS
+    grep -aq "psboot: dropping to a shell" "$OUT/board.log" || { echo "board: no shell"; exit 1; }
+    grep -aq "psboot/config on .*: psboot.wait=1 psboot-test.config=1" "$OUT/board.log" || { echo "board: not saved"; exit 1; }
     grep -aq "psboot: addon psboot-$ARCH-bt.psb" "$OUT/board.log" ||
         { echo "board: no Bluetooth addon"; grep -a "psboot: addon" "$OUT/board.log"; exit 1; }
     # Network boot: the wired drivers from the addon on the disk, the
@@ -477,7 +495,8 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
         echo "loader/entries/net-$v.conf" >> "$W/http/entries.txt"
     done
     "$BUSYBOX" httpd -f -p 127.0.0.1:8088 -h "$W/http" &
-    NET=http://10.0.2.2:8088/entries.txt FW=board run net "PSBOOT-QEMU-FINAL.*psboot-test=net-2" "psboot.root=net psboot.entry=net-2"
+    NET=http://10.0.2.2:8088/entries.txt FW=board run net "PSBOOT-QEMU-FINAL.*psboot-test=net-2.* psboot-test.config=1" \
+        "psboot.root=net psboot.entry=net-2"
     kill $!
     grep -aq "psboot: network: entries from http://10.0.2.2:8088/entries.txt" "$OUT/net.log" ||
         { echo "net: no entries from the network"; grep -a "psboot: \(addon\|network\)" "$OUT/net.log"; exit 1; }

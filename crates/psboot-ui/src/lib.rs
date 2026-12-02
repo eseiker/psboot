@@ -5,7 +5,7 @@
 use osk::{Osk, Press};
 use pointer::{Act, Cursor};
 pub use psboot_core::icon::Look;
-use psboot_core::{cmdline, log, name};
+use psboot_core::{log, option};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -37,6 +37,8 @@ pub struct Item {
     pub tool: bool,
     /// Grey: not connected.
     pub off: bool,
+    /// Triangle or E returns [`Choice::Edit`] for it.
+    pub edit: bool,
 }
 
 pub enum Choice {
@@ -46,6 +48,8 @@ pub enum Choice {
     Shell,
     /// Esc or circle, when [`choose`] was asked to go back.
     Back,
+    /// An entry's options, to change before it boots.
+    Edit(usize),
 }
 
 /// The menu's modules, loading in the background.
@@ -154,6 +158,7 @@ enum Key {
     Boot,
     Shell,
     Back,
+    Edit,
     Other,
 }
 
@@ -177,7 +182,10 @@ fn key(kind: u16, code: u16, value: i32) -> Option<Key> {
             107 | 109 => Key::Last,
             // Enter, keypad Enter, cross, options.
             28 | 96 | 0x130 | 0x13b => Key::Boot,
-            46 => Key::Shell,
+            // C, square.
+            46 | 0x134 => Key::Shell,
+            // E, triangle.
+            18 | 0x133 => Key::Edit,
             // Esc, circle, Back.
             1 | 0x131 | 158 => Key::Back,
             _ => Key::Other,
@@ -230,6 +238,7 @@ fn term_keys(b: &[u8]) -> Vec<Key> {
             }
             [b'\r' | b'\n', ..] => Key::Boot,
             [b'c', ..] => Key::Shell,
+            [b'e', ..] => Key::Edit,
             [0x1b] => Key::Back,
             _ => Key::Other,
         };
@@ -342,8 +351,10 @@ fn draw(tty: &mut File, title: &str, items: &[Item], sel: usize, left: Option<u6
     s += "\x1b[K\n";
     let keys = if back {
         "Arrows: choose   Enter or cross: pick   Esc or circle: back"
+    } else if items.get(sel).is_some_and(|i| i.edit) {
+        "Arrows: choose   Enter, cross or options: boot   e or triangle: edit   c or square: commands"
     } else {
-        "Arrows: choose   Enter, cross or options: boot   c: shell (keyboard)"
+        "Arrows: choose   Enter, cross or options: boot   c or square: commands"
     };
     s += &fit(&format!("  {keys}"), cols);
     s += "\x1b[K\n\x1b[K\n";
@@ -413,8 +424,7 @@ struct Out {
 
 impl Out {
     fn open(tty: File) -> Out {
-        let key = format!("{}.ui=", name());
-        let ui = cmdline().split_whitespace().find_map(|a| a.strip_prefix(&key).map(String::from));
+        let ui = option("ui");
         let order: &[&str] = match ui.as_deref() {
             Some("text") => &[],
             Some("kms") => &["kms", "fb"],
@@ -501,12 +511,12 @@ impl Out {
         }
     }
 
-    /// `typed`: what to show of the text so far; None: no field, a message only.
+    /// `typed`: what to show of the text so far and where the caret is; None: no field, a message only.
     fn prompt(
         &mut self,
         title: &str,
         label: &str,
-        typed: Option<&str>,
+        typed: Option<(&str, usize)>,
         note: &str,
         osk: Option<&Osk>,
         cur: &Cursor,
@@ -519,11 +529,37 @@ impl Out {
                 self.point(cur);
             }
             None => {
+                let (t, at) = typed.unwrap_or_default();
+                let (a, b) = t.split_at(byte(t, at));
                 let s = format!(
-                    "\x1b[H\x1b[J\n  {title}\n\n  {label}\n\n  {}\n\n  {note}\n",
-                    typed.unwrap_or("").replace('•', "*")
-                );
+                    "\x1b[H\x1b[J\n  {title}\n\n  {label}\n\n  {a}\x1b[7m{}\x1b[0m{}\n\n  {note}\n",
+                    b.chars().next().unwrap_or(' '),
+                    b.chars().skip(1).collect::<String>()
+                )
+                .replace('•', "*");
                 let _ = self.tty.write_all(s.as_bytes());
+            }
+        }
+    }
+
+    /// Text to read, from row `first`; the first row shown and the rows a page holds.
+    fn page(&mut self, title: &str, head: &str, text: &str, first: usize) -> (usize, usize) {
+        match &mut self.pic {
+            Some(p) => {
+                let r =
+                    look::page(&mut p.base, &mut p.f, &mut p.cache, &p.theme, title, head, text, first, look::READING);
+                self.point(&Cursor::new(0, 0));
+                r
+            }
+            None => {
+                let (rows, _) = size(&self.tty);
+                let per = rows.saturating_sub(6).max(1);
+                let lines: Vec<&str> = text.lines().collect();
+                let first = first.min(lines.len().saturating_sub(per));
+                let shown = lines.iter().skip(first).take(per).map(|l| format!("  {l}\n")).collect::<String>();
+                let s = format!("\x1b[H\x1b[J\n  {title}: {head}\n\n{shown}");
+                let _ = self.tty.write_all(s.as_bytes());
+                (first, per)
             }
         }
     }
@@ -605,7 +641,8 @@ pub fn choose(
                 Key::Shell => picked = Some(Choice::Shell),
                 Key::Back if back => picked = Some(Choice::Back),
                 Key::Back => {}
-                Key::Other => {}
+                Key::Edit if sel < n && items[sel].edit => picked = Some(Choice::Edit(sel)),
+                Key::Edit | Key::Other => {}
             }
         }
         if let Some(p) = picked {
@@ -672,41 +709,109 @@ pub fn tell(title: &str, label: &str, note: &str) {
     quiet(was);
 }
 
+/// Text to read on the screen, from its end, scrolled with the arrows or d-pad and a page at a time with
+/// L1 and R1, until Enter, Esc or a pad's button; on the console, only printed.
+pub fn show(title: &str, head: &str, text: &str) {
+    let tty = if connected() { OpenOptions::new().write(true).open(TTY).ok() } else { None };
+    let Some(tty) = tty else {
+        println!("{text}");
+        return;
+    };
+    let was = QUIET.load(Ordering::Relaxed);
+    quiet(true);
+    let mut out = Out::open(tty);
+    let mut inputs = Inputs(vec![], None);
+    let mut no_cursor = Cursor::new(0, 0);
+    let (mut first, mut dirty, mut per) = (usize::MAX, true, 1);
+    'read: loop {
+        if dirty {
+            (first, per) = out.page(title, head, text, first);
+            dirty = false;
+        }
+        inputs.scan();
+        for (kind, code, v) in inputs.events(Duration::from_millis(100), &mut no_cursor).0 {
+            let before = first;
+            match (kind, code, v) {
+                (1, _, 0) => {}
+                (1, 1 | 28 | 96 | 158 | 0x130 | 0x131 | 0x13b | 0x139, _) => break 'read,
+                // L1, Page Up; R1, Page Down.
+                (1, 0x136 | 104, _) => first = first.saturating_sub(per),
+                (1, 0x137 | 109, _) => first += per,
+                _ => match key(kind, code, v) {
+                    Some(Key::Up) => first = first.saturating_sub(1),
+                    Some(Key::Down) => first += 1,
+                    Some(Key::First) => first = 0,
+                    Some(Key::Last) => first = usize::MAX,
+                    _ => {}
+                },
+            }
+            dirty |= first != before;
+        }
+    }
+    out.done();
+    quiet(was);
+}
+
 /// A passphrase typed on a keyboard: on the screen when there is one,
 /// else on the console; None for Esc.
 pub fn ask(title: &str, label: &str, note: &str) -> Option<String> {
-    ask_as(title, label, note, false)
+    ask_as(title, label, note, false, "")
 }
 
 /// The same for text that is shown as it is typed, such as a network's name.
 pub fn ask_text(title: &str, label: &str, note: &str) -> Option<String> {
-    ask_as(title, label, note, true)
+    ask_as(title, label, note, true, "")
 }
 
-fn ask_as(title: &str, label: &str, note: &str, shown: bool) -> Option<String> {
+/// Shown text to change, starting as `text`.
+pub fn edit(title: &str, label: &str, note: &str, text: &str) -> Option<String> {
+    ask_as(title, label, note, true, text)
+}
+
+fn ask_as(title: &str, label: &str, note: &str, shown: bool, text: &str) -> Option<String> {
     if connected()
         && let Ok(tty) = OpenOptions::new().write(true).open(TTY)
     {
         let was = QUIET.load(Ordering::Relaxed);
         quiet(true);
-        let typed = ask_screen(tty, title, label, note, shown);
+        let typed = ask_screen(tty, title, label, note, shown, text);
         quiet(was);
         return typed;
     }
-    ask_console(label, note, shown)
+    ask_console(label, note, shown, text)
 }
 
-fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool) -> Option<String> {
+/// The byte offset of char `at`.
+fn byte(s: &str, at: usize) -> usize {
+    s.char_indices().nth(at).map_or(s.len(), |(b, _)| b)
+}
+
+fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool, text: &str) -> Option<String> {
     let mut out = Out::open(tty);
     let mut inputs = Inputs(vec![], None);
     let mut cur = out.cursor();
-    let (mut s, mut shift, mut osk, mut dirty) = (String::new(), false, Osk::default(), true);
+    let (mut s, mut shift, mut osk, mut dirty) = (text.to_string(), false, Osk::default(), true);
+    // The caret, in chars.
+    let mut at = s.chars().count();
     let done = loop {
         if dirty {
             let typed = if shown { s.clone() } else { "•".repeat(s.chars().count()) };
-            out.prompt(title, label, Some(&typed), note, Some(&osk), &cur, look::TYPING);
+            let keys = if text.is_empty() { look::TYPING } else { look::EDITING };
+            out.prompt(title, label, Some((&typed, at)), note, Some(&osk), &cur, keys);
             dirty = false;
         }
+        let put = |s: &mut String, at: &mut usize, c: char| {
+            s.insert(byte(s, *at), c);
+            *at += 1;
+        };
+        let back = |s: &mut String, at: &mut usize| {
+            if *at == 0 {
+                return false;
+            }
+            *at -= 1;
+            s.remove(byte(s, *at));
+            true
+        };
         inputs.scan();
         let (mut done, mut press) = (None, false);
         let (events, acts) = inputs.events(Duration::from_millis(100), &mut cur);
@@ -729,8 +834,8 @@ fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool) -> O
                     false
                 }
                 (1, 0x110..=0x117, _) | (1, _, 0) => false,
-                // Enter, options.
-                (1, 28 | 96 | 0x13b, _) => {
+                // Enter, options, R2.
+                (1, 28 | 96 | 0x13b | 0x139, _) => {
                     done = Some(Some(std::mem::take(&mut s)));
                     false
                 }
@@ -740,10 +845,32 @@ fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool) -> O
                     false
                 }
                 // Backspace, square.
-                (1, 14 | 0x134, _) => s.pop().is_some(),
+                (1, 14 | 0x134, _) => back(&mut s, &mut at),
+                // Delete.
+                (1, 111, _) if at < s.chars().count() => {
+                    s.remove(byte(&s, at));
+                    true
+                }
                 // Triangle.
                 (1, 0x133, _) => {
-                    s.push(' ');
+                    put(&mut s, &mut at, ' ');
+                    true
+                }
+                // The caret: arrows, Home, End on a keyboard; L1, R1 on a pad.
+                (1, 105 | 0x136, _) => {
+                    at = at.saturating_sub(1);
+                    true
+                }
+                (1, 106 | 0x137, _) => {
+                    at = (at + 1).min(s.chars().count());
+                    true
+                }
+                (1, 102, _) => {
+                    at = 0;
+                    true
+                }
+                (1, 107, _) => {
+                    at = s.chars().count();
                     true
                 }
                 // Cross.
@@ -751,13 +878,13 @@ fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool) -> O
                     press = true;
                     false
                 }
-                // L1, R1.
-                (1, 0x136 | 0x137, _) => {
+                // L2.
+                (1, 0x138, _) => {
                     osk.shift = !osk.shift;
                     true
                 }
-                (1, c, _) if typed(c, shift).is_some() => {
-                    s.extend(typed(c, shift));
+                (1, c, _) if let Some(t) = typed(c, shift) => {
+                    put(&mut s, &mut at, t);
                     true
                 }
                 _ => key(kind, code, v).map(|k| osk.step(&k)).is_some(),
@@ -766,8 +893,8 @@ fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool) -> O
         if press {
             dirty = true;
             match osk.press() {
-                Press::Char(c) => s.push(c),
-                Press::Delete => drop(s.pop()),
+                Press::Char(c) => put(&mut s, &mut at, c),
+                Press::Delete => drop(back(&mut s, &mut at)),
                 Press::Done => done = Some(Some(std::mem::take(&mut s))),
                 Press::Shift => {}
             }
@@ -780,9 +907,13 @@ fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool) -> O
     done
 }
 
-fn ask_console(label: &str, note: &str, shown: bool) -> Option<String> {
+/// `text`, if any, is kept when nothing is typed.
+fn ask_console(label: &str, note: &str, shown: bool, text: &str) -> Option<String> {
     if !note.is_empty() {
         println!("{note}");
+    }
+    if !text.is_empty() {
+        println!("Now: {text}\nEnter keeps it, or type it anew.");
     }
     print!("{label}: ");
     let _ = io::stdout().flush();
@@ -800,7 +931,10 @@ fn ask_console(label: &str, note: &str, shown: bool) -> Option<String> {
     }
     println!();
     match read {
-        Ok(n) if n > 0 => Some(line.trim_end_matches(['\n', '\r']).to_string()),
+        Ok(n) if n > 0 => Some(match line.trim_end_matches(['\n', '\r']) {
+            "" => text.to_string(),
+            l => l.to_string(),
+        }),
         _ => None,
     }
 }
@@ -818,14 +952,15 @@ mod tests {
         assert_eq!(key(3, 0x11, 0), None);
         assert_eq!(key(3, 0x01, 200), None);
         assert_eq!(key(1, 0x130, 1), Some(Key::Boot));
-        assert_eq!(key(1, 0x133, 1), Some(Key::Other));
+        assert_eq!((key(1, 0x133, 1), key(1, 18, 1)), (Some(Key::Edit), Some(Key::Edit)));
         assert_eq!((key(1, 1, 1), key(1, 0x131, 1)), (Some(Key::Back), Some(Key::Back)));
         assert_eq!(term_keys(b"\x1b"), [Key::Back]);
         assert_eq!(key(3, 0x10, 1), Some(Key::Right));
+        assert_eq!((key(1, 46, 1), key(1, 0x134, 1)), (Some(Key::Shell), Some(Key::Shell)));
         assert_eq!(key(1, 0x110, 1), None);
         assert_eq!(
-            term_keys(b"\x1b[B\x1bOA\x1b[C\rcx"),
-            [Key::Down, Key::Up, Key::Right, Key::Boot, Key::Shell, Key::Other]
+            term_keys(b"\x1b[B\x1bOA\x1b[C\rcex"),
+            [Key::Down, Key::Up, Key::Right, Key::Boot, Key::Shell, Key::Edit, Key::Other]
         );
     }
 

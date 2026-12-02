@@ -154,7 +154,14 @@ impl Feature for Network {
             (None, _) => "No cable".into(),
         };
         let look = Look::system("wired", "Wired network", COLOR);
-        Some(ui::Item { title: "Wired network".into(), root, look, tool: true, off: wired.is_none() })
+        Some(ui::Item {
+            title: "Wired network".into(),
+            root,
+            look,
+            tool: true,
+            off: wired.is_none(),
+            ..Default::default()
+        })
     }
 
     fn picked(&self, _p: &'static dyn Platform, title: &str) -> Vec<Root> {

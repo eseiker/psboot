@@ -3,6 +3,7 @@
 //! needs on top is its [`Platform`].
 #[cfg(feature = "bt")]
 mod bluetooth;
+mod commands;
 #[cfg(feature = "net")]
 mod network;
 #[cfg(feature = "wifi")]
@@ -15,6 +16,7 @@ pub use psboot_ui as ui;
 
 use disk::Root;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::thread::sleep;
@@ -27,6 +29,9 @@ pub fn fail(msg: impl std::fmt::Display) -> ! {
     unsafe { libc::tcdrain(1) };
     exit(1)
 }
+
+/// Marks that the menu was shown before, by this initramfs.
+const AGAIN: &str = "/tmp/psboot-again";
 
 /// root= by its node, for a host that boots the entry on this kernel and
 /// these disks: udev names unkernel's (wd*) by neither UUID nor label.
@@ -76,7 +81,8 @@ pub fn opts(prefix: &str) -> Opts {
     };
     for arg in cmdline().split_whitespace() {
         let (k, v) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
-        match (k.strip_prefix(prefix).and_then(|k| k.strip_prefix('.')), v) {
+        let own = k.strip_prefix(prefix).and_then(|k| k.strip_prefix('.'));
+        match (own.or_else(|| k.strip_prefix("psboot.")), v) {
             (Some("root"), Some(v)) => o.root = Some(v.into()),
             (Some("entry"), Some(v)) => o.entry = Some(v.into()),
             (Some("menu"), Some(v)) => o.menu = v.parse().unwrap_or(o.menu),
@@ -108,7 +114,7 @@ pub struct Boot {
     pub title: String,
     pub kernel: PathBuf,
     pub initrd: PathBuf,
-    /// The entry's own, then `extra`.
+    /// The entry's own, then `extra`; or as edited in the menu.
     pub options: Vec<String>,
     /// Kernel arguments from the boot loader's command line and the platform.
     pub extra: Vec<String>,
@@ -322,7 +328,10 @@ pub fn unlock(title: &str) -> bool {
 
 enum Pick {
     Entry(PathBuf, String),
+    /// The same, its kernel arguments to change first.
+    Edit(PathBuf, String),
     Unlock,
+    Commands,
     Feature(&'static dyn Feature),
     Again,
     Default,
@@ -332,12 +341,15 @@ enum Pick {
 fn menu(p: &dyn Platform, roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick {
     let mut items = vec![];
     let mut at = vec![];
+    // Locked down, the kernel's arguments stay as signed.
+    let edit = !kexec::locked_down();
     for r in roots {
         for (n, e) in r.entries.iter().enumerate() {
             items.push(ui::Item {
                 title: e.title.clone(),
                 root: r.name.clone(),
                 look: e.look.clone(),
+                edit,
                 ..Default::default()
             });
             at.push((r.dev.clone(), (n + 1).to_string()));
@@ -377,7 +389,11 @@ fn menu(p: &dyn Platform, roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick
             let (d, n) = at[i].clone();
             Pick::Entry(d, n)
         }
-        ui::Choice::Shell => fail("shell from the boot menu"),
+        ui::Choice::Edit(i) => {
+            let (d, n) = at[i].clone();
+            Pick::Edit(d, n)
+        }
+        ui::Choice::Shell => Pick::Commands,
         ui::Choice::Back => Pick::Again,
     }
 }
@@ -401,7 +417,7 @@ fn power_menu(p: &dyn Platform) -> Pick {
 
 /// Boots. Returns only by exiting, for the init to drop to a shell.
 pub fn run(p: &'static dyn Platform) -> ! {
-    let o = opts(p.prefix());
+    let mut o = opts(p.prefix());
     if kexec::locked_down() {
         log!("locked down (Secure Boot): kexec boots only signed kernels");
     }
@@ -413,6 +429,8 @@ pub fn run(p: &'static dyn Platform) -> ! {
     fs::create_dir_all(MNT).ok();
     lvm::activate();
     let mut roots = disk::scan(&mut |m| features().iter().for_each(|f| f.scanning(m)));
+    // With psboot/config, found on the way.
+    o = opts(p.prefix());
     features().iter().for_each(|f| f.scanned(p));
     roots.extend(features().iter().flat_map(|f| f.roots()));
     if net {
@@ -424,17 +442,29 @@ pub fn run(p: &'static dyn Platform) -> ! {
     }
     let args = p.scanned(&roots);
     let mut want = o.entry.clone().unwrap_or_else(|| "1".into());
+    let mut edited = None;
     if let Some(mut s) = screen {
         let mut devs: Vec<PathBuf> = vec![dev.clone()];
         devs.extend(roots.iter().map(|r| r.dev.clone()).filter(|d| *d != dev));
         psboot_core::firmware::from(&devs);
         features().iter().for_each(|f| f.start(p));
-        let mut secs = Some(o.menu);
+        // Back from the shell: no countdown.
+        let again = Path::new(AGAIN).exists();
+        fs::write(AGAIN, "").ok();
+        let mut secs = (!again).then_some(o.menu);
         while s.up() {
             match menu(p, &roots, &dev, secs) {
                 Pick::Entry(d, n) => {
                     (dev, want) = (d, n);
                     break;
+                }
+                Pick::Edit(d, n) => {
+                    edited = edit(p, &o, &args, &d, &n);
+                    if edited.is_some() {
+                        (dev, want) = (d, n);
+                        break;
+                    }
+                    secs = None;
                 }
                 Pick::Unlock => {
                     if unlock(p.title()) {
@@ -448,16 +478,20 @@ pub fn run(p: &'static dyn Platform) -> ! {
                     roots.extend(f.picked(p, p.title()));
                     secs = None;
                 }
+                Pick::Commands => {
+                    commands::run(p, &o);
+                    // What `set` changed.
+                    o = opts(p.prefix());
+                    want = o.entry.clone().unwrap_or_else(|| "1".into());
+                    secs = None;
+                }
                 Pick::Again => secs = None,
                 Pick::Default => break,
             }
         }
     }
     psboot_core::firmware::release();
-    // A read-only device (LVM, LUKS) cannot replay a journal.
-    disk::mount(&dev, libc::MS_RDONLY)
-        .or_else(|_| disk::peek(&dev))
-        .unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
+    mount(&dev).unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
     if o.shell {
         fail(format!("{}.shell is set; root is mounted on /mnt", p.prefix()));
     }
@@ -468,22 +502,20 @@ pub fn run(p: &'static dyn Platform) -> ! {
         f.fetch(&dev, &bls::entry_files(e)).unwrap_or_else(|e| fail(e));
     }
     let (kernel, initrd) = bls::boot_files(conf, e).unwrap_or_else(|e| fail(e));
-    let mut options = bls::options(e);
-    let key = |a: &str| a.split_once('=').map_or(a, |(k, _)| k).to_string();
-    let given = |a: &String| o.pass.iter().any(|x| key(x) == key(a));
-    let mut extra = vec![];
-    for a in o.pass.iter().chain(args.iter().filter(|a| !given(a))) {
-        if !options.contains(a) && !extra.contains(a) {
-            extra.push(a.clone());
+    let (options, extra) = match edited {
+        Some(a) => {
+            log!("kernel arguments as edited: {}", a.join(" "));
+            (a, vec![])
         }
-    }
-    if !options.iter().chain(&extra).any(|a| a.starts_with("root=")) {
-        extra.extend(disk::gpt_auto_root(&dev));
-    }
-    options.extend(extra.iter().cloned());
+        None => arguments(&o, &args, &dev, bls::options(e)),
+    };
     let spec = roots.iter().find(|r| r.dev == dev).map_or_else(|| dev.display().to_string(), |r| r.spec.clone());
-    let mut b =
-        Boot { spec, id: bls::entry_id(conf, e), title: bls::title(conf, e), dev, kernel, initrd, options, extra };
+    let b = Boot { spec, id: bls::entry_id(conf, e), title: bls::title(conf, e), dev, kernel, initrd, options, extra };
+    launch(p, &o, b, conf)
+}
+
+/// Kexecs `b`, `what` named in errors: an entry's file.
+fn launch(p: &dyn Platform, o: &Opts, mut b: Boot, what: &Path) -> ! {
     p.prepare(&mut b);
     p.before_kexec(&b);
     log!("booting {}", b.title);
@@ -500,7 +532,7 @@ pub fn run(p: &'static dyn Platform) -> ! {
         let err = psboot_core::handoff::boot(port, &b.kernel, &initrd, &cmdline, &stop).unwrap_err();
         #[cfg(not(feature = "handoff"))]
         let err = format!("built without handoff, for port {port}");
-        fail(format!("cannot hand {} to the host: {err}", conf.display()))
+        fail(format!("cannot hand {} to the host: {err}", what.display()))
     }
     let (uefi, cmdline) = once(p, o.uefi, cmdline);
     let (kernel, initrd, cmdline) =
@@ -517,7 +549,48 @@ pub fn run(p: &'static dyn Platform) -> ! {
             b.kernel.display()
         ));
     }
-    fail(format!("kexec failed for {}: {err}", conf.display()))
+    fail(format!("kexec failed for {}: {err}", what.display()))
+}
+
+/// A read-only device (LVM, LUKS) cannot replay a journal.
+pub(crate) fn mount(dev: &Path) -> io::Result<()> {
+    disk::mount(dev, libc::MS_RDONLY).or_else(|_| disk::peek(dev))
+}
+
+/// The entry's kernel arguments, and after them the extra ones: from the boot
+/// loader's command line, the platform's `args`, and root= if none.
+fn arguments(o: &Opts, args: &[String], dev: &Path, mut options: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let key = |a: &str| a.split_once('=').map_or(a, |(k, _)| k).to_string();
+    let given = |a: &String| o.pass.iter().any(|x| key(x) == key(a));
+    let mut extra = vec![];
+    for a in o.pass.iter().chain(args.iter().filter(|a| !given(a))) {
+        if !options.contains(a) && !extra.contains(a) {
+            extra.push(a.clone());
+        }
+    }
+    if !options.iter().chain(&extra).any(|a| a.starts_with("root=")) {
+        extra.extend(disk::gpt_auto_root(dev));
+    }
+    options.extend(extra.iter().cloned());
+    (options, extra)
+}
+
+/// The kernel arguments entry `want` on `dev` would boot with, as changed on the screen; None to go back.
+fn edit(p: &dyn Platform, o: &Opts, args: &[String], dev: &Path, want: &str) -> Option<Vec<String>> {
+    if let Err(e) = mount(dev) {
+        log!("cannot mount {}: {e}", dev.display());
+        return None;
+    }
+    let list = bls::entries();
+    let now = bls::pick(&list, want)
+        .ok()
+        .map(|(c, e)| (bls::title(c, e), arguments(o, args, dev, bls::options(e)).0.join(" ")));
+    disk::umount(c"/mnt");
+    let (title, now) = now?;
+    log!("editing the kernel arguments of {title}");
+    let label = format!("Kernel arguments for {title}");
+    let typed = ui::edit(p.title(), &label, "For this boot only", &now)?;
+    Some(typed.split_whitespace().map(String::from).collect())
 }
 
 /// The root's DIR/once (see psboot_core::efi::once) on top of `uefi` and
@@ -531,7 +604,7 @@ fn once(p: &dyn Platform, mut uefi: bool, cmdline: String) -> (bool, String) {
     let at = out.iter().position(|a| *a == "--").unwrap_or(out.len());
     let mut more = vec![];
     for a in args.split_whitespace() {
-        match a.strip_prefix(p.prefix()).and_then(|k| k.strip_prefix(".uefi=")) {
+        match [p.prefix(), "psboot"].iter().find_map(|x| a.strip_prefix(x)?.strip_prefix(".uefi=")) {
             Some(v) => uefi = v != "0",
             None => more.push(a),
         }

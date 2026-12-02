@@ -94,13 +94,14 @@ pub fn run(qmp: &str, serial: &str, out: &str, keys: Option<&str>) -> Result {
     Ok(())
 }
 
-/// Lower-case letters, digits, space, - and .
+/// Lower-case letters, digits, space, -, . and =
 fn type_text(q: &mut Qmp, text: &str) -> Result {
     for c in text.chars() {
         let k = match c {
             ' ' => "spc".to_string(),
             '-' => "minus".into(),
             '.' => "dot".into(),
+            '=' => "equal".into(),
             c => c.to_string(),
         };
         q.key(&k)?;

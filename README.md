@@ -25,8 +25,18 @@ PS5 stage-1 (`ps5boot`) is psboot with the PS5's part on top.
   `grubx64.efi` next to it, signed with a key enrolled with `mokutil`), it
   boots that distribution's signed kernels. psboot says when it refuses one.
 - The menu: every root's entries as icons, the default one highlighted,
-  picked with arrows and Enter, a mouse, a touchpad or a tablet; `c` opens
-  a shell. An entry's icon is `.VolumeIcon.png`, `.svg` or `.icns` at the
+  picked with arrows and Enter, a mouse, a touchpad or a tablet; `c` or a
+  pad's square opens a command line in the same prompt (`help` lists it):
+  GRUB's `root`, `linux`, `initrd` and `boot` boot a kernel typed by hand,
+  `set`, `unset` and `save` change `psboot/config`, and any other line runs
+  by `sh` with its output shown; `sh` alone opens a shell on the console,
+  whose `exit` comes back to the menu. `psboot/config`, on the first file
+  system with a `psboot/` directory, holds kernel command line words read
+  after the kernel's own: psboot's options (`psboot.menu=3`) and kernel
+  arguments for every entry. `e` or a pad's triangle edits the entry's kernel arguments for
+  this boot (not when locked down): typed on a keyboard or the one on the
+  screen, the caret moved with the arrows, Home and End, or L1 and R1
+  (L2 is Shift, R2 Enter, as on the PS5's keyboard). An entry's icon is `.VolumeIcon.png`, `.svg` or `.icns` at the
   top of its file system, else the theme's for its os-release `ID`, else
   its os-release `LOGO`, else a letter in its `ANSI_COLOR`. Themes change
   the colours, background, fonts and icons (below). It draws on `/dev/fb0`, else through KMS; without either,
@@ -101,7 +111,7 @@ that loads it from memory hands over in its initramfs,
 
 The same file may also be put, by hand, in `psboot/connection.json` on the
 file system with the addons (`/boot/psboot/` to an OS that mounts it on
-/boot); psboot never writes networks there. To export pairings on Linux, as
+/boot); psboot never writes there and makes no pairings of its own. To export pairings on Linux, as
 root:
 
 ```sh
@@ -112,10 +122,8 @@ for f in /var/lib/bluetooth/*/*/info; do
 done | paste -sd, - | sed 's/.*/{"version": 2, "devices": [&]}/' > /boot/psboot/connection.json
 ```
 
-A paired pad connects when its PS button is pressed. The Bluetooth icon in
-the menu's corner pairs one in pairing mode (Create and PS held on a
-DualSense), and psboot keeps that pairing in `psboot/connection.json`. A
-Wi-Fi passphrase typed in the menu is for that boot only.
+A paired pad connects when its PS button is pressed. A Wi-Fi passphrase
+typed in the menu is for that boot only.
 
 With the network addon psboot also boots from an HTTP server, as PXE
 would: it takes an address by DHCP on the first link with a cable,

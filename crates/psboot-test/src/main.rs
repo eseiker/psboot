@@ -14,11 +14,11 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["cpio"] => cpio::run(),
-        ["serial-keys", socket, keys] => serial_keys(socket, keys),
+        ["serial-keys", socket, keys, ref more @ ..] if more.len() % 2 == 0 => serial_keys(socket, keys, more),
         ["qemu-shots", qmp, serial, out, ref keys @ ..] if keys.len() < 2 => {
             shots::run(qmp, serial, out, keys.first().copied())
         }
-        _ => Err("usage: psboot-test cpio < list | serial-keys <socket> <keys> | \
+        _ => Err("usage: psboot-test cpio < list | serial-keys <socket> <keys> [<text> <keys>]... | \
                   qemu-shots <qmp socket> <serial log> <out> [<key>,...]"
             .into()),
     };
@@ -65,10 +65,12 @@ fn unescape(s: &str) -> Vec<u8> {
 }
 
 /// Types keys on a QEMU serial console once psboot's menu shows there, then reads it until QEMU is gone.
-fn serial_keys(socket: &str, keys: &str) -> Result {
+fn serial_keys(socket: &str, keys: &str, more: &[&str]) -> Result {
     let mut s = connect(socket)?;
     s.set_read_timeout(Some(Duration::from_secs(1))).map_err(|e| e.to_string())?;
-    let (mut seen, mut sent, mut buf) = (Vec::new(), false, [0; 4096]);
+    let mut steps = vec![("Booting the highlighted entry", keys)];
+    steps.extend(more.chunks(2).map(|p| (p[0], p[1])));
+    let (mut seen, mut sent, mut buf) = (Vec::new(), 0, [0; 4096]);
     loop {
         let n = match s.read(&mut buf) {
             Ok(0) => break,
@@ -80,13 +82,14 @@ fn serial_keys(socket: &str, keys: &str) -> Result {
         };
         seen.extend_from_slice(&buf[..n]);
         seen.drain(..seen.len().saturating_sub(8192));
-        if !sent && seen.windows(29).any(|w| w == b"Booting the highlighted entry") {
+        if let Some((text, keys)) = steps.get(sent).filter(|(t, _)| seen.windows(t.len()).any(|w| w == t.as_bytes())) {
             sleep(Duration::from_secs(1));
             s.write_all(&unescape(keys)).map_err(|e| e.to_string())?;
-            sent = true;
+            println!("serial: {text}: {keys}");
+            (sent, seen) = (sent + 1, vec![]);
         }
     }
-    if sent { Ok(()) } else { Err("no menu on the serial console".into()) }
+    if sent == steps.len() { Ok(()) } else { Err(format!("no '{}' on the serial console", steps[sent].0)) }
 }
 
 #[cfg(test)]

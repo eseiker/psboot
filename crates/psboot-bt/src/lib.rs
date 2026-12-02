@@ -17,7 +17,7 @@ pub use trace::trace;
 
 use hid::add;
 use sdp::sdp_server;
-use sock::{Mgmt, accept, connect, listen, recv, timeout};
+use sock::{Mgmt, accept, listen, recv};
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -31,12 +31,10 @@ const PSM_CTRL: u16 = 0x11;
 const PSM_INTR: u16 = 0x13;
 
 static STATUS: Mutex<String> = Mutex::new(String::new());
-/// Pads that may connect: paired with an OS, or here.
+/// Pads that may connect: the ones with pairings.
 static PEERS: Mutex<Vec<[u8; 6]>> = Mutex::new(vec![]);
 /// Pads connected now.
 static PADS: Mutex<Vec<[u8; 6]>> = Mutex::new(vec![]);
-/// Channels hidp holds, of pads connected from here.
-static KEPT: Mutex<Vec<OwnedFd>> = Mutex::new(vec![]);
 static READY: AtomicBool = AtomicBool::new(false);
 
 /// For the menu: what Bluetooth is doing.
@@ -275,120 +273,8 @@ fn event(m: &Mgmt, index: u16) {
     }
 }
 
-/// A device nearby, found by inquiry.
-pub struct Found {
-    pub addr: [u8; 6],
-    pub name: String,
-    pub class: u32,
-}
-
-/// A Device Found event: BR/EDR peripherals (pads, keyboards, mice) only.
-fn found(p: &[u8]) -> Option<Found> {
-    let eir = p.get(14..14 + u16::from_le_bytes([*p.get(12)?, *p.get(13)?]) as usize)?;
-    let (mut name, mut class) = (String::new(), 0);
-    let mut e = eir;
-    while let [len, rest @ ..] = e
-        && *len > 0
-        && rest.len() >= *len as usize
-    {
-        let (t, d) = (rest[0], &rest[1..*len as usize]);
-        match t {
-            0x08 | 0x09 if name.is_empty() || t == 0x09 => name = String::from_utf8_lossy(d).into(),
-            0x0d if d.len() == 3 => class = u32::from_le_bytes([d[0], d[1], d[2], 0]),
-            _ => {}
-        }
-        e = &rest[*len as usize..];
-    }
-    (p[6] == 0 && class >> 8 & 0x1f == 5).then(|| Found { addr: p[..6].try_into().unwrap(), name, class })
-}
-
-/// Looks for devices in pairing mode for `secs` seconds.
-pub fn discover(secs: u64) -> io::Result<Vec<Found>> {
-    let (m, index) = adapter()?;
-    m.cmd(0x0023, index, &[1])?; // Start Discovery: BR/EDR
-    timeout(&m.0, 1);
-    let (end, mut all) = (Instant::now() + Duration::from_secs(secs), Vec::<Found>::new());
-    let mut r = [0u8; 1024];
-    while Instant::now() < end {
-        let Ok(n) = recv(&m.0, &mut r) else { continue };
-        let (op, p) = (u16::from_le_bytes([r[0], r[1]]), &r[6..n.max(6)]);
-        match op {
-            0x0012 => {
-                let Some(f) = found(p) else { continue };
-                match all.iter_mut().find(|x| x.addr == f.addr) {
-                    Some(x) if !f.name.is_empty() => x.name = f.name,
-                    Some(_) => {}
-                    None => all.push(f),
-                }
-            }
-            // The inquiry is over.
-            0x0013 if p.get(1) == Some(&0) => break,
-            _ => {}
-        }
-    }
-    let _ = m.cmd(0x0024, index, &[1]); // Stop Discovery
-    Ok(all)
-}
-
-/// Pairs with a device in pairing mode and connects it as a pad.
-pub fn pair(f: &Found) -> io::Result<Key> {
-    let (m, index) = adapter()?;
-    let peer = f.addr;
-    PEERS.lock().unwrap().push(peer);
-    let mut addr = peer.to_vec();
-    addr.push(0); // BR/EDR
-    // A key it no longer has.
-    let _ = m.cmd(0x001b, index, &[&addr[..], &[0]].concat()); // Unpair Device
-    m.cmd(0x0009, index, &[1])?; // Bondable
-    timeout(&m.0, 40);
-    let mut key = None;
-    let (status, _) = m.call(0x0019, index, &[&addr[..], &[3]].concat(), &mut |op, p| {
-        // New Link Key, for this pad.
-        if op == 0x0009 && p.len() >= 25 && p[1..7] == peer {
-            key = Some(Key { peer, kind: p[8], val: p[9..25].try_into().unwrap() });
-        }
-    })?; // Pair Device, as NoInputNoOutput
-    timeout(&m.0, 5);
-    let key = match (status, key) {
-        (0, Some(k)) => k,
-        (0, None) => return Err(io::Error::other("paired, but no key came")),
-        (4 | 8, _) => return Err(io::Error::other("it did not answer: is it still in pairing mode?")),
-        (5, _) => return Err(io::Error::other("authentication failed")),
-        (s, _) => return Err(io::Error::other(format!("pairing failed: status {s:#04x}"))),
-    };
-    // It may open its HID channels itself; else they are opened from here, as bluetoothd does.
-    for _ in 0..10 {
-        if PADS.lock().unwrap().contains(&peer) {
-            return Ok(key);
-        }
-        sleep(Duration::from_millis(200));
-    }
-    let (c, i) = (connect(PSM_CTRL, peer)?, connect(PSM_INTR, peer)?);
-    match add(&c, &i, peer) {
-        Ok(()) => connected(peer),
-        Err(_) if PADS.lock().unwrap().contains(&peer) => {}
-        Err(e) => return Err(e),
-    }
-    KEPT.lock().unwrap().extend([c, i]);
-    Ok(key)
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn found() {
-        // A DualSense: class 0x002508, its name.
-        let mut p = vec![3, 2, 1, 0x5e, 0x5a, 0xa0, 0, 0xc0, 0, 0, 0, 0];
-        let eir = [&[4, 0x0d, 0x08, 0x25, 0][..], &[20, 0x09], b"Wireless Controller"].concat();
-        p.extend((eir.len() as u16).to_le_bytes());
-        p.extend(&eir);
-        let f = super::found(&p).unwrap();
-        assert_eq!((f.addr[5], f.name.as_str(), f.class), (0xa0, "Wireless Controller", 0x2508));
-        // A phone.
-        p[17] = 0x02;
-        assert!(super::found(&p).is_none());
-    }
-
     #[test]
     fn page_scan() {
         assert_eq!(super::page_scan(), [0, 0, 2, 1, 0, 1, 0, 2, 0x12, 0, 2, 0, 2, 0x12, 0]);
