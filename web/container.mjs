@@ -57,7 +57,7 @@ async function blob(base, layer, count) {
   if (/zstd$/.test(layer.mediaType)) {
     let d;
     return body.pipeThrough(new TransformStream({
-      start: (out) => void (d = new Decompress((chunk) => out.enqueue(chunk))),
+      start: (out) => void (d = new Decompress((chunk) => out.enqueue(chunk.slice()))),
       transform: (c) => d.push(c),
       flush: () => d.push(new Uint8Array(0), true),
     }));
@@ -200,12 +200,24 @@ export async function pull({ kernel, stage, disk, ref, proxy, label, title = ref
       const m = /^\/layer\/(\d+)$/.exec(p);
       if (!m || !layers[+m[1]]) return new Response("", { status: 404 });
       const i = +m[1];
-      log(`layer ${i + 1} of ${layers.length}`);
+      log(`layer ${i + 1} of ${layers.length}: ${layers[i].mediaType}, ${layers[i].size} bytes`);
       const body = await blob(img.base, layers[i], (n) => {
         const mib = Math.floor((got += n) / 2 ** 20);
         if (mib > Math.floor((got - n) / 2 ** 20)) log(`layer ${i + 1} of ${layers.length}: ${mib} MiB downloaded`);
       });
-      return new Response(body.pipeThrough(filter(state)));
+      // An error here only cuts the guest's connection: say what it was.
+      const out = body.pipeThrough(filter(state)).getReader();
+      return new Response(new ReadableStream({
+        async pull(c) {
+          try {
+            const { done, value } = await out.read();
+            done ? c.close() : c.enqueue(value);
+          } catch (e) {
+            log(`layer ${i + 1} of ${layers.length}: ${e.message ?? e}`);
+            c.error(e);
+          }
+        },
+      }));
     },
   });
   const base = bundledBoot(kernel).initrd;

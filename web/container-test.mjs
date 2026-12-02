@@ -35,6 +35,7 @@ mkdir /r
 for a in $(cat /proc/cmdline); do case $a in root=*) r=\${a#root=} ;; esac; done
 mount -o ro "$r" /r
 echo "etc: $(ls /r/etc | tr '\\n' ' ')keep=$(cat /r/etc/keep) x: $(ls /r/opt/x | tr '\\n' ' ')$(grep ^root: /r/etc/shadow)"
+echo "big: $(sha256sum /r/opt/big | cut -c1-16)"
 echo "booted: $(cat /proc/cmdline)"
 poweroff -f
 `);
@@ -52,6 +53,9 @@ put("upper", "etc/keep", "upper\n");
 put("upper", "etc/new", "new\n");
 put("upper", "opt/x/.wh..wh..opq", "");
 put("upper", "opt/x/b", "b\n");
+// Many zstd blocks, which reach the stream in many chunks.
+const big = Buffer.concat(Array.from({ length: 12288 }, (_, i) => createHash("sha256").update(String(i)).digest()).flatMap((d) => [d, Buffer.from(d.toString("hex"))]));
+put("upper", "opt/big", big);
 const tar = (dir) => execFileSync("tar", ["--numeric-owner", "--owner=0", "--group=0", "-C", join(w, dir), "-cf", "-", "."], { maxBuffer: 1 << 28 });
 
 // The registry: an index with an amd64 and an arm64 image.
@@ -104,6 +108,7 @@ await boot({ kernel, stage1, cmdline: "psboot.root=LABEL=psb-test psboot.entry=c
 check(/booted: .*root=\/dev\/wda rw enforcing=0/.test(out), "psboot boots the entry pull wrote, root= by its node");
 check(/etc: keep new shadow keep=upper /.test(out), "upper layers win, and .wh. files remove what is below");
 check(/x: b root::20000:/.test(out), "an opaque directory hides what is below; root has no password");
+check(out.includes(`big: ${createHash("sha256").update(big).digest("hex").slice(0, 16)}`), "a zstd layer of many blocks unpacks intact");
 
 rmSync(w, { recursive: true, force: true });
 if (fails.length) {
