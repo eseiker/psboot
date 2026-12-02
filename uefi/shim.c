@@ -40,18 +40,13 @@ static void ram(u64 a, u64 e) {
   if (a < e) range(a, e - a, 1);
 }
 
-// uboot.stop=<where> with uboot.icc=<BAR2>,<BAR4> of the PS5's Salina
-// (104d:9107): there the PS5 reboots into its own OS, the only sign a PS5
-// gives before the OS draws a picture. Where, in order: shim (before U-Boot),
-// uboot (its preboot), esp (ESP mapped), efi (EFI set up by setenv -e),
-// vmlinuz (kernel loaded), bootefi (all loaded), fallback (no bootefi ran),
-// bootcmd (autoboot started). U-Boot also sets the power LED on its way
-// (icc_led). 0x4a0: ICC doorbell, 0x4a8: ICC mailbox, 0x4b0: the stop,
-// 0x4b8 and 0x4e0: icc_reboot and icc_led at ICC_FN, for U-Boot's go.
+// The PS5's power LED shows how far a boot got: U-Boot's "go ${led} <n>"
+// (the address at ICC_LED, 0 elsewhere) sends its Salina (104d:9107) the ICC
+// message of Linux's ps5_led_set_raw. ICC_DB: its doorbell (BAR2 + 0x108000),
+// ICC_MB: its mailbox (BAR4).
 #define ICC_DB 0x4a0
 #define ICC_MB 0x4a8
-#define ICC_STOP 0x4b0
-#define ICC_GO 0x4b8
+#define ICC_LED 0x4e0
 #define ICC __attribute__((section(".text.icc"), noinline))
 #define R8(a) (*(volatile u8 *)(a))
 #define R16(a) (*(volatile u16 *)(a))
@@ -90,20 +85,6 @@ static ICC void icc_send(u64 db, u64 mb, u16 id, u8 svc, u16 type, const u8 *d, 
   for (int t = 0; wait && t < 2000 && !icc_take(db, mb); t++) icc_ms(1);
 }
 
-// What Linux's icc_power_reboot sends: clear the CPU info bits, then reboot.
-ICC void icc_reboot(void) {
-  __asm__ volatile("cli");
-  u64 db = *(u64 *)ICC_DB, mb = *(u64 *)ICC_MB;
-  u8 d[5] = {0, 0, 0, 0, 0};
-  for (int t = 0; t < 20; t++) { icc_take(db, mb); icc_ms(1); }
-  icc_send(db, mb, 0x7001, 2, 0x10, d, 5, 1);
-  d[0] = 1;
-  icc_send(db, mb, 0x7002, 2, 0x10, d, 5, 1);
-  d[0] = 0; d[1] = 1; d[2] = 2; d[3] = 0; d[4] = 1;  // reboot, depth 2, hand 1
-  icc_send(db, mb, 0x7003, 4, 1, d, 5, 0);
-  for (;;) __asm__ volatile("hlt");
-}
-
 // U-Boot's "go ${led} <1..7>": the power LED's blue (1), white (2) and
 // orange (4) on or off, as Linux's ps5_led_set_raw.
 ICC long icc_led(int argc, char **argv) {
@@ -121,23 +102,41 @@ ICC long icc_led(int argc, char **argv) {
 }
 extern u8 icc_start[], icc_end[];
 
+static u32 pci32(u32 bdf, u32 reg) {
+  u32 v;
+  __asm__ volatile("outl %0, %w1" : : "a"(0x80000000 | bdf << 8 | reg), "Nd"(0xcf8));
+  __asm__ volatile("inl %w1, %0" : "=a"(v) : "Nd"(0xcfc));
+  return v;
+}
+
+// A memory BAR (64-bit ones take the next register too).
+static u64 bar(u32 bdf, u32 reg) {
+  u32 lo = pci32(bdf, reg);
+  return (lo & ~0xfUL) | ((lo & 6) == 4 ? (u64)pci32(bdf, reg + 4) << 32 : 0);
+}
+
+// On a PS5, finds the Salina and has U-Boot's go reach icc_led.
+static void salina(void) {
+  *(u64 *)ICC_DB = *(u64 *)ICC_MB = *(u64 *)ICC_LED = 0;
+  for (u32 bdf = 0; bdf < 0x10000; bdf++) {
+    u32 id = pci32(bdf, 0);
+    if ((u16)id == 0xffff) { if (!(bdf & 7)) bdf += 7; continue; }
+    if (id != 0x9107104d) continue;
+    u64 db = bar(bdf, 0x18), mb = bar(bdf, 0x20);
+    if (!db || !mb) return;
+    *(u64 *)ICC_DB = db + 0x108000; *(u64 *)ICC_MB = mb;
+    mmove((void *)ICC_FN, icc_start, icc_end - icc_start);
+    *(u64 *)ICC_LED = ICC_FN + ((u8 *)icc_led - icc_start);
+    return;
+  }
+}
+
 // Uncached, for the ICC registers.
 static void uncached(u64 *pt, u64 a) {
   u64 *pdpt = pt + 1024, g = a >> 30;
   if (g >= 1024) return;
   if (pdpt[g] & 0x80) pdpt[g] |= 0x18;
   else if (pdpt[g] & 1) ((u64 *)(pdpt[g] & ~0xfffUL))[(a >> 21) & 511] |= 0x18;
-}
-
-static u64 hex(const u8 *s, u64 *i, u64 n) {
-  u64 v = 0;
-  if (*i + 1 < n && s[*i] == '0' && (s[*i + 1] | 0x20) == 'x') *i += 2;
-  for (; *i < n; (*i)++) {
-    u8 c = s[*i] | 0x20, d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : 16;
-    if (d > 15) break;
-    v = v * 16 + d;
-  }
-  return v;
 }
 
 static u64 find_rsdp(void) {
@@ -167,7 +166,7 @@ u64 idmap(u64 *pt, u64 low_gib, u64 x, u64 y) {
 
 // The loader's command line (cmdline.txt, then the payload's one-shot part)
 // for U-Boot: kernel bootargs (as "bootargs=..." for env import) and the
-// LoaderCmdline variable; the last ps5boot.entry= also becomes
+// LoaderCmdline variable; the last psboot.uefi.entry= also becomes
 // LoaderEntryOneShot. Pointers and sizes go to 0x4c0..0x4df (BDA scratch).
 static void cmdline(u8 *bp) {
   u8 *cl = (u8 *)(BP(0x228, u32) | (u64)BP(0x0c8, u32) << 32), *cb = (u8 *)CMDBUF + 9;
@@ -177,34 +176,9 @@ static void cmdline(u8 *bp) {
   if (cl) while (cn < 2047 && cl[cn]) { cb[cn] = cl[cn]; cn++; }
   cb[cn] = 0;
   for (u64 i = 0; i < cn; i++)
-    if ((!i || cb[i - 1] == ' ') && same(cb + i, "ps5boot.entry=", 14))
-      for (i += 14, on = 0; i < cn && cb[i] != ' ' && on < 255; i++) os[on++] = cb[i];
+    if ((!i || cb[i - 1] == ' ') && same(cb + i, "psboot.uefi.entry=", 18))
+      for (i += 18, on = 0; i < cn && cb[i] != ' ' && on < 255; i++) os[on++] = cb[i];
   os[on] = 0;
-  *(u64 *)ICC_DB = *(u64 *)ICC_MB = *(u64 *)ICC_STOP = *(u64 *)ICC_GO = *(u64 *)0x4e0 = 0;
-  u32 stop = 0;
-  for (u64 i = 0; i < cn; i++) {
-    if (i && cb[i - 1] != ' ') continue;
-    if (same(cb + i, "uboot.icc=", 10)) {
-      i += 10; *(u64 *)ICC_DB = hex(cb, &i, cn) + 0x108000;
-      if (i < cn && cb[i] == ',') { i++; *(u64 *)ICC_MB = hex(cb, &i, cn); }
-    } else if (same(cb + i, "uboot.stop=", 11)) {
-      i += 11;
-      // One string: an array of pointers would need relocating.
-      const char *at = "shim uboot esp efi vmlinuz bootefi fallback bootcmd ";
-      for (u32 k = 1; *at; k++) {
-        u64 l = 0;
-        while (at[l] != ' ') l++;
-        if (same(cb + i, at, l) && (i + l == cn || cb[i + l] == ' ')) stop = k;
-        at += l + 1;
-      }
-    }
-  }
-  if (*(u64 *)ICC_MB) {
-    *(u32 *)ICC_STOP = stop;
-    mmove((void *)ICC_FN, icc_start, icc_end - icc_start);
-    *(u64 *)ICC_GO = ICC_FN + ((u8 *)icc_reboot - icc_start);
-    *(u64 *)0x4e0 = ICC_FN + ((u8 *)icc_led - icc_start);
-  }
   *(u64 *)0x4d0 = (u64)cb; *(u64 *)0x4d8 = cn;
   *(u64 *)0x4c0 = ONESHOT; *(u64 *)0x4c8 = on ? (on + 1) * 2 : 0;
 }
@@ -228,6 +202,8 @@ u64 shim_main(u8 *bp, u8 *ub, u8 *ub_end) {
   if (!rdsz) rd = 0;
   *(u64 *)0x4f0 = rd; *(u64 *)0x4f8 = rdsz;
   *(u32 *)0x4e8 = BP(0x23c, u32) == 5;  // U-Boot preboot: PS5 (no USB start, no delay)
+  if (BP(0x23c, u32) == 5) salina();
+  else *(u64 *)ICC_DB = *(u64 *)ICC_MB = *(u64 *)ICC_LED = 0;
   nholes = 0;
   u64 rda = rd & ~0xfffUL, rde = (rd + rdsz + 0xfff) & ~0xfffUL;
   if (rdsz && rde <= RESV) hole[nholes++] = (typeof(hole[0])){rda, rde, 2};
@@ -270,9 +246,5 @@ u64 shim_main(u8 *bp, u8 *ub, u8 *ub_end) {
   u64 *gdt = (u64 *)(GDT_DESC + 0x10);
   gdt[2] = 0x00cf9b000000ffffUL; gdt[3] = 0x00cf93000000ffffUL; gdt[4] = gdt[3]; gdt[9] = 0x00af9b000000ffffUL;
   *(u16 *)GDT_DESC = 12 * 8 - 1; *(u64 *)(GDT_DESC + 2) = (u64)gdt;
-  if (mb && *(u32 *)ICC_STOP == 1) {
-    __asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
-    icc_reboot();
-  }
   return cr3;
 }

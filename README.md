@@ -201,14 +201,11 @@ real init. At shutdown, the unit copies the `VarToFile` variable, without its
 first 4 bytes, to `ubootefi.var` next to the script. The OS needs no changes;
 other inits than systemd have to copy the file themselves.
 
-A PS5 shows nothing until the OS's amdgpu does. To find where it stops,
-`uboot.stop=<where>` with `uboot.icc=<BAR2>,<BAR4>` of its Salina (104d:9107)
-has the shim reboot it into the PS5 OS at that point: `shim` (before U-Boot),
-`uboot` (after its init), `bootcmd` (autoboot started), `esp` (ESP mapped), `efi` (EFI set up), `vmlinuz`,
-`bootefi` (all loaded) or `fallback` (no `bootefi` ran). With `uboot.icc=`, U-Boot also
-sets the power LED on its way, so one boot shows where it stopped: blue (preboot),
-white (bootcmd), orange (ESP found), blue+white (blkmap created), blue+orange
-(ESP mapped), white+orange (EFI set up), all three (bootefi), off (fallback).
+A PS5 shows nothing until the OS's amdgpu does, so on a PS5 U-Boot shows its
+steps on the power LED (through the Salina's ICC, which the shim finds): blue
+(preboot), white (bootcmd), orange (ESP found), blue+white (blkmap created),
+blue+orange (ESP mapped), white+orange (EFI set up), all three (bootefi), off
+(no bootefi ran). A hang leaves the colour of the last step.
 
 ## In a browser
 
