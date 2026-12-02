@@ -64,7 +64,10 @@ jobs:
         run: |
           RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release -p psboot --target x86_64-unknown-linux-gnu
           bash build/hostap.sh work/hostap
+          rustup target add x86_64-unknown-none
           sh uefi/build.sh work/uboot-shim
+          # The PS5 build (ps5-bootc makes it): that it compiles.
+          UBOOT_BIN=/dev/null cargo build -q --locked --release --manifest-path uefi/Cargo.toml --target x86_64-unknown-none --features ps5
           mkdir -p work/fedora/usr/lib
           sudo cp -r "$(sudo podman image mount quay.io/fedora/fedora-bootc:45)/usr/lib/modules" work/fedora/usr/lib/
           sudo chown -R "$USER" work/fedora
