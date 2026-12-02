@@ -362,8 +362,8 @@ pub const TYPING: &[Hint] = &[("cross", "", "type"), ("Options", "Enter", "OK"),
 /// A message to read.
 pub const TELL: &[Hint] = &[("cross", "Enter", "OK"), ("circle", "Esc", "back")];
 
-/// A passphrase being typed, one dot per character, and a keyboard on the
-/// screen with `osk`; with `typed` None, `label` and `note` alone. `keys`
+/// What is being typed (a passphrase as dots), and a keyboard on the screen
+/// with `osk`; with `typed` None, `label` and `note` alone. `keys`
 /// along the bottom. Returns the keyboard's keys' boxes.
 pub fn prompt(
     c: &mut Canvas,
@@ -372,7 +372,7 @@ pub fn prompt(
     t: &Theme,
     title: &str,
     label: &str,
-    typed: Option<usize>,
+    typed: Option<&str>,
     note: &str,
     osk: Option<&Osk>,
     keys: &[Hint],
@@ -395,7 +395,7 @@ pub fn prompt(
     let (x, y, h) = (mid - bw / 2.0, top + 110.0 * s, 72.0 * s);
     c.rounded(x, y, bw, h, h / 2.0, t.selection, t.selection_alpha);
     c.outline(x, y, bw, h, h / 2.0, 2.0 * s, t.selection, (t.selection_alpha * 2.5).min(1.0));
-    let dots = f.fit(true, 34.0 * s, &"•".repeat(typed), bw - 60.0 * s);
+    let dots = f.fit(true, 34.0 * s, typed, bw - 60.0 * s);
     f.text(c, true, 34.0 * s, x + 32.0 * s, y + h / 2.0 + 12.0 * s, t.text, &dots);
     centre(c, f, false, 24.0 * s, mid, y + h + 68.0 * s, t.dim, note, bw);
     let Some(osk) = osk else { return vec![] };

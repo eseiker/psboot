@@ -501,12 +501,12 @@ impl Out {
         }
     }
 
-    /// `typed`: the dots so far; None: no field, a message only.
+    /// `typed`: what to show of the text so far; None: no field, a message only.
     fn prompt(
         &mut self,
         title: &str,
         label: &str,
-        typed: Option<usize>,
+        typed: Option<&str>,
         note: &str,
         osk: Option<&Osk>,
         cur: &Cursor,
@@ -521,7 +521,7 @@ impl Out {
             None => {
                 let s = format!(
                     "\x1b[H\x1b[J\n  {title}\n\n  {label}\n\n  {}\n\n  {note}\n",
-                    "*".repeat(typed.unwrap_or(0))
+                    typed.unwrap_or("").replace('•', "*")
                 );
                 let _ = self.tty.write_all(s.as_bytes());
             }
@@ -675,26 +675,36 @@ pub fn tell(title: &str, label: &str, note: &str) {
 /// A passphrase typed on a keyboard: on the screen when there is one,
 /// else on the console; None for Esc.
 pub fn ask(title: &str, label: &str, note: &str) -> Option<String> {
+    ask_as(title, label, note, false)
+}
+
+/// The same for text that is shown as it is typed, such as a network's name.
+pub fn ask_text(title: &str, label: &str, note: &str) -> Option<String> {
+    ask_as(title, label, note, true)
+}
+
+fn ask_as(title: &str, label: &str, note: &str, shown: bool) -> Option<String> {
     if connected()
         && let Ok(tty) = OpenOptions::new().write(true).open(TTY)
     {
         let was = QUIET.load(Ordering::Relaxed);
         quiet(true);
-        let typed = ask_screen(tty, title, label, note);
+        let typed = ask_screen(tty, title, label, note, shown);
         quiet(was);
         return typed;
     }
-    ask_console(label, note)
+    ask_console(label, note, shown)
 }
 
-fn ask_screen(tty: File, title: &str, label: &str, note: &str) -> Option<String> {
+fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool) -> Option<String> {
     let mut out = Out::open(tty);
     let mut inputs = Inputs(vec![], None);
     let mut cur = out.cursor();
     let (mut s, mut shift, mut osk, mut dirty) = (String::new(), false, Osk::default(), true);
     let done = loop {
         if dirty {
-            out.prompt(title, label, Some(s.chars().count()), note, Some(&osk), &cur, look::TYPING);
+            let typed = if shown { s.clone() } else { "•".repeat(s.chars().count()) };
+            out.prompt(title, label, Some(&typed), note, Some(&osk), &cur, look::TYPING);
             dirty = false;
         }
         inputs.scan();
@@ -770,14 +780,14 @@ fn ask_screen(tty: File, title: &str, label: &str, note: &str) -> Option<String>
     done
 }
 
-fn ask_console(label: &str, note: &str) -> Option<String> {
+fn ask_console(label: &str, note: &str, shown: bool) -> Option<String> {
     if !note.is_empty() {
         println!("{note}");
     }
     print!("{label}: ");
     let _ = io::stdout().flush();
     let mut t: libc::termios = unsafe { std::mem::zeroed() };
-    let echo = unsafe { libc::tcgetattr(0, &mut t) } == 0;
+    let echo = !shown && unsafe { libc::tcgetattr(0, &mut t) } == 0;
     if echo {
         let mut quiet = t;
         quiet.c_lflag &= !libc::ECHO;

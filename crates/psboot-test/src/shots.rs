@@ -2,7 +2,8 @@
 //! shows the menu (a background that is not the console's black). TYPE=<text> types it, then Enter, when psboot asks
 //! for a passphrase. POINT=1 points QEMU's tablet at the entry right of the highlighted one (the classic theme's blue
 //! tile), and clicks. With <key>,... it presses those keys once the menu has shown for a while.
-//! STEPS=<text>:<key>,...;... presses each step's keys once the serial log shows its text, in order.
+//! STEPS=<text>:<key>,...;... presses each step's keys once the serial log shows its text, in order; a key =<text>
+//! types that text.
 
 use crate::Result;
 use crate::qmp::Qmp;
@@ -40,10 +41,7 @@ pub fn run(qmp: &str, serial: &str, out: &str, keys: Option<&str>) -> Result {
         if !typing.is_empty() && log.contains("psboot: Passphrase for") {
             // Once the prompt reads the keyboard.
             sleep(Duration::from_secs(2));
-            for c in typing.chars() {
-                q.key(&if c == ' ' { "spc".into() } else { c.to_string() })?;
-                sleep(Duration::from_millis(50));
-            }
+            type_text(&mut q, &typing)?;
             q.key("ret")?;
             typing.clear();
         }
@@ -52,7 +50,10 @@ pub fn run(qmp: &str, serial: &str, out: &str, keys: Option<&str>) -> Result {
             // Once the menu reads the keyboard.
             sleep(Duration::from_secs(2));
             for k in keys.split(',') {
-                q.key(k)?;
+                match k.strip_prefix('=') {
+                    Some(t) => type_text(&mut q, t)?,
+                    None => q.key(k)?,
+                }
                 sleep(Duration::from_millis(300));
             }
             steps.next();
@@ -89,6 +90,21 @@ pub fn run(qmp: &str, serial: &str, out: &str, keys: Option<&str>) -> Result {
     }
     if menus == 0 {
         return Err(format!("{out}: no menu on the screen ({out}.png is the last screen)"));
+    }
+    Ok(())
+}
+
+/// Lower-case letters, digits, space, - and .
+fn type_text(q: &mut Qmp, text: &str) -> Result {
+    for c in text.chars() {
+        let k = match c {
+            ' ' => "spc".to_string(),
+            '-' => "minus".into(),
+            '.' => "dot".into(),
+            c => c.to_string(),
+        };
+        q.key(&k)?;
+        sleep(Duration::from_millis(50));
     }
     Ok(())
 }
