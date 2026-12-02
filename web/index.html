@@ -15,6 +15,7 @@
   h1 { font-size: 20px; margin: 0 0 4px; }
   p { margin: 0 0 12px; color: var(--dim); }
   form { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-bottom: 12px; }
+  input[type=file] { font: inherit; max-width: 100%; }
   button { font: inherit; padding: 6px 16px; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
   button:disabled { opacity: .5; cursor: default; }
   #status { min-height: 1.5em; color: var(--dim); }
@@ -30,8 +31,8 @@
   <p>psboot in <a href="https://github.com/pithings/unkernel">unkernel</a>, Linux compiled to WebAssembly: it finds the boot entries on the disks, shows its menu and boots the one picked, all in this tab.
     <a href="https://github.com/eseiker/psboot">Source</a></p>
   <form id="form">
-    <label><input type="radio" name="disk" value="demo" checked> Demo disk (Alpine, unkernel shell)</label>
-    <label><input type="radio" name="disk" value="files"> Disk images: <input type="file" id="files" multiple></label>
+    <label><input type="checkbox" id="samples" checked> Sample disks</label>
+    <label>Disk images from this computer <input type="file" id="files" multiple></label>
     <button id="boot" type="submit">Boot</button>
   </form>
   <div id="status"></div>

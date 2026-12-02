@@ -207,14 +207,18 @@ unkernel's kernel boots in its place with the entry's initramfs (unpacked to
 cpio on the host) and command line, where psboot has written `root=` as a
 device node, since udev does not name unkernel's disks by UUID. bootc
 installs of fedora-bootc and centos-bootc (ostree backend, ext4) boot to a
-login prompt this way; the composefs backend does not mount its image yet.
+login prompt this way; the composefs backend needs fs-verity, which
+unkernel's kernel lacks.
 `web/test.mjs` boots a test disk this way under Node 24, and the manual
 workflow `bootc-arm64` a bootc install.
 
 The page (`web/index.html`, on this repository's GitHub Pages from main)
-shows psboot's menu on a canvas and the console in a terminal, and boots a
-demo disk (unkernel's Alpine and its shell) or disk images picked from the
-computer. It needs a browser with JSPI: Chrome or Edge 137+, Firefox 153+,
+shows psboot's menu on a canvas and the console in a terminal. psboot gets
+the sample disks and any disk images picked from the computer, read over
+HTTP as they are used, and lists every entry on them: unkernel's Alpine and
+Debian (an entry's `web.image=` names the distro image the page attaches
+when it boots), unkernel's shell, and Alpine for arm64 with its own kernel
+and initramfs (`web/alpine-arm64.sh`). It needs a browser with JSPI: Chrome or Edge 137+, Firefox 153+,
 Safari 27+. `web/build.sh` makes it.
 
 ## As a library

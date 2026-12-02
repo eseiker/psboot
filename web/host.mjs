@@ -27,7 +27,7 @@ export const runtimes = [
     // entry's initramfs and command line, and runs its arm64 user space.
     name: "unkernel, for arm64 Linux",
     async take({ kernel, initrd, cmdline }, host) {
-      if (!arm64(kernel)) return;
+      if (!(await arm64(kernel))) return;
       const rd = flatten(initrd);
       return (opts) => createKernel({ ...opts, kernel: host.kernel, initrd: rd, cmdline: `${cmdline} console=hvc0` });
     },
@@ -35,16 +35,33 @@ export const runtimes = [
 ];
 
 const ascii = (b, at, n) => new TextDecoder("latin1").decode(b.subarray(at, at + n));
-// The arm64 Image header's magic, or an EFI zboot image (an Image inside).
-const arm64 = (b) => ascii(b, 0x38, 4) === "ARM\x64" || (ascii(b, 0, 2) === "MZ" && ascii(b, 4, 4) === "zimg");
+// The arm64 Image header's magic, plain or gzipped (Image.gz, as Alpine and
+// Debian install it), or an EFI zboot image (an Image inside).
+const image = (b) => ascii(b, 0x38, 4) === "ARM\x64";
+const arm64 = async (b) =>
+  image(b) || (ascii(b, 0, 2) === "MZ" && ascii(b, 4, 4) === "zimg") || (b[0] === 0x1f && b[1] === 0x8b && image(await gunzipHead(b, 64)));
+
+async function gunzipHead(b, n) {
+  const r = new Blob([b]).stream().pipeThrough(new DecompressionStream("gzip")).getReader();
+  const parts = [];
+  for (let have = 0; have < n; ) {
+    const { value, done } = await r.read().catch(() => ({ done: true }));
+    if (done) break;
+    parts.push(value);
+    have += value.length;
+  }
+  r.cancel().catch(() => {});
+  return concat(...parts);
+}
 
 /**
  * Boots psboot from `stage1` (its cpio, laid over unkernel's base initramfs
  * from `kernel`), then each entry it hands over. `opts` go to every
- * createKernel (disks, memoryMiB, display); `attach(vm, what)` sees each
- * kernel. Resolves with how the last one ended, unless it restarted.
+ * createKernel (disks, memoryMiB, display); `disksFor(cmdline)` adds disks
+ * for an entry; `attach(vm, what)` sees each kernel. Resolves with how the
+ * last one ended, unless it restarted.
  */
-export async function boot({ kernel, stage1, cmdline = "", opts = {}, attach = () => {} }) {
+export async function boot({ kernel, stage1, cmdline = "", opts = {}, disksFor = async () => [], attach = () => {} }) {
   const base = bundledBoot(kernel);
   const initrd = concat(base.initrd, stage1);
   const args = `console=hvc0 quiet rdinit=/psboot-init psboot.handoff=vsock:${PORT} ${cmdline}`.trim();
@@ -55,7 +72,7 @@ export async function boot({ kernel, stage1, cmdline = "", opts = {}, attach = (
     vm.vsock.listen(PORT, (conn) => take(conn, { kernel }).then((e) => (next = e)));
     const end = await vm.exited;
     if (end.code !== 2 || !next) return end;
-    const os = await next.boot(opts);
+    const os = await next.boot({ ...opts, disks: [...(opts.disks ?? []), ...(await disksFor(next.cmdline))] });
     attach(os, next.name);
     const done = await os.exited;
     if (done.code !== 2) return done;
@@ -74,7 +91,7 @@ async function take(conn, host) {
       const boot = await rt.take(entry, host);
       if (boot) {
         await answer("ok");
-        return { name: rt.name, boot };
+        return { name: rt.name, cmdline: entry.cmdline, boot };
       }
     }
     throw new Error("no runtime here boots this kernel");
