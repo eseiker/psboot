@@ -189,6 +189,10 @@ without UEFI kexecs that shim with an ESP image holding the entry's kernel
 and initrd and `boot/psboot/ubootefi.var`, and U-Boot starts the kernel
 through its EFI stub with the same arguments. `psboot.uefi=0` boots without
 it; a root's own `boot/psboot/uboot-shim` goes first (to try another U-Boot).
+A root's `boot/psboot/once` holds arguments for the next boot only, for when
+the boot loader's command line is out of the OS's reach: `psboot.uefi=` there
+wins, the rest go to the kernel (and the shim). psboot removes it before
+booting, so a boot it breaks is not tried again.
 The OS has efivarfs and efibootmgr. To keep its variables, psboot writes
 `boot/psboot/init` and boots the entry with `init=` pointing at it
 (`/sysroot/boot/psboot/init` on bootc systems; the entry's own `init=` becomes

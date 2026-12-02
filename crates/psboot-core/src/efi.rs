@@ -67,6 +67,20 @@ fn real_uefi() -> bool {
     !var.exists()
 }
 
+/// DIR/once: arguments for one boot only, which the booted system can write
+/// when the boot loader's command line is out of its reach. Removed (and
+/// synced) before they are used, so a boot they break is not tried again.
+pub fn once(root: &Path) -> Option<String> {
+    let path = root.join(DIR).join("once");
+    let args = fs::read_to_string(&path).ok()?;
+    if let Err(e) = writable(root, || fs::remove_file(&path)) {
+        crate::log!("cannot remove {} ({e}); not using it", path.display());
+        return None;
+    }
+    unsafe { libc::sync() };
+    Some(args.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
 const INIT: &str = include_str!("efi-init.sh");
 
 /// `cmdline` with DIR/init as its init=, the entry's own init= kept as
@@ -206,6 +220,16 @@ mod tests {
         fat.root_dir().open_file("initrd.img").unwrap().read_to_end(&mut got).unwrap();
         assert_eq!(got, b"initrd");
         assert_eq!(fat.root_dir().open_file("vmlinuz").unwrap().seek(SeekFrom::End(0)).unwrap(), 3 << 20);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn once_is_used_once() {
+        let d = std::env::temp_dir().join(format!("psboot-once-{}", std::process::id()));
+        fs::create_dir_all(d.join(DIR)).unwrap();
+        fs::write(d.join(DIR).join("once"), "ps5boot.uefi=1\n uboot.stop=efi\n").unwrap();
+        assert_eq!(once(&d).as_deref(), Some("ps5boot.uefi=1 uboot.stop=efi"));
+        assert_eq!(once(&d), None);
         fs::remove_dir_all(&d).unwrap();
     }
 
