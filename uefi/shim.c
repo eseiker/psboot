@@ -40,10 +40,13 @@ static void ram(u64 a, u64 e) {
   if (a < e) range(a, e - a, 1);
 }
 
-// uboot.stop=shim|uboot|bootefi with uboot.icc=<BAR2>,<BAR4> of the PS5's
-// Salina (104d:9107): at that point the PS5 reboots into its own OS, the only
-// sign a PS5 gives before the OS draws a picture. 0x4a0: ICC doorbell, 0x4a8:
-// ICC mailbox, 0x4b0: the stop (1, 2, 3), 0x4b8: this code's copy at ICC_FN.
+// uboot.stop=<where> with uboot.icc=<BAR2>,<BAR4> of the PS5's Salina
+// (104d:9107): there the PS5 reboots into its own OS, the only sign a PS5
+// gives before the OS draws a picture. Where, in order: shim (before U-Boot),
+// uboot (its preboot), esp (ESP mapped), efi (EFI set up by setenv -e),
+// vmlinuz (kernel loaded), bootefi (all loaded), fallback (no bootefi ran).
+// 0x4a0: ICC doorbell, 0x4a8: ICC mailbox, 0x4b0: the stop (1..7), 0x4b8:
+// this code's copy at ICC_FN, for U-Boot's go.
 #define ICC_DB 0x4a0
 #define ICC_MB 0x4a8
 #define ICC_STOP 0x4b0
@@ -165,7 +168,14 @@ static void cmdline(u8 *bp) {
       if (i < cn && cb[i] == ',') { i++; *(u64 *)ICC_MB = hex(cb, &i, cn); }
     } else if (same(cb + i, "uboot.stop=", 11)) {
       i += 11;
-      stop = same(cb + i, "shim", 4) ? 1 : same(cb + i, "uboot", 5) ? 2 : same(cb + i, "bootefi", 7) ? 3 : 0;
+      // One string: an array of pointers would need relocating.
+      const char *at = "shim uboot esp efi vmlinuz bootefi fallback ";
+      for (u32 k = 1; *at; k++) {
+        u64 l = 0;
+        while (at[l] != ' ') l++;
+        if (same(cb + i, at, l) && (i + l == cn || cb[i + l] == ' ')) stop = k;
+        at += l + 1;
+      }
     }
   }
   if (*(u64 *)ICC_MB) {
