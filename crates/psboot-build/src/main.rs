@@ -411,9 +411,13 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 exec </dev/console >/dev/console 2>&1
-psboot
-echo "psboot: dropping to a shell"
-exec setsid cttyhack sh
+# Leaving the shell goes back to the menu.
+while :; do
+    psboot
+    echo "psboot: dropping to a shell; exit goes back to the menu"
+    setsid cttyhack sh
+    killall wpa_supplicant 2>/dev/null
+done
 "#;
 
 #[cfg(test)]

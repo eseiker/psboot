@@ -373,7 +373,7 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
     if [[ "$args" == *psboot.entry=* ]]; then
         :
     elif [ "$ui" = serial ]; then
-        t serial-keys "$W/console" '\x1b[B\r' || ok=$?
+        t serial-keys "$W/console" ${SERIAL_KEYS:-'\x1b[B\r'} || ok=$?
     else
         TYPE="${TYPE:-}" POINT="${POINT:-}" STEPS="${STEPS:-}" t qemu-shots "$W/qmp" "$W/serial" "$OUT/$name" $keys || ok=$?
     fi
@@ -466,7 +466,9 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
     [ -e "$PSBOOT_OUT/$MINIMAL.initrd" ] || MINIMAL=psboot-$ARCH
     pc_disk
     [ -z "${OVMF:-}" ] || FW=pc run pc "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
-    FW=board run board "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
+    # C opens the shell, and leaving it goes back to the menu, without a countdown now.
+    SERIAL_KEYS="c dropping exit\n Arrows: \x1b[B\r" FW=board run board "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
+    grep -aq "psboot: dropping to a shell" "$OUT/board.log" || { echo "board: no shell"; exit 1; }
     grep -aq "psboot: addon psboot-$ARCH-bt.psb" "$OUT/board.log" ||
         { echo "board: no Bluetooth addon"; grep -a "psboot: addon" "$OUT/board.log"; exit 1; }
     # Network boot: the wired drivers from the addon on the disk, the

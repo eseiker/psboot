@@ -29,6 +29,9 @@ pub fn fail(msg: impl std::fmt::Display) -> ! {
     exit(1)
 }
 
+/// Marks that the menu was shown before, by this initramfs.
+const AGAIN: &str = "/tmp/psboot-again";
+
 /// root= by its node, for a host that boots the entry on this kernel and
 /// these disks: udev names unkernel's (wd*) by neither UUID nor label.
 fn by_node(options: &mut [String]) {
@@ -440,7 +443,10 @@ pub fn run(p: &'static dyn Platform) -> ! {
         devs.extend(roots.iter().map(|r| r.dev.clone()).filter(|d| *d != dev));
         psboot_core::firmware::from(&devs);
         features().iter().for_each(|f| f.start(p));
-        let mut secs = Some(o.menu);
+        // Back from the shell: no countdown.
+        let again = Path::new(AGAIN).exists();
+        fs::write(AGAIN, "").ok();
+        let mut secs = (!again).then_some(o.menu);
         while s.up() {
             match menu(p, &roots, &dev, secs) {
                 Pick::Entry(d, n) => {
