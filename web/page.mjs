@@ -61,31 +61,17 @@ const fileDisk = (f) => ({
   },
 });
 
-// The sample disks (samples.json, from build.sh) first, the first one picked.
-let samples = [];
-fetch("samples.json")
-  .then((r) => r.json())
-  .then((list) => {
-    samples = list;
-    $("disk").prepend(...list.map((x, i) => new Option(x.title, i)));
-    $("disk").value = "0";
-    picked();
-  })
-  .catch((e) => status(`No sample disks: ${e.message}`));
-const picked = () => ($("files").hidden = $("disk").value !== "files");
-$("disk").addEventListener("change", picked);
-picked();
-
+// psboot gets the sample disks (samples.json, from build.sh) and the files
+// picked; an entry's web.image= is unkernel's distro image to attach when it
+// boots. They are read over HTTP as they are used.
 async function disks() {
-  if ($("disk").value === "files") {
-    const files = [...$("files").files];
-    if (!files.length) throw new Error("pick one or more disk images");
-    return files.map(fileDisk);
-  }
-  // unkernel's distro images (.erofs) are disks of their own.
-  const urls = samples[$("disk").value].disks;
-  return Promise.all(urls.map((u) => (u.endsWith(".erofs") ? openDistroDisk(u) : openHttpDisk(u, { persist: false }))));
+  const urls = $("samples").checked ? await fetch("samples.json").then((r) => r.json()) : [];
+  const d = [...urls.map((u) => openHttpDisk(u, { persist: false })), ...[...$("files").files].map(fileDisk)];
+  if (!d.length) throw new Error("no disks: pick the samples or disk images");
+  return Promise.all(d);
 }
+const disksFor = async (cmdline) =>
+  Promise.all(cmdline.split(" ").flatMap((a) => (a.startsWith("web.image=") ? [openDistroDisk(a.slice(10))] : [])));
 
 $("form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -102,6 +88,7 @@ $("form").addEventListener("submit", async (e) => {
     const end = await boot({
       kernel,
       stage1,
+      disksFor,
       opts: {
         memoryMiB: 512,
         disks: d,

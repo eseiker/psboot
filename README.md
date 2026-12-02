@@ -208,11 +208,12 @@ unkernel's kernel lacks.
 workflow `bootc-arm64` a bootc install.
 
 The page (`web/index.html`, on this repository's GitHub Pages from main)
-shows psboot's menu on a canvas and the console in a terminal, and boots a
-sample disk or disk images picked from the computer. The samples are
-unkernel's Alpine and Debian (each with unkernel's shell as a second entry)
-and Alpine for arm64 with its own kernel and initramfs
-(`web/alpine-arm64.sh`). It needs a browser with JSPI: Chrome or Edge 137+, Firefox 153+,
+shows psboot's menu on a canvas and the console in a terminal. psboot gets
+the sample disks and any disk images picked from the computer, read over
+HTTP as they are used, and lists every entry on them: unkernel's Alpine and
+Debian (an entry's `web.image=` names the distro image the page attaches
+when it boots), unkernel's shell, and Alpine for arm64 with its own kernel
+and initramfs (`web/alpine-arm64.sh`). It needs a browser with JSPI: Chrome or Edge 137+, Firefox 153+,
 Safari 27+. `web/build.sh` makes it.
 
 ## As a library

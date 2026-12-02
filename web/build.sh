@@ -1,8 +1,8 @@
 #!/bin/bash
 # The page in <out>: web/, unkernel's SDK, psboot's stage 1, and the sample
-# disks in samples.json: unkernel's distros (from its release), each on a
-# boot disk whose entries boot it and unkernel's base shell, and Alpine for
-# arm64 with its own kernel (alpine-arm64.sh). Run `npm ci` in web/ first.
+# disks in samples.json, which the page gives psboot: a boot disk for
+# unkernel's distros (from its release) and Alpine for arm64 with its own
+# kernel (alpine-arm64.sh). Run `npm ci` in web/ first.
 # Usage: web/build.sh <psboot for aarch64, static> <out>
 #   (needs sfdisk, mkfs.ext4, curl, node, cargo, podman with arm64 emulation)
 set -euo pipefail
@@ -44,31 +44,29 @@ gpt() {
     dd if="$1" of="$2" bs=1M seek=1 conv=notrunc status=none
 }
 
-# unkernel's distros: <name>.img, whose entries boot it (the newest version
-# first, so it is the default) and the base shell, and <name>.erofs.
-samples=()
+# unkernel's distros on one boot disk, unkernel.img: an entry for each
+# (web.image= names the distro image the page attaches when it boots) and
+# one for the base shell.
+R="$W/unkernel"
+mkdir -p "$R/loader/entries"
+cp "$UNKERNEL/dist/unkernel.wasm" "$W/base.cpio" "$R/"
+entry() { printf 'title %s\nversion %s\nlinux /unkernel.wasm\ninitrd /base.cpio\noptions console=hvc0 rdinit=/init%s\n' "$2" "$3" "$4" > "$R/loader/entries/$1.conf"; }
 for name in alpine debian; do
     title=$name; [ "$name" = alpine ] && title="Alpine Linux"; [ "$name" = debian ] && title=Debian
     read -r file sum version < <(node -p "const d = require('$W/distros.json').distros.find((d) => d.name === '$name');
         [d.file, d.sha256, d.image.split('-')[1]].join(' ')")
     curl -sSfL -o "$S/$file" "$REL/$file"
     echo "$sum  $S/$file" | sha256sum -c --quiet
-    R="$W/$name"
-    mkdir -p "$R/loader/entries"
-    cp "$UNKERNEL/dist/unkernel.wasm" "$W/base.cpio" "$R/"
-    entry() { printf 'title %s\nversion %s\nlinux /unkernel.wasm\ninitrd /base.cpio\noptions console=hvc0 rdinit=/init%s\n' "$2" "$3" "$4" > "$R/loader/entries/$1.conf"; }
-    entry "$name" "$title" "$version" ""
-    entry shell "unkernel shell" 0 " kw.root=base"
-    ext4 "$R" "psboot-$name" "$W/$name.ext4"
-    gpt "$W/$name.ext4" "$S/$name.img" "psboot-$name" 0FC63DAF-8483-4772-8E79-3D69D8477DE4
-    samples+=("{\"title\": \"$title $version (unkernel's image)\", \"disks\": [\"samples/$name.img\", \"samples/$file\"]}")
+    entry "$name" "$title" "$version" " web.image=samples/$file"
 done
+entry shell "unkernel shell" 0 " kw.root=base"
+ext4 "$R" psboot-unkernel "$W/unkernel.ext4"
+gpt "$W/unkernel.ext4" "$S/unkernel.img" psboot-unkernel 0FC63DAF-8483-4772-8E79-3D69D8477DE4
 
 # Alpine for arm64, with its own kernel and initramfs.
 mkdir "$W/arm64"
 bash "$HERE/alpine-arm64.sh" "$W/arm64"
 gpt "$W/arm64/root.ext4" "$S/alpine-arm64.img" alpine-arm64 B921B045-1DF0-41C3-AF44-4C6F280D3FAE
-samples+=("{\"title\": \"Alpine Linux $(cat "$W/arm64/release") for arm64 (its own initramfs)\", \"disks\": [\"samples/alpine-arm64.img\"]}")
 
-(IFS=,; echo "[${samples[*]}]") | node -e 'process.stdout.write(JSON.stringify(JSON.parse(require("fs").readFileSync(0, "utf8")), null, 1))' > "$OUT/samples.json"
+echo '["samples/unkernel.img", "samples/alpine-arm64.img"]' > "$OUT/samples.json"
 ls -lR "$OUT"

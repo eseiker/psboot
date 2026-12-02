@@ -57,10 +57,11 @@ async function gunzipHead(b, n) {
 /**
  * Boots psboot from `stage1` (its cpio, laid over unkernel's base initramfs
  * from `kernel`), then each entry it hands over. `opts` go to every
- * createKernel (disks, memoryMiB, display); `attach(vm, what)` sees each
- * kernel. Resolves with how the last one ended, unless it restarted.
+ * createKernel (disks, memoryMiB, display); `disksFor(cmdline)` adds disks
+ * for an entry; `attach(vm, what)` sees each kernel. Resolves with how the
+ * last one ended, unless it restarted.
  */
-export async function boot({ kernel, stage1, cmdline = "", opts = {}, attach = () => {} }) {
+export async function boot({ kernel, stage1, cmdline = "", opts = {}, disksFor = async () => [], attach = () => {} }) {
   const base = bundledBoot(kernel);
   const initrd = concat(base.initrd, stage1);
   const args = `console=hvc0 quiet rdinit=/psboot-init psboot.handoff=vsock:${PORT} ${cmdline}`.trim();
@@ -71,7 +72,7 @@ export async function boot({ kernel, stage1, cmdline = "", opts = {}, attach = (
     vm.vsock.listen(PORT, (conn) => take(conn, { kernel }).then((e) => (next = e)));
     const end = await vm.exited;
     if (end.code !== 2 || !next) return end;
-    const os = await next.boot(opts);
+    const os = await next.boot({ ...opts, disks: [...(opts.disks ?? []), ...(await disksFor(next.cmdline))] });
     attach(os, next.name);
     const done = await os.exited;
     if (done.code !== 2) return done;
@@ -90,7 +91,7 @@ async function take(conn, host) {
       const boot = await rt.take(entry, host);
       if (boot) {
         await answer("ok");
-        return { name: rt.name, boot };
+        return { name: rt.name, cmdline: entry.cmdline, boot };
       }
     }
     throw new Error("no runtime here boots this kernel");
