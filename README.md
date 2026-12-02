@@ -85,6 +85,35 @@ in the initramfs instead, and `FIRMWARE=1` puts the firmware its drivers name
 in the addon, for machines with no OS on the disks. The Wi-Fi addon takes
 `WPA_SUPPLICANT=<static wpa_supplicant>`, which `build/hostap.sh` builds.
 
+psboot reads no OS's pairings or Wi-Fi passwords. It takes what a payload
+that loads it from memory hands over in its initramfs,
+`/psboot/connection.json`, in the layout of ps5-linux-loader's
+`ps5-bt-sync.json` with Wi-Fi networks added:
+
+```json
+{"version": 2,
+ "devices": [{"peer": "A0:5A:5E:01:02:03", "name": "Wireless Controller", "type": 4, "key": "<32 hex digits>"}],
+ "networks": [{"ssid": "Home", "psk": "correct horse"}, {"ssid": "Cafe"}]}
+```
+
+The same file may also be put, by hand, in `psboot/connection.json` on the
+file system with the addons (`/boot/psboot/` to an OS that mounts it on
+/boot); psboot never writes networks there. To export pairings on Linux, as
+root:
+
+```sh
+for f in /var/lib/bluetooth/*/*/info; do
+    key=$(sed -n '/^\[LinkKey\]/,/^\[/s/^Key=//p' "$f") && [ -n "$key" ] || continue
+    type=$(sed -n '/^\[LinkKey\]/,/^\[/s/^Type=//p' "$f")
+    printf '{"peer": "%s", "type": %s, "key": "%s"}\n' "$(basename "$(dirname "$f")")" "$type" "$key"
+done | paste -sd, - | sed 's/.*/{"version": 2, "devices": [&]}/' > /boot/psboot/connection.json
+```
+
+A paired pad connects when its PS button is pressed. The Bluetooth icon in
+the menu's corner pairs one in pairing mode (Create and PS held on a
+DualSense), and psboot keeps that pairing in `psboot/connection.json`. A
+Wi-Fi passphrase typed in the menu is for that boot only.
+
 With the network addon psboot also boots from an HTTP server, as PXE
 would: it takes an address by DHCP on the first link with a cable,
 fetches a list of BLS entry files, one a line, from `psboot.url=<URL>` (or
@@ -93,8 +122,9 @@ one more root. The entries' `linux` and `initrd` are relative to the list
 too, and are fetched when one boots; `psboot.root=net` boots one without
 the disks' menu. Plain HTTP: under Secure Boot kexec still checks the
 kernel's signature. With the Wi-Fi addon too it joins the Wi-Fi networks
-(WPA2, WPA3, open) the OSes on the disks know from NetworkManager or iwd,
-or NetworkManager files in `psboot/wifi/` next to the addons.
+(WPA2, WPA3, open) in a `connection.json`; the Wi-Fi icon, there
+while no cable is in, lists the networks around and asks for a passphrase
+on a keyboard, then shows the network's entries.
 
 ```
 psboot.url=http://10.0.0.1/psboot/entries.txt

@@ -10,6 +10,7 @@ pub mod firmware;
 pub mod handoff;
 pub mod icon;
 pub mod image;
+pub mod json;
 pub mod kexec;
 #[cfg_attr(not(feature = "luks"), path = "off/luks.rs")]
 pub mod luks;
@@ -23,6 +24,14 @@ use std::sync::OnceLock;
 
 /// Where a root is mounted while it is looked at.
 pub const MNT: &str = "/mnt";
+
+/// Connections, in ps5-linux-loader's ps5-bt-sync.json layout with Wi-Fi networks added ([`json`]): this one
+/// in the initramfs is what a payload that loads psboot from memory hands over; [`CONNECTION`] on a disk.
+pub const HANDOFF: &str = "/psboot/connection.json";
+
+/// Below the file system with psboot/ (the OS's /boot, say): pairings and networks put there by hand, and the
+/// pairings made in the menu.
+pub const CONNECTION: &str = "psboot/connection.json";
 
 static NAME: OnceLock<&'static str> = OnceLock::new();
 

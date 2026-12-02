@@ -2,7 +2,7 @@
 //! `<prefix>.url=` (or a DHCP boot file that is an http URL) names a list
 //! of entry files, one a line, relative to it; the files the entries name
 //! are relative to it too, and are fetched when one boots.
-use crate::{Feature, Opts, Platform, log};
+use crate::{Feature, Opts, Platform, log, ui};
 use psboot_core::disk::{self, Root};
 use psboot_core::icon::Look;
 use psboot_net::{self as net, http};
@@ -13,6 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 const DIR: &str = "/run/psboot-net";
+const COLOR: u32 = 0x2f7d6d;
 
 struct State {
     p: Option<&'static dyn Platform>,
@@ -30,12 +31,30 @@ pub struct Network(Mutex<State>);
 pub static NET: Network =
     Network(Mutex::new(State { p: None, url: None, wait: Duration::ZERO, done: None, started: false, base: None }));
 
+#[cfg_attr(not(feature = "wifi"), allow(dead_code))]
 impl Network {
     /// Starts it now (Wi-Fi is connecting), if it has not started.
     pub fn bring_up(&self, p: &'static dyn Platform) {
         let mut s = self.0.lock().unwrap();
         s.p.get_or_insert(p);
         start(&mut s);
+    }
+
+    /// Starts it again if it gave up (a Wi-Fi network was just picked), and its roots once up.
+    pub fn retry(&self, p: &'static dyn Platform) -> Vec<Root> {
+        // The first look may find it gave up before.
+        for _ in 0..2 {
+            {
+                let mut s = self.0.lock().unwrap();
+                (s.p, s.wait) = (Some(p), Duration::from_secs(30));
+                start(&mut s);
+            }
+            let r = self.roots();
+            if !r.is_empty() || self.0.lock().unwrap().started {
+                return r;
+            }
+        }
+        vec![]
     }
 }
 
@@ -91,7 +110,7 @@ impl Feature for Network {
             Ok(Ok(url)) => {
                 log!("network: entries from {url}");
                 self.0.lock().unwrap().base = Some(url);
-                let look = Look::system("network", "Network", 0x2f7d6d);
+                let look = Look::system("network", "Network", COLOR);
                 disk::dir_root(Path::new(DIR), "Network", &look)
                     .map(|r| Root { spec: "net".into(), ..r })
                     .into_iter()
@@ -99,9 +118,14 @@ impl Feature for Network {
             }
             Ok(Err(e)) => {
                 log!("network: {e}");
+                self.0.lock().unwrap().started = false;
                 vec![]
             }
-            Err(_) => vec![],
+            // Still trying: a later look.
+            Err(_) => {
+                self.0.lock().unwrap().done = Some(rx);
+                vec![]
+            }
         }
     }
 
@@ -115,8 +139,27 @@ impl Feature for Network {
         Ok(())
     }
 
-    fn notes(&self) -> Vec<String> {
+    /// Its icon: with a cable in, or when there is no Wi-Fi to show instead.
+    fn item(&self) -> Option<ui::Item> {
+        self.0.lock().unwrap().p.filter(|p| p.has_modules("net"))?;
+        let wired = net::wired();
+        #[cfg(feature = "wifi")]
+        if wired.is_none() && crate::wifi::WIFI.running() {
+            return None;
+        }
+        let ip = net::lease().filter(|(i, _)| Some(i) == wired.as_ref()).map(|(_, l)| l.ip.to_string());
+        let root = match (&wired, ip) {
+            (Some(_), Some(ip)) => ip,
+            (Some(i), None) => format!("{i}: no address yet"),
+            (None, _) => "No cable".into(),
+        };
+        let look = Look::system("wired", "Wired network", COLOR);
+        Some(ui::Item { title: "Wired network".into(), root, look, tool: true, off: wired.is_none() })
+    }
+
+    fn picked(&self, _p: &'static dyn Platform, title: &str) -> Vec<Root> {
         let s = net::status();
-        (!s.is_empty()).then(|| format!("Network: {s}")).into_iter().collect()
+        ui::tell(title, "Wired network", if s.is_empty() { "No cable" } else { &s });
+        vec![]
     }
 }

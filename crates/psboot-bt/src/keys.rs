@@ -1,6 +1,4 @@
-//! Pairings: BlueZ's, and others a platform brings.
-use std::fs;
-use std::path::Path;
+//! Pairings, as link keys.
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Key {
@@ -31,31 +29,14 @@ impl Key {
     }
 }
 
-/// BlueZ's store: <adapter>/<peer>/info under each var/lib/bluetooth below `root`.
-pub fn keys_bluez(root: &Path) -> Vec<Key> {
-    let mut vars = vec![root.join("var")];
-    vars.extend(fs::read_dir(root.join("ostree/deploy")).into_iter().flatten().flatten().map(|d| d.path().join("var")));
-    let mut out = vec![];
-    for store in vars.iter().map(|v| v.join("lib/bluetooth")) {
-        for peer in
-            fs::read_dir(store).into_iter().flatten().flatten().flat_map(|a| fs::read_dir(a.path())).flatten().flatten()
-        {
-            let Ok(info) = fs::read_to_string(peer.path().join("info")) else {
-                continue;
-            };
-            let Some(peer) = addr(&peer.file_name().to_string_lossy()) else {
-                continue;
-            };
-            let sect = info.split("\n[").find(|s| s.trim_start_matches('[').starts_with("LinkKey]"));
-            let get = |k: &str| sect?.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('='));
-            if let (Some(val), Some(kind)) =
-                (get("Key").and_then(hex16), get("Type").and_then(|t| t.trim().parse().ok()))
-            {
-                out.push(Key { peer, kind, val });
-            }
-        }
-    }
-    out
+/// An address as printed: AA:BB:...
+pub fn show(a: [u8; 6]) -> String {
+    a.iter().rev().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
+}
+
+/// The key in hex.
+pub fn hex(k: &Key) -> String {
+    k.val.iter().map(|x| format!("{x:02X}")).collect()
 }
 
 #[cfg(test)]
@@ -63,20 +44,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bluez() {
-        let d = std::env::temp_dir().join(format!("psboot-bt-{}", std::process::id()));
-        let p = d.join("ostree/deploy/default/var/lib/bluetooth/11:22:33:44:55:66/A0:5A:5E:01:02:03");
-        fs::create_dir_all(&p).unwrap();
-        fs::write(p.join("info"), "[General]\nName=Wireless Controller\n\n[LinkKey]\nKey=00112233445566778899AABBCCDDEEFF\nType=4\nPINLength=0\n").unwrap();
-        let k = keys_bluez(&d);
-        fs::remove_dir_all(&d).unwrap();
-        assert_eq!(
-            k,
-            [Key {
-                peer: [3, 2, 1, 0x5e, 0x5a, 0xa0],
-                kind: 4,
-                val: hex16("00112233445566778899AABBCCDDEEFF").unwrap()
-            }]
-        );
+    fn parse() {
+        let k = Key::parse("A0:5A:5E:01:02:03", "00112233445566778899AABBCCDDEEFF", 4).unwrap();
+        assert_eq!((k.peer, k.val[15]), ([3, 2, 1, 0x5e, 0x5a, 0xa0], 0xff));
+        assert_eq!((show(k.peer), hex(&k)), ("A0:5A:5E:01:02:03".into(), "00112233445566778899AABBCCDDEEFF".into()));
+        assert!(Key::parse("bad", "00", 4).is_none());
     }
 }

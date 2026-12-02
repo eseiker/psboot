@@ -92,7 +92,7 @@ mods "$W/mods" virtio-gpu virtio_input vfat nls_iso8859-1 dm-crypt xts aesni-int
 # HOSTAP=<dir with static wpa_supplicant and hostapd, from build/hostap.sh>:
 # the wifi run. mac80211_hwsim's two radios: an access point with DHCP and
 # HTTP on wlan1, set up by the initrd; psboot joins it on wlan0 with the
-# network NetworkManager knows on the root.
+# network handed over in memory (/psboot/connection.json in its initramfs).
 WIFI=()
 if [ -n "${HOSTAP:-}" ]; then
     HOSTAP="$(realpath "$HOSTAP")"
@@ -110,10 +110,11 @@ if [ -n "${HOSTAP:-}" ]; then
         rsn_pairwise=CCMP ieee80211w=1 "wpa_passphrase=psboot wifi 42" > "$W/hostapd.conf"
     printf '%s\n' "start 10.9.0.10" "end 10.9.0.20" "interface wlan1" "lease_file /tmp/leases" \
         "boot_file http://10.9.0.1/entries.txt" > "$W/udhcpd.conf"
+    echo '{"version": 2, "devices": [], "networks": [{"ssid": "psboot-test", "psk": "psboot wifi 42"}]}' > "$W/connection.json"
     WIFI=("dir /usr 755" "dir /usr/sbin 755" "dir /etc 755" "dir /etc/psboot 755" "dir /etc/psboot/features 755"
         "dir /tmp 755" "dir /lib/wifi 755" "file /usr/sbin/wpa_supplicant $HOSTAP/wpa_supplicant 755"
         "file /usr/sbin/hostapd $HOSTAP/hostapd 755" "file /etc/hostapd.conf $W/hostapd.conf 644"
-        "file /etc/udhcpd.conf $W/udhcpd.conf 644")
+        "file /etc/udhcpd.conf $W/udhcpd.conf 644" "dir /psboot 755" "file /psboot/connection.json $W/connection.json 600")
     for m in "$W"/wifi/*.ko; do WIFI+=("file /lib/wifi/${m##*/} $m 644"); done
 fi
 
@@ -128,6 +129,8 @@ if grep -q psboot-test.wifi /proc/cmdline; then
     for m in /lib/wifi/*.ko; do insmod "$m"; done
     ip link set lo up
     ip addr add 10.9.0.1/24 dev wlan1
+    # A passphrase no disk knows: picked in the menu.
+    grep -q psboot-test.wifi=menu /proc/cmdline && sed -i "s/^wpa_passphrase=.*/wpa_passphrase=psboot menu 42/" /etc/hostapd.conf
     hostapd -B /etc/hostapd.conf > /dev/null
     udhcpd /etc/udhcpd.conf
     httpd -p 10.9.0.1:80 -h /srv
@@ -177,10 +180,6 @@ linux /boot/vmlinuz
 initrd /boot/final.img
 options console=$CON psboot-test=final
 CONF
-# The network the wifi run joins, as NetworkManager keeps it.
-mkdir -p "$W/root/etc/NetworkManager/system-connections"
-printf '%s\n' "[connection]" "id=psboot-test" "type=wifi" "[wifi]" "ssid=psboot-test" "[wifi-security]" "key-mgmt=wpa-psk" \
-    "psk=psboot wifi 42" > "$W/root/etc/NetworkManager/system-connections/psboot-test.nmconnection"
 # Under Secure Boot: the same kernel unsigned, and signed with the test's
 # own key. Their names sort after test.conf.
 if [ -n "${OVMF_SB:-}" ]; then
@@ -324,7 +323,7 @@ pc_disk() {
 }
 
 run() { # <name> <what the serial log must show at the end> <extra kernel arguments>; FW=uefi|bios: from a disk, FW=pc|board: PSBOOT_OUT
-    local name="$1" want="$2" args="$3" ok=0 ui=fb n=0 boot keys="" gpu=(-device "$GPU") serial=(-serial "file:$W/serial")
+    local name="$1" want="$2" args="$3" ok=0 ui=fb n=0 boot keys="${KEYS:-}" gpu=(-device "$GPU") serial=(-serial "file:$W/serial")
     local cmdline="console=$CON panic=-1 psboot.menu=6 $args"
     local disks=(-drive "file=$W/root.img,format=raw,if=virtio" -drive "file=$W/esp.img,format=raw,if=virtio"
         ${BOOTC_DISK:+-drive "file=$BOOTC_DISK,format=raw,if=virtio,snapshot=on"}
@@ -372,7 +371,7 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
     elif [ "$ui" = serial ]; then
         t serial-keys "$W/console" '\x1b[B\r' || ok=$?
     else
-        TYPE="${TYPE:-}" POINT="${POINT:-}" t qemu-shots "$W/qmp" "$W/serial" "$OUT/$name" $keys || ok=$?
+        TYPE="${TYPE:-}" POINT="${POINT:-}" STEPS="${STEPS:-}" t qemu-shots "$W/qmp" "$W/serial" "$OUT/$name" $keys || ok=$?
     fi
     while kill -0 "$(cat "$W/pid" 2>/dev/null)" 2>/dev/null; do
         [ $((n += 1)) -lt 300 ] || { kill "$(cat "$W/pid")"; ok=timeout; }
@@ -408,6 +407,13 @@ if [ -n "${HOSTAP:-}" ]; then
     # Wi-Fi: the entries, kernel and initrd from the access point's HTTP server, named by its DHCP's boot file.
     run wifi "PSBOOT-QEMU-FINAL.*psboot-test=wifi-2" "psboot.root=net psboot.entry=wifi-2 psboot-test.wifi"
     grep -aE "psboot: (Wi-Fi|network)" "$OUT/wifi.log"
+    # The access point has another passphrase now: Wi-Fi from the menu, the network, the passphrase, the second entry.
+    # The corner's last icons: Wi-Fi, then power; with CRYPT, Unlock follows the entries.
+    last=end,left,left
+    [ -z "${CRYPT:-}" ] || last+=,left
+    KEYS=end,left,ret TYPE="psboot menu 42" STEPS="psboot: Wi-Fi networks:ret;psboot: network: entries from:$last,ret" \
+        run wifi-menu "PSBOOT-QEMU-FINAL.*psboot-test=wifi-[12]" "psboot.root=LABEL=kroot psboot-test.wifi=menu"
+    grep -aE "psboot: (Wi-Fi|network|Passphrase)" "$OUT/wifi-menu.log"
 fi
 if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ]; then
     # fb0 and KMS both find virtio-gpu's output unlit after it took over from the firmware's.

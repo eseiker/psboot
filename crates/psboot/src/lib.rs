@@ -153,14 +153,17 @@ pub trait Platform: Sync {
     /// Last chance to boot it another way; returns when it does not.
     fn before_kexec(&self, _b: &Boot) {}
 
-    /// Menu items under the entries.
+    /// What the power icon in the menu's corner offers.
     fn menu_items(&self) -> Vec<String> {
-        vec![]
+        vec!["Restart".into(), "Shut down".into()]
     }
 
     /// Item `i` of [`Platform::menu_items`] was picked.
     fn menu_item(&self, i: usize) -> ! {
-        fail(format!("no menu item {i}"))
+        stop();
+        unsafe { libc::sync() };
+        unsafe { libc::reboot(if i == 0 { libc::RB_AUTOBOOT } else { libc::RB_POWER_OFF }) };
+        fail(format!("cannot restart or shut down: {}", std::io::Error::last_os_error()))
     }
 }
 
@@ -192,8 +195,13 @@ pub trait Feature: Sync {
     /// The roots are scanned and the menu is up.
     fn start(&self, _p: &'static dyn Platform) {}
 
-    /// Lines under the menu.
-    fn notes(&self) -> Vec<String> {
+    /// A small icon in the menu's corner, while it has something to offer; asked again each second.
+    fn item(&self) -> Option<ui::Item> {
+        None
+    }
+
+    /// Its item was picked, in the menu titled `title`; the roots it brought.
+    fn picked(&self, _p: &'static dyn Platform, _title: &str) -> Vec<Root> {
         vec![]
     }
 
@@ -303,6 +311,8 @@ pub fn unlock(title: &str) -> bool {
 enum Pick {
     Entry(PathBuf, String),
     Unlock,
+    Feature(&'static dyn Feature),
+    Again,
     Default,
 }
 
@@ -312,36 +322,68 @@ fn menu(p: &dyn Platform, roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick
     let mut at = vec![];
     for r in roots {
         for (n, e) in r.entries.iter().enumerate() {
-            items.push(ui::Item { title: e.title.clone(), root: r.name.clone(), look: e.look.clone() });
+            items.push(ui::Item {
+                title: e.title.clone(),
+                root: r.name.clone(),
+                look: e.look.clone(),
+                ..Default::default()
+            });
             at.push((r.dev.clone(), (n + 1).to_string()));
         }
     }
     let entries = items.len();
-    let locked = !luks::locked().is_empty();
-    if locked {
+    if !luks::locked().is_empty() {
         let look = ui::Look::system("locked", "Locked", 0x6b7280);
-        items.push(ui::Item { title: "Unlock encrypted volumes".into(), root: String::new(), look });
-    }
-    if items.is_empty() {
-        return Pick::Default;
+        items.push(ui::Item { title: "Unlock encrypted volumes".into(), look, ..Default::default() });
     }
     let ours = items.len();
-    items.extend(p.menu_items().into_iter().map(|title| ui::Item {
-        title,
-        root: String::new(),
-        look: ui::Look::default(),
-    }));
+    if ours == 0 && features().iter().all(|f| f.item().is_none()) {
+        return Pick::Default;
+    }
+    let power = !p.menu_items().is_empty();
+    let tools = || {
+        let look = ui::Look::system("power", "Power", 0x6b7280);
+        let off = power.then(|| ui::Item { title: "Restart or shut down".into(), look, ..Default::default() });
+        features().iter().filter_map(|f| f.item()).chain(off).collect()
+    };
     let default = roots.iter().take_while(|r| r.dev != dev).map(|r| r.entries.len()).sum::<usize>();
     let lockdown = kexec::locked_down().then(|| "Secure Boot: only signed kernels boot".to_string());
-    let notes = || features().iter().flat_map(|f| f.notes()).chain(lockdown.clone()).collect();
-    match ui::choose(p.title(), &items, default.min(entries.saturating_sub(1)), secs, &notes) {
-        ui::Choice::Boot(i) if i >= ours => p.menu_item(i - ours),
+    let notes = || lockdown.clone().into_iter().collect();
+    // Nothing to count down to.
+    let secs = secs.filter(|_| entries > 0);
+    match ui::choose(p.title(), &items, &tools, default.min(entries.saturating_sub(1)), secs, &notes, false) {
+        ui::Choice::Tool(k) => {
+            // The same features as when it was picked, the icons a second ago.
+            match features().iter().filter(|f| f.item().is_some()).nth(k) {
+                Some(f) => Pick::Feature(*f),
+                None if power => power_menu(p),
+                None => Pick::Again,
+            }
+        }
         ui::Choice::Boot(i) if i >= entries => Pick::Unlock,
         ui::Choice::Boot(i) => {
             let (d, n) = at[i].clone();
             Pick::Entry(d, n)
         }
         ui::Choice::Shell => fail("shell from the boot menu"),
+        ui::Choice::Back => Pick::Again,
+    }
+}
+
+/// The power icon's choices: the platform's ([`Platform::menu_items`]).
+fn power_menu(p: &dyn Platform) -> Pick {
+    let items: Vec<ui::Item> = p
+        .menu_items()
+        .into_iter()
+        .enumerate()
+        .map(|(i, title)| {
+            let look = ui::Look::system(if i == 0 { "restart" } else { "power" }, &title, 0x6b7280);
+            ui::Item { title, look, ..Default::default() }
+        })
+        .collect();
+    match ui::choose(p.title(), &items, &Vec::new, 0, None, &Vec::new, true) {
+        ui::Choice::Boot(i) => p.menu_item(i),
+        _ => Pick::Again,
     }
 }
 
@@ -390,6 +432,11 @@ pub fn run(p: &'static dyn Platform) -> ! {
                     }
                     secs = None;
                 }
+                Pick::Feature(f) => {
+                    roots.extend(f.picked(p, p.title()));
+                    secs = None;
+                }
+                Pick::Again => secs = None,
                 Pick::Default => break,
             }
         }

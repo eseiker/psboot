@@ -1,8 +1,7 @@
 //! SDP: the pad's records (client) and the host's (server).
-use super::sock::{BTPROTO_L2CAP, accept, check, l2cap_addr, listen, recv, send, sock, timeout};
+use super::sock::{accept, connect, listen, recv, send};
 use super::trace::note;
 use std::io;
-use std::os::fd::AsRawFd;
 use std::thread;
 
 pub const PSM_SDP: u16 = 1;
@@ -66,10 +65,7 @@ pub fn uint(d: Option<&De>) -> u64 {
 
 /// Every attribute of the records with service class `uuid`.
 pub fn sdp(peer: [u8; 6], uuid: u16) -> io::Result<De> {
-    let fd = sock(libc::SOCK_SEQPACKET, BTPROTO_L2CAP)?;
-    timeout(&fd, 5);
-    let a = l2cap_addr(PSM_SDP, peer);
-    check(unsafe { libc::connect(fd.as_raw_fd(), a.as_ptr().cast(), a.len() as _) })?;
+    let fd = connect(PSM_SDP, peer)?;
     let bad = || io::Error::other("bad SDP response");
     let (mut all, mut cont, mut tid) = (vec![], vec![0u8], 0u16);
     loop {

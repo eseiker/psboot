@@ -53,6 +53,26 @@ fn links() -> Vec<String> {
     v
 }
 
+/// A wired link with a cable in, if any.
+pub fn wired() -> Option<String> {
+    let mut v: Vec<String> = fs::read_dir("/sys/class/net")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let p = e.path();
+            let read = |f: &str| fs::read_to_string(p.join(f)).unwrap_or_default();
+            read("type").trim() == "1"
+                && p.join("device").exists()
+                && !p.join("wireless").exists()
+                && read("carrier").trim() == "1"
+        })
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v.into_iter().next()
+}
+
 /// Brings the links up and takes the first lease one gets within `wait`,
 /// waiting for a driver and a cable or an association meanwhile.
 pub fn up(wait: Duration) -> Option<(String, Lease)> {

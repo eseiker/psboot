@@ -8,6 +8,7 @@ use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// A file system with BLS entries on it.
 pub fn bootable(dev: &Path) -> bool {
@@ -145,6 +146,22 @@ pub fn umount(at: &CStr) {
     unsafe { libc::umount(at.as_ptr()) };
 }
 
+/// File systems with a psboot/ directory (addons, themes), found by [`scan`]: where psboot keeps
+/// what it learns, and only there.
+static OWN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Mounts the first of them writable on /run/psboot-keep, for `edit` to change its psboot/ directory.
+pub fn keep(edit: &mut dyn FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
+    let own = OWN.lock().unwrap().first().cloned();
+    let dev = own.ok_or_else(|| io::Error::other("no file system has a psboot directory"))?;
+    fs::create_dir_all("/run/psboot-keep")?;
+    mount_at(&dev, "/run/psboot-keep", 0)?;
+    let r = edit(Path::new("/run/psboot-keep/psboot"));
+    unsafe { libc::sync() };
+    umount(c"/run/psboot-keep");
+    r
+}
+
 pub fn remount_rw() -> bool {
     remount_rw_at(c"/mnt")
 }
@@ -203,6 +220,9 @@ pub fn scan(each: &mut dyn FnMut(&Path)) -> Vec<Root> {
             continue;
         }
         addons |= !addon::load(Path::new(MNT)).is_empty();
+        if Path::new(MNT).join("psboot").is_dir() {
+            OWN.lock().unwrap().push(dev.clone());
+        }
         let list = bls::entries();
         if !list.is_empty() {
             let part = parts.iter().find(|p| p.dev == dev);
