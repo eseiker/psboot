@@ -150,11 +150,11 @@ support it.
 
 On a machine with no UEFI at all (a BIOS PC, a PS5), the OS can still get one
 from U-Boot: put a U-Boot built as a bzImage shim at
-`boot/uboot/uboot-shim.bzImage` on its root. psboot then kexecs the shim with
-an ESP image holding the entry's kernel and initrd and `boot/uboot/ubootefi.var`,
+`boot/psboot/uboot-shim` on its root. psboot then kexecs the shim with
+an ESP image holding the entry's kernel and initrd and `boot/psboot/ubootefi.var`,
 and U-Boot starts the kernel through its EFI stub with the same arguments.
 The OS has efivarfs and efibootmgr; it keeps the variables by copying its
-`VarToFile` variable, without the first 4 bytes, to `/boot/uboot/ubootefi.var`.
+`VarToFile` variable, without the first 4 bytes, to `/boot/psboot/ubootefi.var`.
 
 ## In a browser
 

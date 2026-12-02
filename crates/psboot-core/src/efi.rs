@@ -8,15 +8,15 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-/// Where a root keeps the shim (uboot-shim.bzImage) and ubootefi.var.
-pub const DIR: &str = "boot/uboot";
+/// Where a root keeps the shim (uboot-shim) and ubootefi.var.
+pub const DIR: &str = "boot/psboot";
 /// First sector of the ESP in the image.
 const START: u64 = 2048;
 
 /// The shim and the ESP image for the entry, when `root` has the shim.
 pub fn wrap(root: &Path, kernel: &Path, initrd: &Path, out: &Path) -> io::Result<Option<(PathBuf, PathBuf)>> {
     let dir = root.join(DIR);
-    let shim = dir.join("uboot-shim.bzImage");
+    let shim = dir.join("uboot-shim");
     if !shim.is_file() {
         return Ok(None);
     }
