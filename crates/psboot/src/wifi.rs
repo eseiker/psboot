@@ -408,6 +408,7 @@ impl Feature for Wifi {
             look: ui::Look::system("wifi", "Wi-Fi", COLOR),
             tool: true,
             off: on.is_none(),
+            ..Default::default()
         })
     }
 

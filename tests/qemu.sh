@@ -401,7 +401,10 @@ grep -aq "psboot: addon test.psb" "$OUT/uki.log" && grep -aq "psboot: addon othe
     { echo "uki: addons"; grep -a "psboot: addon" "$OUT/uki.log"; exit 1; }
 if [ "$ARCH" != aarch64 ]; then
     run fb "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
-    run kms "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.ui=kms"
+    # E edits the entry's kernel arguments: some at the start, some at the end.
+    KEYS=e STEPS="psboot: editing the kernel arguments:home,=psboot-test.first=1 ,end,= psboot-test.edited=1,ret" \
+        run kms "PSBOOT-QEMU-FINAL psboot-test.first=1 .*psboot-test=final.* psboot-test.edited=1" \
+        "psboot.root=LABEL=kroot psboot.ui=kms"
     # Any entry but the highlighted one; the theme from the ESP, whose tile it looks for.
     POINT=1 run pointer "PSBOOT-QEMU-FINAL.*psboot-test=(own|unsigned|uki-entry|uki-type2)" "psboot.root=LABEL=kroot psboot.theme=classic"
     grep -aq "psboot: themes: classic" "$OUT/pointer.log" || { echo "pointer: no theme from the ESP"; exit 1; }

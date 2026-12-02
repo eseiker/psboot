@@ -101,7 +101,7 @@ impl Feature for Bluetooth {
             ("Waiting for a pad", true)
         };
         let look = ui::Look::system("bluetooth", "Bluetooth", COLOR);
-        Some(ui::Item { title: "Bluetooth".into(), root: root.into(), look, tool: true, off })
+        Some(ui::Item { title: "Bluetooth".into(), root: root.into(), look, tool: true, off, ..Default::default() })
     }
 
     /// Pairs a pad: the ones in pairing mode nearby, to pick from.

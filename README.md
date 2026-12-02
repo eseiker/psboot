@@ -26,7 +26,9 @@ PS5 stage-1 (`ps5boot`) is psboot with the PS5's part on top.
   boots that distribution's signed kernels. psboot says when it refuses one.
 - The menu: every root's entries as icons, the default one highlighted,
   picked with arrows and Enter, a mouse, a touchpad or a tablet; `c` opens
-  a shell. An entry's icon is `.VolumeIcon.png`, `.svg` or `.icns` at the
+  a shell. `e` or a pad's triangle edits the entry's kernel arguments for
+  this boot (not when locked down): typed on a keyboard or the one on the
+  screen, the caret moved with the arrows, Home and End, or L2 and R2. An entry's icon is `.VolumeIcon.png`, `.svg` or `.icns` at the
   top of its file system, else the theme's for its os-release `ID`, else
   its os-release `LOGO`, else a letter in its `ANSI_COLOR`. Themes change
   the colours, background, fonts and icons (below). It draws on `/dev/fb0`, else through KMS; without either,

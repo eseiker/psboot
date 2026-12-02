@@ -218,6 +218,8 @@ pub fn frame(
     let foot = c.h as f32 - 48.0 * s;
     let keys: &[Hint] = if back {
         &[("dpad", "← →", "choose"), ("cross", "Enter", "pick"), ("circle", "Esc", "back")]
+    } else if items.get(sel).is_some_and(|i| i.edit) {
+        &[("dpad", "← →", "choose"), ("cross", "Enter", "start"), ("triangle", "E", "edit"), ("", "C", "shell")]
     } else {
         &[("dpad", "← →", "choose"), ("cross", "Enter", "start"), ("", "C", "shell")]
     };
@@ -358,9 +360,37 @@ fn layout(width: f32, icon: f32, n: usize, top: f32, bottom: f32, sel: usize) ->
 }
 
 /// Typing with the keyboard on the screen; the keys show the rest of the pad.
-pub const TYPING: &[Hint] = &[("cross", "", "type"), ("Options", "Enter", "OK"), ("circle", "Esc", "skip")];
+pub const TYPING: &[Hint] = &[("cross", "", "type"), ("Options", "Enter", "OK"), ("circle", "Esc", "back")];
+/// The same for text to change, with a caret to move.
+pub const EDITING: &[Hint] =
+    &[("cross", "", "type"), ("L2 R2", "← →", "move"), ("Options", "Enter", "OK"), ("circle", "Esc", "back")];
 /// A message to read.
 pub const TELL: &[Hint] = &[("cross", "Enter", "OK"), ("circle", "Esc", "back")];
+
+/// As much of `s` as fits in `max` around char `at`, with … where it is cut; and `at` in it.
+fn window(f: &mut Fonts, size: f32, s: &str, at: usize, max: f32) -> (String, usize) {
+    if f.width(true, size, s) <= max {
+        return (s.to_string(), at);
+    }
+    let cs: Vec<char> = s.chars().collect();
+    let room = max - 2.0 * f.width(true, size, "…");
+    let mut adv = |i: usize| f.width(true, size, cs[i].encode_utf8(&mut [0; 4]));
+    let (mut a, mut b, mut w) = (at, at, 0.0);
+    // Most of the room before the caret, the rest after; then whatever is left before it.
+    for (share, right) in [(0.7, false), (1.0, true), (1.0, false)] {
+        loop {
+            let i = if right { b } else { a.wrapping_sub(1) };
+            if i >= cs.len() || w + adv(i) > room * share {
+                break;
+            }
+            w += adv(i);
+            if right { b += 1 } else { a -= 1 }
+        }
+    }
+    let cut = |c: bool| if c { "…" } else { "" };
+    let shown = format!("{}{}{}", cut(a > 0), cs[a..b].iter().collect::<String>(), cut(b < cs.len()));
+    (shown, at - a + usize::from(a > 0))
+}
 
 /// What is being typed (a passphrase as dots), and a keyboard on the screen
 /// with `osk`; with `typed` None, `label` and `note` alone. `keys`
@@ -372,7 +402,7 @@ pub fn prompt(
     t: &Theme,
     title: &str,
     label: &str,
-    typed: Option<&str>,
+    typed: Option<(&str, usize)>,
     note: &str,
     osk: Option<&Osk>,
     keys: &[Hint],
@@ -386,7 +416,7 @@ pub fn prompt(
     centre(c, f, true, 34.0 * s, mid, top, t.text, title, bw);
     centre(c, f, false, 28.0 * s, mid, top + 70.0 * s, t.text, label, bw);
     hints(c, f, t, mid, c.h as f32 - 48.0 * s, s, keys);
-    let Some(typed) = typed else {
+    let Some((typed, at)) = typed else {
         for (i, l) in note.lines().enumerate() {
             centre(c, f, false, 24.0 * s, mid, top + (130.0 + 36.0 * i as f32) * s, t.dim, l, bw);
         }
@@ -395,8 +425,11 @@ pub fn prompt(
     let (x, y, h) = (mid - bw / 2.0, top + 110.0 * s, 72.0 * s);
     c.rounded(x, y, bw, h, h / 2.0, t.selection, t.selection_alpha);
     c.outline(x, y, bw, h, h / 2.0, 2.0 * s, t.selection, (t.selection_alpha * 2.5).min(1.0));
-    let dots = f.fit(true, 34.0 * s, typed, bw - 60.0 * s);
-    f.text(c, true, 34.0 * s, x + 32.0 * s, y + h / 2.0 + 12.0 * s, t.text, &dots);
+    let (shown, at) = window(f, 34.0 * s, typed, at, bw - 60.0 * s);
+    f.text(c, true, 34.0 * s, x + 32.0 * s, y + h / 2.0 + 12.0 * s, t.text, &shown);
+    let before: String = shown.chars().take(at).collect();
+    let cx = x + 32.0 * s + f.width(true, 34.0 * s, &before);
+    c.rounded(cx, y + h / 2.0 - 22.0 * s, 3.0 * s, 44.0 * s, 0.0, t.text, 0.8);
     centre(c, f, false, 24.0 * s, mid, y + h + 68.0 * s, t.dim, note, bw);
     let Some(osk) = osk else { return vec![] };
     let unit = (bw / osk::WIDTH).min(80.0 * s);
@@ -449,6 +482,20 @@ mod tests {
         assert!(many.cells[79].is_some() && many.cells[0].is_none());
     }
 
+    #[test]
+    fn caret() {
+        let mut f = Fonts::new();
+        let s = "root=UUID=1234 rw quiet splash ostree=/ostree/boot.1/default/0 amdgpu.dc=1 console=tty0";
+        assert_eq!(window(&mut f, 30.0, "short", 2, 900.0), ("short".into(), 2));
+        for at in [0, 40, 60, s.len()] {
+            let (shown, i) = window(&mut f, 30.0, s, at, 400.0);
+            assert!(f.width(true, 30.0, &shown) <= 400.0, "{shown}");
+            let (cut, edge) = (shown.starts_with('…'), usize::from(shown.starts_with('…')));
+            assert_eq!(shown.chars().skip(edge).take(i - edge).collect::<String>(), s[at - (i - edge)..at]);
+            assert_eq!(cut, at > 0);
+        }
+    }
+
     /// PSBOOT_UI_PPM=<file> keeps the picture, to look at; PSBOOT_UI_THEME=<dir> draws it in that theme.
     #[test]
     fn picture() {
@@ -471,13 +518,14 @@ mod tests {
             ("Fedora Linux 43", "Network", Look::system("network", "Network", 0x2f7d6d)),
         ]
         .into_iter()
-        .map(|(t, r, look)| Item { title: t.into(), root: r.into(), look, ..Default::default() })
+        .map(|(t, r, look)| Item { title: t.into(), root: r.into(), look, edit: true, ..Default::default() })
         .chain([("Wi-Fi", "wifi"), ("Bluetooth", "bluetooth"), ("Power", "power")].map(|(t, id)| Item {
             title: t.into(),
             root: "Not connected".into(),
             look: Look::system(id, t, 0x2463b5),
             tool: true,
             off: id == "wifi",
+            ..Default::default()
         }))
         .collect();
         let notes =
