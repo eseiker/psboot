@@ -28,12 +28,12 @@ const TTY: &str = "/dev/tty0";
 const KDFONTOP: libc::Ioctl = 0x4b72;
 const EVIOCGRAB: libc::Ioctl = 0x4004_4590;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Item {
     pub title: String,
     pub root: String,
     pub look: Look,
-    /// In the row of small icons under the entries (Wi-Fi, Bluetooth).
+    /// One of [`choose`]'s small icons in the corner.
     pub tool: bool,
     /// Grey: not connected.
     pub off: bool,
@@ -41,6 +41,8 @@ pub struct Item {
 
 pub enum Choice {
     Boot(usize),
+    /// One of the small icons in the corner.
+    Tool(usize),
     Shell,
     /// Esc or circle, when [`choose`] was asked to go back.
     Back,
@@ -533,16 +535,21 @@ impl Out {
     }
 }
 
-/// Shows the entries until one is picked, or `secs` go by without input (none: no countdown).
-/// `notes` gives the lines under them, asked again each second; with `back`, Esc returns [`Choice::Back`].
+/// Shows the entries until one is picked, or `secs` go by without input (none: no countdown). `tools` gives
+/// small icons for the corner (Wi-Fi, Bluetooth) and `notes` lines under them, asked again each second; with
+/// `back`, Esc returns [`Choice::Back`].
 pub fn choose(
     title: &str,
-    items: &[Item],
+    entries: &[Item],
+    tools: &dyn Fn() -> Vec<Item>,
     default: usize,
     secs: Option<u64>,
     notes: &dyn Fn() -> Vec<String>,
     back: bool,
 ) -> Choice {
+    let n = entries.len();
+    let mut items = entries.to_vec();
+    let pick = |i: usize| if i < n { Choice::Boot(i) } else { Choice::Tool(i - n) };
     let screen = connected();
     // A screen without virtual terminals (unkernel's) has the console only.
     let open = |p| OpenOptions::new().write(true).open(p);
@@ -555,28 +562,31 @@ pub fn choose(
     inputs.scan();
     let (start, mut sel, mut counting) = (Instant::now(), default, secs.is_some());
     let mut shown = None;
-    let pick = loop {
+    let choice = loop {
         let left = counting.then(|| secs.unwrap_or(0).saturating_sub(start.elapsed().as_secs()));
         if left == Some(0) {
-            break Choice::Boot(sel);
+            break pick(sel);
         }
-        // Each second too, for the notes.
+        // Each second too, for the notes and icons.
         let now = (sel, left, start.elapsed().as_secs());
         if shown != Some(now) {
-            out.draw(title, items, sel, left.map(|l| (l, secs.unwrap_or(0))), &notes(), back, &cur);
+            items.truncate(n);
+            items.extend(tools().into_iter().map(|t| Item { tool: true, ..t }));
+            sel = sel.min(items.len().saturating_sub(1));
+            out.draw(title, &items, sel, left.map(|l| (l, secs.unwrap_or(0))), &notes(), back, &cur);
             shown = Some(now);
         }
         // A pad that just connected counts as input.
         if inputs.scan() {
             counting = false;
         }
-        let mut pick = None;
+        let mut picked = None;
         let (events, acts) = inputs.events(Duration::from_millis(100), &mut cur);
         if !acts.is_empty() {
             counting = false;
             // Pointing picks the entry under the cursor, clicking boots it.
             match out.hit(&cur) {
-                Some(i) if acts.iter().any(|a| matches!(a, Act::Click)) => pick = Some(Choice::Boot(i)),
+                Some(i) if acts.iter().any(|a| matches!(a, Act::Click)) => picked = Some(pick(i)),
                 Some(i) if i != sel => sel = i,
                 _ => out.point(&cur),
             }
@@ -591,20 +601,26 @@ pub fn choose(
                 Key::Right => sel = (sel + 1).min(items.len() - 1),
                 Key::First => sel = 0,
                 Key::Last => sel = items.len() - 1,
-                Key::Boot => pick = Some(Choice::Boot(sel)),
-                Key::Shell => pick = Some(Choice::Shell),
-                Key::Back if back => pick = Some(Choice::Back),
+                Key::Boot => picked = Some(pick(sel)),
+                Key::Shell => picked = Some(Choice::Shell),
+                Key::Back if back => picked = Some(Choice::Back),
                 Key::Back => {}
                 Key::Other => {}
             }
         }
-        if let Some(p) = pick {
+        if let Some(p) = picked {
             break p;
         }
     };
     out.done();
     quiet(false);
-    pick
+    choice
+}
+
+/// The one corner icon of a list of what was found: look again.
+pub fn again() -> Vec<Item> {
+    let look = Look::system("refresh", "Search again", 0x6b7280);
+    vec![Item { title: "Search again".into(), look, ..Default::default() }]
 }
 
 /// A message on the screen, or the console, while something takes a while; gone when dropped.

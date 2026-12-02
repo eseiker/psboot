@@ -11,7 +11,7 @@ mod sdp;
 mod sock;
 mod trace;
 
-pub use keys::{Key, keep_psboot, keys_bluez, keys_psboot};
+pub use keys::{Key, hex, show};
 pub use kmsg::Kmsg;
 pub use trace::trace;
 
@@ -85,11 +85,6 @@ pub fn ready() -> bool {
 /// How many pads are connected.
 pub fn pads() -> usize {
     PADS.lock().map_or(0, |p| p.len())
-}
-
-/// An address as printed: AA:BB:...
-pub fn show(a: [u8; 6]) -> String {
-    a.iter().rev().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
 }
 
 /// The adapter's address.

@@ -41,25 +41,27 @@ impl Layout {
 #[derive(Default)]
 pub struct Cache {
     bg: Option<Canvas>,
-    /// Each item's icon, its size and whether it is grey.
-    got: Vec<Option<(usize, bool, Option<Sprite>)>>,
+    /// Each item's icon, by its look's name, its size and whether it is grey.
+    got: Vec<Option<Got>>,
 }
+
+type Got = (String, usize, bool, Option<Sprite>);
 
 impl Cache {
     fn icon(&mut self, i: usize, it: &Item, t: &Theme, size: usize) -> Option<&Sprite> {
         if self.got.len() <= i {
             self.got.resize_with(i + 1, || None);
         }
-        if self.got[i].as_ref().is_none_or(|g| (g.0, g.1) != (size, it.off)) {
+        if self.got[i].as_ref().is_none_or(|g| (&g.0[..], g.1, g.2) != (&it.look.name[..], size, it.off)) {
             let own = it.look.icon.as_deref().filter(|_| it.look.own);
             let b = own.map(Vec::from).or_else(|| t.icon(&it.look.ids)).or_else(|| it.look.icon.clone());
             let mut sp = b.and_then(|b| icons::decode(&b, size));
             if let Some(sp) = sp.as_mut().filter(|_| it.off) {
                 grey(sp);
             }
-            self.got[i] = Some((size, it.off, sp));
+            self.got[i] = Some((it.look.name.clone(), size, it.off, sp));
         }
-        self.got[i].as_ref().and_then(|g| g.2.as_ref())
+        self.got[i].as_ref().and_then(|g| g.3.as_ref())
     }
 
     /// The theme's background on `c`.
@@ -178,8 +180,8 @@ const NAME_AT: f32 = 1.4;
 const ROOT_AT: f32 = 1.62;
 const BUTTON_AT: f32 = 2.0;
 const CELL: (f32, f32) = (1.7, 2.26);
-/// A small icon's cell (Wi-Fi, Bluetooth), in its sizes: its name's baseline, the cell's width and height.
-const TOOL: (f32, f32, f32) = (1.45, 2.0, 1.6);
+/// The corner icons' size at 1080 lines.
+const TOOL: f32 = 34.0;
 
 pub fn frame(
     c: &mut Canvas,
@@ -201,13 +203,17 @@ pub fn frame(
         centre(c, f, true, 34.0 * s, mid, 90.0 * s, t.text, title, w * 0.6);
         top = 140.0 * s;
     }
-    // What psboot is doing, at the top right.
+    // The small icons in the top right corner, and what psboot is doing under them.
+    let (tools, main): (Vec<usize>, Vec<usize>) = (0..items.len()).partition(|&i| items[i].tool);
+    let small = (TOOL * s).round();
+    let (tw, th) = (1.5 * small, 1.4 * small);
+    let below = if tools.is_empty() { 0.0 } else { 24.0 * s + th };
     for (i, n) in notes.iter().enumerate() {
         let n = f.fit(false, 22.0 * s, n, w * 0.45);
         let nw = f.width(false, 22.0 * s, &n);
-        f.text(c, false, 22.0 * s, w - 48.0 * s - nw, (52.0 + 32.0 * i as f32) * s, t.dim, &n);
+        f.text(c, false, 22.0 * s, w - 48.0 * s - nw, below + (52.0 + 32.0 * i as f32) * s, t.dim, &n);
     }
-    top = top.max((70.0 + 32.0 * notes.len() as f32) * s);
+    top = top.max(below + (70.0 + 32.0 * notes.len() as f32) * s);
 
     let foot = c.h as f32 - 48.0 * s;
     let keys: &[Hint] = if back {
@@ -228,31 +234,27 @@ pub fn frame(
         f.text(c, false, 24.0 * s, x, detail, t.dim, &root);
     }
 
-    // The entries in rows, the small icons in one under them.
-    let (tools, main): (Vec<usize>, Vec<usize>) = (0..items.len()).partition(|&i| items[i].tool);
-    let small = (0.4 * t.icon * s).round();
-    let bottom = detail - 50.0 * s - if tools.is_empty() { 0.0 } else { small * TOOL.2 + 40.0 * s };
+    // The entries in rows.
+    let bottom = detail - 50.0 * s;
     let at = main.iter().position(|&i| i == sel).unwrap_or(0);
     let entries = layout(w, t.icon * s, main.len(), top, bottom, at);
     let mut cells = vec![None; items.len()];
     for (k, &i) in main.iter().enumerate() {
         cells[i] = entries.cells[k];
     }
-    let tw = small * TOOL.1;
     for (k, &i) in tools.iter().enumerate() {
-        let x = mid - tw * tools.len() as f32 / 2.0 + k as f32 * tw;
-        cells[i] = Some((x, bottom + 30.0 * s, tw, small * TOOL.2));
+        let x = w - 36.0 * s - tw * (tools.len() - k) as f32;
+        cells[i] = Some((x, 24.0 * s, tw, th));
     }
     let l = Layout { cells, icon: entries.icon };
     let icon = l.icon as f32;
     for (i, (it, cell)) in items.iter().zip(&l.cells).enumerate() {
         let Some((cx, cy, cw, ch)) = *cell else { continue };
         if it.tool {
-            let on = i == sel;
-            if on {
-                c.rounded(cx + 0.1 * small, cy, cw - 0.2 * small, ch, 0.2 * small, t.selection, t.selection_alpha);
+            if i == sel {
+                c.rounded(cx, cy, cw, ch, 0.25 * small, t.selection, t.selection_alpha);
             }
-            let (ix, iy) = (cx + (cw - small) / 2.0, cy + 0.12 * small);
+            let (ix, iy) = (cx + (cw - small) / 2.0, cy + (ch - small) / 2.0);
             match cache.icon(i, it, t, small as usize) {
                 Some(sp) => {
                     let (sx, sy) = (ix + (small - sp.w as f32) / 2.0, iy + (small - sp.h as f32) / 2.0);
@@ -260,16 +262,6 @@ pub fn frame(
                 }
                 None => letter(c, f, it, ix, iy, small),
             }
-            let color = if on { t.text } else { t.dim };
-            // The icon says what it is; under it, what it is connected to.
-            let label = if it.off {
-                ""
-            } else if it.root.is_empty() {
-                &it.title
-            } else {
-                &it.root
-            };
-            centre(c, f, on, (0.3 * small).max(16.0 * s), cx + cw / 2.0, cy + TOOL.0 * small, color, label, cw);
             continue;
         }
         let (on, m) = (i == sel, cx + cw / 2.0);
@@ -503,7 +495,7 @@ mod tests {
         let (x, y, w, h) = l.cells[1].unwrap();
         assert_eq!(l.hit(x + w / 2.0, y + h / 2.0), Some(1));
         assert_eq!(l.hit(1.0, 1.0), None);
-        assert_eq!((l.step(1, true), l.step(1, false)), (6, 0));
+        assert_eq!((l.step(1, true), l.step(1, false)), (2, 6));
         c.arrow(x + w / 2.0, y + h / 2.0, 1.6);
         if let Some(p) = std::env::var_os("PSBOOT_UI_PPM") {
             let mut out = std::fs::File::create(p).unwrap();

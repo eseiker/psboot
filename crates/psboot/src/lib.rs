@@ -192,18 +192,13 @@ pub trait Feature: Sync {
     /// The roots are scanned and the menu is up.
     fn start(&self, _p: &'static dyn Platform) {}
 
-    /// A menu item under the entries, while it has something to offer.
+    /// A small icon in the menu's corner, while it has something to offer; asked again each second.
     fn item(&self) -> Option<ui::Item> {
         None
     }
 
     /// Its item was picked, in the menu titled `title`; the roots it brought.
     fn picked(&self, _p: &'static dyn Platform, _title: &str) -> Vec<Root> {
-        vec![]
-    }
-
-    /// Lines under the menu.
-    fn notes(&self) -> Vec<String> {
         vec![]
     }
 
@@ -339,21 +334,25 @@ fn menu(p: &dyn Platform, roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick
         items.push(ui::Item { title: "Unlock encrypted volumes".into(), look, ..Default::default() });
     }
     let ours = items.len();
-    let (feats, tools): (Vec<&'static dyn Feature>, Vec<ui::Item>) =
-        features().iter().filter_map(|f| Some((*f, f.item()?))).unzip();
-    if ours == 0 && tools.is_empty() {
+    let tools = || features().iter().filter_map(|f| f.item()).collect();
+    let has_tools = features().iter().any(|f| f.item().is_some());
+    if ours == 0 && !has_tools {
         return Pick::Default;
     }
     items.extend(p.menu_items().into_iter().map(|title| ui::Item { title, ..Default::default() }));
-    let first = items.len();
-    items.extend(tools);
     let default = roots.iter().take_while(|r| r.dev != dev).map(|r| r.entries.len()).sum::<usize>();
     let lockdown = kexec::locked_down().then(|| "Secure Boot: only signed kernels boot".to_string());
-    let notes = || features().iter().flat_map(|f| f.notes()).chain(lockdown.clone()).collect();
+    let notes = || lockdown.clone().into_iter().collect();
     // Nothing to count down to.
     let secs = secs.filter(|_| entries > 0);
-    match ui::choose(p.title(), &items, default.min(entries.saturating_sub(1)), secs, &notes, false) {
-        ui::Choice::Boot(i) if i >= first => Pick::Feature(feats[i - first]),
+    match ui::choose(p.title(), &items, &tools, default.min(entries.saturating_sub(1)), secs, &notes, false) {
+        ui::Choice::Tool(k) => {
+            // The same features as when it was picked, the icons a second ago.
+            match features().iter().filter(|f| f.item().is_some()).nth(k) {
+                Some(f) => Pick::Feature(*f),
+                None => Pick::Again,
+            }
+        }
         ui::Choice::Boot(i) if i >= ours => p.menu_item(i - ours),
         ui::Choice::Boot(i) if i >= entries => Pick::Unlock,
         ui::Choice::Boot(i) => {

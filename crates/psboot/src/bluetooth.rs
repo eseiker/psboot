@@ -1,52 +1,84 @@
-//! A Bluetooth game pad in the menu, paired with an OS on a root (BlueZ,
-//! read only), by the platform, or from the menu (kept in psboot/bluetooth).
+//! A Bluetooth game pad in the menu. psboot reads no OS's pairings: it takes the ones the platform or a
+//! payload hands over in memory, ones exported from an OS to `psboot/bluetooth.json`, and keeps the ones made
+//! in the menu there, all in ps5-linux-loader's ps5-bt-sync.json layout.
 use crate::{Feature, Platform, bt, disk, log, ui};
+use psboot_core::HANDOFF;
 use psboot_core::disk::Root;
+use psboot_core::json::{Json, quote};
 use std::fs;
-use std::path::Path;
 use std::sync::Mutex;
-use std::time::SystemTime;
 
 const COLOR: u32 = 0x2463b5;
 const HOLD: &str = "On a DualSense, hold Create and the PS button until the light blinks.";
-const STORE: &str = "bluetooth";
+/// On the file system with psboot/; addons copy it to /etc/psboot.
+const STORE: &str = "bluetooth.json";
 
 pub struct Bluetooth {
-    /// The newest key of each pad.
-    stored: Mutex<Vec<(bt::Key, SystemTime)>>,
     kmsg: Mutex<Option<bt::Kmsg>>,
 }
 
-pub static BT: Bluetooth = Bluetooth { stored: Mutex::new(vec![]), kmsg: Mutex::new(None) };
+pub static BT: Bluetooth = Bluetooth { kmsg: Mutex::new(None) };
+
+/// The pairings in a ps5-bt-sync.json: `{"devices": [{"peer": .., "name": .., "type": .., "key": ..}]}`.
+fn keys(text: &str) -> Vec<bt::Key> {
+    let Some(j) = Json::parse(text) else { return vec![] };
+    let key = |d: &Json| bt::Key::parse(d.str("peer")?, d.str("key")?, d.num("type").unwrap_or(4.0) as u8);
+    j.list("devices").iter().filter_map(key).collect()
+}
+
+/// `old` with `k` in place of the pad's pairing before.
+fn kept(old: &str, k: &bt::Key, name: &str) -> String {
+    let entry = |peer: &str, name: &str, kind: u8, key: &str| {
+        format!("{{\"peer\": {}, \"name\": {}, \"type\": {kind}, \"key\": {}}}", quote(peer), quote(name), quote(key))
+    };
+    let peer = bt::show(k.peer);
+    let j = Json::parse(old);
+    let mut devs: Vec<String> = j
+        .iter()
+        .flat_map(|j| j.list("devices"))
+        .filter(|d| d.str("peer") != Some(&peer))
+        .filter_map(|d| {
+            Some(entry(d.str("peer")?, d.str("name").unwrap_or(""), d.num("type").unwrap_or(4.0) as u8, d.str("key")?))
+        })
+        .collect();
+    devs.push(entry(&peer, name, k.kind, &bt::hex(k)));
+    format!("{{\"version\": 2, \"devices\": [\n  {}\n]}}\n", devs.join(",\n  "))
+}
+
+impl Bluetooth {
+    /// What it is doing, on its screens.
+    fn notes(&self) -> Vec<String> {
+        let mut k = self.kmsg.lock().unwrap();
+        let Some(k) = k.as_mut() else { return vec![] };
+        k.read();
+        let (status, failed) = (bt::status(), bt::failed());
+        (!status.is_empty())
+            .then(|| format!("Bluetooth: {status}"))
+            .into_iter()
+            .chain(k.1.iter().filter(|_| failed).cloned())
+            .chain(bt::trace())
+            .collect()
+    }
+}
 
 impl Feature for Bluetooth {
     fn name(&self) -> &'static str {
         "bt"
     }
 
-    fn scanning(&self, root: &Path) {
-        let mut stored = self.stored.lock().unwrap();
-        for (k, when) in bt::keys_bluez(root).into_iter().chain(bt::keys_psboot(&root.join("psboot").join(STORE))) {
-            match stored.iter_mut().find(|(s, _)| s.peer == k.peer) {
-                Some(s) if s.1 < when => *s = (k, when),
-                Some(_) => {}
-                None => stored.push((k, when)),
-            }
-        }
-    }
-
     fn start(&self, p: &'static dyn Platform) {
         if !p.has_modules("bt") {
             return;
         }
-        let mut keys = p.bt_keys();
-        for (k, _) in self.stored.lock().unwrap().drain(..) {
-            if !keys.iter().any(|x| x.peer == k.peer) {
-                keys.push(k);
+        let mut all = p.bt_keys();
+        let read = |f: &str| keys(&fs::read_to_string(f).unwrap_or_default());
+        for k in read(HANDOFF).into_iter().chain(read(&format!("/etc/psboot/{STORE}"))) {
+            if !all.iter().any(|x| x.peer == k.peer) {
+                all.push(k);
             }
         }
         *self.kmsg.lock().unwrap() = Some(bt::Kmsg::open());
-        bt::start(keys, move || p.load_modules("bt"));
+        bt::start(all, move || p.load_modules("bt"));
     }
 
     fn item(&self) -> Option<ui::Item> {
@@ -87,7 +119,7 @@ impl Feature for Bluetooth {
                 }
             };
             let name = |f: &bt::Found| if f.name.is_empty() { bt::show(f.addr) } else { f.name.clone() };
-            let mut items: Vec<ui::Item> = found
+            let items: Vec<ui::Item> = found
                 .iter()
                 .map(|f| ui::Item {
                     title: name(f),
@@ -97,11 +129,8 @@ impl Feature for Bluetooth {
                 })
                 .collect();
             log!("Bluetooth devices: {}", items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>().join(", "));
-            let again = items.len();
-            let look = ui::Look::system("refresh", "Search again", 0x6b7280);
-            items.push(ui::Item { title: "Search again".into(), look, tool: true, ..Default::default() });
-            match ui::choose(title, &items, 0, None, &notes, true) {
-                ui::Choice::Boot(k) if k == again => {}
+            match ui::choose(title, &items, &ui::again, 0, None, &notes, true) {
+                ui::Choice::Tool(_) => {}
                 ui::Choice::Boot(k) => {
                     let f = &found[k];
                     let r = {
@@ -113,7 +142,7 @@ impl Feature for Bluetooth {
                             let kept = disk::keep(&mut |dir| {
                                 let at = dir.join(STORE);
                                 let old = fs::read_to_string(&at).unwrap_or_default();
-                                fs::write(&at, bt::keep_psboot(&old, &k, &name(f)))
+                                fs::write(&at, kept(&old, &k, &name(f)))
                             });
                             let note = match kept {
                                 Ok(()) => "psboot keeps the pairing.".to_string(),
@@ -131,20 +160,23 @@ impl Feature for Bluetooth {
         }
     }
 
-    fn notes(&self) -> Vec<String> {
-        let mut k = self.kmsg.lock().unwrap();
-        let Some(k) = k.as_mut() else { return vec![] };
-        k.read();
-        let (status, failed) = (bt::status(), bt::failed());
-        (!status.is_empty())
-            .then(|| format!("Bluetooth: {status}"))
-            .into_iter()
-            .chain(k.1.iter().filter(|_| failed).cloned())
-            .chain(bt::trace())
-            .collect()
-    }
-
     fn stop(&self) {
         bt::stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store() {
+        let loader = r#"{"version":2,"adapter":null,"devices":[{"peer":"A0:5A:5E:01:02:03","name":"Wireless Controller","class":9480,"type":4,"key":"00112233445566778899AABBCCDDEEFF"},{"peer": "bad","key":"00"}],"skipped":0}"#;
+        let k = keys(loader);
+        assert_eq!((k.len(), k[0].peer[5], k[0].val[15]), (1, 0xa0, 0xff));
+        let new = bt::Key { peer: k[0].peer, kind: 5, val: [0xab; 16] };
+        let text = kept(&kept(loader, &new, "Pad \"1\""), &bt::Key { peer: [1; 6], ..new.clone() }, "Other");
+        assert_eq!(keys(&text), [new.clone(), bt::Key { peer: [1; 6], ..new }]);
+        assert!(text.contains(r#""name": "Pad \"1\"""#), "{text}");
     }
 }

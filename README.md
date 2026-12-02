@@ -85,13 +85,33 @@ in the initramfs instead, and `FIRMWARE=1` puts the firmware its drivers name
 in the addon, for machines with no OS on the disks. The Wi-Fi addon takes
 `WPA_SUPPLICANT=<static wpa_supplicant>`, which `build/hostap.sh` builds.
 
-A pad an OS on the disks paired (BlueZ) connects when its PS button is
-pressed. The menu's Bluetooth item pairs one in pairing mode (Create and PS
-held on a DualSense). psboot only reads what the OSes have; it keeps a
-pairing made in the menu in `psboot/bluetooth` on the file system with the
-addons. Nothing of Wi-Fi is kept on a disk: a passphrase typed in the menu
-is for that boot, and a payload that loads psboot from memory can add the
-networks it knows to the initramfs.
+psboot reads no OS's pairings or Wi-Fi passwords. It takes what a payload
+that loads it from memory hands over in its initramfs, `/psboot.json`, in
+the layout of ps5-linux-loader's `ps5-bt-sync.json` with Wi-Fi networks
+added:
+
+```json
+{"version": 2,
+ "devices": [{"peer": "A0:5A:5E:01:02:03", "name": "Wireless Controller", "type": 4, "key": "<32 hex digits>"}],
+ "networks": [{"ssid": "Home", "psk": "correct horse"}, {"ssid": "Cafe"}]}
+```
+
+Pairings may also be exported from an OS, by hand, to
+`psboot/bluetooth.json` (its `devices` only) next to the addons; on Linux,
+as root:
+
+```sh
+for f in /var/lib/bluetooth/*/*/info; do
+    key=$(sed -n '/^\[LinkKey\]/,/^\[/s/^Key=//p' "$f") && [ -n "$key" ] || continue
+    type=$(sed -n '/^\[LinkKey\]/,/^\[/s/^Type=//p' "$f")
+    printf '{"peer": "%s", "type": %s, "key": "%s"}\n' "$(basename "$(dirname "$f")")" "$type" "$key"
+done | paste -sd, - | sed 's/.*/{"version": 2, "devices": [&]}/' > bluetooth.json
+```
+
+A paired pad connects when its PS button is pressed. The Bluetooth icon in
+the menu's corner pairs one in pairing mode (Create and PS held on a
+DualSense), and psboot keeps that pairing in `psboot/bluetooth.json`. A
+Wi-Fi passphrase typed in the menu is for that boot only.
 
 With the network addon psboot also boots from an HTTP server, as PXE
 would: it takes an address by DHCP on the first link with a cable,
@@ -101,10 +121,9 @@ one more root. The entries' `linux` and `initrd` are relative to the list
 too, and are fetched when one boots; `psboot.root=net` boots one without
 the disks' menu. Plain HTTP: under Secure Boot kexec still checks the
 kernel's signature. With the Wi-Fi addon too it joins the Wi-Fi networks
-(WPA2, WPA3, open) the OSes on the disks know from NetworkManager or iwd,
-or the initramfs has in `etc/NetworkManager/system-connections/`; the menu's
-Wi-Fi item lists the networks around and asks for a passphrase on a
-keyboard, then shows the network's entries.
+(WPA2, WPA3, open) handed over in `/psboot.json`; the Wi-Fi icon, there
+while no cable is in, lists the networks around and asks for a passphrase
+on a keyboard, then shows the network's entries.
 
 ```
 psboot.url=http://10.0.0.1/psboot/entries.txt

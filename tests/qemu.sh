@@ -92,7 +92,7 @@ mods "$W/mods" virtio-gpu virtio_input vfat nls_iso8859-1 dm-crypt xts aesni-int
 # HOSTAP=<dir with static wpa_supplicant and hostapd, from build/hostap.sh>:
 # the wifi run. mac80211_hwsim's two radios: an access point with DHCP and
 # HTTP on wlan1, set up by the initrd; psboot joins it on wlan0 with the
-# network NetworkManager knows on the root.
+# network handed over in memory (/psboot.json in its initramfs).
 WIFI=()
 if [ -n "${HOSTAP:-}" ]; then
     HOSTAP="$(realpath "$HOSTAP")"
@@ -110,10 +110,11 @@ if [ -n "${HOSTAP:-}" ]; then
         rsn_pairwise=CCMP ieee80211w=1 "wpa_passphrase=psboot wifi 42" > "$W/hostapd.conf"
     printf '%s\n' "start 10.9.0.10" "end 10.9.0.20" "interface wlan1" "lease_file /tmp/leases" \
         "boot_file http://10.9.0.1/entries.txt" > "$W/udhcpd.conf"
+    echo '{"version": 2, "devices": [], "networks": [{"ssid": "psboot-test", "psk": "psboot wifi 42"}]}' > "$W/psboot.json"
     WIFI=("dir /usr 755" "dir /usr/sbin 755" "dir /etc 755" "dir /etc/psboot 755" "dir /etc/psboot/features 755"
         "dir /tmp 755" "dir /lib/wifi 755" "file /usr/sbin/wpa_supplicant $HOSTAP/wpa_supplicant 755"
         "file /usr/sbin/hostapd $HOSTAP/hostapd 755" "file /etc/hostapd.conf $W/hostapd.conf 644"
-        "file /etc/udhcpd.conf $W/udhcpd.conf 644")
+        "file /etc/udhcpd.conf $W/udhcpd.conf 644" "file /psboot.json $W/psboot.json 600")
     for m in "$W"/wifi/*.ko; do WIFI+=("file /lib/wifi/${m##*/} $m 644"); done
 fi
 
@@ -179,10 +180,6 @@ linux /boot/vmlinuz
 initrd /boot/final.img
 options console=$CON psboot-test=final
 CONF
-# The network the wifi run joins, as NetworkManager keeps it.
-mkdir -p "$W/root/etc/NetworkManager/system-connections"
-printf '%s\n' "[connection]" "id=psboot-test" "type=wifi" "[wifi]" "ssid=psboot-test" "[wifi-security]" "key-mgmt=wpa-psk" \
-    "psk=psboot wifi 42" > "$W/root/etc/NetworkManager/system-connections/psboot-test.nmconnection"
 # Under Secure Boot: the same kernel unsigned, and signed with the test's
 # own key. Their names sort after test.conf.
 if [ -n "${OVMF_SB:-}" ]; then
@@ -410,7 +407,7 @@ if [ -n "${HOSTAP:-}" ]; then
     # Wi-Fi: the entries, kernel and initrd from the access point's HTTP server, named by its DHCP's boot file.
     run wifi "PSBOOT-QEMU-FINAL.*psboot-test=wifi-2" "psboot.root=net psboot.entry=wifi-2 psboot-test.wifi"
     grep -aE "psboot: (Wi-Fi|network)" "$OUT/wifi.log"
-    # The root's network has another passphrase now: Wi-Fi from the menu, the network, the passphrase, the second entry.
+    # The access point has another passphrase now: Wi-Fi from the menu, the network, the passphrase, the second entry.
     KEYS=end,ret TYPE="psboot menu 42" STEPS="psboot: Wi-Fi networks:ret;psboot: network: entries from:end,left,ret" \
         run wifi-menu "PSBOOT-QEMU-FINAL.*psboot-test=wifi-[12]" "psboot.root=LABEL=kroot psboot-test.wifi=menu"
     grep -aE "psboot: (Wi-Fi|network|Passphrase)" "$OUT/wifi-menu.log"

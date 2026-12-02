@@ -46,9 +46,12 @@ fn load_into(top: &Path, root: &Path, kver: &str) -> Vec<String> {
             }
         }
     }
-    let theme = root.join("etc/psboot/theme");
-    if !theme.exists() && fs::create_dir_all(root.join("etc/psboot")).is_ok() {
-        let _ = fs::copy(top.join("psboot/theme"), theme);
+    // The theme's name, and Bluetooth pairings exported from an OS.
+    for f in ["theme", "bluetooth.json"] {
+        let to = root.join("etc/psboot").join(f);
+        if !to.exists() && fs::create_dir_all(root.join("etc/psboot")).is_ok() {
+            let _ = fs::copy(top.join("psboot").join(f), to);
+        }
     }
     let mut new = vec![];
     for f in files {
