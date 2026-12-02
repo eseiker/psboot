@@ -5,6 +5,7 @@ pub mod bls;
 pub mod cpio;
 pub mod disk;
 pub mod dm;
+pub mod efi;
 pub mod firmware;
 #[cfg(feature = "handoff")]
 pub mod handoff;
