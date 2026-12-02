@@ -7,3 +7,4 @@
 #define UBOOT 0x900000			/* U-Boot's TEXT_BASE, right after RESV */
 #define CMDBUF (MAPSAVE + 0x1000)  /* "bootargs=" + loader cmdline */
 #define ONESHOT (CMDBUF + 0x1000)  /* ps5boot.entry= as UTF-16 */
+#define ICC_FN (RESV + 0xc0000)    /* uboot.stop=: the PS5 reboot, for U-Boot's go */

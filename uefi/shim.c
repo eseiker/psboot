@@ -40,6 +40,82 @@ static void ram(u64 a, u64 e) {
   if (a < e) range(a, e - a, 1);
 }
 
+// uboot.stop=shim|uboot|bootefi with uboot.icc=<BAR2>,<BAR4> of the PS5's
+// Salina (104d:9107): at that point the PS5 reboots into its own OS, the only
+// sign a PS5 gives before the OS draws a picture. 0x4a0: ICC doorbell, 0x4a8:
+// ICC mailbox, 0x4b0: the stop (1, 2, 3), 0x4b8: this code's copy at ICC_FN.
+#define ICC_DB 0x4a0
+#define ICC_MB 0x4a8
+#define ICC_STOP 0x4b0
+#define ICC_GO 0x4b8
+#define ICC __attribute__((section(".text.icc"), noinline))
+#define R8(a) (*(volatile u8 *)(a))
+#define R16(a) (*(volatile u16 *)(a))
+#define R32(a) (*(volatile u32 *)(a))
+
+static ICC u64 rdtsc(void) { u32 lo, hi; __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi)); return lo | (u64)hi << 32; }
+static ICC void icc_ms(u64 ms) { u64 t = rdtsc(); while (rdtsc() - t < ms * 1596300) __asm__ volatile("pause"); }
+
+// Takes what the controller sent (it waits for that); 1 for a reply.
+static ICC int icc_take(u64 db, u64 mb) {
+  u32 st = R32(db + 0x14);
+  if (!st && R16(mb + 0xff0)) st = 1;
+  if (!st) return 0;
+  R32(db + 0x14) = st;
+  if (!(st & 1)) return 0;
+  u16 type = R16(mb + 0x800 + 2);
+  R16(mb + 0xff0) = 0; R16(mb + 0xff4) = 1; R32(db + 4) = 2;
+  return (type & 0x4000) != 0;
+}
+
+// A 32-byte query: service, type, then data bytes d0..d4; waits up to 2 s
+// for the reply when asked to.
+static ICC void icc_send(u64 db, u64 mb, u16 id, u8 svc, u16 type, u64 data, int wait) {
+  u8 m[32];
+  for (int i = 0; i < 32; i++) ((volatile u8 *)m)[i] = 0;
+  m[0] = 0x42; m[1] = svc; m[2] = type; m[3] = type >> 8; m[4] = 3; m[6] = id; m[7] = id >> 8; m[8] = 32;
+  for (int i = 0; i < 8; i++) m[12 + i] = data >> (8 * i);
+  u16 sum = 0;
+  for (int i = 0; i < 32; i++) sum += m[i];
+  m[10] = sum; m[11] = sum >> 8;
+  R16(mb + 0x7f4) = 0;
+  for (int i = 0; i < 32; i++) R8(mb + i) = m[i];
+  R16(mb + 0x7f0) = 1;
+  R32(db + 4) = 1;
+  for (int t = 0; wait && t < 2000 && !icc_take(db, mb); t++) icc_ms(1);
+}
+
+// What Linux's icc_power_reboot sends: clear the CPU info bits, then reboot.
+ICC void icc_reboot(void) {
+  __asm__ volatile("cli");
+  u64 db = *(u64 *)ICC_DB, mb = *(u64 *)ICC_MB;
+  for (int t = 0; t < 20; t++) { icc_take(db, mb); icc_ms(1); }
+  icc_send(db, mb, 0x7001, 2, 0x10, 0x0000, 1);
+  icc_send(db, mb, 0x7002, 2, 0x10, 0x0001, 1);
+  icc_send(db, mb, 0x7003, 4, 1, 0x0100020100UL, 0);  // reboot, depth 2, hand 1
+  for (;;) __asm__ volatile("hlt");
+}
+extern u8 icc_start[], icc_end[];
+
+// Uncached, for the ICC registers.
+static void uncached(u64 *pt, u64 a) {
+  u64 *pdpt = pt + 1024, g = a >> 30;
+  if (g >= 1024) return;
+  if (pdpt[g] & 0x80) pdpt[g] |= 0x18;
+  else if (pdpt[g] & 1) ((u64 *)(pdpt[g] & ~0xfffUL))[(a >> 21) & 511] |= 0x18;
+}
+
+static u64 hex(const u8 *s, u64 *i, u64 n) {
+  u64 v = 0;
+  if (*i + 1 < n && s[*i] == '0' && (s[*i + 1] | 0x20) == 'x') *i += 2;
+  for (; *i < n; (*i)++) {
+    u8 c = s[*i] | 0x20, d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : 16;
+    if (d > 15) break;
+    v = v * 16 + d;
+  }
+  return v;
+}
+
 static u64 find_rsdp(void) {
   for (u64 a = 0xe0000; a < 0x100000; a += 16) if (same((void *)a, "RSD PTR ", 8)) return a;
   return 0;
@@ -80,6 +156,23 @@ static void cmdline(u8 *bp) {
     if ((!i || cb[i - 1] == ' ') && same(cb + i, "ps5boot.entry=", 14))
       for (i += 14, on = 0; i < cn && cb[i] != ' ' && on < 255; i++) os[on++] = cb[i];
   os[on] = 0;
+  *(u64 *)ICC_DB = *(u64 *)ICC_MB = *(u64 *)ICC_STOP = *(u64 *)ICC_GO = 0;
+  u32 stop = 0;
+  for (u64 i = 0; i < cn; i++) {
+    if (i && cb[i - 1] != ' ') continue;
+    if (same(cb + i, "uboot.icc=", 10)) {
+      i += 10; *(u64 *)ICC_DB = hex(cb, &i, cn) + 0x108000;
+      if (i < cn && cb[i] == ',') { i++; *(u64 *)ICC_MB = hex(cb, &i, cn); }
+    } else if (same(cb + i, "uboot.stop=", 11)) {
+      i += 11;
+      stop = same(cb + i, "shim", 4) ? 1 : same(cb + i, "uboot", 5) ? 2 : same(cb + i, "bootefi", 7) ? 3 : 0;
+    }
+  }
+  if (*(u64 *)ICC_MB) {
+    *(u32 *)ICC_STOP = stop;
+    mmove((void *)ICC_FN, icc_start, icc_end - icc_start);
+    *(u64 *)ICC_GO = ICC_FN + ((u8 *)icc_reboot - icc_start);
+  }
   *(u64 *)0x4d0 = (u64)cb; *(u64 *)0x4d8 = cn;
   *(u64 *)0x4c0 = ONESHOT; *(u64 *)0x4c8 = on ? (on + 1) * 2 : 0;
 }
@@ -133,9 +226,15 @@ u64 shim_main(u8 *bp, u8 *ub, u8 *ub_end) {
   *(u32 *)(t + 8) = 0; *(u32 *)(t + 8) = ipsum(t, 24);
 
   u64 *pt = (u64 *)RESV;
-  u64 cr3 = idmap(pt, 64, 0, 0);
+  u64 db = *(u64 *)ICC_DB, mb = *(u64 *)ICC_MB;
+  u64 cr3 = idmap(pt, 64, db, mb);
+  if (mb) { uncached(pt, db); uncached(pt, mb); }
   u64 *gdt = (u64 *)(GDT_DESC + 0x10);
   gdt[2] = 0x00cf9b000000ffffUL; gdt[3] = 0x00cf93000000ffffUL; gdt[4] = gdt[3]; gdt[9] = 0x00af9b000000ffffUL;
   *(u16 *)GDT_DESC = 12 * 8 - 1; *(u64 *)(GDT_DESC + 2) = (u64)gdt;
+  if (mb && *(u32 *)ICC_STOP == 1) {
+    __asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
+    icc_reboot();
+  }
   return cr3;
 }

@@ -197,6 +197,11 @@ real init. At shutdown, the unit copies the `VarToFile` variable, without its
 first 4 bytes, to `ubootefi.var` next to the script. The OS needs no changes;
 other inits than systemd have to copy the file themselves.
 
+A PS5 shows nothing until the OS's amdgpu does. To find where it stops,
+`uboot.stop=shim|uboot|bootefi` with `uboot.icc=<BAR2>,<BAR4>` of its Salina
+(104d:9107) has the shim reboot it into the PS5 OS at that point: before
+U-Boot starts, after U-Boot's init, or just before `bootefi`.
+
 ## In a browser
 
 psboot also runs in [unkernel](https://github.com/pithings/unkernel), Linux
