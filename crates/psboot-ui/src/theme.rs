@@ -88,7 +88,7 @@ impl Theme {
     /// The one the command line or /etc/psboot/theme names, else the built-in one.
     pub fn load() -> Theme {
         let key = format!("{}.theme=", name());
-        let want = cmdline().split_whitespace().find_map(|a| a.strip_prefix(&key).map(String::from));
+        let want = cmdline().split_whitespace().rev().find_map(|a| a.strip_prefix(&key).map(String::from));
         let want = want.or_else(|| fs::read_to_string("/etc/psboot/theme").ok().map(|s| s.trim().to_string()));
         let Some(want) = want.filter(|w| !w.is_empty() && !w.contains('/')) else { return Theme::default() };
         let dir = Path::new("/").join(SHARE).join("themes").join(&want);

@@ -472,10 +472,16 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
     pc_disk
     [ -z "${OVMF:-}" ] || FW=pc run pc "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
     # C takes commands and shows their output; sh opens the shell, and leaving it goes back to the menu,
-    # without a countdown now. SERIAL_KEYS: keys, then the text to wait for and the keys, and so on.
-    SERIAL_KEYS='c|Command|echo psboot $((6 * 7))\n|psboot 42|sh\n|dropping|exit\n|Arrows:|\x1b[B\r' \
-        FW=board run board "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
+    # without a countdown now; there set and save write psboot/config (the net run below boots with it), and
+    # GRUB's commands boot the kernel typed. SERIAL_KEYS: keys, then the text to wait for and the keys, and so on.
+    SERIAL_KEYS="c|Command|echo psboot \$((6 * 7))\\n|psboot 42|sh\\n|dropping|exit\\n|Arrows:|c|Command|"
+    SERIAL_KEYS+="set wait=1 psboot-test.config=1\\n|psboot: \$ set|save\\n|psboot: \$ save|"
+    SERIAL_KEYS+="root LABEL=pcroot\\n|psboot: \$ root|linux /boot/vmlinuz console=$CON psboot-test=typed\\n|"
+    SERIAL_KEYS+="psboot: \$ linux|initrd /boot/final.img\\n|psboot: \$ initrd|boot\\n"
+    FW=board run board "PSBOOT-QEMU-FINAL console=$CON psboot-test=typed" ""
+    unset SERIAL_KEYS
     grep -aq "psboot: dropping to a shell" "$OUT/board.log" || { echo "board: no shell"; exit 1; }
+    grep -aq "psboot/config on .*: psboot.wait=1 psboot-test.config=1" "$OUT/board.log" || { echo "board: not saved"; exit 1; }
     grep -aq "psboot: addon psboot-$ARCH-bt.psb" "$OUT/board.log" ||
         { echo "board: no Bluetooth addon"; grep -a "psboot: addon" "$OUT/board.log"; exit 1; }
     # Network boot: the wired drivers from the addon on the disk, the
@@ -489,7 +495,8 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
         echo "loader/entries/net-$v.conf" >> "$W/http/entries.txt"
     done
     "$BUSYBOX" httpd -f -p 127.0.0.1:8088 -h "$W/http" &
-    NET=http://10.0.2.2:8088/entries.txt FW=board run net "PSBOOT-QEMU-FINAL.*psboot-test=net-2" "psboot.root=net psboot.entry=net-2"
+    NET=http://10.0.2.2:8088/entries.txt FW=board run net "PSBOOT-QEMU-FINAL.*psboot-test=net-2.* psboot-test.config=1" \
+        "psboot.root=net psboot.entry=net-2"
     kill $!
     grep -aq "psboot: network: entries from http://10.0.2.2:8088/entries.txt" "$OUT/net.log" ||
         { echo "net: no entries from the network"; grep -a "psboot: \(addon\|network\)" "$OUT/net.log"; exit 1; }

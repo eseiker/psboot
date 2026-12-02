@@ -203,6 +203,7 @@ pub fn scan(each: &mut dyn FnMut(&Path)) -> Vec<Root> {
             continue;
         }
         addons |= !addon::load(Path::new(MNT)).is_empty();
+        crate::config::found(&dev, Path::new(MNT));
         let list = bls::entries();
         if !list.is_empty() {
             let part = parts.iter().find(|p| p.dev == dev);

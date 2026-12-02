@@ -2,6 +2,7 @@
 //! entries, kexec.
 pub mod addon;
 pub mod bls;
+pub mod config;
 pub mod cpio;
 pub mod disk;
 pub mod dm;
@@ -50,7 +51,9 @@ macro_rules! log {
     ($($a:tt)*) => { println!("{}: {}", $crate::name(), format!($($a)*)) };
 }
 
-/// The kernel command line; PSBOOT_CMDLINE stands in for it in tests.
+/// The kernel command line (PSBOOT_CMDLINE stands in for it in tests), then psboot/config's words.
 pub fn cmdline() -> String {
-    std::env::var("PSBOOT_CMDLINE").unwrap_or_else(|_| fs::read_to_string("/proc/cmdline").unwrap_or_default())
+    let own =
+        std::env::var("PSBOOT_CMDLINE").unwrap_or_else(|_| fs::read_to_string("/proc/cmdline").unwrap_or_default());
+    [own.trim().to_string(), config::words().join(" ")].join(" ")
 }

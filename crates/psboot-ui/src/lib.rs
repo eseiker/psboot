@@ -425,7 +425,7 @@ struct Out {
 impl Out {
     fn open(tty: File) -> Out {
         let key = format!("{}.ui=", name());
-        let ui = cmdline().split_whitespace().find_map(|a| a.strip_prefix(&key).map(String::from));
+        let ui = cmdline().split_whitespace().rev().find_map(|a| a.strip_prefix(&key).map(String::from));
         let order: &[&str] = match ui.as_deref() {
             Some("text") => &[],
             Some("kms") => &["kms", "fb"],
