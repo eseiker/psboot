@@ -2,7 +2,7 @@
 # Alpine for arm64 with its own kernel (linux-virt) and initramfs and a BLS
 # entry, as <out>/root.ext4 (and its version in <out>/release): in psboot's
 # page, unkernel's kernel boots in its kernel's place. Root has no password;
-# the console is hvc0. Needs podman and arm64 emulation (qemu-user-static).
+# the console is hvc0. Needs podman and arm64 emulation (qemu-user-binfmt).
 # Usage: web/alpine-arm64.sh <out>
 set -euo pipefail
 OUT="$(realpath "$1")"
