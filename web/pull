@@ -1,0 +1,38 @@
+#!/bin/busybox sh
+# Unpacks a container image onto /dev/wda (an empty ext4) in unkernel: the
+# host (container.mjs) serves its layers at http://psboot.web/, top layer
+# first and already filtered, then this writes a BLS entry for its kernel.
+export PATH=/bin:/usr/bin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+fail() { echo "pull: $*"; poweroff -f; }
+get() { wget -qO- "http://psboot.web/$1"; }
+mkdir -p /c
+mount -t ext4 /dev/wda /c || fail "cannot mount /dev/wda"
+kwbox growfs /dev/wda /c
+ip link set eth0 up
+udhcpc -i eth0 -q -n -s /pull-dhcp >/dev/null || fail "no address"
+n=$(get count) || fail "no layers"
+i=0
+while [ "$i" -lt "$n" ]; do
+    echo "pull: layer $((i + 1)) of $n"
+    get "layer/$i" | tar -x -C /c || fail "layer $((i + 1)) did not unpack"
+    i=$((i + 1))
+done
+k=$(ls /c/usr/lib/modules 2>/dev/null | sort | tail -n 1)
+[ -f "/c/usr/lib/modules/$k/vmlinuz" ] || fail "no kernel in /usr/lib/modules"
+# No password for root: these images have no user to log in as.
+[ -f /c/etc/shadow ] && sed -i 's/^root:[^:]*:/root::/' /c/etc/shadow
+mkdir -p /c/loader/entries
+{
+    echo "title $(get title)"
+    echo "version $k"
+    echo "linux /usr/lib/modules/$k/vmlinuz"
+    [ -f "/c/usr/lib/modules/$k/initramfs.img" ] && echo "initrd /usr/lib/modules/$k/initramfs.img"
+    echo "options $(get options)"
+} > /c/loader/entries/container.conf
+sync
+umount /c
+get done >/dev/null
+poweroff -f

@@ -1,5 +1,6 @@
 // The page: unkernel's display and console for psboot and what it boots.
-import { checkSupport, domCodeToLinux, fetchRoutes, openDistroDisk, openHttpDisk } from "unkernel";
+import { bundledBoot, checkSupport, domCodeToLinux, fetchRoutes, openDataDisk, openDistroDisk, openHttpDisk, resetDataDisk } from "unkernel";
+import { pull, relabel } from "./container.mjs";
 import { boot } from "./host.mjs";
 
 const $ = (id) => document.getElementById(id);
@@ -75,11 +76,67 @@ const net = fetchRoutes(undefined, {
 async function disks() {
   const urls = $("samples").checked ? await fetch("samples.json").then((r) => r.json()) : [];
   const d = [...urls.map((u) => openHttpDisk(u, { persist: false })), ...[...$("files").files].map(fileDisk)];
-  if (!d.length) throw new Error("no disks: pick the samples or disk images");
   return Promise.all(d);
 }
 const disksFor = async (cmdline) =>
   Promise.all(cmdline.split(" ").flatMap((a) => (a.startsWith("web.image=") ? [openDistroDisk(a.slice(10))] : [])));
+
+// Container images pulled before (their disks are kept in IndexedDB), and
+// the registry proxy (registry-proxy/; ?proxy= for another).
+const PROXY = new URLSearchParams(location.search).get("proxy") ?? "https://psboot-registry.eseiker.workers.dev";
+const KEY = "psboot.images";
+const saved = () => {
+  try {
+    return JSON.parse(localStorage.getItem(KEY)) ?? [];
+  } catch {
+    return [];
+  }
+};
+const save = (list) => {
+  try {
+    localStorage.setItem(KEY, JSON.stringify(list));
+  } catch {}
+};
+const shown = () => ($("forget").hidden = !saved().length);
+shown();
+$("forget").addEventListener("click", async () => {
+  for (const i of saved()) await resetDataDisk({ name: i.label }).catch(() => {});
+  save([]);
+  shown();
+  status("Pulled images forgotten.");
+});
+
+// The disks of the pulled images, pulling the one typed in first.
+async function images(kernel) {
+  const template = bundledBoot(kernel).datadisk;
+  const list = saved();
+  const open = new Map();
+  const ref = $("image").value.trim();
+  if (ref && !list.some((i) => i.ref === ref)) {
+    const sum = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(ref)));
+    const label = `psb-${[...sum.slice(0, 6)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+    await resetDataDisk({ name: label }).catch(() => {});
+    const disk = await openDataDisk({ name: label, template, size: 32 * 2 ** 30 });
+    await relabel(disk, label);
+    const stage = new Uint8Array(await (await fetch("pull.cpio")).arrayBuffer());
+    await pull({
+      kernel, stage, disk, ref, label, proxy: PROXY,
+      attach(v) {
+        vm = v;
+        term.reset();
+        v.onOutput((b) => term.write(b));
+      },
+      log: (m) => status(`Pulling ${ref}: ${m}`),
+    });
+    vm = null;
+    list.push({ ref, label });
+    save(list);
+    shown();
+    $("image").value = "";
+    open.set(label, disk);
+  }
+  return Promise.all(list.map((i) => open.get(i.label) ?? openDataDisk({ name: i.label, template })));
+}
 
 $("form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -88,20 +145,27 @@ $("form").addEventListener("submit", async (e) => {
   $("boot").disabled = true;
   try {
     status("Loading the kernel…");
-    const [kernel, stage1, d] = await Promise.all([
-      WebAssembly.compileStreaming(fetch("unkernel/unkernel.wasm")),
+    const kernel = await WebAssembly.compileStreaming(fetch("unkernel/unkernel.wasm"));
+    const pulled = await images(kernel);
+    status("Loading psboot…");
+    const [stage1, d] = await Promise.all([
       fetch("stage1.cpio").then((r) => r.arrayBuffer()).then((b) => new Uint8Array(b)),
       disks(),
     ]);
+    if (!d.length && !pulled.length && !$("samples").checked) throw new Error("nothing to boot: pick the samples, disk images or a container image");
     const end = await boot({
       kernel,
       stage1,
       disksFor,
-      cmdline: $("samples").checked ? "psboot.url=http://psboot.web/entries.txt" : "",
+      // A pulled image's disk has no partition type to be found by: the newest is the default.
+      cmdline: [
+        $("samples").checked && "psboot.url=http://psboot.web/entries.txt",
+        pulled.length && `psboot.root=LABEL=${saved().at(-1).label}`,
+      ].filter(Boolean).join(" "),
       opts: {
         net,
-        memoryMiB: 512,
-        disks: d,
+        memoryMiB: pulled.length ? 2048 : 512,
+        disks: [...d, ...pulled],
         display: { width: 1024, height: 640 },
         onDisplay: (mode) => {
           screen.hidden = !mode;

@@ -227,6 +227,16 @@ with its own kernel and initramfs (`web/alpine-arm64.sh`), and any disk
 images picked from the computer, read over HTTP as they are used. It needs a browser with JSPI: Chrome or Edge 137+, Firefox 153+,
 Safari 27+. `web/build.sh` makes it.
 
+A container image with a kernel, such as an arm64 bootc image, can be
+typed in on the page too. The page reads it through the registry proxy
+below, top layer first, dropping what upper layers replace or white out
+(`web/container.mjs`), and a stage in unkernel (`web/pull`) unpacks it onto
+an empty ext4 disk kept in IndexedDB and writes an entry for its kernel and
+initramfs, with `rw enforcing=0` and no root password. psboot then boots it
+on unkernel's kernel, and the disk stays for the next visit.
+`web/container-test.mjs` does this with a local registry, and the manual
+workflow `bootc-pull` with real images (`web/login.mjs <psboot> <image>`).
+
 `web/registry-proxy/` is a Cloudflare Worker for reading public container
 images from a page, which registries' missing CORS headers prevent: GET and
 HEAD of `/<registry>/v2/…` for ghcr.io, quay.io and docker.io, with the

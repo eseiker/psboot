@@ -144,6 +144,7 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
             cargo build --locked --release -p psboot --target aarch64-unknown-linux-musl
           cd web && npm ci --no-audit --no-fund && node test.mjs ../target/aarch64-unknown-linux-musl/release/psboot
+          node container-test.mjs ../target/aarch64-unknown-linux-musl/release/psboot
       - name: The page, with its sample disks
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq fdisk qemu-user-binfmt >/dev/null

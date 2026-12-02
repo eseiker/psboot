@@ -15,7 +15,8 @@
   h1 { font-size: 20px; margin: 0 0 4px; }
   p { margin: 0 0 12px; color: var(--dim); }
   form { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-bottom: 12px; }
-  input[type=file] { font: inherit; max-width: 100%; }
+  input { font: inherit; max-width: 100%; }
+  button.plain { background: none; color: var(--accent); }
   button { font: inherit; padding: 6px 16px; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
   button:disabled { opacity: .5; cursor: default; }
   #status { min-height: 1.5em; color: var(--dim); }
@@ -28,11 +29,13 @@
 <body>
 <main>
   <h1>psboot</h1>
-  <p>psboot in <a href="https://github.com/pithings/unkernel">unkernel</a>, Linux compiled to WebAssembly: it finds the boot entries on the disks, shows its menu and boots the one picked, all in this tab.
+  <p>psboot in <a href="https://github.com/pithings/unkernel">unkernel</a>, Linux compiled to WebAssembly: it finds the boot entries on the disks and the network, shows its menu and boots the one picked, all in this tab. A container image with a kernel (a bootc image for arm64) is pulled onto a disk kept in this browser and boots on unkernel's kernel.
     <a href="https://github.com/eseiker/psboot">Source</a></p>
   <form id="form">
     <label><input type="checkbox" id="samples" checked> Sample disks</label>
     <label>Disk images from this computer <input type="file" id="files" multiple></label>
+    <label>Container image <input id="image" size="34" placeholder="quay.io/fedora/fedora-bootc:45"></label>
+    <button id="forget" type="button" class="plain" hidden>Forget pulled images</button>
     <button id="boot" type="submit">Boot</button>
   </form>
   <div id="status"></div>

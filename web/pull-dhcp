@@ -1,0 +1,6 @@
+#!/bin/busybox sh
+# udhcpc's script for pull: the address, the route and the name server.
+[ "$1" = bound ] || exit 0
+ip addr add "$ip/${mask:-24}" dev "$interface"
+[ -z "$router" ] || ip route add default via "$router"
+for d in $dns; do echo "nameserver $d"; done > /etc/resolv.conf
