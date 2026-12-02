@@ -224,6 +224,12 @@ with its own kernel and initramfs (`web/alpine-arm64.sh`), and any disk
 images picked from the computer, read over HTTP as they are used. It needs a browser with JSPI: Chrome or Edge 137+, Firefox 153+,
 Safari 27+. `web/build.sh` makes it.
 
+`web/registry-proxy/` is a Cloudflare Worker for reading public container
+images from a page, which registries' missing CORS headers prevent: GET and
+HEAD of `/<registry>/v2/…` for ghcr.io, quay.io and docker.io, with the
+anonymous token taken and blob redirects followed in the Worker, for the
+origins in `ORIGINS` and localhost. `npx wrangler deploy` there deploys it.
+
 ## As a library
 
 `crates/psboot` is the binary and a library: a platform implements
