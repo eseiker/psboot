@@ -182,7 +182,8 @@ fn key(kind: u16, code: u16, value: i32) -> Option<Key> {
             107 | 109 => Key::Last,
             // Enter, keypad Enter, cross, options.
             28 | 96 | 0x130 | 0x13b => Key::Boot,
-            46 => Key::Shell,
+            // C, square.
+            46 | 0x134 => Key::Shell,
             // E, triangle.
             18 | 0x133 => Key::Edit,
             // Esc, circle, Back.
@@ -351,9 +352,9 @@ fn draw(tty: &mut File, title: &str, items: &[Item], sel: usize, left: Option<u6
     let keys = if back {
         "Arrows: choose   Enter or cross: pick   Esc or circle: back"
     } else if items.get(sel).is_some_and(|i| i.edit) {
-        "Arrows: choose   Enter, cross or options: boot   e or triangle: edit   c: shell (keyboard)"
+        "Arrows: choose   Enter, cross or options: boot   e or triangle: edit   c or square: shell"
     } else {
-        "Arrows: choose   Enter, cross or options: boot   c: shell (keyboard)"
+        "Arrows: choose   Enter, cross or options: boot   c or square: shell"
     };
     s += &fit(&format!("  {keys}"), cols);
     s += "\x1b[K\n\x1b[K\n";
@@ -891,6 +892,7 @@ mod tests {
         assert_eq!((key(1, 1, 1), key(1, 0x131, 1)), (Some(Key::Back), Some(Key::Back)));
         assert_eq!(term_keys(b"\x1b"), [Key::Back]);
         assert_eq!(key(3, 0x10, 1), Some(Key::Right));
+        assert_eq!((key(1, 46, 1), key(1, 0x134, 1)), (Some(Key::Shell), Some(Key::Shell)));
         assert_eq!(key(1, 0x110, 1), None);
         assert_eq!(
             term_keys(b"\x1b[B\x1bOA\x1b[C\rcex"),

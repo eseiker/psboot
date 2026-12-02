@@ -219,9 +219,9 @@ pub fn frame(
     let keys: &[Hint] = if back {
         &[("dpad", "← →", "choose"), ("cross", "Enter", "pick"), ("circle", "Esc", "back")]
     } else if items.get(sel).is_some_and(|i| i.edit) {
-        &[("dpad", "← →", "choose"), ("cross", "Enter", "start"), ("triangle", "E", "edit"), ("", "C", "shell")]
+        &[("dpad", "← →", "choose"), ("cross", "Enter", "start"), ("triangle", "E", "edit"), ("square", "C", "shell")]
     } else {
-        &[("dpad", "← →", "choose"), ("cross", "Enter", "start"), ("", "C", "shell")]
+        &[("dpad", "← →", "choose"), ("cross", "Enter", "start"), ("square", "C", "shell")]
     };
     hints(c, f, t, mid, foot, s, keys);
     // The picked entry in full: its name in the row may be cut short.
