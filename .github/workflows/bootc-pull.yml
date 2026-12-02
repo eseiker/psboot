@@ -4,9 +4,6 @@ name: bootc-pull
 
 on:
   workflow_dispatch:
-  # Until this workflow is on main, where workflow_dispatch can start it.
-  push:
-    branches: [claude/project-thread-9rx1o3]
 
 permissions:
   contents: read
