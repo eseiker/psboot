@@ -3,9 +3,13 @@
 //! U-Boot bzImage shim gets as its initrd. U-Boot keeps its variables in
 //! ubootefi.var on that ESP and starts /vmlinuz with /initrd.img and the
 //! command line the shim was given. The booted system writes its VarToFile
-//! variable back to DIR/ubootefi.var.
+//! variable back to DIR/ubootefi.var: DIR/init, its init=, has systemd do
+//! that at shutdown.
+use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 /// Where a root keeps the shim (uboot-shim) and ubootefi.var.
@@ -27,6 +31,52 @@ pub fn wrap(root: &Path, kernel: &Path, initrd: &Path, out: &Path) -> io::Result
     }
     esp(&files, out)?;
     Ok(Some((shim, out.to_path_buf())))
+}
+
+const INIT: &str = include_str!("efi-init.sh");
+
+/// `cmdline` with DIR/init as its init=, the entry's own init= kept as
+/// psboot.init=. Writes DIR/init when it is not INIT yet, remounting `root`
+/// read-write for that.
+pub fn init(root: &Path, cmdline: &str) -> io::Result<String> {
+    let path = root.join(DIR).join("init");
+    if fs::read(&path).ok().as_deref() != Some(INIT.as_bytes()) {
+        writable(root, || {
+            fs::write(&path, INIT)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+        })?;
+    }
+    let mut args: Vec<String> = cmdline
+        .split_whitespace()
+        .map(|a| a.strip_prefix("init=").map_or_else(|| a.to_string(), |i| format!("psboot.init={i}")))
+        .collect();
+    // bootc systems see their root file system at /sysroot.
+    let sysroot = args.iter().any(|a| a.starts_with("ostree=") || a.starts_with("composefs="));
+    let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    args.insert(at, format!("init={}/{DIR}/init", if sysroot { "/sysroot" } else { "" }));
+    Ok(args.join(" "))
+}
+
+/// Runs `f` with `root` mounted read-write, when it is mounted read-only.
+fn writable(root: &Path, f: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let at = CString::new(root.as_os_str().as_bytes())?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(at.as_ptr(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if st.f_flag & libc::ST_RDONLY == 0 {
+        return f();
+    }
+    let remount = |flags| {
+        let r = unsafe {
+            libc::mount(std::ptr::null(), at.as_ptr(), std::ptr::null(), libc::MS_REMOUNT | flags, std::ptr::null())
+        };
+        if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    };
+    remount(0)?;
+    let r = f();
+    remount(libc::MS_RDONLY)?;
+    r
 }
 
 /// An MBR disk image with one ESP (type 0xef, which U-Boot takes as the
@@ -118,6 +168,23 @@ mod tests {
         fat.root_dir().open_file("initrd.img").unwrap().read_to_end(&mut got).unwrap();
         assert_eq!(got, b"initrd");
         assert_eq!(fat.root_dir().open_file("vmlinuz").unwrap().seek(SeekFrom::End(0)).unwrap(), 3 << 20);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn init_is_the_wrapper() {
+        let d = std::env::temp_dir().join(format!("psboot-init-{}", std::process::id()));
+        fs::create_dir_all(d.join(DIR)).unwrap();
+        assert_eq!(
+            init(&d, "root=/dev/vda rw init=/lib/sd -- single").unwrap(),
+            "root=/dev/vda rw psboot.init=/lib/sd init=/boot/psboot/init -- single"
+        );
+        assert_eq!(
+            init(&d, "ostree=/ostree/boot.1/x/0").unwrap(),
+            "ostree=/ostree/boot.1/x/0 init=/sysroot/boot/psboot/init"
+        );
+        assert_eq!(fs::read_to_string(d.join(DIR).join("init")).unwrap(), INIT);
+        assert_eq!(fs::metadata(d.join(DIR).join("init")).unwrap().permissions().mode() & 0o777, 0o755);
         fs::remove_dir_all(&d).unwrap();
     }
 }

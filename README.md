@@ -184,8 +184,13 @@ from U-Boot: put a U-Boot built as a bzImage shim at
 `boot/psboot/uboot-shim` on its root. psboot then kexecs the shim with
 an ESP image holding the entry's kernel and initrd and `boot/psboot/ubootefi.var`,
 and U-Boot starts the kernel through its EFI stub with the same arguments.
-The OS has efivarfs and efibootmgr; it keeps the variables by copying its
-`VarToFile` variable, without the first 4 bytes, to `/boot/psboot/ubootefi.var`.
+The OS has efivarfs and efibootmgr. To keep its variables, psboot writes
+`boot/psboot/init` and boots the entry with `init=` pointing at it
+(`/sysroot/boot/psboot/init` on bootc systems; the entry's own `init=` becomes
+`psboot.init=`). That script adds a systemd unit in `/run` and then starts the
+real init. At shutdown, the unit copies the `VarToFile` variable, without its
+first 4 bytes, to `ubootefi.var` next to the script. The OS needs no changes;
+other inits than systemd have to copy the file themselves.
 
 ## In a browser
 

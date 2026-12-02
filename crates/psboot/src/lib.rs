@@ -490,7 +490,7 @@ pub fn run(p: &'static dyn Platform) -> ! {
         let err = format!("built without handoff, for port {port}");
         fail(format!("cannot hand {} to the host: {err}", conf.display()))
     }
-    let (kernel, initrd) = through_uefi(&b.kernel, initrd);
+    let (kernel, initrd, cmdline) = through_uefi(&b.kernel, initrd, cmdline);
     let err = kexec::exec(&kernel, &initrd, &cmdline, &stop).unwrap_err();
     let unsigned = matches!(
         err.raw_os_error(),
@@ -508,16 +508,20 @@ pub fn run(p: &'static dyn Platform) -> ! {
 
 /// The U-Boot shim and an ESP image with the entry in it, when the root has
 /// the shim (see psboot_core::efi); else the entry's own kernel and initrd.
-fn through_uefi(kernel: &Path, initrd: PathBuf) -> (PathBuf, PathBuf) {
+fn through_uefi(kernel: &Path, initrd: PathBuf, cmdline: String) -> (PathBuf, PathBuf, String) {
     match efi::wrap(Path::new(MNT), kernel, &initrd, Path::new("/tmp/psboot-esp.img")) {
-        Ok(Some(w)) => {
-            log!("booting through UEFI: {} with the entry on an ESP", w.0.display());
-            w
+        Ok(Some((shim, esp))) => {
+            log!("booting through UEFI: {} with the entry on an ESP", shim.display());
+            let cmdline = efi::init(Path::new(MNT), &cmdline).unwrap_or_else(|e| {
+                log!("cannot write {}/init ({e}); the EFI variables will not be saved", efi::DIR);
+                cmdline
+            });
+            (shim, esp, cmdline)
         }
-        Ok(None) => (kernel.to_path_buf(), initrd),
+        Ok(None) => (kernel.to_path_buf(), initrd, cmdline),
         Err(e) => {
             log!("cannot make the ESP image ({e}); booting without UEFI");
-            (kernel.to_path_buf(), initrd)
+            (kernel.to_path_buf(), initrd, cmdline)
         }
     }
 }
