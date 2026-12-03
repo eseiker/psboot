@@ -435,7 +435,8 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     if !cmdline.is_empty() {
         u.args(["--cmdline", cmdline]);
     }
-    u.arg("--os-release").arg(osrel);
+    // A kernel signed on its own would start without the UKI's command line, not locked down.
+    u.arg("--os-release").arg(osrel).arg("--no-sign-kernel");
     u.args(ukify_args.split_whitespace()).arg("--output").arg(uki);
     run(u.stdout(Stdio::null()))
 }
