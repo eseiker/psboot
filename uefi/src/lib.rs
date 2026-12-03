@@ -49,7 +49,24 @@ mod bda {
     pub const MORE: u64 = 0x4b0;
     /// The ESP image: address, size.
     pub const ESP: u64 = 0x4f0;
+    /// The PS5's Salina doorbell and mailbox, for icc_led (ps5.rs).
+    #[cfg_attr(not(feature = "ps5"), allow(dead_code))]
+    pub const SALINA: u64 = 0x490;
 }
+
+// Each of the 16-byte slots above on its own (LED and PS5 share one, 8 bytes each).
+const _: () = {
+    let s = [bda::ONESHOT, bda::CMDLINE, bda::LED, bda::EFI, bda::MORE, bda::ESP, bda::SALINA];
+    let mut i = 0;
+    while i < s.len() {
+        let mut j = i + 1;
+        while j < s.len() {
+            assert!(s[i] + 16 <= s[j] || s[j] + 16 <= s[i], "BDA slots overlap");
+            j += 1;
+        }
+        i += 1;
+    }
+};
 
 global_asm!(
     include_str!("head.s"),

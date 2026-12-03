@@ -5,8 +5,8 @@
 use super::*;
 
 /// The Salina's doorbell (BAR2 + 0x108000) and mailbox (BAR4), for icc_led.
-const DB: u64 = 0x4a0;
-const MB: u64 = 0x4a8;
+const DB: u64 = bda::SALINA;
+const MB: u64 = bda::SALINA + 8;
 /// TSC ticks per millisecond.
 const TSC_KHZ: u32 = 1_596_300;
 
