@@ -45,6 +45,10 @@ export async function manifest(proxy, ref) {
     m = await get(p.digest);
   }
   if (!m.json.layers) throw new Error(`${ref}: not an image manifest`);
+  // Without an index, only its config says what an image is for.
+  const res = await fetch(`${base}/blobs/${m.json.config.digest}`);
+  const arch = res.ok && (await res.json().catch(() => ({}))).architecture;
+  if (arch && arch !== "arm64") throw new Error(`${ref} is for ${arch} only, not arm64`);
   return { base, digest: m.digest, layers: m.json.layers };
 }
 

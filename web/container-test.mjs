@@ -86,9 +86,12 @@ const index = Buffer.from(JSON.stringify({ schemaVersion: 2, mediaType: "applica
   { ...arm64, digest: `sha256:${"0".repeat(64)}`, platform: { os: "linux", architecture: "amd64" } },
   { ...arm64, platform: { os: "linux", architecture: "arm64" } },
 ] }));
+// And an image with no index, for amd64 only.
+const amd64 = Buffer.from(JSON.stringify({ schemaVersion: 2, mediaType: "application/vnd.oci.image.manifest.v1+json",
+  config: add("application/vnd.oci.image.config.v1+json", Buffer.from('{"architecture":"amd64","os":"linux"}')), layers }));
 const server = createServer((req, res) => {
-  const m = /^\/docker\.io\/v2\/library\/testos\/(manifests|blobs)\/(.+)$/.exec(req.url);
-  const body = m?.[2] === "latest" ? index : m && blobs.get(m[2]);
+  const m = /^\/docker\.io\/v2\/library\/(testos|amd64os)\/(manifests|blobs)\/(.+)$/.exec(req.url);
+  const body = m?.[3] === "latest" ? (m[1] === "testos" ? index : amd64) : m && blobs.get(m[3]);
   res.writeHead(body ? 200 : 404).end(body ?? "");
 });
 await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
@@ -109,7 +112,9 @@ try {
 } catch (e) {
   console.log(e.message);
 }
+const other = await pull({ kernel, stage, disk, ref: "amd64os", proxy, label: "psb-test" }).catch((e) => e.message);
 server.close();
+check(other === "amd64os is for amd64 only, not arm64", "an image for another architecture is refused before it is pulled");
 check(pulled === arm64.digest, "pull unpacks the arm64 image of an index onto the disk");
 if (!pulled) (console.log(`\nFAILED: ${fails.join("; ")}`), process.exit(1));
 
