@@ -185,15 +185,7 @@ fn saved_vars(b: &[u8]) -> Vec<(String, Vec<u8>)> {
         };
         // The name becomes a file's in efivarfs: not a path out of it.
         if attr & NV != 0 && attr & RT != 0 && attr & AUTH == 0 && !name.contains(['/', '\0']) {
-            let guid = format!(
-                "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{}",
-                u32::from_le_bytes(g[0..4].try_into().unwrap()),
-                u16::from_le_bytes([g[4], g[5]]),
-                u16::from_le_bytes([g[6], g[7]]),
-                g[8],
-                g[9],
-                g[10..].iter().map(|x| format!("{x:02x}")).collect::<String>()
-            );
+            let guid = psboot_blk::gpt::guid(g);
             let mut value = attr.to_le_bytes().to_vec();
             value.extend(data);
             out.push((format!("{name}-{guid}"), value));

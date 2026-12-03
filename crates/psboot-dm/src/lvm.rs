@@ -1,6 +1,7 @@
 //! LVM2: logical volumes of linear and striped segments, made read-only
 //! from the volume group's text metadata, as `vgchange -ay` would.
 use crate::dm;
+use psboot_blk::gpt::le;
 use psboot_blk::root::{Disks, Sysfs};
 use psboot_core::log;
 use std::collections::BTreeMap;
@@ -150,10 +151,6 @@ impl Parser<'_> {
 const LABEL: &[u8] = b"LABELONE";
 const MDA_MAGIC: &[u8] = b" LVM2 x[5A%r0N*>";
 
-fn le(b: &[u8], at: usize, n: usize) -> u64 {
-    b[at..at + n].iter().rev().fold(0, |a, &x| a << 8 | x as u64)
-}
-
 /// A physical volume's UUID (without dashes) and its newest metadata text.
 pub fn pv(dev: &Path) -> Option<(String, String)> {
     let f = File::open(dev).ok()?;
@@ -224,13 +221,21 @@ fn table(vg: &V, lv: &V, pvs: &BTreeMap<&str, (PathBuf, u64)>) -> Result<Vec<dm:
         for p in stripes.chunks_exact(2) {
             let (V::S(pv), V::N(pe)) = (&p[0], &p[1]) else { return Err("bad stripes".into()) };
             let (dev, pe_start) = pvs.get(pv.as_str()).ok_or(format!("{pv} is missing"))?;
-            areas.push(format!("{} {}", dev.display(), pe_start + *pe as u64 * ext));
+            // The numbers are the disk's text: one that does not fit is no volume, not another place on the disk.
+            let at = u64::try_from(*pe).ok().and_then(|pe| pe.checked_mul(ext)?.checked_add(*pe_start));
+            areas.push(format!("{} {}", dev.display(), at.ok_or("an extent past the end")?));
         }
         let (kind, params) = match areas.len() {
             1 => ("linear", areas.remove(0)),
             n => ("striped", format!("{n} {} {}", seg.n("stripe_size").ok_or("no stripe_size")?, areas.join(" "))),
         };
-        t.push(dm::Target { start: start * ext, len: count * ext, kind, params });
+        let (start, len) = (start.checked_mul(ext), count.checked_mul(ext));
+        t.push(dm::Target {
+            start: start.ok_or("a segment past the end")?,
+            len: len.ok_or("a segment too long")?,
+            kind,
+            params,
+        });
     }
     Ok(t)
 }
