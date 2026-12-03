@@ -20,7 +20,7 @@ pub enum Json {
 impl Json {
     pub fn parse(s: &str) -> Option<Json> {
         let mut p = Parser(s.trim().as_bytes(), 0);
-        let v = p.value()?;
+        let v = p.value(DEPTH)?;
         p.ws();
         (p.1 == p.0.len()).then_some(v)
     }
@@ -69,6 +69,9 @@ pub fn quote(s: &str) -> String {
     o + "\""
 }
 
+/// Lists and objects nest this deep: the parser recurses, and its input can be anyone's.
+const DEPTH: usize = 64;
+
 struct Parser<'a>(&'a [u8], usize);
 
 impl Parser<'_> {
@@ -90,7 +93,7 @@ impl Parser<'_> {
         Some(v)
     }
 
-    fn value(&mut self) -> Option<Json> {
+    fn value(&mut self, depth: usize) -> Option<Json> {
         self.ws();
         match *self.0.get(self.1)? {
             b'{' => {
@@ -103,7 +106,7 @@ impl Parser<'_> {
                     self.ws();
                     let k = self.string()?;
                     self.eat(b':').then_some(())?;
-                    m.insert(k, self.value()?);
+                    m.insert(k, self.value(depth.checked_sub(1)?)?);
                     if self.eat(b'}') {
                         return Some(Json::Obj(m));
                     }
@@ -117,7 +120,7 @@ impl Parser<'_> {
                     return Some(Json::List(l));
                 }
                 loop {
-                    l.push(self.value()?);
+                    l.push(self.value(depth.checked_sub(1)?)?);
                     if self.eat(b']') {
                         return Some(Json::List(l));
                     }
@@ -165,7 +168,7 @@ impl Parser<'_> {
                             // A surrogate pair.
                             if (0xd800..0xdc00).contains(&u) && self.0[self.1..].starts_with(b"\\u") {
                                 self.1 += 2;
-                                u = 0x10000 + ((u - 0xd800) << 10) + (hex(self)? - 0xdc00);
+                                u = 0x10000 + ((u - 0xd800) << 10) + hex(self)?.checked_sub(0xdc00)?;
                             }
                             char::from_u32(u)?
                         }
@@ -199,5 +202,8 @@ mod tests {
         assert!(j.list("none").is_empty());
         assert_eq!(Json::parse(&quote("x\"\\\n")), Some(Json::Str("x\"\\\n".into())));
         assert!(Json::parse("{\"a\":1,}").is_none() && Json::parse("[1] x").is_none());
+        let deep = |n: usize| Json::parse(&format!("{}1{}", "[".repeat(n), "]".repeat(n)));
+        assert!(deep(DEPTH).is_some() && deep(DEPTH + 1).is_none() && deep(50_000).is_none());
+        assert!(Json::parse(&"{\"a\":".repeat(50_000)).is_none() && Json::parse(r#""\ud800\u0041""#).is_none());
     }
 }
