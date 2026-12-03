@@ -19,7 +19,7 @@
 use psboot_core::cpio::{self, Entry};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -434,22 +434,42 @@ fn run_wait(mut c: std::process::Child) -> Result {
 
 /// A module uncompressed, for busybox's modprobe.
 fn unpack(p: &Path) -> Result<Vec<u8>> {
-    let b = fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
-    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or_default();
-    if ext == "ko" {
-        return Ok(b);
+    let at = |e: io::Error| format!("{}: {e}", p.display());
+    let read = || fs::read(p).map_err(at);
+    match p.extension().and_then(|e| e.to_str()).unwrap_or_default() {
+        "ko" => read(),
+        "zst" => unzstd(&read()?).map_err(at),
+        "gz" => {
+            let mut ko = vec![];
+            flate2::read::MultiGzDecoder::new(&read()?[..]).read_to_end(&mut ko).map_err(at)?;
+            Ok(ko)
+        }
+        // No crate of psboot's reads it.
+        "xz" => {
+            let o = Command::new("xz").args(["-d", "-c"]).arg(p).output().map_err(|e| format!("xz: {e}"))?;
+            if !o.status.success() {
+                return Err(format!("xz -d {}: {}", p.display(), o.status));
+            }
+            Ok(o.stdout)
+        }
+        _ => Err(format!("{}: unknown compression", p.display())),
     }
-    let tool = match ext {
-        "zst" => "zstd",
-        "xz" => "xz",
-        "gz" => "gzip",
-        _ => return Err(format!("{}: unknown compression", p.display())),
-    };
-    let o = Command::new(tool).args(["-d", "-c"]).arg(p).output().map_err(|e| format!("{tool}: {e}"))?;
-    if !o.status.success() {
-        return Err(format!("{tool} -d {}: {}", p.display(), o.status));
+}
+
+/// Every frame of a zstd file, as zstd -d gives them; a frame's checksum is not checked.
+fn unzstd(mut b: &[u8]) -> io::Result<Vec<u8>> {
+    use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+    let mut out = vec![];
+    while !b.is_empty() {
+        match ruzstd::decoding::StreamingDecoder::new(&mut b) {
+            Ok(mut frame) => frame.read_to_end(&mut out).map(|_| ())?,
+            Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame { length, .. })) => {
+                b = b.get(length as usize..).ok_or(io::ErrorKind::UnexpectedEof)?
+            }
+            Err(e) => return Err(io::Error::other(e)),
+        }
     }
-    Ok(o.stdout)
+    Ok(out)
 }
 
 /// `firmware=` of a module's .modinfo.
@@ -502,6 +522,35 @@ mod tests {
                 "{to}"
             );
         }
+    }
+
+    /// What zstd, gzip and xz make of a module is the module again, as their -d has it.
+    #[test]
+    fn unpacks() {
+        let dir = scratch().unwrap();
+        // What packs well, then what does not.
+        let mut ko = b"\x7fELF\0license=GPL\0firmware=rtl_bt/a.bin\0".repeat(4000);
+        let mut x = 1u32;
+        ko.extend((0..200_000).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        }));
+        let plain = dir.join("m.ko");
+        fs::write(&plain, &ko).unwrap();
+        assert!(unpack(&plain).unwrap() == ko);
+        for (tool, ext) in [("zstd", "zst"), ("gzip", "gz"), ("xz", "xz")] {
+            let Ok(o) = Command::new(tool).arg("-c").arg(&plain).output() else { continue };
+            let p = dir.join(format!("m.ko.{ext}"));
+            // A file may be one frame after another.
+            fs::write(&p, [&o.stdout[..], &o.stdout].concat()).unwrap();
+            assert!(unpack(&p).unwrap() == [&ko[..], &ko].concat(), "{ext}");
+            fs::write(&p, &o.stdout[..o.stdout.len() / 2]).unwrap();
+            assert!(unpack(&p).is_err(), "{ext}");
+        }
+        assert!(unpack(&dir.join("m.ko.bz2")).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

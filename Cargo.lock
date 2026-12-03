@@ -591,10 +591,12 @@ dependencies = [
 name = "psboot-build"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "psboot-core",
  "psboot-efi",
  "psboot-sig",
  "psboot-ui",
+ "ruzstd",
 ]
 
 [[package]]
