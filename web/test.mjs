@@ -30,6 +30,8 @@ const stage1 = cpio(["file psboot-init " + join(here, "psboot-init") + " 755", `
 writeFileSync(join(w, "test-init"), `#!/bin/busybox sh
 /bin/busybox mount -t proc proc /proc
 echo "booted: $(/bin/busybox cat /proc/cmdline)"
+h=/var/lib/dracut/hooks/cmdline/90-parse-iscsiroot.sh
+[ -f $h ] && echo "iscsi hook: $(/bin/busybox wc -c < $h) bytes"
 case "$(/bin/busybox cat /proc/cmdline)" in *test=again*) /bin/busybox reboot -f ;; esac
 /bin/busybox poweroff -f
 `);
@@ -44,7 +46,8 @@ const image = Buffer.alloc(64);
 image.write("ARM\x64", 0x38, "latin1");
 writeFileSync(join(root, "Image.gz"), gzipSync(image));
 writeFileSync(join(root, "os.zst"),
-  cat(cpio(["dir early 755"]), zstdCompressSync(readFileSync(join(root, "os.cpio"))), Buffer.alloc(4), gzipSync(cpio(["dir late 755"]))));
+  cat(cpio(["dir early 755"]), zstdCompressSync(readFileSync(join(root, "os.cpio"))), Buffer.alloc(4), gzipSync(cpio(["dir late 755", "dir var 755", "dir var/lib 755", "dir var/lib/dracut 755", "dir var/lib/dracut/hooks 755",
+    "dir var/lib/dracut/hooks/cmdline 755", `file var/lib/dracut/hooks/cmdline/90-parse-iscsiroot.sh ${join(w, "test-init")} 755`]))));
 const entry = (id, linux, test, initrd = "os.cpio") =>
   writeFileSync(join(root, `loader/entries/${id}.conf`),
     `title ${id}\nlinux /${linux}\ninitrd /${initrd}\noptions console=hvc0 rdinit=/test-init root=LABEL=psboot-test test=${test}\n`);
@@ -108,6 +111,7 @@ check(r.boots.join() === "psboot,unkernel,psboot" && /test=again/.test(r.out), "
 r = await run("arm64");
 check(r.boots.join() === "psboot,unkernel, for arm64 Linux" && /booted: .*test=arm64/.test(r.out),
   "an arm64 kernel's entry boots on unkernel's kernel, with its zstd initramfs");
+check(/iscsi hook: 0 bytes/.test(r.out), "dracut's iscsi hook, which dies with no modules, is emptied");
 
 r = await run("native", (out) => out.includes("will not boot it"));
 check(/will not boot it: no runtime here boots this kernel/.test(r.out) && r.boots.join() === "psboot",

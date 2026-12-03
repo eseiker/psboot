@@ -279,12 +279,17 @@ export async function pull({ kernel, stage, disk, ref, proxy, label, title = ref
       const p = new URL(req.url).pathname;
       if (p === "/count") return text(`${layers.length}\n`);
       if (p === "/title") return text(`${title}\n`);
-      if (p === "/options") return text(`root=LABEL=${label} rw enforcing=0\n`);
+      // The disk has ext4 features (orphan_file) an older e2fsck refuses, and
+      // the kernel replays the journal anyway.
+      if (p === "/options") return text(`root=LABEL=${label} rw enforcing=0 fsck.mode=skip\n`);
       if (p === "/done") return (done = true), text("ok\n");
       const m = /^\/layer\/(\d+)$/.exec(p);
       if (!m || !layers[+m[1]]) return new Response("", { status: 404 });
       const i = +m[1];
       log(`layer ${i + 1} of ${layers.length}: ${layers[i].mediaType}, ${layers[i].size} bytes`);
+      // The guest mounts with nobarrier, so it never flushes: save what it
+      // wrote so far here, or all of it stays in memory and is never stored.
+      if (i) Promise.resolve(disk.flush?.()).catch(() => {});
       while (downloads.length <= i) start(downloads.length);
       const body = unpacked(layers[i], downloads[i]);
       // An error here only cuts the guest's connection: say what it was.
@@ -311,5 +316,6 @@ export async function pull({ kernel, stage, disk, ref, proxy, label, title = ref
   await vm.exited;
   stop.abort();
   if (!done) throw new Error(`${ref} was not unpacked: see the console`);
+  await disk.flush?.();
   return img.digest;
 }
