@@ -150,17 +150,25 @@ the networks around; a passphrase typed there is for that boot only.
 
 With the `net` plugin psboot takes an address by DHCP and fetches a list of
 BLS entry files, one a line, from `psboot.url=` (or the DHCP boot file when
-it is a URL). They show as one more root; `linux` and `initrd` are
-relative to the list and fetched when the entry boots. `psboot.root=net`
-boots one without the disks' menu. URLs are http://, tftp:// or one a
+it is a URL). In the menu they are behind one Network item, left of
+Advanced; `linux` and `initrd` are relative to the list and fetched when
+the entry boots. `psboot.root=net` boots one without the disks' menu, and
+with a menu the countdown is in Network. URLs are http://, tftp:// or one a
 plugin takes. Without a URL psboot boots by PXE: from the DHCP boot server
 (option 66 or next-server) by TFTP it reads PXELINUX's configuration beside
 the boot file (`pxelinux.cfg/01-<MAC>`, the address in hex, `default`), and
 its Linux entries (LABEL, KERNEL or LINUX, INITRD, APPEND, MENU LABEL,
 DEFAULT, IPAPPEND 2) are the root's entries. It asks as a PXE client of
 architecture 0 on x86 and 11 on ARM64 with user class `psboot`, so a server
-can give psboot a list instead. Under Secure Boot kexec still checks the
-kernel's signature, and nothing else. The `https` plugin (`plugins/https`,
+can give psboot a list instead.
+
+Nothing checks what DHCP, TFTP and http:// bring, so such an entry has a
+warning on its icon, and picked in the menu it boots only after one more
+yes. An entry is trusted when `psboot.url=` names an https:// server, or
+under Secure Boot when it is a unified kernel image, which is checked whole;
+of any other entry Secure Boot checks the kernel's signature and nothing
+else. What `psboot.root=net` boots by itself, after the countdown or without
+a menu, is not asked about. The `https` plugin (`plugins/https`,
 about 1 MB, `PSBOOT_HTTPS=<libpsboot_https.so>` for `psboot-build`) takes
 https:// URLs: rustls, checking the server against Mozilla's roots and the
 PEM files in `/etc/psboot/certs/` (a plugin of your own; under Secure Boot a
