@@ -155,10 +155,6 @@ pub fn umount(at: &CStr) {
     unsafe { libc::umount(at.as_ptr()) };
 }
 
-pub fn remount_rw() -> bool {
-    remount_rw_at(c"/mnt")
-}
-
 pub fn remount_rw_at(at: &CStr) -> bool {
     let r = unsafe {
         libc::mount(std::ptr::null(), at.as_ptr(), std::ptr::null(), libc::MS_REMOUNT | KEPT, std::ptr::null())

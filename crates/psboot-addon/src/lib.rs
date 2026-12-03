@@ -1,5 +1,5 @@
 //! Plugins (addons): `.psb` files, cpio archives (zstd or not), in `psboot/addons/` on a file system
-//! psboot looks at (the ESP it came from, the PS5's FAT), unpacked into its
+//! psboot looks at (the ESP it came from, say), unpacked into its
 //! root, or put in the initramfs when it is made. One turns features
 //! on: `etc/psboot/features/<name>` names one and lists modules to load that
 //! no device asks for, `usr/lib/psboot/plugins/<name>.so` is code psboot loads (psboot_plugin); kernel modules,

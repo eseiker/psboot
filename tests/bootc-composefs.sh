@@ -21,12 +21,3 @@ podman run --rm --privileged --pid=host --security-opt label=type:unconfined_t \
     bootc install to-disk --composefs-backend --bootloader systemd --filesystem ext4 \
     --karg console=ttyS0 --via-loopback --wipe "/out/$(basename "$OUT")"
 sfdisk -l "$OUT"
-LOOP="$(losetup -P --show -f "$OUT")"
-trap 'umount "$W" 2>/dev/null; losetup -d "$LOOP"; rm -rf "$W"' EXIT
-W="$(mktemp -d)"
-udevadm settle 2>/dev/null || sleep 1
-blkid "$LOOP"p*
-esp="$(blkid -o device -t TYPE=vfat "$LOOP"p* | head -1)"
-mount -o ro "$esp" "$W"
-find "$W" -type f | sort
-for f in "$W"/loader/entries/*.conf; do echo "== $f"; cat "$f"; done
