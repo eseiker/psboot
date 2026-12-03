@@ -68,13 +68,13 @@ const end = await boot({
         setTimeout(() => v.write("systemctl --failed --no-pager; journalctl -b --no-pager -p warning | tail -n 60; echo DONE-\"\"-BLAME\n"), 5000);
         setTimeout(() => v.stop(), 60000);
       }
-      if (!ok && /login: $/.test(tail)) {
-        console.error(`\n[login] login prompt at ${s()} s`);
+      if (!ok && /login: $|# $/.test(tail)) {
+        console.error(`\n[login] ${tail.endsWith("# ") ? "shell" : "login prompt"} at ${s()} s`);
         ok = true;
         // Where the boot's time went, when root has no password (a pulled image).
-        v.write("root\n");
-        setTimeout(() => v.write("systemd-analyze; systemd-analyze blame | head -n 20; systemd-analyze critical-chain; ls /dev/dri; sleep 30; systemctl status gdm --no-pager -n 40; loginctl list-sessions --no-pager; echo DONE-\"\"-BLAME\n"), 3000);
-        setTimeout(() => v.stop(), 120000);
+        if (tail.endsWith("login: ")) v.write("root\n");
+        setTimeout(() => v.write("ls /dev/dri; sleep 30; systemctl status gdm --no-pager -n 30; journalctl -b --no-pager -o cat _COMM=gnome-shell | tail -n 30; loginctl list-sessions --no-pager; systemd-analyze; systemd-analyze blame | head -n 20; echo DONE-\"\"-BLAME\n"), 3000);
+        setTimeout(() => v.stop(), 240000);
       }
       if (/DONE--BLAME/.test(tail)) v.stop();
     });

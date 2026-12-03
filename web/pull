@@ -27,6 +27,12 @@ k=$(ls /c/usr/lib/modules 2>/dev/null | sort | tail -n 1)
 [ -f "/c/usr/lib/modules/$k/vmlinuz" ] || fail "no kernel in /usr/lib/modules"
 # No password for root: these images have no user to log in as.
 [ -f /c/etc/shadow ] && sed -i 's/^root:[^:]*:/root::/' /c/etc/shadow
+# And the consoles log in as root: some images' PAM still asks for one.
+for g in getty serial-getty; do
+    mkdir -p "/c/etc/systemd/system/$g@.service.d"
+    printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin root --noclear --keep-baud 115200,57600,38400,9600 - $TERM\n' \
+        > "/c/etc/systemd/system/$g@.service.d/psboot.conf"
+done
 mkdir -p /c/loader/entries
 {
     echo "title $(get title)"
