@@ -204,9 +204,44 @@ unsafe fn load(bs: &BootServices, image: Handle, linux: &[u8], sb: bool) -> Resu
     }
 }
 
+/// Under U-Boot from psboot's PS5 shim: its LED function, for "go ${led} <n>".
+static mut LED: usize = 0;
+
+/// The PS5 shim's BDA: 1 at 0x4e8, its LED function in its block at 0x4e0.
+unsafe fn find_led(st: &SystemTable) {
+    let v = st.firmware_vendor;
+    let uboot = !v.is_null() && (0..10).all(|i| unsafe { *v.add(i) } == b"Das U-Boot"[i] as u16);
+    if cfg!(target_arch = "x86_64") && uboot {
+        let (ps5, f) = unsafe { (ptr::read_volatile(0x4e8 as *const u32), ptr::read_volatile(0x4e0 as *const u64)) };
+        if ps5 == 1 && (0x80_0000..0x90_0000).contains(&f) {
+            unsafe { LED = f as usize };
+        }
+    }
+}
+
+/// The power LED shows how far this stub got: blue 1, white 2, orange 4.
+fn led(n: u8) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        if LED == 0 {
+            return;
+        }
+        let arg = [b'0' + n, 0];
+        let argv = [c"go".as_ptr().cast::<u8>(), arg.as_ptr()];
+        let f: unsafe extern "sysv64" fn(i32, *const *const u8) -> i64 = core::mem::transmute(LED);
+        f(2, argv.as_ptr());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = n;
+}
+
 #[unsafe(export_name = "efi_main")]
 unsafe extern "efiapi" fn main(image: Handle, st: *const SystemTable) -> Status {
-    unsafe { run(image, st) }.unwrap_or_else(|s| s)
+    unsafe { find_led(&*st) };
+    led(1);
+    let s = unsafe { run(image, st) }.unwrap_or_else(|s| s);
+    led(6);
+    s
 }
 
 unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
@@ -225,6 +260,7 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
             _ if sb => &[][..],
             b => b,
         };
+        led(2);
         if !own.is_empty() || !before.is_empty() {
             let at = own.len().next_multiple_of(4);
             let buf = pages(bs, at + before.len())?;
@@ -250,7 +286,9 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
             ))?;
         }
 
+        led(3);
         let kernel = load(bs, image, linux, sb)?;
+        led(4);
         let mut kli: *mut c_void = null_mut();
         ok((bs.handle_protocol)(kernel, &LoadedImageProtocol::GUID, &mut kli))?;
         let kli = &mut *(kli as *mut LoadedImageProtocol);
@@ -269,6 +307,7 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
             kli.load_options = w as *const c_void;
             kli.load_options_size = ((c.len() + 1) * 2) as u32;
         }
+        led(5);
         Ok((bs.start_image)(kernel, null_mut(), null_mut()))
     }
 }
