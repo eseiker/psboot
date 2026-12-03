@@ -25,11 +25,22 @@ const VAR_TO_FILE: &str = "VarToFile-b2ac5fc9-92b7-4acd-aeac-11e818c3130c";
 /// First sector of the ESP in the image.
 const START: u64 = 2048;
 
-/// The shim, the ESP image and the command line for the entry, when there is
-/// a shim: the root's own, else BUILTIN.
-pub fn wrap(root: &Path, kernel: &Path, initrd: &Path, cmdline: &str, out: &Path) -> io::Result<Option<Boot>> {
+/// What boots the entry with UEFI, files in `tmp`. Under U-Boot's UEFI (U-Boot
+/// started psboot): the entry's kernel, with the root's saved variables put
+/// back. Else with a shim (the root's own, else BUILTIN without UEFI): the
+/// shim, with the entry on an ESP image. None: no UEFI to give.
+pub fn wrap(root: &Path, kernel: &Path, initrd: &Path, cmdline: &str, tmp: &Path) -> io::Result<Option<Boot>> {
     let dir = root.join(DIR);
-    let Some(shim) = shim(root) else {
+    let fw = firmware();
+    let own = dir.join("uboot-shim");
+    let shim = if own.is_file() {
+        own
+    } else if fw == Firmware::None && Path::new(BUILTIN).is_file() {
+        BUILTIN.into()
+    } else if fw == Firmware::UBoot {
+        restore(&dir.join("ubootefi.var"));
+        PathBuf::new()
+    } else {
         return Ok(None);
     };
     // bootc systems see their root file system at /sysroot.
@@ -41,19 +52,34 @@ pub fn wrap(root: &Path, kernel: &Path, initrd: &Path, cmdline: &str, out: &Path
         let saver = fs::read(EFIVARS).map(|s| saver(&s, &seen, fs::metadata(initrd).map_or(0, |m| m.len())));
         (cmdline.to_string(), saver.unwrap_or_default())
     };
+    fs::create_dir_all(tmp)?;
+    if shim.as_os_str().is_empty() {
+        let initrd = if more.is_empty() {
+            initrd.to_path_buf()
+        } else {
+            let out = tmp.join("initrd");
+            fs::copy(initrd, &out)?;
+            File::options().append(true).open(&out)?.write_all(&more)?;
+            out
+        };
+        return Ok(Some(Boot { kernel: kernel.into(), initrd, cmdline, shim: false }));
+    }
     let mut files = vec![("vmlinuz", kernel.to_path_buf(), vec![]), ("initrd.img", initrd.to_path_buf(), more)];
     let vars = dir.join("ubootefi.var");
     if vars.is_file() {
         files.push(("ubootefi.var", vars, vec![]));
     }
-    esp(&files, out)?;
-    Ok(Some(Boot { shim, esp: out.to_path_buf(), cmdline }))
+    let out = tmp.join("esp.img");
+    esp(&files, &out)?;
+    Ok(Some(Boot { kernel: shim, initrd: out, cmdline, shim: true }))
 }
 
 pub struct Boot {
-    pub shim: PathBuf,
-    pub esp: PathBuf,
+    pub kernel: PathBuf,
+    pub initrd: PathBuf,
     pub cmdline: String,
+    /// Through a shim (else the entry's own kernel, under U-Boot's UEFI).
+    pub shim: bool,
 }
 
 /// A cpio for after an initrd `len` bytes long: `script` and a unit that has
@@ -85,20 +111,19 @@ fn saver(script: &[u8], seen: &str, len: u64) -> Vec<u8> {
     b
 }
 
-fn shim(root: &Path) -> Option<PathBuf> {
-    let own = root.join(DIR).join("uboot-shim");
-    if own.is_file() {
-        return Some(own);
-    }
-    let builtin = Path::new(BUILTIN);
-    (builtin.is_file() && !real_uefi()).then(|| builtin.into())
+#[derive(PartialEq)]
+enum Firmware {
+    None,
+    /// Firmware UEFI.
+    Real,
+    /// U-Boot's, which started psboot or an earlier kernel (kexec hands the
+    /// runtime services on).
+    UBoot,
 }
 
-/// Whether this kernel has firmware UEFI, not U-Boot's from an earlier boot
-/// (kexec hands the runtime services on).
-fn real_uefi() -> bool {
+fn firmware() -> Firmware {
     if !Path::new("/sys/firmware/efi").exists() {
-        return false;
+        return Firmware::None;
     }
     let var = Path::new("/sys/firmware/efi/efivars").join(VAR_TO_FILE);
     if !var.exists() {
@@ -112,7 +137,99 @@ fn real_uefi() -> bool {
             )
         };
     }
-    !var.exists()
+    if var.exists() { Firmware::UBoot } else { Firmware::Real }
+}
+
+/// U-Boot keeps its variables in memory only. Started from an ESP that does
+/// not have the root's ubootefi.var (a loader's), it does not know them: the
+/// non-volatile ones that the runtime can set go back through efivarfs.
+fn restore(file: &Path) {
+    let Ok(b) = fs::read(file) else {
+        return;
+    };
+    let (mut set, mut failed) = (0, 0);
+    for (name, value) in saved_vars(&b) {
+        let path = Path::new("/sys/firmware/efi/efivars").join(&name);
+        if fs::read(&path).is_ok_and(|v| v == value) {
+            continue;
+        }
+        match set_var(&path, &value) {
+            Ok(()) => set += 1,
+            Err(e) => {
+                failed += 1;
+                crate::log!("cannot set EFI variable {name}: {e}");
+            }
+        }
+    }
+    if set + failed > 0 {
+        crate::log!("{set} EFI variables from {}{}", file.display(), if failed > 0 { ", some not" } else { "" });
+    }
+}
+
+/// U-Boot's variable file (struct efi_var_file): each variable that the
+/// runtime can set, as its efivarfs name and file (attributes, then data).
+fn saved_vars(b: &[u8]) -> Vec<(String, Vec<u8>)> {
+    const NV: u32 = 1;
+    const RT: u32 = 4;
+    const AUTH: u32 = 0x10 | 0x20;
+    let u32_at = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
+    let mut out = vec![];
+    if b.get(8..16) != Some(&0x0161566966456255u64.to_le_bytes()[..]) {
+        return out;
+    }
+    let end = u32_at(16).map_or(0, |l| (l as usize).min(b.len()));
+    let mut at = 24;
+    while at + 32 <= end {
+        let (len, attr) = (u32_at(at).unwrap() as usize, u32_at(at + 4).unwrap());
+        let g = &b[at + 16..at + 32];
+        let mut name = String::new();
+        let mut p = at + 32;
+        while let Some(c) = b.get(p..p + 2).map(|c| u16::from_le_bytes([c[0], c[1]])) {
+            p += 2;
+            if c == 0 {
+                break;
+            }
+            name.push(char::from_u32(c as u32).unwrap_or('?'));
+        }
+        let Some(data) = b.get(p..p + len) else {
+            break;
+        };
+        if attr & NV != 0 && attr & RT != 0 && attr & AUTH == 0 {
+            let guid = format!(
+                "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{}",
+                u32::from_le_bytes(g[0..4].try_into().unwrap()),
+                u16::from_le_bytes([g[4], g[5]]),
+                u16::from_le_bytes([g[6], g[7]]),
+                g[8],
+                g[9],
+                g[10..].iter().map(|x| format!("{x:02x}")).collect::<String>()
+            );
+            let mut value = attr.to_le_bytes().to_vec();
+            value.extend(data);
+            out.push((format!("{name}-{guid}"), value));
+        }
+        at = (p + len).next_multiple_of(8);
+    }
+    out
+}
+
+/// One write, as efivarfs wants it; a variable there already may be immutable.
+fn set_var(path: &Path, value: &[u8]) -> io::Result<()> {
+    let write = || File::options().write(true).create(true).truncate(false).open(path)?.write(value).map(|_| ());
+    match write() {
+        Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
+            let f = File::open(path)?;
+            let mut flags: libc::c_long = 0;
+            unsafe {
+                use std::os::fd::AsRawFd;
+                libc::ioctl(f.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags);
+                flags &= !0x10; // FS_IMMUTABLE_FL
+                libc::ioctl(f.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags);
+            }
+            write()
+        }
+        r => r,
+    }
 }
 
 /// DIR/once: arguments for one boot only, which the booted system can write
@@ -276,6 +393,36 @@ mod tests {
             with_init("root=/dev/vda rw init=/lib/sd -- single", "/boot/psboot"),
             "root=/dev/vda rw psboot.init=/lib/sd init=/boot/psboot/init -- single"
         );
+    }
+
+    #[test]
+    fn saved_vars_settable_at_runtime() {
+        let var = |attr: u32, name: &str, data: &[u8]| {
+            let mut v = (data.len() as u32).to_le_bytes().to_vec();
+            v.extend(attr.to_le_bytes());
+            v.extend([0; 8]);
+            v.extend([0x24, 0xc3, 0xac, 0x7a, 0xc3, 0x7f, 0xf2, 0x47, 0x92, 0x1e, 0x44, 0x0e, 0xc6, 0x70, 0xfa, 0x9e]);
+            name.encode_utf16().chain([0]).for_each(|c| v.extend(c.to_le_bytes()));
+            v.extend(data);
+            v.resize(v.len().next_multiple_of(8), 0);
+            v
+        };
+        let mut b = vec![0; 8];
+        b.extend(0x0161566966456255u64.to_le_bytes());
+        b.extend([0; 8]);
+        b.extend(var(7, "Boot0000", b"entry"));
+        b.extend(var(3, "BsOnly", b"x"));
+        b.extend(var(0x27, "Auth", b"x"));
+        b.extend(var(7, "BootOrder", &[0, 0]));
+        let n = b.len() as u32;
+        b[16..20].copy_from_slice(&n.to_le_bytes());
+        let got = saved_vars(&b);
+        let names: Vec<_> = got.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Boot0000-7aacc324-7fc3-47f2-921e-440ec670fa9e", "BootOrder-7aacc324-7fc3-47f2-921e-440ec670fa9e"]
+        );
+        assert_eq!(got[0].1, b"\x07\0\0\0entry");
     }
 
     #[test]
