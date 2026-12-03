@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// An entry: the keys psboot uses, as its file has them.
+/// An entry: the keys psboot uses, as its file has them, and what its unified kernel image says of itself.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {
     pub title: Option<String>,
@@ -18,6 +18,8 @@ pub struct Entry {
     pub efi: Option<String>,
     /// A line each.
     pub options: Vec<String>,
+    /// The os-release in its UKI, when that is what it boots.
+    pub osrel: Option<String>,
 }
 
 /// UAPI version order: digit runs numerically, the rest bytewise.
@@ -70,9 +72,18 @@ fn parse(text: &str) -> Result<Entry, String> {
     if e.linux.is_empty() && e.efi.is_none() { Err("neither linux nor efi".into()) } else { Ok(e) }
 }
 
-/// A UKI's own command line, when its entry gives none, and its title.
-fn with_uki(mut e: Entry, efi: &str) -> Entry {
-    let Some(i) = resolve(efi).and_then(|p| uki::info(&p).ok()) else { return e };
+/// The headers of the UKI `efi` names; `read`: a file whose headers are read already.
+fn uki_info(efi: &str, read: Option<(&Path, uki::Info)>) -> Option<uki::Info> {
+    let file = resolve(efi)?;
+    match read {
+        Some((p, i)) if p == file => Some(i),
+        _ => uki::info(&file).ok(),
+    }
+}
+
+/// A UKI's own command line, when its entry gives none, its title and its os-release.
+fn with_uki(mut e: Entry, info: Option<uki::Info>) -> Entry {
+    let Some(i) = info else { return e };
     if e.options.is_empty() && !i.cmdline.is_empty() {
         e.options.push(i.cmdline);
     }
@@ -87,6 +98,7 @@ fn with_uki(mut e: Entry, efi: &str) -> Entry {
     {
         e.version = Some(v.to_string());
     }
+    e.osrel = Some(i.osrel);
     e
 }
 
@@ -103,9 +115,9 @@ fn confs(dir: &Path) -> impl Iterator<Item = (PathBuf, Entry)> {
 
 fn type1(dir: &Path) -> Vec<(PathBuf, Entry)> {
     confs(dir)
-        .map(|(p, e)| match e.efi.clone().filter(|_| e.linux.is_empty()) {
-            Some(f) => (p, with_uki(e, &f)),
-            None => (p, e),
+        .map(|(p, e)| {
+            let info = e.efi.as_deref().filter(|_| e.linux.is_empty()).and_then(|f| uki_info(f, None));
+            (p, with_uki(e, info))
         })
         .collect()
 }
@@ -115,11 +127,12 @@ fn type2(dir: &Path) -> Vec<(PathBuf, Entry)> {
     files(dir, "efi")
         .into_iter()
         .filter_map(|p| {
-            let rel = p.strip_prefix(MNT).ok()?.to_string_lossy().into_owned();
+            let efi = format!("/{}", p.strip_prefix(MNT).ok()?.to_string_lossy());
             let i = uki::info(&p).ok()?;
-            let id = uki::osrel(&i.osrel, "IMAGE_ID").or_else(|| uki::osrel(&i.osrel, "ID"));
-            let e = Entry { efi: Some(format!("/{rel}")), sort_key: id.map(String::from), ..Default::default() };
-            Some((p, with_uki(e, &format!("/{rel}"))))
+            let id = uki::osrel(&i.osrel, "IMAGE_ID").or_else(|| uki::osrel(&i.osrel, "ID")).map(String::from);
+            // The file that boots is the one resolve() finds by this name: one in boot/ comes first.
+            let info = uki_info(&efi, Some((&p, i)));
+            Some((p, with_uki(Entry { efi: Some(efi), sort_key: id, ..Default::default() }, info)))
         })
         .collect()
 }
@@ -191,11 +204,6 @@ pub fn entry_files(e: &Entry) -> Vec<String> {
 /// The entry's UKI, when that is what it boots.
 pub fn uki_file(e: &Entry) -> Option<PathBuf> {
     resolve(e.efi.as_ref().filter(|_| e.linux.is_empty())?)
-}
-
-/// The os-release in the entry's UKI.
-pub fn uki_osrel(e: &Entry) -> Option<String> {
-    uki::info(&uki_file(e)?).ok().map(|i| i.osrel)
 }
 
 pub fn options(e: &Entry) -> Vec<String> {
