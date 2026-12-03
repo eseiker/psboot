@@ -28,7 +28,8 @@ export const runtimes = [
     name: "unkernel, for arm64 Linux",
     async take({ kernel, initrd, cmdline }, host) {
       if (!(await arm64(kernel))) return;
-      const rd = flatten(initrd);
+      const flat = flatten(initrd);
+      const rd = concat(flat, new Uint8Array(-flat.length & 3), NO_HOOKS);
       return (opts) => createKernel({ ...opts, kernel: host.kernel, initrd: rd, cmdline: `${cmdline} console=hvc0` });
     },
   },
@@ -117,6 +118,26 @@ function flatten(b) {
   }
   return concat(...parts);
 }
+
+/** A newc cpio of empty files. */
+function cpio(names) {
+  const enc = new TextEncoder();
+  const parts = [...names, "TRAILER!!!"].map((name, i) => {
+    const n = enc.encode(`${name}\0`);
+    const head = [i + 1, name === "TRAILER!!!" ? 0 : 0o100644, 0, 0, 1, 0, 0, 0, 0, 0, 0, n.length, 0];
+    const h = enc.encode(`070701${head.map((x) => x.toString(16).padStart(8, "0")).join("")}`);
+    const out = new Uint8Array((h.length + n.length + 3) & ~3);
+    out.set(h);
+    out.set(n, h.length);
+    return out;
+  });
+  return concat(...parts);
+}
+
+// dracut hooks that end the boot on unkernel's kernel, which has no modules
+// to load: emptied by files of the same name laid over the initramfs.
+// dracut's iscsi hook dies without iscsi_tcp, wanted or not.
+const NO_HOOKS = cpio(["var/lib/dracut/hooks", "lib/dracut/hooks"].map((d) => `${d}/cmdline/90-parse-iscsiroot.sh`));
 
 /** Where the zstd frame at `at` ends: its header, blocks and checksum. */
 function zstdEnd(b, at) {
