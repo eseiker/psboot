@@ -1,6 +1,7 @@
 //! A kexec boot loader's parts that know no platform: roots, their BLS
 //! entries, kexec.
 pub mod addon;
+pub mod bios;
 pub mod bls;
 pub mod config;
 pub mod cpio;

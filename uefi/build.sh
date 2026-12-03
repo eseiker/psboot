@@ -41,6 +41,8 @@ le32() {
 }
 sects=$(od -An -tu1 -j $((0x1f1)) -N1 setup.bin | tr -d ' ')
 [ "$(stat -c %s setup.bin)" = $(((sects + 1) * 512)) ] || { echo "setup.bin: size does not match setup_sects" >&2; exit 1; }
+# The MBR reads the first 16 sectors: the boot sector and setup.
+[ "$sects" -lt 16 ] || { echo "setup.bin: more than the MBR reads" >&2; exit 1; }
 le32 0x1f4 $((($(stat -c %s shim.bin) + 15) / 16))
 le32 0x260 $(((end + 0xfff) & ~0xfff))
 cat setup.bin shim.bin > "$out"

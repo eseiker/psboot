@@ -219,6 +219,12 @@ the same psboot starts as an EFI application; only what is under it
 differs. An initrd that is an ESP image instead has U-Boot start its
 `EFI/BOOT/BOOTX64.EFI`, else its `vmlinuz` with its `initrd.img`, and what
 follows the image goes after `initrd.img`.
+A BIOS PC starts the shim from its disk: `psboot-build bios <disk>
+<uboot-shim> [<kernel arguments>]` writes the shim to the disk's BIOS boot
+partition (GPT; on an MBR disk, the gap before the first partition) and its
+boot code, the shim's first 440 bytes, to the MBR. The shim reads the rest of
+itself through the BIOS, and U-Boot boots the ESP's `EFI/BOOT/BOOTX64.EFI`
+(psboot.efi) with those arguments.
 A root's `boot/psboot/once` holds arguments for the next boot only, for when
 the boot loader's command line is out of the OS's reach. Its words come after
 psboot/config's, for this boot: psboot's (`psboot.`, or the platform's prefix,
