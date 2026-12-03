@@ -15,6 +15,7 @@ psboot-bt = { path = "crates/psboot-bt" }
 psboot-core = { path = "crates/psboot-core", default-features = false }
 psboot-net = { path = "crates/psboot-net" }
 psboot-ui = { path = "crates/psboot-ui", default-features = false }
+psboot-plugin = { path = "crates/psboot-plugin" }
 libc = "0.2"
 serde_json = "1"
 

@@ -26,6 +26,8 @@
 # HOSTAP=<build/hostap.sh's out> adds a network boot over Wi-Fi (mac80211_hwsim, hostapd, WPA3).
 # UBOOT_SHIM=<uefi/build.sh's out> adds one through U-Boot's UEFI, psboot started without any; with PSBOOT_OUT,
 # a BIOS PC's disk whose MBR starts the shim.
+# PSBOOT_FILES=<psboot-files, static> adds its plugin to the initrd and a run that boots the root's kernel from the
+# Advanced menu's file browser.
 # STUB=<psboot-stub.efi> builds psboot's UKIs on it; through U-Boot, one with a cpio appended, which it takes as more of its initrd.
 # On arm64 (ARCH=aarch64, default: this machine's) OVMF is AAVMF; no BIOS, Secure Boot or LUKS runs.
 # Usage: tests/qemu.sh <psboot, static> <dir with boot/vmlinuz-* or (usr/)lib/modules/*/vmlinuz, and the modules> <out>
@@ -174,6 +176,11 @@ INIT
     echo "file /init $W/init 755"
     echo "file /bin/psboot $PSBOOT 755"
     for m in "$W"/mods/*.ko; do echo "file /lib/${m##*/} $m 644"; done
+    if [ -n "${PSBOOT_FILES:-}" ]; then
+        echo /usr/libexec/psboot-files > "$W/files-plugin"
+        printf '%s\n' "dir /usr 755" "dir /usr/libexec 755" "file /usr/libexec/psboot-files $(realpath "$PSBOOT_FILES") 755" \
+            "dir /etc 755" "dir /etc/psboot 755" "dir /etc/psboot/plugins 755" "file /etc/psboot/plugins/files $W/files-plugin 644"
+    fi
     if [ -n "${HOSTAP:-}" ]; then
         printf '%s\n' "${WIFI[@]}" "dir /srv 755" "dir /srv/loader 755" "dir /srv/loader/entries 755" \
             "file /srv/final.img $W/final.img 644"
@@ -455,15 +462,21 @@ if [ "$ARCH" != aarch64 ]; then
     POINT=1 run pointer "PSBOOT-QEMU-FINAL.*psboot-test=(own|unsigned|uki-entry|uki-type2)" "psboot.root=LABEL=kroot psboot.theme=classic"
     grep -aq "psboot: themes: classic" "$OUT/pointer.log" || { echo "pointer: no theme from the ESP"; exit 1; }
     run uki-type2 "PSBOOT-QEMU-FINAL.*psboot-test=uki-type2" "psboot.root=LABEL=KESP psboot.entry=2"
+    # Advanced (before the power icon), Browse files, the root, /boot, its kernel (after loader/ and final.img), its
+    # initrd, more kernel arguments after psboot's console=.
+    if [ -n "${PSBOOT_FILES:-}" ]; then
+        KEYS=end,left,ret STEPS="psboot: Advanced:ret;psboot: File systems:ret;psboot: kroot: /:ret;psboot: kroot: /boot:right,right,ret;psboot: Initrd for vmlinuz:ret;psboot: Kernel arguments for vmlinuz?:= psboot-test=files,ret" \
+            run files "PSBOOT-QEMU-FINAL console=$CON psboot-test=files" "psboot.root=LABEL=kroot"
+    fi
 fi
 if [ -n "${HOSTAP:-}" ]; then
     # Wi-Fi: the entries, kernel and initrd from the access point's HTTP server, named by its DHCP's boot file.
     run wifi "PSBOOT-QEMU-FINAL.*psboot-test=wifi-2" "psboot.root=net psboot.entry=wifi-2 psboot-test.wifi"
     grep -aE "psboot: (Wi-Fi|network)" "$OUT/wifi.log"
     # The access point is hidden and has another passphrase now: Wi-Fi from the menu, Other network (the last, then
-    # the refresh icon), its name, the passphrase, the second entry. The corner's last icons: Wi-Fi, then power; with
-    # CRYPT, Unlock follows the entries.
-    last=end,left,left
+    # the refresh icon), its name, the passphrase, the second entry. The corner's last icons: Wi-Fi, then power, after
+    # Advanced; with CRYPT, Unlock is before that.
+    last=end,left,left,left
     [ -z "${CRYPT:-}" ] || last+=,left
     KEYS=end,left,ret TYPE="psboot menu 42" \
         STEPS="psboot: Wi-Fi networks:end,left,ret;psboot: Network name?:=psboot-test,ret;psboot: network: entries from:$last,ret" \

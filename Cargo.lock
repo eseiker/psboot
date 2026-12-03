@@ -572,6 +572,7 @@ dependencies = [
  "psboot-bt",
  "psboot-core",
  "psboot-net",
+ "psboot-plugin",
  "psboot-ui",
 ]
 
@@ -613,10 +614,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "psboot-files"
+version = "0.1.0"
+dependencies = [
+ "psboot-blk",
+ "psboot-core",
+ "psboot-plugin",
+]
+
+[[package]]
 name = "psboot-net"
 version = "0.1.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "psboot-plugin"
+version = "0.1.0"
+dependencies = [
+ "psboot-core",
 ]
 
 [[package]]
