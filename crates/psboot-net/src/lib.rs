@@ -58,8 +58,15 @@ fn links() -> Vec<String> {
     v
 }
 
-/// A wired link with a cable in, if any.
+/// A wired link with a cable in, if any. The menu's icons each ask every second: looked for twice a second at most.
 pub fn wired() -> Option<String> {
+    static LAST: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if let Some((at, w)) = &*last
+        && at.elapsed() < Duration::from_millis(500)
+    {
+        return w.clone();
+    }
     let mut v: Vec<String> = fs::read_dir("/sys/class/net")
         .into_iter()
         .flatten()
@@ -72,7 +79,9 @@ pub fn wired() -> Option<String> {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     v.sort();
-    v.into_iter().next()
+    let w = v.into_iter().next();
+    *last = Some((Instant::now(), w.clone()));
+    w
 }
 
 /// Brings the links up and takes the first lease one gets within `wait`,
