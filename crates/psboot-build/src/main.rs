@@ -54,6 +54,7 @@ const BASE: &[&str] = &[
     "drivers/usb/storage",
     "drivers/virtio",
     "fs/btrfs",
+    "fs/efivarfs",
     "fs/ext4",
     "fs/fat",
     "fs/nls",

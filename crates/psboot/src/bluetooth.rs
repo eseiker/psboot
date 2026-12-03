@@ -1,6 +1,6 @@
 //! A Bluetooth game pad in the menu. psboot reads no OS's pairings and makes none: it takes the ones the
 //! platform or a payload hands over in memory (/psboot/connection.json), and ones exported from an OS by
-//! hand to `psboot/connection.json` on a disk.
+//! hand to `connection.json` in psboot's own directory.
 use crate::connection::{HANDOFF, texts};
 use crate::{Picked, Place, Plugin, has_modules, load_modules, title, ui};
 use psboot_bt as bt;
@@ -79,7 +79,10 @@ impl Plugin for Bluetooth {
     fn picked(&self, _place: Place, _n: usize) -> Picked {
         let lines = self.notes();
         let (first, rest) = lines.split_first().map_or(("Bluetooth", &[][..]), |(f, r)| (f.as_str(), r));
-        let rest = [rest.join("\n"), format!("Pairings come from psboot/connection.json, or {HANDOFF} in memory.")];
+        let rest = [
+            rest.join("\n"),
+            format!("Pairings come from connection.json next to psboot's image, or {HANDOFF} in memory."),
+        ];
         ui::tell(title(), first, rest.join("\n").trim_start());
         Picked::Nothing
     }

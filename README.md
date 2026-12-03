@@ -48,14 +48,23 @@ sudo efibootmgr --create --disk /dev/nvme0n1 --part 1 --label psboot \
 ```
 
 Its options are on its kernel command line (`--unicode` above), then in
-`psboot/config` on the first file system with a `psboot/` directory (`set`,
-`unset` and `save` on the command line write it), then in a root's
-`boot/psboot/once`, which psboot removes as it reads it. Other words there
-are kernel arguments for every entry.
+`config` in its directory (`set`, `unset` and `save` on the command line
+write it), then in a root's `boot/psboot/once`, which psboot removes as it
+reads it. Other words there are kernel arguments for every entry.
+
+psboot's directory is the one `psboot.efi` was started from (`EFI/psboot/`
+above; the stub's EFI variables name it), and after it `psboot/` at the top
+of the same file system. Only there does psboot read anything for itself:
+`config`, addons, themes, `connection.json`; of two files the first
+directory's counts. Any other disk brings entries and nothing more. Where
+the variables are missing (a disk without a GPT, a kernel and initrd
+started by SYSLINUX or extlinux.conf, an image started from memory),
+`psboot.dir=` names the directory.
 
 | Option | |
 |---|---|
 | `psboot.root=` | the root to boot: `LABEL=`, `UUID=`, `PARTUUID=`, a node, or `net` |
+| `psboot.dir=` | psboot's directory, `<file system>[:<directory>]`, the file system named as for `psboot.root=`; on the kernel command line only |
 | `psboot.entry=` | the entry to boot, by its file name |
 | `psboot.menu=` | seconds the menu waits (8); 0 for no menu |
 | `psboot.wait=` | seconds to wait for the root (30) |
@@ -70,9 +79,9 @@ first `(usr/)lib/firmware` it finds.
 
 ### Addons and plugins
 
-`psboot/addons/*.psb` (cpio archives) on any file system psboot looks at,
-the ESP next to `psboot.efi` say, are unpacked into its root while it scans
-the disks. An addon brings modules, firmware, themes, programs or plugins,
+`*.psb` files (cpio archives) in psboot's directory, or one directory
+below it (`psboot/addons/`), are unpacked into its root while it scans the
+disks. An addon brings modules, firmware, themes, programs or plugins,
 and `etc/psboot/features/<name>` in it turns a feature on. One built for
 another kernel version is left out.
 
@@ -92,8 +101,8 @@ over does not boot then.
 
 psboot reads no OS's pairings or Wi-Fi passwords and makes no pairings of
 its own. It takes `/psboot/connection.json` from its initramfs (a loader
-that starts it from memory puts it there) and `psboot/connection.json` put
-by hand next to the addons:
+that starts it from memory puts it there) and `connection.json` put by hand
+in its directory (`/boot/efi/EFI/psboot/connection.json`):
 
 ```json
 {"version": 2,
@@ -115,9 +124,9 @@ still checks the kernel's signature, and nothing else.
 
 ### Themes
 
-`psboot/themes/<name>/theme.toml` on any file system, picked with
-`psboot.theme=` or a file `psboot/theme`. `themes/` has two to start from;
-what one leaves out is the built-in theme's. An entry's icon is
+`themes/<name>/theme.toml` in psboot's directory, picked with
+`psboot.theme=` or a file `theme` there. `themes/` here has two to start
+from; what one leaves out is the built-in theme's. An entry's icon is
 `.VolumeIcon.png`, `.svg` or `.icns` at the top of its file system, else
 the theme's `<id>.svg` or `.png` for its os-release `ID` (`ID-VARIANT_ID`
 first, `ID_LIKE` last), else its os-release `LOGO`, else a letter.

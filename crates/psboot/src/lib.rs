@@ -48,8 +48,8 @@ const AGAIN: &str = "/tmp/psboot-again";
 const GRAY: u32 = 0x6b7280;
 
 /// What the kernel command line asks of the boot loader: psboot.root=, .entry=, .menu=, .wait=, .shell
-/// (or with [`name`] for psboot); a plugin reads its own with [`psboot_core::option`]. `pass` is for the
-/// entry's kernel.
+/// (or with [`name`] for psboot); a plugin reads its own with [`psboot_core::option`], and psboot.dir= is
+/// [`psboot_core::home`]'s. `pass` is for the entry's kernel.
 pub struct Opts {
     pub root: Option<String>,
     pub entry: Option<String>,
@@ -151,6 +151,12 @@ pub trait Plugin: Sync {
 
     /// First thing, before the disks are looked for.
     fn early(&self, _o: &Opts) {}
+
+    /// psboot's own directory ([`psboot_core::home`]), when the machine knows it: its file system's node,
+    /// and the directory on it.
+    fn home(&self) -> Option<(PathBuf, PathBuf)> {
+        None
+    }
 
     /// Makes the block devices it knows of (logical volumes), before each look at the disks.
     fn devices(&self) {}
@@ -320,6 +326,9 @@ pub fn find_root(o: &Opts) -> PathBuf {
 /// Every root on the disks, the plugins looking on.
 fn scan() -> Vec<Root> {
     each(|p| p.devices());
+    if let Some((dev, dir)) = plugins().iter().find_map(|p| p.home()) {
+        psboot_core::home::set(dev, dir);
+    }
     let roots = disk::scan(&mut |dev, root| each(|p| p.scanning(dev, root)));
     each(|p| p.scanned(&roots));
     roots
@@ -432,7 +441,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     let mut dev = self::plugins().iter().find_map(|p| p.find_root(&o)).unwrap_or_else(|| find_root(&o));
     fs::create_dir_all(MNT).ok();
     let mut roots = scan();
-    // With psboot/config, found on the way.
+    // With its config, found on the way.
     o = opts();
     roots.extend(self::plugins().iter().flat_map(|p| p.roots()));
     // A plugin's root that it then did not bring.

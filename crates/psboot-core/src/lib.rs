@@ -5,6 +5,7 @@ pub mod config;
 pub mod cpio;
 pub mod disk;
 pub mod firmware;
+pub mod home;
 pub mod icon;
 pub mod image;
 pub mod kexec;
@@ -20,7 +21,7 @@ use std::sync::OnceLock;
 /// Where a root is mounted while it is looked at.
 pub const MNT: &str = "/mnt";
 
-/// Where themes and icon packs are, from the initramfs, addons or file systems.
+/// Where themes and icon packs are, from the initramfs, addons or psboot's directory ([`home`]).
 pub const SHARE: &str = "usr/share/psboot";
 
 static NAME: OnceLock<&'static str> = OnceLock::new();
@@ -41,15 +42,18 @@ macro_rules! log {
 
 /// The last `psboot.<key>=` on [`cmdline`].
 pub fn option(key: &str) -> Option<String> {
-    let s = cmdline();
+    option_in(&cmdline(), key)
+}
+
+fn option_in(s: &str, key: &str) -> Option<String> {
     s.split_whitespace().rev().find_map(|a| {
         let (k, v) = a.split_once('=')?;
         (k.strip_prefix("psboot.")? == key).then(|| v.to_string())
     })
 }
 
-/// The kernel command line (PSBOOT_CMDLINE stands in for it in tests), then psboot/config's words,
-/// then psboot/once's.
+/// The kernel command line (PSBOOT_CMDLINE stands in for it in tests), then the words of psboot's config,
+/// then a root's psboot/once's.
 pub fn cmdline() -> String {
     [kernel_cmdline(), config::words().join(" "), config::once_words().join(" ")].join(" ")
 }
