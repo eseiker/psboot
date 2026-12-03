@@ -214,15 +214,15 @@ export async function relabel(disk, label) {
   await disk.flush?.();
 }
 
+// Layers downloaded ahead of the one the guest unpacks.
+const AHEAD = 3;
+
 /**
  * Unpacks `ref` onto `disk` (an empty ext4, labelled `label`) and writes its
  * entry, titled `title`, in unkernel with `stage` (pull.cpio) over its base.
  * `attach(vm)` sees the stage; `log` gets progress. Resolves once the entry
  * is written, or rejects with why not.
  */
-// Layers downloaded ahead of the one the guest unpacks.
-const AHEAD = 3;
-
 export async function pull({ kernel, stage, disk, ref, proxy, label, title = ref, attach = () => {}, log = () => {} }) {
   const img = await manifest(proxy, ref);
   const layers = [...img.layers].reverse();
