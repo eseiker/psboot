@@ -517,6 +517,7 @@ pub fn run(p: &'static dyn Platform) -> ! {
 /// Kexecs `b`, `what` named in errors: an entry's file.
 fn launch(p: &dyn Platform, o: &Opts, mut b: Boot, what: &Path) -> ! {
     p.prepare(&mut b);
+    let (uefi, more) = once(p.prefix(), o.uefi, efi::once(Path::new(MNT)).as_deref().unwrap_or(""));
     p.before_kexec(&b);
     log!("booting {}", b.title);
     if !b.extra.is_empty() {
@@ -534,7 +535,7 @@ fn launch(p: &dyn Platform, o: &Opts, mut b: Boot, what: &Path) -> ! {
         let err = format!("built without handoff, for port {port}");
         fail(format!("cannot hand {} to the host: {err}", what.display()))
     }
-    let (uefi, cmdline) = once(p, o.uefi, cmdline);
+    let cmdline = before_dashes(&cmdline, &more);
     let (kernel, initrd, cmdline) =
         if uefi { through_uefi(&b.kernel, initrd, cmdline) } else { (b.kernel.clone(), initrd, cmdline) };
     let err = kexec::exec(&kernel, &initrd, &cmdline, &stop).unwrap_err();
@@ -593,24 +594,35 @@ fn edit(p: &dyn Platform, o: &Opts, args: &[String], dev: &Path, want: &str) -> 
     Some(typed.split_whitespace().map(String::from).collect())
 }
 
-/// The root's DIR/once (see psboot_core::efi::once) on top of `uefi` and
-/// `cmdline`: <prefix>.uefi= decides UEFI, the rest go to the kernel.
-fn once(p: &dyn Platform, mut uefi: bool, cmdline: String) -> (bool, String) {
-    let Some(args) = efi::once(Path::new(MNT)) else {
-        return (uefi, cmdline);
-    };
-    log!("{}/once for this boot: {args}", efi::DIR);
-    let mut out: Vec<&str> = cmdline.split_whitespace().collect();
-    let at = out.iter().position(|a| *a == "--").unwrap_or(out.len());
+/// The root's DIR/once (see psboot_core::efi::once): all its words join the
+/// command line for this boot (psboot_core::cmdline), so the platform's
+/// before_kexec and a psboot it boots through see them; <prefix>.uefi= decides
+/// UEFI; the words that are not psboot's are for the kernel.
+fn once(prefix: &str, mut uefi: bool, args: &str) -> (bool, Vec<String>) {
+    if !args.is_empty() {
+        log!("{}/once for this boot: {args}", efi::DIR);
+    }
     let mut more = vec![];
     for a in args.split_whitespace() {
-        match [p.prefix(), "psboot"].iter().find_map(|x| a.strip_prefix(x)?.strip_prefix(".uefi=")) {
-            Some(v) => uefi = v != "0",
-            None => more.push(a),
+        psboot_core::config::once(a);
+        match [prefix, "psboot"].iter().find_map(|x| a.strip_prefix(x)?.strip_prefix('.')) {
+            Some(own) => {
+                if let Some(v) = own.strip_prefix("uefi=") {
+                    uefi = v != "0";
+                }
+            }
+            None => more.push(a.to_string()),
         }
     }
-    out.splice(at..at, more);
-    (uefi, out.join(" "))
+    (uefi, more)
+}
+
+/// `cmdline` with `more` before its "--", if any.
+fn before_dashes(cmdline: &str, more: &[String]) -> String {
+    let mut out: Vec<&str> = cmdline.split_whitespace().collect();
+    let at = out.iter().position(|a| *a == "--").unwrap_or(out.len());
+    out.splice(at..at, more.iter().map(String::as_str));
+    out.join(" ")
 }
 
 /// The U-Boot shim and an ESP image with the entry in it, when there is a
@@ -628,5 +640,22 @@ fn through_uefi(kernel: &Path, initrd: PathBuf, cmdline: String) -> (PathBuf, Pa
             log!("cannot make the ESP image ({e}); booting without UEFI");
             (kernel.to_path_buf(), initrd, cmdline)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn once_words() {
+        let (uefi, more) = once("ps5boot", true, "ps5boot.hop=0 psboot.uefi=0 quiet loglevel=7");
+        assert!(!uefi);
+        assert_eq!(more, ["quiet", "loglevel=7"]);
+        let line = psboot_core::config::once_words().join(" ");
+        assert_eq!(line, "ps5boot.hop=0 psboot.uefi=0 quiet loglevel=7");
+        assert!(cmdline().ends_with(&line));
+        assert_eq!(before_dashes("root=x rw -- 3", &more), "root=x rw quiet loglevel=7 -- 3");
+        assert_eq!(before_dashes("root=x", &[]), "root=x");
     }
 }
