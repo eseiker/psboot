@@ -1,6 +1,7 @@
 //! Where this image came from, as systemd-stub tells it in the boot loader interface's EFI variables:
 //! StubDevicePartUUID and StubImageIdentifier, and the Loader pair where no loader set them. psboot finds its
-//! own directory by them. One from memory, no GPT partition on its device's path, sets none.
+//! own directory by them. A partition of an MBR disk, which those cannot name, is in StubDevicePartMBR as
+//! Linux's PARTUUID has it. An image from memory, no partition on its device's path, sets none.
 use crate::addon::{PATH, Path, file_path};
 use crate::rd;
 use core::ffi::c_void;
@@ -13,8 +14,26 @@ use uefi_raw::{Guid, Status, guid};
 
 const LOADER: Guid = guid!("4a67b082-0a4c-41cf-b6c7-440b29bb8c4f");
 
-/// The GUID of the partition on the device's path, as text with its NUL.
-unsafe fn partition(bs: &BootServices, li: &LoadedImageProtocol) -> Option<[u16; 37]> {
+/// `bytes` in hex, a `-` before the ones at `dashes`, and a NUL.
+fn hex(bytes: &[u8], dashes: &[usize]) -> [u16; 37] {
+    let mut text = [0; 37];
+    let mut n = 0;
+    for (i, b) in bytes.iter().enumerate() {
+        if dashes.contains(&i) {
+            text[n] = b'-' as u16;
+            n += 1;
+        }
+        for h in [b >> 4, b & 15] {
+            text[n] = b"0123456789abcdef"[h as usize] as u16;
+            n += 1;
+        }
+    }
+    text
+}
+
+/// The partition on the device's path, as text: a GPT one's GUID, or (true) an MBR one's disk signature and
+/// number.
+unsafe fn partition(bs: &BootServices, li: &LoadedImageProtocol) -> Option<([u16; 37], bool)> {
     unsafe {
         let mut dp: *mut c_void = null_mut();
         if li.device_handle.is_null()
@@ -23,28 +42,23 @@ unsafe fn partition(bs: &BootServices, li: &LoadedImageProtocol) -> Option<[u16;
             return None;
         }
         let mut dp = dp as *const u8;
-        // A hard drive node (media, 1) whose signature, at 24, is a GUID.
-        while !(*dp == 4 && *dp.add(1) == 1 && rd::<u16>(dp.add(2)) >= 42 && *dp.add(41) == 2) {
+        // The hard drive node (media, 1): the partition's number at 4, its signature at 24, that one's kind at 41.
+        while !(*dp == 4 && *dp.add(1) == 1 && rd::<u16>(dp.add(2)) >= 42) {
             let len = rd::<u16>(dp.add(2)) as usize;
             if *dp == 0x7f || len < 4 {
                 return None;
             }
             dp = dp.add(len);
         }
-        let g: [u8; 16] = rd(dp.add(24));
-        let mut text = [0; 37];
-        let mut n = 0;
-        for (i, b) in [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15].into_iter().enumerate() {
-            if [4, 6, 8, 10].contains(&i) {
-                text[n] = b'-' as u16;
-                n += 1;
-            }
-            for h in [g[b] >> 4, g[b] & 15] {
-                text[n] = b"0123456789abcdef"[h as usize] as u16;
-                n += 1;
-            }
+        let (n, g): (u32, [u8; 16]) = (rd(dp.add(4)), rd(dp.add(24)));
+        match *dp.add(41) {
+            2 => Some((
+                hex(&[3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15].map(|i| g[i]), &[4, 6, 8, 10]),
+                false,
+            )),
+            1 if g[..4] != [0; 4] && n < 256 => Some((hex(&[g[3], g[2], g[1], g[0], n as u8], &[4]), true)),
+            _ => None,
         }
-        Some(text)
     }
 }
 
@@ -61,11 +75,16 @@ unsafe fn set(rt: &RuntimeServices, name: &[u16], text: &[u16], always: bool) {
 
 pub unsafe fn export(rt: &RuntimeServices, bs: &BootServices, li: &LoadedImageProtocol) {
     unsafe {
-        let Some(uuid) = partition(bs, li) else { return };
+        let Some((part, mbr)) = partition(bs, li) else { return };
+        let part = &part[..=part.iter().position(|&c| c == 0).unwrap_or(36)];
         let mut image = Path { c: [0; PATH], n: 0 };
         let image = file_path(li.file_path as *const u8, &mut image).then(|| &image.c[..=image.n]);
-        set(rt, &b"StubDevicePartUUID\0".map(u16::from), &uuid, true);
-        set(rt, &b"LoaderDevicePartUUID\0".map(u16::from), &uuid, false);
+        if mbr {
+            set(rt, &b"StubDevicePartMBR\0".map(u16::from), part, true);
+        } else {
+            set(rt, &b"StubDevicePartUUID\0".map(u16::from), part, true);
+            set(rt, &b"LoaderDevicePartUUID\0".map(u16::from), part, false);
+        }
         if let Some(image) = image {
             set(rt, &b"StubImageIdentifier\0".map(u16::from), image, true);
             set(rt, &b"LoaderImageIdentifier\0".map(u16::from), image, false);

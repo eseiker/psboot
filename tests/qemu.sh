@@ -281,16 +281,16 @@ if [ -n "${CRYPT:-}" ]; then
     $SUDO losetup -d "$loop"
 fi
 
-# psboot as a UKI on an ESP of its own (a GPT partition: the stub names it by its GUID), the firmware's
-# default boot file, a plugin next to it and with SB=1 the two in psboot/plugins; with SB=1 signed with the
-# test's key. On STUB when given, with two of systemd-stub's addons, one signed (with SB) and one not.
+# psboot as a UKI on an ESP of its own (a partition: the stub names it; TABLE=dos for an MBR disk), the
+# firmware's default boot file, a plugin next to it and with SB=1 the two in psboot/plugins; with SB=1 signed with
+# the test's key. On STUB when given, with two of systemd-stub's addons, one signed (with SB) and one not.
 uefi_disk() { # <kernel arguments>
     local sign=() esp="$W/boot.img@@1M"
     [ -z "${SB:-}" ] || sign=(--secureboot-private-key "$W/db.key" --secureboot-certificate "$W/db.crt")
     ukify build --efi-arch $EFI ${STUB:+--stub "$STUB"} --linux "$PE" --initrd "$W/psboot.img" --cmdline "$1" "${sign[@]}" --output "$W/psboot.efi" > /dev/null
     rm -f "$W/boot.img"
     truncate -s 162M "$W/boot.img"
-    printf 'label: gpt\nstart=2048, size=327680, type=uefi\n' | sfdisk -q "$W/boot.img"
+    printf 'label: %s\nstart=2048, size=327680, type=uefi\n' "${TABLE:-gpt}" | sfdisk -q "$W/boot.img"
     mformat -i "$esp" -T 327680 -v PSBOOT ::
     mmd -i "$esp" ::/EFI ::/EFI/BOOT ::/psboot ::/psboot/plugins
     mcopy -i "$esp" "$W/test.psb" ::/EFI/BOOT/boot.psb
@@ -516,7 +516,10 @@ if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ]; then
     grep -aq "psboot: plugin boot.psb" "$OUT/uefi.log" && ! grep -aqE "psboot: (plugin test\.psb|themes: classic)" "$OUT/uefi.log" ||
         { echo "uefi: not the plugin next to psboot.efi"; grep -aE "psboot: (plugin|themes|its directory|no )" "$OUT/uefi.log"; exit 1; }
     other uefi
-    FW=uefi run uefi-kms "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.ui=kms"
+    # On an MBR disk only psboot's stub names the partition.
+    TABLE=dos FW=uefi run uefi-kms "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.ui=kms"
+    [ -z "${STUB:-}" ] || grep -aq "psboot: plugin boot.psb" "$OUT/uefi-kms.log" ||
+        { echo "uefi-kms: not the plugin next to psboot.efi"; grep -aE "psboot: (plugin|its directory|no )" "$OUT/uefi-kms.log"; exit 1; }
     # The entry's kernel still has EFI runtime services after the kexec.
     grep -aE "^\[ +[0-9.]+\] efi: EFI v" "$OUT/uefi.log" | tail -1
     [ "$(grep -acE "^\[ +[0-9.]+\] efi: EFI v" "$OUT/uefi.log")" -ge 2 ] || { echo "uefi: no EFI after the kexec"; exit 1; }
