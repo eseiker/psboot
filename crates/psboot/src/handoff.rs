@@ -22,6 +22,10 @@ impl Plugin for Handoff {
         "handoff"
     }
 
+    fn options(&self) -> &'static [&'static str] {
+        &["handoff"]
+    }
+
     /// root= by its node: udev names the host's disks (unkernel's wd*) by neither UUID nor label.
     fn prepare(&self, b: &mut Boot) {
         if port().is_none() {

@@ -65,9 +65,6 @@ boots it, Ctrl-c or F2 comes here, and Esc leaves it.
 Under Secure Boot linux, initrd, uki, boot and insmod are refused, and set takes psboot's options only: only \
 the menu's entries boot, as they are, and there is no editor.";
 
-/// psboot's options, which `set` gives `psboot.`.
-const OPTIONS: &[&str] = &["root", "entry", "menu", "wait", "shell", "url", "uefi", "handoff", "theme", "ui"];
-
 pub struct Commands;
 
 impl Plugin for Commands {
@@ -289,7 +286,7 @@ fn insmod(rest: &str, locked: bool) -> Result<String, String> {
 /// `w` with `psboot.` when it is one of psboot's options.
 fn word_of(w: &str) -> String {
     let k = w.split_once('=').map_or(w, |(k, _)| k);
-    if OPTIONS.contains(&k) { format!("psboot.{w}") } else { w.into() }
+    if crate::options().contains(&k) { format!("psboot.{w}") } else { w.into() }
 }
 
 fn set(words: &str, locked: bool) -> String {
@@ -331,7 +328,7 @@ fn complete(t: &Typed, before: &str) -> Vec<String> {
             starts(disks().into_iter().flat_map(|d| [vec![d.0.display().to_string()], d.2].concat()).collect(), last)
         }
         "help" => starts(commands().collect(), last),
-        "set" => starts(OPTIONS.iter().map(|o| format!("{o}=")).collect(), last),
+        "set" => starts(crate::options().iter().map(|o| format!("{o}=")).collect(), last),
         "unset" => {
             starts(config::words().iter().map(|w| w.split('=').next().unwrap_or_default().to_string()).collect(), last)
         }

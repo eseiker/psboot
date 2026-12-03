@@ -186,6 +186,10 @@ impl Plugin for Network {
         "net"
     }
 
+    fn options(&self) -> &'static [&'static str] {
+        &["url"]
+    }
+
     fn early(&self, o: &Opts) {
         let url = psboot_core::option("url");
         let asked = url.is_some() || o.root.as_deref() == Some("net");

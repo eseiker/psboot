@@ -134,6 +134,11 @@ pub enum Picked {
 pub trait Plugin: Sync {
     fn name(&self) -> &'static str;
 
+    /// The `psboot.<key>` options it reads, for the command line's `set` to know them.
+    fn options(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// No menu this time, whatever the command line says.
     fn no_menu(&self) -> bool {
         false
@@ -216,6 +221,12 @@ pub trait Plugin: Sync {
 }
 
 static SETUP: OnceLock<(&'static str, Vec<&'static dyn Plugin>)> = OnceLock::new();
+
+/// Every `psboot.<key>` option: psboot's own and the menu's, then the plugins'.
+pub fn options() -> Vec<&'static str> {
+    let own = ["root", "entry", "menu", "wait", "shell", "theme", "ui"];
+    own.into_iter().chain(plugins().iter().flat_map(|p| p.options().iter().copied())).collect()
+}
 
 /// Over the menu.
 pub fn title() -> &'static str {
