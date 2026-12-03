@@ -17,7 +17,7 @@ fn addr(s: &str) -> Option<[u8; 6]> {
 
 fn hex16(s: &str) -> Option<[u8; 16]> {
     let s = s.trim();
-    (s.len() == 32).then_some(())?;
+    (s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())).then_some(())?;
     let b: Vec<u8> = (0..16).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()).collect::<Option<_>>()?;
     b.try_into().ok()
 }
@@ -49,5 +49,8 @@ mod tests {
         assert_eq!((k.peer, k.val[15]), ([3, 2, 1, 0x5e, 0x5a, 0xa0], 0xff));
         assert_eq!((show(k.peer), hex(&k)), ("A0:5A:5E:01:02:03".into(), "00112233445566778899AABBCCDDEEFF".into()));
         assert!(Key::parse("bad", "00", 4).is_none());
+        // 32 bytes, not 32 hex digits.
+        assert!(Key::parse("A0:5A:5E:01:02:03", &format!("0{}0", "é".repeat(15)), 4).is_none());
+        assert!(Key::parse("A0:5A:5E:01:02:03", &"+1".repeat(16), 4).is_none());
     }
 }

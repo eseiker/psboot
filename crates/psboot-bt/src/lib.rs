@@ -17,7 +17,7 @@ pub use trace::trace;
 
 use hid::add;
 use sdp::sdp_server;
-use sock::{Mgmt, accept, listen, recv};
+use sock::{BT_SECURITY_MEDIUM, Mgmt, accept, listen, recv};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
@@ -180,7 +180,8 @@ fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
     };
     thread::spawn(|| monitor().map_err(|e| note(format!("no trace: {e}"))));
     thread::spawn(|| sdp_server().map_err(|e| note(format!("no SDP server: {e}"))));
-    let (ctrl, intr) = (listen(PSM_CTRL)?, listen(PSM_INTR)?);
+    let hid = Some(BT_SECURITY_MEDIUM);
+    let (ctrl, intr) = (listen(PSM_CTRL, hid)?, listen(PSM_INTR, hid)?);
     let _ = m.cmd(0x000b, index, &[1]); // SSP
     let _ = m.cmd(0x002d, index, &[1]); // Secure Connections
     let mut p = vec![0];
@@ -236,11 +237,13 @@ fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
                     };
                     let (c, _) = waiting.remove(at);
                     match add(&c, &i, peer) {
-                        Ok(()) => connected(peer),
+                        Ok(()) => {
+                            connected(peer);
+                            // hidp holds the channels; closing them is the kexec's job.
+                            kept.push((c, i));
+                        }
                         Err(e) => fail(format!("a pad connected, but: {e}")),
                     }
-                    // hidp holds the channels; closing them is the kexec's job.
-                    kept.push((c, i));
                 }
             }
         }
