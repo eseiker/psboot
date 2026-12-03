@@ -13,6 +13,21 @@ pub struct Area {
     pub h: usize,
 }
 
+/// A box on the picture, from (x, y), `w` by `h`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
 /// 0x00RRGGBB, as XRGB8888 wants it.
 pub struct Canvas {
     pub w: usize,

@@ -2,7 +2,7 @@
 //! when many), the picked one on a tile with a round button under it that
 //! counts down; laid out for 1080 lines, scaled to the mode.
 use crate::Item;
-use crate::gfx::{Canvas, Fonts};
+use crate::gfx::{Canvas, Fonts, Rect};
 use crate::icons::{self, Sprite};
 use crate::osk::{self, Osk};
 use crate::pad::Profile;
@@ -14,19 +14,19 @@ use std::sync::{Arc, Mutex};
 /// Where the entries are: a box for each one on the screen.
 #[derive(Default)]
 pub struct Layout {
-    pub cells: Vec<Option<(f32, f32, f32, f32)>>,
+    pub cells: Vec<Option<Rect>>,
     icon: usize,
 }
 
 impl Layout {
     pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
-        self.cells.iter().position(|c| c.is_some_and(|(cx, cy, w, h)| x >= cx && x < cx + w && y >= cy && y < cy + h))
+        self.cells.iter().position(|c| c.is_some_and(|c| c.contains(x, y)))
     }
 
     /// The entry above or below `sel`, by the boxes' places.
     pub fn step(&self, sel: usize, down: bool) -> usize {
-        let Some((x, y, ..)) = self.cells.get(sel).copied().flatten() else { return sel };
-        let row = |c: &Option<(f32, f32, f32, f32)>| c.map(|(_, cy, ..)| cy);
+        let Some(Rect { x, y, .. }) = self.cells.get(sel).copied().flatten() else { return sel };
+        let row = |c: &Option<Rect>| c.map(|c| c.y);
         let next = self.cells.iter().filter_map(row).filter(|&cy| if down { cy > y } else { cy < y });
         let Some(ny) = (if down { next.reduce(f32::min) } else { next.reduce(f32::max) }) else {
             return if down { (sel + 1).min(self.cells.len() - 1) } else { sel.saturating_sub(1) };
@@ -34,7 +34,7 @@ impl Layout {
         (0..self.cells.len())
             .filter(|&i| row(&self.cells[i]) == Some(ny))
             .min_by(|&a, &b| {
-                let d = |i: usize| (self.cells[i].unwrap().0 - x).abs();
+                let d = |i: usize| (self.cells[i].unwrap().x - x).abs();
                 d(a).total_cmp(&d(b))
             })
             .unwrap_or(sel)
@@ -53,23 +53,29 @@ pub struct Cache {
     buttons: HashMap<(String, usize, u32), Option<Sprite>>,
 }
 
-type Got = (String, usize, bool, Option<Sprite>);
+/// An item's icon, and what it was made for.
+struct Got {
+    name: String,
+    size: usize,
+    off: bool,
+    icon: Option<Sprite>,
+}
 
 impl Cache {
     fn icon(&mut self, i: usize, it: &Item, t: &Theme, size: usize) -> Option<&Sprite> {
         if self.got.len() <= i {
             self.got.resize_with(i + 1, || None);
         }
-        if self.got[i].as_ref().is_none_or(|g| (&g.0[..], g.1, g.2) != (&it.look.name[..], size, it.off)) {
+        if self.got[i].as_ref().is_none_or(|g| (&g.name[..], g.size, g.off) != (&it.look.name[..], size, it.off)) {
             let own = it.look.icon.as_deref().filter(|_| it.look.own);
             let b = own.map(Vec::from).or_else(|| t.icon(&it.look.ids)).or_else(|| it.look.icon.clone());
-            let mut sp = b.and_then(|b| icons::decode(&b, size));
-            if let Some(sp) = sp.as_mut().filter(|_| it.off) {
+            let mut icon = b.and_then(|b| icons::decode(&b, size));
+            if let Some(sp) = icon.as_mut().filter(|_| it.off) {
                 grey(sp);
             }
-            self.got[i] = Some((it.look.name.clone(), size, it.off, sp));
+            self.got[i] = Some(Got { name: it.look.name.clone(), size, off: it.off, icon });
         }
-        self.got[i].as_ref().and_then(|g| g.3.as_ref())
+        self.got[i].as_ref().and_then(|g| g.icon.as_ref())
     }
 
     fn button(&mut self, name: &str, size: usize, color: u32) -> Option<&Sprite> {
@@ -304,12 +310,12 @@ pub fn frame(
     }
     for (k, &i) in tools.iter().enumerate() {
         let x = w - 36.0 * s - tw * (tools.len() - k) as f32;
-        cells[i] = Some((x, 24.0 * s, tw, th));
+        cells[i] = Some(Rect { x, y: 24.0 * s, w: tw, h: th });
     }
     let l = Layout { cells, icon: entries.icon };
     let icon = l.icon as f32;
     for (i, (it, cell)) in items.iter().zip(&l.cells).enumerate() {
-        let Some((cx, cy, cw, ch)) = *cell else { continue };
+        let Some(Rect { x: cx, y: cy, w: cw, h: ch }) = *cell else { continue };
         if it.tool {
             if i == sel {
                 c.rounded(cx, cy, cw, ch, 0.25 * small, t.selection, t.selection_alpha);
@@ -411,7 +417,7 @@ fn layout(width: f32, icon: f32, n: usize, top: f32, bottom: f32, sel: usize) ->
             let in_row = (n - r * cols).min(cols);
             let x0 = (width - in_row as f32 * cw) / 2.0;
             let gap = 0.06 * icon * k;
-            Some((x0 + col as f32 * cw + gap, y0 + (r - first) as f32 * ch, cw - 2.0 * gap, ch))
+            Some(Rect { x: x0 + col as f32 * cw + gap, y: y0 + (r - first) as f32 * ch, w: cw - 2.0 * gap, h: ch })
         })
         .collect();
     Layout { cells, icon: (icon * k).round() as usize }
@@ -566,7 +572,7 @@ pub fn console(
     typed: Option<(&str, &str, usize)>,
     osk: Option<&Osk>,
     keys: &[Hint],
-) -> (usize, Vec<(f32, f32, f32, f32)>) {
+) -> (usize, Vec<Rect>) {
     let s = c.h as f32 / 1080.0;
     let mid = c.w as f32 / 2.0;
     let (size, bw) = console_text(c);
@@ -612,7 +618,7 @@ pub fn entry(
     note: &str,
     osk: Option<&Osk>,
     keys: &[Hint],
-) -> Vec<(f32, f32, f32, f32)> {
+) -> Vec<Rect> {
     let s = c.h as f32 / 1080.0;
     let mid = c.w as f32 / 2.0;
     let bw = (1500.0 * s).min(c.w as f32 * 0.9);
@@ -657,7 +663,7 @@ pub fn prompt(
     note: &str,
     osk: Option<&Osk>,
     keys: &[Hint],
-) -> Vec<(f32, f32, f32, f32)> {
+) -> Vec<Rect> {
     let s = c.h as f32 / 1080.0;
     let (w, mid) = (c.w as f32, c.w as f32 / 2.0);
     let bw = (900.0 * s).min(w * 0.9);
@@ -681,15 +687,7 @@ pub fn prompt(
 }
 
 /// The keyboard on the screen, its top at `y0`, a key `unit` wide. Returns its keys' boxes.
-fn keyboard(
-    c: &mut Canvas,
-    f: &mut Fonts,
-    cache: &mut Cache,
-    t: &Theme,
-    osk: &Osk,
-    y0: f32,
-    unit: f32,
-) -> Vec<(f32, f32, f32, f32)> {
+fn keyboard(c: &mut Canvas, f: &mut Fonts, cache: &mut Cache, t: &Theme, osk: &Osk, y0: f32, unit: f32) -> Vec<Rect> {
     let s = c.h as f32 / 1080.0;
     let (x0, kh, gap) = (c.w as f32 / 2.0 - unit * osk::WIDTH / 2.0, unit * 0.86, unit * 0.12);
     let here = osk.at();
@@ -719,7 +717,7 @@ fn keyboard(
             let lx = kx + (kw - lw - if gw > 0.0 { gw + 10.0 * s } else { 0.0 }) / 2.0;
             f.text(c, on, size, lx, ky + kh / 2.0 + size * 0.36, t.text, &k.label);
             button_glyph(Some(c), f, cache, pad, lx + lw + 10.0 * s, ky + kh / 2.0, kh * 0.45, t.dim);
-            (kx, ky, kw, kh)
+            Rect { x: kx, y: ky, w: kw, h: kh }
         })
         .collect()
 }
@@ -733,10 +731,10 @@ mod tests {
     #[test]
     fn rows() {
         let l = layout(1920.0, 150.0, 12, 80.0, 900.0, 11);
-        let ys: Vec<f32> = l.cells.iter().flatten().map(|c| c.1).collect();
+        let ys: Vec<f32> = l.cells.iter().flatten().map(|c| c.y).collect();
         assert_eq!(ys.len(), 12);
         assert!(ys.windows(2).all(|w| w[0] <= w[1]));
-        assert_eq!(l.step(0, true), l.cells.iter().position(|c| c.unwrap().1 > ys[0]).unwrap());
+        assert_eq!(l.step(0, true), l.cells.iter().position(|c| c.unwrap().y > ys[0]).unwrap());
         let many = layout(1920.0, 150.0, 80, 80.0, 900.0, 79);
         assert!(many.cells[79].is_some() && many.cells[0].is_none());
     }
@@ -897,7 +895,7 @@ mod tests {
             ["Bluetooth: connected to DualSense Wireless Controller".to_string(), "Network: eth0: 192.168.7.20".into()];
         let (t, mut cache) = (theme(), Cache::default());
         let l = frame(&mut c, &mut f, &mut cache, &t, "ps5-bootc", &items, 1, Some((5, 8)), &notes, false);
-        let (x, y, w, h) = l.cells[1].unwrap();
+        let Rect { x, y, w, h } = l.cells[1].unwrap();
         assert_eq!(l.hit(x + w / 2.0, y + h / 2.0), Some(1));
         assert_eq!(l.hit(1.0, 1.0), None);
         assert_eq!((l.step(1, true), l.step(1, false)), (2, 5));

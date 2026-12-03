@@ -3,7 +3,7 @@
 use crate::line::{self, Decoder, History, Key, Line, Lines};
 use crate::osk::{Osk, Press};
 use crate::pointer::{Act, Cursor};
-use crate::{Inputs, Out, QUIET, Raw, TTY, Term, connected, look, pad, quiet, serial, size};
+use crate::{Inputs, OnScreen, Out, QUIET, Raw, TTY, Term, connected, look, pad, quiet, serial, size};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -59,10 +59,7 @@ impl Keys {
         if !acts.is_empty() {
             self.shown = true;
             let (x, y) = (self.cur.x, self.cur.y);
-            let hit = out
-                .pic
-                .as_ref()
-                .and_then(|p| p.keys.iter().position(|&(kx, ky, w, h)| x >= kx && x < kx + w && y >= ky && y < ky + h));
+            let hit = out.pic.as_ref().and_then(|p| p.keys.iter().position(|k| k.contains(x, y)));
             match hit {
                 Some(i) if acts.iter().any(|a| matches!(a, Act::Click)) => {
                     self.osk.select(i);
@@ -138,27 +135,17 @@ pub fn edit(title: &str, label: &str, note: &str, text: &str) -> Option<String> 
 }
 
 fn ask_as(title: &str, label: &str, note: &str, shown: bool, text: &str) -> Option<String> {
-    if let Some(tty) = screen() {
-        let was = QUIET.load(Ordering::Relaxed);
-        quiet(true);
-        let typed = ask_screen(tty, title, label, note, shown, text);
-        quiet(was);
-        return typed;
+    match OnScreen::open() {
+        Some(out) => ask_screen(out, title, label, note, shown, text),
+        None => ask_console(label, note, shown, text),
     }
-    ask_console(label, note, shown, text)
 }
 
-/// The screen's terminal, when there is a screen.
-fn screen() -> Option<File> {
-    if connected() { OpenOptions::new().write(true).open(TTY).ok() } else { None }
-}
-
-fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool, text: &str) -> Option<String> {
+fn ask_screen(mut out: OnScreen, title: &str, label: &str, note: &str, shown: bool, text: &str) -> Option<String> {
     const PAD: Pad = Pad { l1: Key::Left, r1: Key::Right, select: None, done: Key::Enter };
-    let mut out = Out::open(tty);
     let mut keys = Keys::new(&out, None);
     let (mut line, mut dirty) = (Line::new(text), true);
-    let done = 'ask: loop {
+    'ask: loop {
         if dirty {
             let typed = if shown { line.text() } else { "•".repeat(line.text().chars().count()) };
             let hints = if text.is_empty() { look::TYPING } else { look::EDITING };
@@ -176,9 +163,7 @@ fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool, text
                 k => drop(line.key(k)),
             }
         }
-    };
-    out.done();
-    done
+    }
 }
 
 /// How an entry's editor was left.
@@ -369,9 +354,8 @@ static HISTORY: Mutex<History> = Mutex::new(History::new());
 pub struct Console {
     title: String,
     prompt: String,
-    /// The screen, its keys, and whether the kernel's messages were quiet before. None on the serial
-    /// console, where the terminal keeps what was printed.
-    screen: Option<(Out, Keys, bool)>,
+    /// The screen and its keys. None on the serial console, where the terminal keeps what was printed.
+    screen: Option<(OnScreen, Keys)>,
     rows: Vec<String>,
     /// How many rows back from the last one the screen shows, and how many a page holds.
     back: usize,
@@ -383,12 +367,9 @@ pub struct Console {
 
 impl Console {
     pub fn open(title: &str) -> Console {
-        let screen = screen().map(|tty| {
-            let was = QUIET.load(Ordering::Relaxed);
-            quiet(true);
-            let out = Out::open(tty);
+        let screen = OnScreen::open().map(|out| {
             let keys = Keys::new(&out, None);
-            (out, keys, was)
+            (out, keys)
         });
         let prompt = format!("{}> ", psboot_core::name());
         let (rows, ahead, stdin) = Default::default();
@@ -397,7 +378,7 @@ impl Console {
 
     /// The screen again; `typed`: the line being typed and its caret.
     fn draw(&mut self, typed: Option<(&str, usize)>) {
-        if let Some((out, keys, _)) = &mut self.screen {
+        if let Some((out, keys)) = &mut self.screen {
             let typed = typed.map(|(t, at)| (self.prompt.as_str(), t, at));
             let osk = keys.shown.then_some(&keys.osk);
             self.per = out.console(&self.title, &self.rows, self.back, typed, osk, &keys.cur);
@@ -435,7 +416,7 @@ impl Console {
             if dirty {
                 self.draw(Some((&line.text(), line.at())));
             }
-            let (out, keys, _) = self.screen.as_mut()?;
+            let (out, keys) = self.screen.as_mut()?;
             let (typed, moved) = keys.read(out, &PAD);
             dirty = moved || !typed.is_empty();
             self.ahead.extend(typed);
@@ -456,15 +437,6 @@ impl Console {
                     }
                 }
             }
-        }
-    }
-}
-
-impl Drop for Console {
-    fn drop(&mut self) {
-        if let Some((out, _, was)) = self.screen.take() {
-            out.done();
-            quiet(was);
         }
     }
 }

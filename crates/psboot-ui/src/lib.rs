@@ -8,6 +8,7 @@ pub use psboot_core::icon::Look;
 use psboot_core::{log, option};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::ops::{Deref, DerefMut};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
@@ -473,7 +474,7 @@ struct Pic {
     theme: theme::Theme,
     layout: look::Layout,
     /// The keyboard's keys on the screen.
-    keys: Vec<(f32, f32, f32, f32)>,
+    keys: Vec<gfx::Rect>,
 }
 
 /// Where the menu goes: a picture on /dev/fb0, else through KMS, else text
@@ -738,9 +739,50 @@ impl Out {
     }
 
     /// The console back, empty.
-    fn done(mut self) {
+    fn done(&mut self) {
         self.pic = None;
         let _ = self.tty.write_all(b"\x1b[2J\x1b[H\x1b[?25h");
+    }
+}
+
+/// The screen for one thing shown on it, the kernel's messages quiet meanwhile; dropped, the console is back
+/// and they are as before.
+struct OnScreen {
+    out: Out,
+    was: bool,
+}
+
+impl OnScreen {
+    /// None without a screen.
+    fn open() -> Option<OnScreen> {
+        if !connected() {
+            return None;
+        }
+        let tty = OpenOptions::new().write(true).open(TTY).ok()?;
+        let was = QUIET.load(Ordering::Relaxed);
+        quiet(true);
+        Some(OnScreen { out: Out::open(tty), was })
+    }
+}
+
+impl Deref for OnScreen {
+    type Target = Out;
+
+    fn deref(&self) -> &Out {
+        &self.out
+    }
+}
+
+impl DerefMut for OnScreen {
+    fn deref_mut(&mut self) -> &mut Out {
+        &mut self.out
+    }
+}
+
+impl Drop for OnScreen {
+    fn drop(&mut self) {
+        self.out.done();
+        quiet(self.was);
     }
 }
 
@@ -851,39 +893,23 @@ fn caret(text: &str, at: usize, width: usize) -> String {
 }
 
 /// A message on the screen, or the console, while something takes a while; gone when dropped.
-pub struct Busy(Option<(Out, bool)>);
+pub struct Busy {
+    _out: Option<OnScreen>,
+}
 
 pub fn busy(title: &str, text: &str, note: &str) -> Busy {
     log!("{text}");
-    let tty = if connected() { OpenOptions::new().write(true).open(TTY).ok() } else { None };
-    Busy(tty.map(|tty| {
-        let was = QUIET.load(Ordering::Relaxed);
-        quiet(true);
-        let mut out = Out::open(tty);
+    let mut out = OnScreen::open();
+    if let Some(out) = &mut out {
         out.prompt(title, text, None, note, None, &Cursor::new(0, 0), &[]);
-        (out, was)
-    }))
-}
-
-impl Drop for Busy {
-    fn drop(&mut self) {
-        if let Some((o, was)) = self.0.take() {
-            o.done();
-            quiet(was);
-        }
     }
+    Busy { _out: out }
 }
 
 /// A message on the screen until Enter, Esc or a pad's button; on the console, only logged.
 pub fn tell(title: &str, label: &str, note: &str) {
     log!("{label}");
-    if !connected() {
-        return;
-    }
-    let Ok(tty) = OpenOptions::new().write(true).open(TTY) else { return };
-    let was = QUIET.load(Ordering::Relaxed);
-    quiet(true);
-    let mut out = Out::open(tty);
+    let Some(mut out) = OnScreen::open() else { return };
     let mut inputs = Inputs::new(None);
     let mut no_cursor = Cursor::new(0, 0);
     let ok = |&(kind, code, v): &(u16, u16, i32)| {
@@ -900,21 +926,15 @@ pub fn tell(title: &str, label: &str, note: &str) {
             break;
         }
     }
-    out.done();
-    quiet(was);
 }
 
 /// Text to read on the screen, from its end, scrolled with the arrows or d-pad and a page at a time, until
 /// Enter, Esc or a pad's button; on the console, only printed.
 pub fn show(title: &str, head: &str, text: &str) {
-    let tty = if connected() { OpenOptions::new().write(true).open(TTY).ok() } else { None };
-    let Some(tty) = tty else {
+    let Some(mut out) = OnScreen::open() else {
         println!("{text}");
         return;
     };
-    let was = QUIET.load(Ordering::Relaxed);
-    quiet(true);
-    let mut out = Out::open(tty);
     let mut inputs = Inputs::new(None);
     let mut no_cursor = Cursor::new(0, 0);
     let (mut first, mut dirty, mut per) = (usize::MAX, true, 1);
@@ -944,8 +964,6 @@ pub fn show(title: &str, head: &str, text: &str) {
             dirty |= first != before;
         }
     }
-    out.done();
-    quiet(was);
 }
 
 #[cfg(test)]

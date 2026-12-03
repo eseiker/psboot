@@ -107,9 +107,9 @@ impl Cursor {
         Cursor { turn, ..self }
     }
 
-    fn go(&mut self, x: f32, y: f32) -> Option<Act> {
+    fn go(&mut self, x: f32, y: f32) -> Act {
         (self.x, self.y, self.shown) = (x.clamp(0.0, self.w - 1.0), y.clamp(0.0, self.h - 1.0), true);
-        Some(Act::Moved)
+        Act::Moved
     }
 
     /// One event of a device of `kind`: type, code, value.
@@ -129,13 +129,13 @@ impl Cursor {
             }
             (Kind::Mouse, 2, 0 | 1) => {
                 let d = v as f32 * s * (1.0 + (v.abs() as f32 / 10.0).min(2.0));
-                if code == 0 { self.go(self.x + d, self.y) } else { self.go(self.x, self.y + d) }
+                Some(if code == 0 { self.go(self.x + d, self.y) } else { self.go(self.x, self.y + d) })
             }
             (Kind::Tablet(a) | Kind::Touch(a), 3, 0 | 1) => {
                 let (i, a) = (code as usize, a[code as usize]);
                 let f = (v - a.min) as f32 / (a.max - a.min) as f32;
                 let (i, f) = if matches!(kind, Kind::Touch(_)) { self.turn.touch(i, f) } else { (i, f) };
-                if i == 0 { self.go(f * self.w, self.y) } else { self.go(self.x, f * self.h) }
+                Some(if i == 0 { self.go(f * self.w, self.y) } else { self.go(self.x, f * self.h) })
             }
             (Kind::Tablet(_) | Kind::Touch(_), 1, BTN_TOUCH) => {
                 t.click |= v == 1;
@@ -150,7 +150,7 @@ impl Cursor {
                     if i == 1 && a[0].res > 0 && a[1].res > 0 { kx * a[0].res as f32 / a[1].res as f32 } else { kx };
                 let d = (v - last) as f32 * k;
                 t.moved += d.abs();
-                if i == 0 { self.go(self.x + d, self.y) } else { self.go(self.x, self.y + d) }
+                Some(if i == 0 { self.go(self.x + d, self.y) } else { self.go(self.x, self.y + d) })
             }
             (Kind::Touchpad(_), 1, BTN_TOUCH) => {
                 if v == 1 {

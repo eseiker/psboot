@@ -64,7 +64,7 @@ impl Default for Theme {
 fn parse(text: &str) -> HashMap<String, String> {
     let mut section = String::new();
     let mut out = HashMap::new();
-    for l in text.lines().map(|l| l.trim()) {
+    for l in text.lines().map(str::trim) {
         if let Some(s) = l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             section = s.trim().to_string();
         } else if let Some((k, v)) = l.split_once('=') {
@@ -228,7 +228,7 @@ mod tests {
         assert_eq!((b.icon, b.vignette, b.image), (150.0, 0.45, None));
         assert_eq!(Theme::from_dir("[background]\nimage = \"icons/fedora.png\"\n", &dir).image.unwrap(), b"png");
         assert!(Theme::from_dir("[background]\nimage = \"icons/../icons/fedora.png\"\n", &dir).image.is_none());
-        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let ids = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
         assert_eq!(t.icon(&ids(&["bazzite", "fedora"])).unwrap(), b"png");
         assert!(t.icon(&ids(&["network"])).unwrap().starts_with(b"<svg"));
         assert!(t.icon(&ids(&["arch"])).is_none());
