@@ -1,6 +1,6 @@
 //! Firmware from an OS on a disk: the kernel looks in its firmware
 //! directory for what the initramfs lacks, so plugins need not carry it.
-use crate::disk::{peek_at, umount};
+use crate::disk::{peek_as, umount};
 use crate::log;
 use psboot_blk::probe::probe;
 use psboot_blk::root::{Disks, Sysfs};
@@ -22,7 +22,7 @@ pub fn from(first: &[PathBuf]) -> bool {
     let mut others = Sysfs.devices();
     others.retain(|d| !first.contains(d));
     for dev in first.iter().chain(&others) {
-        if probe(dev).is_none() || peek_at(dev, AT, true).is_err() {
+        if probe(dev).is_none_or(|f| peek_as(dev, AT, true, Some(f.kind)).is_err()) {
             continue;
         }
         if let Some(dir) = find(Path::new(AT))

@@ -54,7 +54,7 @@ pub fn mount(dev: &Path, flags: libc::c_ulong) -> io::Result<()> {
 }
 
 pub fn mount_at(dev: &Path, at: &str, flags: libc::c_ulong) -> io::Result<()> {
-    mount_with(dev, at, flags, None)
+    mount_with(dev, at, flags, None, probe(dev).map(|f| f.kind))
 }
 
 /// Read-only on /mnt without replaying a journal or log: looking at every
@@ -66,18 +66,23 @@ pub fn peek(dev: &Path) -> io::Result<()> {
 
 /// `top`: btrfs' top level, whatever its default subvolume.
 pub fn peek_at(dev: &Path, at: &str, top: bool) -> io::Result<()> {
-    let keep = match probe(dev).map(|f| f.kind) {
+    peek_as(dev, at, top, probe(dev).map(|f| f.kind))
+}
+
+/// [`peek_at`] of a device that is probed already: `kind` is its file system.
+pub(crate) fn peek_as(dev: &Path, at: &str, top: bool, kind: Option<&'static str>) -> io::Result<()> {
+    let keep = match kind {
         Some("ext4") => Some("noload"),
         Some("xfs") => Some("norecovery"),
         Some("btrfs") if top => Some("rescue=nologreplay,subvolid=5"),
         Some("btrfs") => Some("rescue=nologreplay"),
         _ => None,
     };
-    mount_with(dev, at, libc::MS_RDONLY, keep).or_else(|e| {
+    mount_with(dev, at, libc::MS_RDONLY, keep, kind).or_else(|e| {
         if let Some(k) = keep {
             log!("{}: no {k} ({e}); mounting it read-only as it is", dev.display());
         }
-        mount_at(dev, at, libc::MS_RDONLY)
+        mount_with(dev, at, libc::MS_RDONLY, None, kind)
     })
 }
 
@@ -146,7 +151,8 @@ fn look(e: &bls::Entry, dev: &Path, seen: &mut Looks) -> icon::Look {
 /// On every file system of a disk: nothing on it is run, and its device nodes are not psboot's.
 const KEPT: libc::c_ulong = libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC;
 
-fn mount_with(dev: &Path, at: &str, flags: libc::c_ulong, data: Option<&str>) -> io::Result<()> {
+/// `kind`: the file system [`probe`] found on `dev`.
+fn mount_with(dev: &Path, at: &str, flags: libc::c_ulong, data: Option<&str>, kind: Option<&str>) -> io::Result<()> {
     // An entry's options are a disk's text: a NUL in them is an error, not psboot's end.
     let c = |s: &str| CString::new(s).map_err(io::Error::other);
     let node = c(dev.to_str().ok_or_else(|| io::Error::other("a name that is not text"))?)?;
@@ -155,7 +161,7 @@ fn mount_with(dev: &Path, at: &str, flags: libc::c_ulong, data: Option<&str>) ->
         let r = unsafe { libc::mount(node.as_ptr(), at.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };
         return if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
     }
-    let fstype = c(probe(dev).map_or("ext4", |f| f.kind))?;
+    let fstype = c(kind.unwrap_or("ext4"))?;
     let data = data.map(c).transpose()?;
     let data = data.as_ref().map_or(std::ptr::null(), |d| d.as_ptr().cast());
     let r = unsafe { libc::mount(node.as_ptr(), at.as_ptr(), fstype.as_ptr(), flags | KEPT, data) };
@@ -217,7 +223,7 @@ pub fn scan(each: &mut dyn FnMut(&Path, &Path)) -> Vec<Root> {
     crate::home::find();
     for dev in Sysfs.devices() {
         let Some(f) = probe(&dev) else { continue };
-        if peek(&dev).is_err() {
+        if peek_as(&dev, MNT, false, Some(f.kind)).is_err() {
             continue;
         }
         each(&dev, Path::new(MNT));

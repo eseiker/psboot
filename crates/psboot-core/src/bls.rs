@@ -90,18 +90,22 @@ fn with_uki(mut e: Entry, efi: &str) -> Entry {
     e
 }
 
+/// The type 1 files of `dir` that are entries, as they are written.
+fn confs(dir: &Path) -> impl Iterator<Item = (PathBuf, Entry)> {
+    files(dir, "conf").into_iter().filter_map(|p| match parse(&crate::read_text(&p, 64 << 10).ok()?) {
+        Ok(e) => Some((p, e)),
+        Err(err) => {
+            log!("skipping {}: {err}", p.display());
+            None
+        }
+    })
+}
+
 fn type1(dir: &Path) -> Vec<(PathBuf, Entry)> {
-    files(dir, "conf")
-        .into_iter()
-        .filter_map(|p| match parse(&crate::read_text(&p, 64 << 10).ok()?) {
-            Ok(e) => match e.efi.clone().filter(|_| e.linux.is_empty()) {
-                Some(f) => Some((p, with_uki(e, &f))),
-                None => Some((p, e)),
-            },
-            Err(err) => {
-                log!("skipping {}: {err}", p.display());
-                None
-            }
+    confs(dir)
+        .map(|(p, e)| match e.efi.clone().filter(|_| e.linux.is_empty()) {
+            Some(f) => (p, with_uki(e, &f)),
+            None => (p, e),
         })
         .collect()
 }
@@ -158,9 +162,10 @@ pub fn entries_dir() -> Option<PathBuf> {
     ["boot/loader/entries", "loader/entries"].iter().map(|d| Path::new(MNT).join(d)).find(|d| d.is_dir())
 }
 
-/// Whether the root on /mnt has entries.
+/// Whether the root on /mnt has entries: the first one says so, and no more of them is read.
 pub fn found() -> bool {
-    !entries().is_empty()
+    let ukis = |d: &str| files(&Path::new(MNT).join(d), "efi").iter().any(|p| uki::info(p).is_ok());
+    entries_dir().is_some_and(|d| confs(&d).next().is_some()) || ["boot/EFI/Linux", "EFI/Linux"].into_iter().any(ukis)
 }
 
 /// The kernel and initrd to kexec: the entry's, or split out of its UKI.
