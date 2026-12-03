@@ -149,7 +149,7 @@ pub fn efivarfs() {
 /// not have the root's ubootefi.var (a loader's), it does not know them: the
 /// non-volatile ones that the runtime can set go back through efivarfs.
 fn restore(file: &Path) {
-    let Ok(b) = fs::read(file) else {
+    let Ok(b) = crate::read_file(file, 1 << 20) else {
         return;
     };
     let (mut set, mut failed) = (0, 0);
@@ -199,7 +199,8 @@ fn saved_vars(b: &[u8]) -> Vec<(String, Vec<u8>)> {
         let Some(data) = b.get(p..p + len) else {
             break;
         };
-        if attr & NV != 0 && attr & RT != 0 && attr & AUTH == 0 {
+        // The name becomes a file's in efivarfs: not a path out of it.
+        if attr & NV != 0 && attr & RT != 0 && attr & AUTH == 0 && !name.contains(['/', '\0']) {
             let guid = format!(
                 "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{}",
                 u32::from_le_bytes(g[0..4].try_into().unwrap()),
@@ -242,7 +243,7 @@ fn set_var(path: &Path, value: &[u8]) -> io::Result<()> {
 /// synced) before they are used, so a boot they break is not tried again.
 pub fn once(root: &Path) -> Option<String> {
     let path = root.join(DIR).join("once");
-    let args = fs::read_to_string(&path).ok()?;
+    let args = crate::read_text(&path, 64 << 10).ok()?;
     if let Err(e) = writable(root, || fs::remove_file(&path)) {
         crate::log!("cannot remove {} ({e}); not using it", path.display());
         return None;
@@ -273,10 +274,10 @@ fn writable(root: &Path, f: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     if st.f_flag & libc::ST_RDONLY == 0 {
         return f();
     }
+    // A remount without them would take them off.
+    const KEPT: libc::c_ulong = libc::MS_REMOUNT | libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC;
     let remount = |flags| {
-        let r = unsafe {
-            libc::mount(std::ptr::null(), at.as_ptr(), std::ptr::null(), libc::MS_REMOUNT | flags, std::ptr::null())
-        };
+        let r = unsafe { libc::mount(std::ptr::null(), at.as_ptr(), std::ptr::null(), KEPT | flags, std::ptr::null()) };
         if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
     };
     remount(0)?;
@@ -418,6 +419,7 @@ mod tests {
         b.extend(var(7, "Boot0000", b"entry"));
         b.extend(var(3, "BsOnly", b"x"));
         b.extend(var(0x27, "Auth", b"x"));
+        b.extend(var(7, "../../../etc/shadow", b"x"));
         b.extend(var(7, "BootOrder", &[0, 0]));
         let n = b.len() as u32;
         b[16..20].copy_from_slice(&n.to_le_bytes());
