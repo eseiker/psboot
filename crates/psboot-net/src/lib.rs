@@ -44,35 +44,42 @@ fn ethernet(p: &Path) -> bool {
         && !p.join("tun_flags").exists()
 }
 
-/// The Ethernet and Wi-Fi interfaces nothing else has given an address.
-fn links() -> Vec<String> {
+/// The Ethernet and Wi-Fi interfaces `keep` takes by their directories in sysfs, in the order of their names.
+fn interfaces(keep: impl Fn(&Path) -> bool) -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir("/sys/class/net")
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| ethernet(&e.path()))
+        .filter(|e| ethernet(&e.path()) && keep(&e.path()))
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|i| !addressed(i))
         .collect();
     v.sort();
     v
 }
 
-/// A wired link with a cable in, if any.
+/// The Ethernet and Wi-Fi interfaces nothing else has given an address.
+fn links() -> Vec<String> {
+    interfaces(|_| true).into_iter().filter(|i| !addressed(i)).collect()
+}
+
+/// The Wi-Fi ones of them.
+pub fn wireless() -> Vec<String> {
+    interfaces(|p| p.join("wireless").exists()).into_iter().filter(|i| !addressed(i)).collect()
+}
+
+/// A wired link with a cable in, if any. The menu's icons each ask every second: looked for twice a second at most.
 pub fn wired() -> Option<String> {
-    let mut v: Vec<String> = fs::read_dir("/sys/class/net")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| {
-            let p = e.path();
-            let read = |f: &str| fs::read_to_string(p.join(f)).unwrap_or_default();
-            ethernet(&p) && !p.join("wireless").exists() && read("carrier").trim() == "1"
-        })
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    v.sort();
-    v.into_iter().next()
+    static LAST: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if let Some((at, w)) = &*last
+        && at.elapsed() < Duration::from_millis(500)
+    {
+        return w.clone();
+    }
+    let cabled = |p: &Path| fs::read_to_string(p.join("carrier")).is_ok_and(|c| c.trim() == "1");
+    let w = interfaces(|p| !p.join("wireless").exists() && cabled(p)).into_iter().next();
+    *last = Some((Instant::now(), w.clone()));
+    w
 }
 
 /// Brings the links up and takes the first lease one gets within `wait`,
@@ -154,7 +161,7 @@ fn ioctl(req: libc::Ioctl, arg: *mut libc::c_void) -> io::Result<()> {
 }
 
 /// Whether `i` has an IPv4 address.
-pub fn addressed(i: &str) -> bool {
+fn addressed(i: &str) -> bool {
     let mut r = ifreq(i);
     ioctl(libc::SIOCGIFADDR as _, (&raw mut r).cast()).is_ok()
 }
@@ -166,26 +173,27 @@ fn link_up(i: &str) -> io::Result<()> {
     ioctl(libc::SIOCSIFFLAGS as _, (&raw mut r).cast())
 }
 
-fn sin(a: Ipv4Addr) -> libc::sockaddr {
+fn sin(a: Ipv4Addr) -> libc::sockaddr_in {
     let mut s: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     s.sin_family = libc::AF_INET as _;
     s.sin_addr.s_addr = u32::from(a).to_be();
-    unsafe { std::mem::transmute(s) }
+    s
 }
 
 fn set_addr(i: &str, req: libc::c_ulong, a: Ipv4Addr) -> io::Result<()> {
     let mut r = ifreq(i);
-    r.ifr_ifru.ifru_addr = sin(a);
+    // The union's sockaddr is as big as a sockaddr_in, and aligned for one.
+    unsafe { (&raw mut r.ifr_ifru.ifru_addr).cast::<libc::sockaddr_in>().write(sin(a)) };
     ioctl(req as _, (&raw mut r).cast())
 }
 
-/// struct rtentry, which the libc crate has for musl only.
+/// struct rtentry, which the libc crate has for musl only; its sockaddrs as the sockaddr_ins they hold.
 #[repr(C)]
 struct RtEntry {
     pad1: libc::c_ulong,
-    dst: libc::sockaddr,
-    gateway: libc::sockaddr,
-    genmask: libc::sockaddr,
+    dst: libc::sockaddr_in,
+    gateway: libc::sockaddr_in,
+    genmask: libc::sockaddr_in,
     flags: libc::c_ushort,
     pad2: libc::c_short,
     pad3: libc::c_ulong,

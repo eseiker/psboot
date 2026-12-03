@@ -11,7 +11,7 @@ publish.workspace = true
 default = ["bt", "commands", "handoff", "luks", "lvm", "net", "plugins", "svg", "uefi", "wifi"]
 # A Bluetooth game pad in the menu.
 bt = ["dep:psboot-bt", "dep:psboot-json"]
-# Wired networking: entries from an HTTP server (<prefix>.url=).
+# Wired networking: entries from an HTTP server (psboot.url=) or by PXE.
 net = ["dep:psboot-net", "dep:psboot-bootcfg"]
 # Wi-Fi for that, through wpa_supplicant (build/hostap.sh) in wifi.psb.
 wifi = ["net", "dep:psboot-json"]

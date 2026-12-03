@@ -8,7 +8,7 @@ publish.workspace = true
 
 [features]
 default = ["luks", "lvm"]
-luks = ["dep:aes", "dep:argon2", "dep:base64ct", "dep:pbkdf2", "dep:serde_json", "dep:sha1", "dep:sha2"]
+luks = ["dep:aes", "dep:argon2", "dep:base64ct", "dep:pbkdf2", "dep:psboot-json", "dep:sha1", "dep:sha2"]
 lvm = []
 
 [dependencies]
@@ -19,6 +19,6 @@ libc.workspace = true
 pbkdf2 = { version = "0.13", optional = true }
 psboot-blk.workspace = true
 psboot-core.workspace = true
-serde_json = { workspace = true, optional = true }
+psboot-json = { workspace = true, optional = true }
 sha1 = { version = "0.11", optional = true }
 sha2 = { version = "0.11", optional = true }

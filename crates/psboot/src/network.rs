@@ -19,11 +19,14 @@ use std::time::Duration;
 
 const DIR: &str = "/run/psboot-net";
 const COLOR: u32 = 0x2f7d6d;
+/// How long the roots wait for it when it is asked for, and when it is not but a cable is in.
+const ASKED: Duration = Duration::from_secs(30);
+const CABLE: Duration = Duration::from_secs(3);
 
 struct State {
     url: Option<String>,
-    /// How long the roots wait for it: longer when it is asked for.
-    wait: Duration,
+    /// psboot.url= or psboot.root=net names it, or a Wi-Fi network was picked: the roots wait for it.
+    asked: bool,
     /// Where the entries came from and the URL their files are relative to, once fetched, or why not.
     done: Option<Receiver<Result<(String, String), String>>>,
     started: bool,
@@ -33,7 +36,7 @@ struct State {
 pub struct Network(Mutex<State>);
 
 pub static NET: Network =
-    Network(Mutex::new(State { url: None, wait: Duration::ZERO, done: None, started: false, base: None }));
+    Network(Mutex::new(State { url: None, asked: false, done: None, started: false, base: None }));
 
 #[cfg_attr(not(feature = "wifi"), allow(dead_code))]
 impl Network {
@@ -48,7 +51,7 @@ impl Network {
         for _ in 0..2 {
             {
                 let mut s = self.0.lock().unwrap();
-                s.wait = Duration::from_secs(30);
+                s.asked = true;
                 start(&mut s);
             }
             let r = self.roots();
@@ -57,6 +60,31 @@ impl Network {
             }
         }
         vec![]
+    }
+
+    /// Its root, when the entries are fetched within `wait`; a later look finds what is still on its way.
+    fn fetched(&self, wait: Duration) -> Vec<Root> {
+        let Some(rx) = self.0.lock().unwrap().done.take() else { return vec![] };
+        match rx.recv_timeout(wait) {
+            Ok(Ok((from, base))) => {
+                log!("network: entries from {from}");
+                self.0.lock().unwrap().base = Some(base);
+                let look = Look::system("network", "Network", COLOR);
+                disk::dir_root(Path::new(DIR), "Network", &look)
+                    .map(|r| Root { spec: "net".into(), ..r })
+                    .into_iter()
+                    .collect()
+            }
+            Ok(Err(e)) => {
+                log!("network: {e}");
+                self.0.lock().unwrap().started = false;
+                vec![]
+            }
+            Err(_) => {
+                self.0.lock().unwrap().done = Some(rx);
+                vec![]
+            }
+        }
     }
 }
 
@@ -146,19 +174,24 @@ fn pxe(i: &str, l: &net::Lease) -> Result<(String, String), String> {
     Ok((url, root))
 }
 
+/// How big a file in memory may be: half of what is free past 64 MiB.
+fn room() -> u64 {
+    psboot_core::meminfo("MemAvailable").map_or(1 << 30, |f| f.saturating_sub(64 << 20) / 2)
+}
+
 /// `url` into the file `to`, in memory: by HTTP, else by a plugin.
 fn file(url: &str, to: &Path) -> Result<u64, String> {
     if url.starts_with("http://") {
-        return http::file(url, to).map_err(|e| format!("{url}: {e}"));
+        return http::file(url, to, room()).map_err(|e| format!("{url}: {e}"));
     }
     if url.starts_with("tftp://") {
-        return tftp::file(url, to).map_err(|e| format!("{url}: {e}"));
+        return tftp::file(url, to, room()).map_err(|e| format!("{url}: {e}"));
     }
     if let Some(d) = to.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
     #[cfg(feature = "plugins")]
-    if let Some(r) = crate::plugins::get(url, to, http::room()) {
+    if let Some(r) = crate::plugins::get(url, to, room()) {
         return r.map_err(|e| format!("{url}: {e}"));
     }
     Err(format!("{url}: no plugin takes it"))
@@ -187,12 +220,15 @@ impl Plugin for Network {
         "net"
     }
 
+    fn options(&self) -> &'static [&'static str] {
+        &["url"]
+    }
+
     fn early(&self, o: &Opts) {
         let url = psboot_core::option("url");
         let asked = url.is_some() || o.root.as_deref() == Some("net");
         let mut s = self.0.lock().unwrap();
-        s.url = url;
-        s.wait = Duration::from_secs(if asked { 30 } else { 3 });
+        (s.url, s.asked) = (url, asked);
         if asked || has_modules("net") {
             start(&mut s);
         }
@@ -203,37 +239,27 @@ impl Plugin for Network {
         (o.root.as_deref() == Some("net")).then(|| DIR.into())
     }
 
+    /// The menu waits for them only when the network is asked for, and a moment when a cable is in.
     fn roots(&self) -> Vec<Root> {
-        let (rx, wait) = {
+        let asked = {
             let mut s = self.0.lock().unwrap();
             // A plugin on a disk may have brought the drivers.
             if has_modules("net") {
                 start(&mut s);
             }
-            (s.done.take(), s.wait)
+            s.asked
         };
-        let Some(rx) = rx else { return vec![] };
-        match rx.recv_timeout(wait) {
-            Ok(Ok((from, base))) => {
-                log!("network: entries from {from}");
-                self.0.lock().unwrap().base = Some(base);
-                let look = Look::system("network", "Network", COLOR);
-                disk::dir_root(Path::new(DIR), "Network", &look)
-                    .map(|r| Root { spec: "net".into(), ..r })
-                    .into_iter()
-                    .collect()
-            }
-            Ok(Err(e)) => {
-                log!("network: {e}");
-                self.0.lock().unwrap().started = false;
-                vec![]
-            }
-            // Still trying: a later look.
-            Err(_) => {
-                self.0.lock().unwrap().done = Some(rx);
-                vec![]
-            }
-        }
+        let wait = match asked {
+            true => ASKED,
+            false if net::wired().is_some() => CABLE,
+            false => Duration::ZERO,
+        };
+        self.fetched(wait)
+    }
+
+    /// What was still on its way then.
+    fn late(&self) -> Vec<Root> {
+        self.fetched(Duration::ZERO)
     }
 
     fn fetch(&self, root: &Path, files: &[String]) -> Result<(), String> {
@@ -293,5 +319,17 @@ mod tests {
         assert_eq!(local("/loader/entries/a.conf").unwrap().1, Path::new(DIR).join("loader/entries/a.conf"));
         assert!(local("../../usr/lib/psboot/plugins/x.so").is_err());
         assert!(local("a/../../x").is_err());
+    }
+
+    #[test]
+    fn late_answer() {
+        let (tx, rx) = channel();
+        let n = Network(Mutex::new(State { url: None, asked: false, done: Some(rx), started: true, base: None }));
+        assert!(n.late().is_empty());
+        assert!(n.0.lock().unwrap().done.is_some(), "still on its way");
+        tx.send(Err("no network".into())).unwrap();
+        assert!(n.late().is_empty());
+        let s = n.0.lock().unwrap();
+        assert!(!s.started && s.done.is_none(), "it gave up");
     }
 }

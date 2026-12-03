@@ -1,0 +1,17 @@
+# Wired: the common PC and board adapters, USB ones and VMs'; all of drivers/net/ethernet is 15 MB.
+dir drivers/net/ethernet/aquantia
+dir drivers/net/ethernet/broadcom/genet
+dir drivers/net/ethernet/broadcom/tg3
+dir drivers/net/ethernet/cadence
+dir drivers/net/ethernet/freescale/fec
+dir drivers/net/ethernet/intel/e1000
+dir drivers/net/ethernet/intel/e1000e
+dir drivers/net/ethernet/intel/igb
+dir drivers/net/ethernet/intel/igc
+dir drivers/net/ethernet/realtek
+dir drivers/net/ethernet/stmicro
+dir drivers/net/hyperv
+dir drivers/net/usb
+dir drivers/net/virtio_net
+dir net/packet
+always af_packet

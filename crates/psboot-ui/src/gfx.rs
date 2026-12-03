@@ -1,7 +1,32 @@
 //! Drawing the menu into memory: filled and rounded boxes, icons, the mouse arrow, text in Inter.
 use crate::icons::Sprite;
+use crate::turn::Turn;
 use fontdue::{Font, FontSettings, Metrics};
 use std::collections::HashMap;
+
+/// Whole pixels of a canvas or a screen: a box from (x, y), `w` by `h`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Area {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+/// A box on the picture, from (x, y), `w` by `h`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
 
 /// 0x00RRGGBB, as XRGB8888 wants it.
 pub struct Canvas {
@@ -21,6 +46,41 @@ fn mix(dst: u32, src: u32, a: f32) -> u32 {
 impl Canvas {
     pub fn new(w: usize, h: usize) -> Canvas {
         Canvas { w, h, px: vec![0; w * h] }
+    }
+
+    pub fn all(&self) -> Area {
+        Area { x: 0, y: 0, w: self.w, h: self.h }
+    }
+
+    /// Copies `a` of it, turned, to a screen's XRGB8888 memory, a row every `pitch` bytes; the screen's area
+    /// that took.
+    pub fn show(&self, turn: Turn, a: Area, out: &mut [u8], pitch: usize) -> Area {
+        if a.w == 0 || a.h == 0 {
+            return a;
+        }
+        let (w, h) = turn.size(self.w, self.h);
+        let (p, q) = (turn.place(a.x, a.y, self.w, self.h), turn.place(a.x + a.w - 1, a.y + a.h - 1, self.w, self.h));
+        let to = Area { x: p.0.min(q.0), y: p.1.min(q.1), w: p.0.abs_diff(q.0) + 1, h: p.1.abs_diff(q.1) + 1 };
+        let from = |x: usize, y: usize| {
+            let (x, y) = turn.back().place(x, y, w, h);
+            (y * self.w + x) as isize
+        };
+        for y in to.y..to.y + to.h {
+            // Along a row of the screen the picture's pixels are a step apart, whatever the turn.
+            let (mut at, step) = (from(to.x, y), from((to.x + 1).min(w - 1), y) - from(to.x, y));
+            for d in out[y * pitch + to.x * 4..][..to.w * 4].chunks_exact_mut(4) {
+                d.copy_from_slice(&self.px[at as usize].to_le_bytes());
+                at += step;
+            }
+        }
+        to
+    }
+
+    /// Puts back the pixels of `a` that [`Canvas::arrow`] drew over.
+    pub fn restore(&mut self, a: Area, px: &[u32]) {
+        for (y, row) in (a.y..).zip(px.chunks_exact(a.w.max(1))) {
+            self.px[y * self.w + a.x..][..a.w].copy_from_slice(row);
+        }
     }
 
     fn blend(&mut self, x: i64, y: i64, color: u32, a: f32) {
@@ -110,15 +170,20 @@ impl Canvas {
         }
     }
 
-    /// The mouse arrow: white, outlined, its tip at (x, y), 20 units of `k` px high.
-    pub fn arrow(&mut self, x: f32, y: f32, k: f32) {
+    /// The mouse arrow: white, outlined, its tip at (x, y), 20 units of `k` px high. Returns where it is and
+    /// what was there, for [`Canvas::restore`].
+    pub fn arrow(&mut self, x: f32, y: f32, k: f32) -> (Area, Vec<u32>) {
         const P: [(f32, f32); 7] =
             [(0.0, 0.0), (0.0, 17.0), (4.0, 13.5), (7.0, 20.0), (9.5, 19.0), (6.5, 12.5), (12.0, 12.5)];
         let pts: Vec<(f32, f32)> = P.iter().map(|&(px, py)| (x + px * k, y + py * k)).collect();
         let edges: Vec<_> = pts.iter().zip(pts.iter().cycle().skip(1)).collect();
         let line = 1.2 * k;
-        for py in (y - 2.0) as i64..(y + 21.0 * k + 2.0) as i64 {
-            for px in (x - 2.0) as i64..(x + 13.0 * k + 2.0) as i64 {
+        let (x0, y0) = ((x - 2.0).max(0.0) as usize, (y - 2.0).max(0.0) as usize);
+        let (x1, y1) = (((x + 13.0 * k + 2.0) as usize).min(self.w), ((y + 21.0 * k + 2.0) as usize).min(self.h));
+        let a = Area { x: x0, y: y0, w: x1.saturating_sub(x0), h: y1.saturating_sub(y0) };
+        let under = (y0..y1).flat_map(|py| &self.px[py * self.w + x0..][..a.w]).copied().collect();
+        for py in y0 as i64..y1 as i64 {
+            for px in x0 as i64..x1 as i64 {
                 let (cx, cy) = (px as f32 + 0.5, py as f32 + 0.5);
                 let mut inside = false;
                 let mut dist = f32::MAX;
@@ -139,6 +204,7 @@ impl Canvas {
                 }
             }
         }
+        (a, under)
     }
 }
 
@@ -211,5 +277,55 @@ impl Fonts {
 impl Default for Fonts {
     fn default() -> Fonts {
         Fonts::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turned() {
+        let mut c = Canvas::new(5, 3);
+        c.px.iter_mut().enumerate().for_each(|(i, p)| *p = 0x10_0000 + i as u32);
+        for t in [0, 90, 180, 270].map(|d| Turn::degrees(d).unwrap()) {
+            // A screen with rows longer than its pixels.
+            let ((w, h), pitch) = (t.size(c.w, c.h), 28);
+            let mut out = vec![0xee; h * pitch];
+            assert_eq!(c.show(t, c.all(), &mut out, pitch), Area { x: 0, y: 0, w, h });
+            for (x, y) in (0..c.h).flat_map(|y| (0..c.w).map(move |x| (x, y))) {
+                let (px, py) = t.place(x, y, c.w, c.h);
+                let at = py * pitch + px * 4;
+                assert_eq!(out[at..at + 4], c.px[y * c.w + x].to_le_bytes(), "{t:?} {x} {y}");
+            }
+            assert!(out.chunks(pitch).all(|row| row[w * 4..].iter().all(|&b| b == 0xee)));
+            // A part of it changes that part of the screen and no more.
+            let (part, mut some) = (Area { x: 3, y: 1, w: 2, h: 2 }, vec![0xee; h * pitch]);
+            let to = c.show(t, part, &mut some, pitch);
+            assert_eq!((to.w, to.h), t.size(part.w, part.h));
+            for (px, py) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+                let at = py * pitch + px * 4;
+                let inside = (to.x..to.x + to.w).contains(&px) && (to.y..to.y + to.h).contains(&py);
+                let want = if inside { &out[at..at + 4] } else { &[0xee; 4][..] };
+                assert_eq!(&some[at..at + 4], want, "{t:?} {px} {py}");
+            }
+        }
+    }
+
+    #[test]
+    fn arrow() {
+        let mut c = Canvas::new(40, 30);
+        c.px.iter_mut().enumerate().for_each(|(i, p)| *p = i as u32);
+        let before = c.px.clone();
+        // At the edge, part of it is outside.
+        for (x, y) in [(10.0, 5.0), (39.0, 29.0), (0.0, 0.0)] {
+            let (a, under) = c.arrow(x, y, 1.0);
+            assert!(a.x + a.w <= c.w && a.y + a.h <= c.h && under.len() == a.w * a.h);
+            let changed = |c: &Canvas, i: usize| c.px[i] != before[i];
+            let inside = |i: usize| (a.x..a.x + a.w).contains(&(i % c.w)) && (a.y..a.y + a.h).contains(&(i / c.w));
+            assert!((0..c.px.len()).any(|i| changed(&c, i)) && (0..c.px.len()).all(|i| !changed(&c, i) || inside(i)));
+            c.restore(a, &under);
+            assert!(c.px == before);
+        }
     }
 }

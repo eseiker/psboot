@@ -3,7 +3,6 @@
 use std::ffi::c_void;
 use std::io;
 
-const PAGE: usize = 4096;
 /// More than a plugin is.
 const MOST: usize = 1 << 30;
 
@@ -43,10 +42,12 @@ struct Seg {
     va: usize,
     file: usize,
     mem: usize,
+    align: usize,
 }
 
 /// Loads `b`; `export` gives the address of a symbol it needs from psboot.
 pub fn load(b: &[u8], export: &dyn Fn(&str) -> Option<usize>) -> io::Result<Object> {
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
     let machine = if cfg!(target_arch = "x86_64") { 62 } else { 183 };
     if b.get(..5) != Some(b"\x7fELF\x02") || u16_(b, 16)? != 3 || u16_(b, 18)? != machine {
         return Err(bad("not a shared object for this machine"));
@@ -62,91 +63,108 @@ pub fn load(b: &[u8], export: &dyn Fn(&str) -> Option<usize>) -> io::Result<Obje
             if va.checked_add(mem).is_none_or(|e| e > MOST) || file > mem || (kind == 1 && flags & 3 == 3) {
                 return Err(bad("bad segment"));
             }
-            Ok(Seg { kind, flags, off: u64_(ph, p + 8)?, va, file, mem })
+            Ok(Seg { kind, flags, off: u64_(ph, p + 8)?, va, file, mem, align: u64_(ph, p + 48)? })
         })
         .collect::<io::Result<Vec<_>>>()?;
     let loads = || segs.iter().filter(|s| s.kind == 1);
-    let span = loads().map(|s| s.va + s.mem).max().ok_or_else(|| bad("nothing to load"))?.next_multiple_of(PAGE);
+    // Two segments in one page would share what the last of them may do.
+    if loads().any(|s| s.align < page) {
+        return Err(bad("built for smaller pages than this kernel's"));
+    }
+    let span = loads().map(|s| s.va + s.mem).max().ok_or_else(|| bad("nothing to load"))?.next_multiple_of(page);
     let base = unsafe { libc::mmap(std::ptr::null_mut(), span, 3, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
     if base == libc::MAP_FAILED {
         return Err(io::Error::last_os_error());
     }
-    let base = base as usize;
-    for s in loads() {
-        let from = b.get(s.off..s.off.saturating_add(s.file)).ok_or_else(|| bad("bad segment"))?;
-        unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), (base + s.va) as *mut u8, from.len()) };
+    let mut o = Object { base: base as usize, span, symtab: 0, strtab: 0, count: 0 };
+    let linked = o.link(b, &segs, page, export);
+    if linked.is_err() {
+        unsafe { libc::munmap(base, span) };
     }
-    let mut o = Object { base, span, symtab: 0, strtab: 0, count: 0 };
-    let dynamic = segs.iter().find(|s| s.kind == 2).ok_or_else(|| bad("no dynamic section"))?;
-    let mut d = std::collections::HashMap::new();
-    for p in (dynamic.va..dynamic.va.saturating_add(dynamic.mem)).step_by(16) {
-        match o.word(p)? {
-            0 => break,
-            tag => d.insert(tag, o.word(p + 8)?),
-        };
-    }
-    let get = |tag: usize| d.get(&tag).copied();
-    (o.symtab, o.strtab) = (get(6).ok_or_else(|| bad("no symbols"))?, get(5).ok_or_else(|| bad("no strings"))?);
-    o.count = match (get(0x6fff_fef5), get(4)) {
-        (Some(h), _) => o.gnu_count(h)?,
-        (None, Some(h)) => o.half(h.saturating_add(4))?,
-        _ => return Err(bad("no symbol hash")),
-    };
-    if o.count.checked_mul(24).and_then(|n| n.checked_add(o.symtab)).is_none_or(|e| e > span) {
-        return Err(bad("symbols outside the object"));
-    }
-    let relative = if cfg!(target_arch = "x86_64") { 8 } else { 1027 };
-    // RELA, then JMPREL.
-    for (a, n) in [(get(7), get(8)), (get(23), get(2))] {
-        let (Some(a), Some(n)) = (a, n) else { continue };
-        for r in (0..n / 24).map(|i| a.saturating_add(i * 24)) {
-            let (off, info, add) = (o.word(r)?, o.word(r + 8)?, o.word(r + 16)?);
-            let v = if info as u32 == relative {
-                base.wrapping_add(add)
-            } else {
-                let (name, defined, value) = o.sym(info >> 32)?;
-                let target = if defined {
-                    base.wrapping_add(value)
-                } else {
-                    let name = o.name(name)?;
-                    export(&name).ok_or_else(|| bad(&format!("needs {name}, which psboot does not export")))?
-                };
-                target.wrapping_add(add)
-            };
-            o.put(off, v)?;
+    linked.map(|()| o)
+}
+
+impl Object {
+    /// Fills the mapping: the segments, the relocations, then what each segment may do.
+    fn link(&mut self, b: &[u8], segs: &[Seg], page: usize, export: &dyn Fn(&str) -> Option<usize>) -> io::Result<()> {
+        let (base, span) = (self.base, self.span);
+        let o = self;
+        let loads = || segs.iter().filter(|s| s.kind == 1);
+        for s in loads() {
+            let from = b.get(s.off..s.off.saturating_add(s.file)).ok_or_else(|| bad("bad segment"))?;
+            unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), (base + s.va) as *mut u8, from.len()) };
         }
-    }
-    // RELR.
-    if let (Some(a), Some(n)) = (get(36), get(35)) {
-        let rebase = |p: usize| o.put(p, o.word(p)?.wrapping_add(base));
-        let mut next = 0usize;
-        for e in (0..n / 8).map(|i| a.saturating_add(i * 8)) {
-            let w = o.word(e)?;
-            if w & 1 == 0 {
-                rebase(w)?;
-                next = w.saturating_add(8);
-            } else {
-                for k in (0..63).filter(|k| (w >> (k + 1)) & 1 == 1) {
-                    rebase(next.saturating_add(k * 8))?;
-                }
-                next = next.saturating_add(63 * 8);
+        let dynamic = segs.iter().find(|s| s.kind == 2).ok_or_else(|| bad("no dynamic section"))?;
+        let mut d = std::collections::HashMap::new();
+        for p in (dynamic.va..dynamic.va.saturating_add(dynamic.mem)).step_by(16) {
+            match o.word(p)? {
+                0 => break,
+                tag => d.insert(tag, o.word(p + 8)?),
+            };
+        }
+        let get = |tag: usize| d.get(&tag).copied();
+        (o.symtab, o.strtab) = (get(6).ok_or_else(|| bad("no symbols"))?, get(5).ok_or_else(|| bad("no strings"))?);
+        o.count = match (get(0x6fff_fef5), get(4)) {
+            (Some(h), _) => o.gnu_count(h)?,
+            (None, Some(h)) => o.half(h.saturating_add(4))?,
+            _ => return Err(bad("no symbol hash")),
+        };
+        if o.count.checked_mul(24).and_then(|n| n.checked_add(o.symtab)).is_none_or(|e| e > span) {
+            return Err(bad("symbols outside the object"));
+        }
+        let relative = if cfg!(target_arch = "x86_64") { 8 } else { 1027 };
+        // RELA, then JMPREL.
+        for (a, n) in [(get(7), get(8)), (get(23), get(2))] {
+            let (Some(a), Some(n)) = (a, n) else { continue };
+            for r in (0..n / 24).map(|i| a.saturating_add(i * 24)) {
+                let (off, info, add) = (o.word(r)?, o.word(r + 8)?, o.word(r + 16)?);
+                let v = if info as u32 == relative {
+                    base.wrapping_add(add)
+                } else {
+                    let (name, defined, value) = o.sym(info >> 32)?;
+                    let target = if defined {
+                        base.wrapping_add(value)
+                    } else {
+                        let name = o.name(name)?;
+                        export(&name).ok_or_else(|| bad(&format!("needs {name}, which psboot does not export")))?
+                    };
+                    target.wrapping_add(add)
+                };
+                o.put(off, v)?;
             }
         }
-    }
-    for s in loads() {
-        let (from, to) = (base + s.va / PAGE * PAGE, base + (s.va + s.mem).next_multiple_of(PAGE));
-        if s.flags & 1 != 0 {
-            sync_icache(base + s.va, base + s.va + s.mem);
+        // RELR.
+        if let (Some(a), Some(n)) = (get(36), get(35)) {
+            let rebase = |p: usize| o.put(p, o.word(p)?.wrapping_add(base));
+            let mut next = 0usize;
+            for e in (0..n / 8).map(|i| a.saturating_add(i * 8)) {
+                let w = o.word(e)?;
+                if w & 1 == 0 {
+                    rebase(w)?;
+                    next = w.saturating_add(8);
+                } else {
+                    for k in (0..63).filter(|k| (w >> (k + 1)) & 1 == 1) {
+                        rebase(next.saturating_add(k * 8))?;
+                    }
+                    next = next.saturating_add(63 * 8);
+                }
+            }
         }
-        let prot = [(4, libc::PROT_READ), (2, libc::PROT_WRITE), (1, libc::PROT_EXEC)]
-            .iter()
-            .filter(|(f, _)| s.flags & f != 0)
-            .fold(0, |p, (_, x)| p | x);
-        if unsafe { libc::mprotect(from as *mut c_void, to - from, prot) } != 0 {
-            return Err(io::Error::last_os_error());
+        for s in loads() {
+            let (from, to) = (base + s.va / page * page, base + (s.va + s.mem).next_multiple_of(page));
+            if s.flags & 1 != 0 {
+                sync_icache(base + s.va, base + s.va + s.mem);
+            }
+            let prot = [(4, libc::PROT_READ), (2, libc::PROT_WRITE), (1, libc::PROT_EXEC)]
+                .iter()
+                .filter(|(f, _)| s.flags & f != 0)
+                .fold(0, |p, (_, x)| p | x);
+            if unsafe { libc::mprotect(from as *mut c_void, to - from, prot) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
+        Ok(())
     }
-    Ok(o)
 }
 
 /// Cleans the data cache and invalidates the instruction cache over code just written.
@@ -194,8 +212,9 @@ impl Object {
 
     /// The number of symbols, from DT_GNU_HASH: past the last one any bucket starts a chain at, to its chain's end.
     fn gnu_count(&self, h: usize) -> io::Result<usize> {
-        let (buckets, first, blooms) = (self.half(h)?, self.half(h.saturating_add(4))?, self.half(h + 8)?);
-        let b = h + 16 + blooms * 8;
+        let (buckets, first, blooms) =
+            (self.half(h)?, self.half(h.saturating_add(4))?, self.half(h.saturating_add(8))?);
+        let b = h.saturating_add(16 + blooms * 8);
         let mut last = 0;
         for i in 0..buckets {
             last = last.max(self.half(b + i * 4)?);
@@ -246,7 +265,7 @@ mod tests {
         let machine = if cfg!(target_arch = "x86_64") { 62 } else { 183 };
         let mut b = vec![0u8; 352];
         let head = [(0, 0x0001_0102_464c_457f, 8), (16, 3, 2), (18, machine, 2), (32, 64, 8), (54, 56, 2), (56, 2, 2)];
-        let load = [(64, 1, 4), (68, 6, 4), (96, 352, 8), (104, 352, 8)];
+        let load = [(64, 1, 4), (68, 6, 4), (96, 352, 8), (104, 352, 8), (112, 0x10000, 8)];
         let dynamic = [(120, 2, 4), (124, 6, 4), (128, 176, 8), (136, 176, 8), (152, 96, 8), (160, 96, 8)];
         let tags = [(176, 6, 8), (184, 256, 8), (192, 5, 8), (200, 304, 8), (208, 4, 8), (216, 312, 8)];
         let symbol = [(280, 1, 4), (286, 1, 2), (288, 0x10, 8), (305, b'f' as u64, 1), (316, 2, 4)];
@@ -261,9 +280,9 @@ mod tests {
         let o = load(&object(&[]), &|_| None).unwrap();
         assert_eq!((o.symbol("f"), o.symbol("g")), (Some(o.base + 0x10), None));
         assert!(load(&object(&[])[..4], &|_| None).is_err());
-        // The segment's size and address, a segment to write and run, the tables' addresses.
-        let bad = [(104, !0, 8), (80, !0, 8), (68, 7, 4), (136, 1 << 20, 8), (184, !0, 8), (216, 1 << 40, 8)];
-        for bad in bad {
+        // The segment's size and address, a segment to write and run, pages too small, the tables' addresses.
+        let bad = [(104, !0, 8), (80, !0, 8), (68, 7, 4), (112, 1024, 8), (136, 1 << 20, 8), (184, !0, 8)];
+        for bad in bad.into_iter().chain([(216, 1 << 40, 8)]) {
             assert!(load(&object(&[bad]), &|_| None).is_err(), "{bad:?}");
         }
         assert_eq!(load(&object(&[(200, 1 << 20, 8)]), &|_| None).unwrap().symbol("f"), None);

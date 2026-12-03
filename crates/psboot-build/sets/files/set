@@ -1,0 +1,4 @@
+# The file browser in the Advanced menu and ISO boot (plugins/files), with exFAT and ISO 9660.
+bin PSBOOT_FILES usr/lib/psboot/plugins/files.so
+dir fs/exfat
+dir fs/isofs

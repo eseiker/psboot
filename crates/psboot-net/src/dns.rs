@@ -67,6 +67,10 @@ pub fn resolve(host: &str) -> io::Result<Ipv4Addr> {
     if let Ok(a) = host.parse() {
         return Ok(a);
     }
+    // A label's length is one byte, and at most 63.
+    if host.trim_end_matches('.').split('.').any(|l| l.is_empty() || l.len() > 63) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{host}: not a host's name")));
+    }
     let servers: Vec<Ipv4Addr> = std::fs::read_to_string("/etc/resolv.conf")
         .unwrap_or_default()
         .lines()

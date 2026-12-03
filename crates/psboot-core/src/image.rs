@@ -8,28 +8,27 @@ use std::path::{Path, PathBuf};
 pub fn plain(kernel: &Path, dir: &Path) -> io::Result<PathBuf> {
     // A file and what it unpacks to: no more than there is room for.
     let room = crate::room();
-    let read = || crate::read_all(crate::open_file(kernel, 0)?, room);
     let mut head = [0u8; 32];
     let n = crate::open_file(kernel, 0)?.read(&mut head)?;
     let head = &head[..n];
-    let (data, kind) = if head.starts_with(&[0x1f, 0x8b]) {
-        (read()?, "gzip".to_string())
-    } else if head.len() == 32 && head.starts_with(b"MZ") && &head[4..8] == b"zimg" {
+    let gzip = head.starts_with(&[0x1f, 0x8b]);
+    let zboot = head.len() == 32 && head.starts_with(b"MZ") && &head[4..8] == b"zimg";
+    if !(gzip || zboot) {
+        return Ok(kernel.to_path_buf());
+    }
+    let all = crate::read_all(crate::open_file(kernel, 0)?, room)?;
+    let (data, kind) = if gzip {
+        (&all[..], "gzip".to_string())
+    } else {
         // The zboot header: payload offset and size, then the compression.
         let u = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().unwrap()) as usize;
-        let kind = String::from_utf8_lossy(&head[24..32]).trim_end_matches('\0').to_string();
-        let all = read()?;
         let (at, len) = (u(8), u(12));
         let data = all.get(at..at + len).ok_or_else(|| io::Error::other("zboot payload past the end"))?;
-        (data.to_vec(), kind)
-    } else {
-        return Ok(kernel.to_path_buf());
+        (data, String::from_utf8_lossy(&head[24..32]).trim_end_matches('\0').to_string())
     };
     let out = match kind.as_str() {
-        "gzip" => crate::read_all(flate2::read::MultiGzDecoder::new(&data[..]), room)?,
-        k if k.starts_with("zstd") => {
-            crate::read_all(ruzstd::decoding::StreamingDecoder::new(&data[..]).map_err(io::Error::other)?, room)?
-        }
+        "gzip" => crate::read_all(flate2::read::MultiGzDecoder::new(data), room)?,
+        k if k.starts_with("zstd") => crate::unzstd(data, room)?,
         k => return Err(io::Error::other(format!("{}: {k} compression", kernel.display()))),
     };
     fs::create_dir_all(dir)?;
@@ -63,6 +62,19 @@ mod tests {
         z.extend(11u32.to_le_bytes());
         fs::write(dir.join("zboot"), &z).unwrap();
         assert_eq!(fs::read(plain(&dir.join("zboot"), &dir.join("b")).unwrap()).unwrap(), b"ARM64 IMAGE");
+        // zstd, in two frames.
+        let frame = |b: &[u8]| ruzstd::encoding::compress_to_vec(b, ruzstd::encoding::CompressionLevel::Fastest);
+        let zstd = [frame(b"ARM64 "), frame(b"IMAGE")].concat();
+        z.truncate(64);
+        z[12..16].copy_from_slice(&(zstd.len() as u32).to_le_bytes());
+        z[24..32].copy_from_slice(b"zstd\0\0\0\0");
+        z.extend(&zstd);
+        z.extend(11u32.to_le_bytes());
+        fs::write(dir.join("zboot"), &z).unwrap();
+        assert_eq!(fs::read(plain(&dir.join("zboot"), &dir.join("d")).unwrap()).unwrap(), b"ARM64 IMAGE");
+        assert!(crate::unzstd(&zstd, 10).is_err() && crate::unzstd(&z[64..], 11).is_err());
+        let skipped = [&[0x50, 0x2a, 0x4d, 0x18, 3, 0, 0, 0][..], b"abc", &zstd].concat();
+        assert_eq!(crate::unzstd(&skipped, 11).unwrap(), b"ARM64 IMAGE");
         fs::write(dir.join("bzImage"), b"MZ\0\0HdrS").unwrap();
         assert_eq!(plain(&dir.join("bzImage"), &dir.join("c")).unwrap(), dir.join("bzImage"));
         fs::remove_dir_all(dir).unwrap();

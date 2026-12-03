@@ -3,7 +3,7 @@
 //! for a passphrase. POINT=1 points QEMU's tablet at the entry right of the highlighted one (the classic theme's blue
 //! tile), and clicks. With <key>,... it presses those keys once the menu has shown for a while.
 //! STEPS=<text>:<key>,...;... presses each step's keys once the serial log shows its text, in order; a key =<text>
-//! types that text.
+//! types that text, and ctrl-x is x with Ctrl held.
 
 use crate::Result;
 use crate::qmp::Qmp;

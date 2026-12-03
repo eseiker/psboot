@@ -1,0 +1,28 @@
+# What the initramfs itself has: disks, file systems, keyboards.
+dir drivers/ata
+dir drivers/block
+dir drivers/hid
+dir drivers/input/keyboard
+dir drivers/input/serio
+dir drivers/md
+dir drivers/mmc
+dir drivers/nvme
+dir drivers/pci/controller
+dir drivers/thunderbolt
+dir drivers/usb/host
+dir drivers/usb/storage
+dir drivers/virtio
+dir fs/btrfs
+dir fs/efivarfs
+dir fs/ext4
+dir fs/fat
+dir fs/nls
+dir fs/xfs
+dir crypto
+# SCSI's own, not its many host drivers.
+files drivers/scsi
+# The firmware's framebuffer, for the menu.
+module efidrm
+module simpledrm
+module vesadrm
+module ofdrm

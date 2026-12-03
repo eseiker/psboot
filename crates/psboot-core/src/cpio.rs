@@ -1,6 +1,6 @@
 //! newc cpio, as the kernel unpacks it: written for initrds, read for plugins.
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 
@@ -32,14 +32,18 @@ fn pad(b: &mut Vec<u8>) {
     b.resize(b.len().next_multiple_of(4), 0);
 }
 
-/// The entries, then the trailer.
+/// The entries, then the trailer. A size is 32 bits in newc: a file of 4 GiB panics, where it made an archive
+/// that says less than it holds.
 pub fn write<'a>(entries: impl IntoIterator<Item = Entry<'a>>) -> Vec<u8> {
+    let size = |n: usize| u32::try_from(n).expect("cpio: an entry of 4 GiB");
     let mut b = vec![];
     for (ino, e) in (1..).zip(entries.into_iter().chain([Entry::new("TRAILER!!!", 0, &[])])) {
         let name = e.name.trim_start_matches('/');
-        let f = [ino, e.mode, 0, 0, 1, 0, e.data.len() as u32, 0, 0, e.rdev.0, e.rdev.1, name.len() as u32 + 1, 0];
+        let f = [ino, e.mode, 0, 0, 1, 0, size(e.data.len()), 0, 0, e.rdev.0, e.rdev.1, size(name.len() + 1), 0];
         b.extend(b"070701");
-        f.iter().for_each(|x| b.extend(format!("{x:08x}").bytes()));
+        for x in f {
+            let _ = write!(b, "{x:08x}");
+        }
         b.extend(name.bytes());
         b.push(0);
         pad(&mut b);
@@ -47,6 +51,13 @@ pub fn write<'a>(entries: impl IntoIterator<Item = Entry<'a>>) -> Vec<u8> {
         pad(&mut b);
     }
     b
+}
+
+/// `initrd` with `more` after it, as `out`: copied, not read into memory. `more` begins with the zeros that put
+/// its archive at a multiple of 4.
+pub fn append_to(initrd: &Path, more: &[u8], out: &Path) -> io::Result<()> {
+    fs::copy(initrd, out)?;
+    io::Write::write_all(&mut fs::File::options().append(true).open(out)?, more)
 }
 
 fn bad(why: &str) -> io::Error {

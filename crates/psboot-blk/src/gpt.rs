@@ -41,7 +41,8 @@ pub fn guid_bytes(g: &str) -> [u8; 16] {
     b
 }
 
-fn guid(b: &[u8]) -> String {
+/// A GUID as it is written: its first three fields little-endian.
+pub fn guid(b: &[u8]) -> String {
     let h = |r: &[u8]| r.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let le = |r: &[u8]| h(&r.iter().rev().copied().collect::<Vec<_>>());
     format!("{}-{}-{}-{}-{}", le(&b[0..4]), le(&b[4..6]), le(&b[6..8]), h(&b[8..10]), h(&b[10..16]))

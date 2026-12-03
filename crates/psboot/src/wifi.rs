@@ -12,8 +12,8 @@ use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::thread::sleep;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 const SUPPLICANT: &str = "/usr/sbin/wpa_supplicant";
@@ -28,11 +28,42 @@ pub struct Known {
     psk: Option<String>,
 }
 
-pub struct Wifi {
-    running: Mutex<Vec<(String, Child)>>,
+/// wpa_supplicant on an interface.
+struct Run {
+    link: String,
+    child: Child,
+    /// Its control socket once it has made one, kept for what the menu asks each second.
+    ctrl: Option<Ctrl>,
+    /// Its last STATUS and LIST_NETWORKS.
+    status: String,
+    networks: String,
 }
 
-pub static WIFI: Wifi = Wifi { running: Mutex::new(vec![]) };
+impl Run {
+    /// The network it is connected to: as it says now, or as it last said when it is slow to.
+    fn on(&mut self) -> Option<Vec<u8>> {
+        if let Some(c) = &self.ctrl {
+            c.refresh("STATUS", &mut self.status);
+        }
+        connected(&self.status)
+    }
+
+    /// Whether it has networks to try.
+    fn trying(&mut self) -> bool {
+        if let Some(c) = &self.ctrl {
+            c.refresh("LIST_NETWORKS", &mut self.networks);
+        }
+        self.networks.lines().count() > 1
+    }
+}
+
+pub struct Wifi {
+    running: Mutex<Vec<Run>>,
+    /// Its thread is looking for the interfaces.
+    starting: AtomicBool,
+}
+
+pub static WIFI: Wifi = Wifi { running: Mutex::new(vec![]), starting: AtomicBool::new(false) };
 
 /// The networks in a connection.json: `{"networks": [{"ssid": .., "psk": ..}]}` (no psk: open).
 fn known(text: &str) -> Vec<Known> {
@@ -61,20 +92,6 @@ fn conf(known: &[Known]) -> String {
     s
 }
 
-/// Wireless interfaces nothing else has an address on.
-fn wireless() -> Vec<String> {
-    let mut v: Vec<String> = fs::read_dir("/sys/class/net")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().join("wireless").exists())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|i| !psboot_net::addressed(i))
-        .collect();
-    v.sort();
-    v
-}
-
 /// wpa_supplicant's control socket for an interface.
 struct Ctrl(UnixDatagram, PathBuf);
 
@@ -88,13 +105,28 @@ impl Ctrl {
         Ok(c)
     }
 
+    /// A command's reply, of `max` bytes at most, within `wait`; a late reply to the command before is dropped.
+    fn reply(&self, cmd: &str, max: usize, wait: Duration) -> io::Result<String> {
+        let mut b = vec![0; max];
+        self.drain();
+        self.0.set_write_timeout(Some(wait))?;
+        self.0.set_read_timeout(Some(wait))?;
+        let n = self.0.send(cmd.as_bytes()).and_then(|_| self.0.recv(&mut b))?;
+        Ok(String::from_utf8_lossy(&b[..n]).into_owned())
+    }
+
     /// A command's reply; empty when there is none.
     fn ask(&self, cmd: &str) -> String {
-        let mut b = vec![0; 65536];
-        let _ = self.0.set_read_timeout(Some(Duration::from_secs(3)));
-        match self.0.send(cmd.as_bytes()).and_then(|_| self.0.recv(&mut b)) {
-            Ok(n) => String::from_utf8_lossy(&b[..n]).into_owned(),
-            Err(_) => String::new(),
+        self.reply(cmd, 65536, Duration::from_secs(3)).unwrap_or_default()
+    }
+
+    /// A command's reply for the menu, which asks each second and does not wait for it: `last` stays when
+    /// the reply is slow, and is empty when wpa_supplicant is not there.
+    fn refresh(&self, cmd: &str, last: &mut String) {
+        match self.reply(cmd, 4096, Duration::from_millis(100)) {
+            Ok(r) => *last = r,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+            Err(_) => last.clear(),
         }
     }
 
@@ -115,19 +147,12 @@ impl Ctrl {
         }
     }
 
-    /// Drops the events so far.
+    /// Drops the events and replies so far.
     fn drain(&self) {
         let mut b = vec![0; 4096];
         let _ = self.0.set_nonblocking(true);
         while self.0.recv(&mut b).is_ok() {}
         let _ = self.0.set_nonblocking(false);
-    }
-
-    /// The network it is connected to.
-    fn connected(&self) -> Option<Vec<u8>> {
-        let st = self.ask("STATUS");
-        let get = |k: &str| st.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('='));
-        (get("wpa_state") == Some("COMPLETED")).then(|| unescape(get("ssid").unwrap_or_default()))
     }
 
     /// The id of the network it has for `ssid`.
@@ -148,6 +173,12 @@ impl Drop for Ctrl {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.1);
     }
+}
+
+/// The network a STATUS says it is connected to.
+fn connected(status: &str) -> Option<Vec<u8>> {
+    let get = |k: &str| status.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('='));
+    (get("wpa_state") == Some("COMPLETED")).then(|| unescape(get("ssid").unwrap_or_default()))
 }
 
 /// An SSID as wpa_supplicant prints it: \\, \", \e, \n, \r, \t and \xNN escaped.
@@ -227,37 +258,95 @@ fn name(ssid: &[u8]) -> String {
 impl Wifi {
     /// What it is doing, on its screens.
     fn notes(&self) -> Vec<String> {
-        self.running
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(i, _)| {
-                let c = Ctrl::open(i).ok();
-                match c.as_ref().and_then(|c| c.connected()) {
-                    Some(s) => format!("Wi-Fi: {}", name(&s)),
-                    None if c.is_some_and(|c| c.ask("LIST_NETWORKS").lines().count() > 1) => {
-                        format!("Wi-Fi: {i} connecting")
-                    }
-                    None => format!("Wi-Fi: {i} not connected"),
-                }
-            })
-            .collect()
+        let note = |r: &mut Run| match r.on() {
+            Some(s) => format!("Wi-Fi: {}", name(&s)),
+            None if r.trying() => format!("Wi-Fi: {} connecting", r.link),
+            None => format!("Wi-Fi: {} not connected", r.link),
+        };
+        self.running.lock().unwrap().iter_mut().map(note).collect()
     }
 
-    /// Whether it runs on some interface.
+    /// Whether it runs on some interface, and answers there.
     pub fn running(&self) -> bool {
         self.first().is_some()
     }
 
     /// The interface the menu's picks go to.
     fn first(&self) -> Option<String> {
-        self.running.lock().unwrap().first().map(|r| r.0.clone())
+        self.running.lock().unwrap().iter().find(|r| r.ctrl.is_some()).map(|r| r.link.clone())
+    }
+
+    /// Starts wpa_supplicant on each wireless interface, with the networks handed over.
+    fn start(&self) {
+        if !Path::new(SUPPLICANT).exists() {
+            log!("Wi-Fi: no wpa_supplicant");
+            return;
+        }
+        let mut known: Vec<Known> = vec![];
+        for k in texts().iter().flat_map(|t| self::known(t)) {
+            if !known.iter().any(|x| x.ssid == k.ssid) {
+                known.push(k);
+            }
+        }
+        // Drivers load as the disks are scanned, and take a moment for their firmware.
+        let end = Instant::now() + Duration::from_secs(3);
+        let mut links = psboot_net::wireless();
+        while links.is_empty() && Instant::now() < end {
+            sleep(Duration::from_millis(100));
+            links = psboot_net::wireless();
+        }
+        fs::create_dir_all("/run").ok();
+        let written = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(CONF)
+            .and_then(|mut f| f.write_all(conf(&known).as_bytes()));
+        if let Err(e) = written {
+            log!("Wi-Fi: {CONF}: {e}");
+            return;
+        }
+        for link in links {
+            let c = Command::new(SUPPLICANT)
+                .args(["-i", &link, "-c", CONF, "-D", "nl80211"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            match c {
+                Ok(child) => {
+                    let (ctrl, status, networks) = (None, String::new(), String::new());
+                    self.running.lock().unwrap().push(Run { link, child, ctrl, status, networks });
+                }
+                Err(e) => log!("Wi-Fi: {e}"),
+            }
+        }
+        // It makes its control socket once it has the interface; the icon is there from then.
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (last, mut waiting) = (Instant::now() > end, false);
+            for r in self.running.lock().unwrap().iter_mut().filter(|r| r.ctrl.is_none()) {
+                r.ctrl = Ctrl::open(&r.link).ok();
+                match r.ctrl {
+                    Some(_) => log!("Wi-Fi: {}, {} networks known", r.link, known.len()),
+                    None if last => log!("Wi-Fi: no control socket for {}", r.link),
+                    None => waiting = true,
+                }
+            }
+            if !waiting {
+                break;
+            }
+            sleep(Duration::from_millis(100));
+        }
+        if !known.is_empty() && !self.running.lock().unwrap().is_empty() {
+            network::NET.bring_up();
+        }
     }
 
     /// Connects to `s`, asking its passphrase when it has none or the one it has is wrong.
     fn join(&self, c: &Ctrl, ev: &Ctrl, s: &Seen, title: &str) -> bool {
         let n = name(&s.ssid);
-        if c.connected().as_deref() == Some(&s.ssid[..]) {
+        if connected(&c.ask("STATUS")).as_deref() == Some(&s.ssid[..]) {
             return true;
         }
         let (mut id, mut added, mut note) = (c.listed(&s.ssid), false, String::new());
@@ -343,64 +432,26 @@ impl Plugin for Wifi {
         "wifi"
     }
 
+    /// In a thread: the menu does not wait for an interface the machine may not have.
     fn scanned(&self, _roots: &[Root]) {
-        if self.running() || !has_modules("wifi") {
+        let started = !self.running.lock().unwrap().is_empty();
+        if started || !has_modules("wifi") || self.starting.swap(true, Ordering::Relaxed) {
             return;
         }
-        if !Path::new(SUPPLICANT).exists() {
-            log!("Wi-Fi: no wpa_supplicant");
-            return;
-        }
-        let mut known: Vec<Known> = vec![];
-        for k in texts().iter().flat_map(|t| self::known(t)) {
-            if !known.iter().any(|x| x.ssid == k.ssid) {
-                known.push(k);
-            }
-        }
-        // Drivers load as the disks are scanned, and take a moment for their firmware.
-        let end = Instant::now() + Duration::from_secs(3);
-        let mut links = wireless();
-        while links.is_empty() && Instant::now() < end {
-            sleep(Duration::from_millis(100));
-            links = wireless();
-        }
-        fs::create_dir_all("/run").ok();
-        let written = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(CONF)
-            .and_then(|mut f| f.write_all(conf(&known).as_bytes()));
-        if let Err(e) = written {
-            log!("Wi-Fi: {CONF}: {e}");
-            return;
-        }
-        for i in links {
-            let c = Command::new(SUPPLICANT)
-                .args(["-i", &i, "-c", CONF, "-D", "nl80211"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-            match c {
-                Ok(c) => {
-                    log!("Wi-Fi: {i}, {} networks known", known.len());
-                    self.running.lock().unwrap().push((i, c));
-                }
-                Err(e) => log!("Wi-Fi: {e}"),
-            }
-        }
-        if !known.is_empty() && !self.running.lock().unwrap().is_empty() {
-            network::NET.bring_up();
-        }
+        thread::spawn(|| {
+            WIFI.start();
+            WIFI.starting.store(false, Ordering::Relaxed);
+        });
     }
 
     /// Only while no cable is in: the wired network's icon is there then.
     fn items(&self, place: Place) -> Vec<ui::Item> {
-        let Some(i) = self.first().filter(|_| place == Place::Corner && psboot_net::wired().is_none()) else {
+        if place != Place::Corner || psboot_net::wired().is_some() {
             return vec![];
-        };
-        let on = Ctrl::open(&i).ok().and_then(|c| c.connected());
+        }
+        let mut running = self.running.lock().unwrap();
+        let Some(r) = running.iter_mut().find(|r| r.ctrl.is_some()) else { return vec![] };
+        let on = r.on();
         vec![ui::Item {
             title: "Wi-Fi".into(),
             root: on.as_deref().map_or_else(|| "Not connected".into(), name),
@@ -447,7 +498,14 @@ impl Plugin for Wifi {
                 ..Default::default()
             });
             log!("Wi-Fi networks: {}", items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>().join(", "));
-            match ui::choose(title, &items, &ui::again, 0, None, &notes, true) {
+            match ui::choose(ui::Menu {
+                title,
+                entries: &items,
+                tools: &ui::again,
+                notes: &notes,
+                back: true,
+                ..Default::default()
+            }) {
                 ui::Choice::Tool(_) => {}
                 ui::Choice::Boot(k) => {
                     let Some(s) = found.get(k).cloned().or_else(|| hidden(title)) else { continue };
@@ -463,9 +521,9 @@ impl Plugin for Wifi {
     }
 
     fn stop(&self) {
-        for (_, mut c) in self.running.lock().unwrap().drain(..) {
-            unsafe { libc::kill(c.id() as i32, libc::SIGTERM) };
-            let _ = c.wait();
+        for mut r in self.running.lock().unwrap().drain(..) {
+            unsafe { libc::kill(r.child.id() as i32, libc::SIGTERM) };
+            let _ = r.child.wait();
         }
     }
 }
@@ -498,5 +556,34 @@ mod tests {
             02:00:00:00:05:00\t2437\t-30\t[ESS]\t\n";
         let s = |ssid: &str, signal, kind| Seen { ssid: ssid.into(), signal, kind, hidden: false };
         assert_eq!(seen(r), [s("Home", -40, Some("WPA3")), s("Cafe", -50, None)]);
+    }
+
+    #[test]
+    fn status() {
+        let dir = std::env::temp_dir().join(format!("psboot-wifi-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        let peer = UnixDatagram::bind(&b).unwrap();
+        let c = Ctrl(UnixDatagram::bind(&a).unwrap(), a.clone());
+        c.0.connect(&b).unwrap();
+        let mut last = "old".to_string();
+        c.refresh("STATUS", &mut last);
+        assert_eq!(last, "old", "no reply in time");
+        // Its reply comes late, and is not taken for the next one's.
+        let mut q = [0; 16];
+        peer.recv(&mut q).unwrap();
+        peer.send_to(b"wpa_state=SCANNING\n", &a).unwrap();
+        let t = thread::spawn(move || {
+            peer.recv(&mut q).unwrap();
+            peer.send_to(b"wpa_state=COMPLETED\nssid=Home\n", &a).unwrap();
+        });
+        c.refresh("STATUS", &mut last);
+        t.join().unwrap();
+        assert_eq!(connected(&last).as_deref(), Some(&b"Home"[..]));
+        // wpa_supplicant is gone.
+        c.refresh("STATUS", &mut last);
+        assert_eq!(last, "");
+        drop(c);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

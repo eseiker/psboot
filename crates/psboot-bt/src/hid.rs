@@ -25,7 +25,7 @@ struct ConnAdd {
 }
 
 /// The pad's HID channels to the kernel, as bluetoothd does with UserspaceHID=false.
-pub fn add(ctrl: &OwnedFd, intr: &OwnedFd, peer: [u8; 6]) -> io::Result<()> {
+pub fn add(ctrl: &OwnedFd, intr: &OwnedFd, peer: [u8; 6], called: &str) -> io::Result<()> {
     let hid = sdp(peer, 0x1124)?;
     let pnp = sdp(peer, 0x1200).unwrap_or(De::Other);
     let rd = match attr(&hid, 0x0206) {
@@ -39,13 +39,16 @@ pub fn add(ctrl: &OwnedFd, intr: &OwnedFd, peer: [u8; 6]) -> io::Result<()> {
         _ => None,
     }
     .ok_or_else(|| io::Error::other("no HID report descriptor"))?;
+    let rd_size = u16::try_from(rd.len()).map_err(|_| io::Error::other("the HID report descriptor is too long"))?;
+    let called = if called.is_empty() { "Bluetooth pad" } else { called }.as_bytes();
     let mut name = [0u8; 128];
-    name[..19].copy_from_slice(b"Wireless Controller");
+    let n = called.len().min(name.len() - 1);
+    name[..n].copy_from_slice(&called[..n]);
     let req = ConnAdd {
         ctrl: ctrl.as_raw_fd(),
         intr: intr.as_raw_fd(),
         parser: uint(attr(&hid, 0x0201)) as u16,
-        rd_size: rd.len() as u16,
+        rd_size,
         rd: rd.as_ptr(),
         country: uint(attr(&hid, 0x0203)) as u8,
         subclass: uint(attr(&hid, 0x0202)) as u8,

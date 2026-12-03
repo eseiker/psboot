@@ -4,9 +4,9 @@
 //! order. LoadImage checks them (under Secure Boot: the firmware's keys, or
 //! shim's). As there, one with a .linux (a UKI) or whose .uname is not this
 //! UKI's is left out.
-use crate::{pages, rd, section};
+use crate::{loaded, pages, rd, section};
 use core::ffi::c_void;
-use core::ptr::{self, null, null_mut};
+use core::ptr::{self, null_mut};
 use uefi_raw::protocol::device_path::DevicePathProtocol;
 use uefi_raw::protocol::file_system::{FileAttribute, FileMode, FileProtocolV1, SimpleFileSystemProtocol};
 use uefi_raw::protocol::loaded_image::LoadedImageProtocol;
@@ -19,13 +19,13 @@ pub const PATH: usize = 256;
 
 /// The addons' images as loaded, in order.
 pub struct Addons {
-    base: [*const u8; MAX],
+    image: [&'static [u8]; MAX],
     n: usize,
 }
 
 impl Addons {
-    pub fn iter(&self) -> impl Iterator<Item = *const u8> + '_ {
-        self.base[..self.n].iter().copied()
+    pub fn iter(&self) -> impl Iterator<Item = &'static [u8]> + '_ {
+        self.image[..self.n].iter().copied()
     }
 }
 
@@ -79,7 +79,7 @@ pub unsafe fn file_path(mut dp: *const u8, p: &mut Path) -> bool {
 }
 
 pub unsafe fn load(bs: &BootServices, image: Handle, li: &LoadedImageProtocol, sb: bool) -> Addons {
-    let mut a = Addons { base: [null(); MAX], n: 0 };
+    let mut a = Addons { image: [&[]; MAX], n: 0 };
     unsafe {
         let mut fs: *mut c_void = null_mut();
         if li.device_handle.is_null()
@@ -92,7 +92,7 @@ pub unsafe fn load(bs: &BootServices, image: Handle, li: &LoadedImageProtocol, s
         if ((*fs).open_volume)(fs, &mut root) != Status::SUCCESS {
             return a;
         }
-        let uname = section(li.image_base as *const u8, b".uname");
+        let uname = section(loaded(li), b".uname");
         let mut dir = Path { c: [0; PATH], n: 0 };
         dir.push(ascii("\\loader\\addons"));
         from(bs, image, li.device_handle, root, &dir, sb, uname, &mut a);
@@ -160,14 +160,14 @@ unsafe fn from(
                 && section(b, b".linux").is_none()
                 && (uname.is_none() || section(b, b".uname").is_none_or(|u| Some(u) == uname))
             {
-                a.base[a.n] = b;
+                a.image[a.n] = b;
                 a.n += 1;
             }
         }
     }
 }
 
-/// The file at `p`, loaded as an image: its base.
+/// The file at `p`, loaded as an image.
 unsafe fn one(
     bs: &BootServices,
     image: Handle,
@@ -175,7 +175,7 @@ unsafe fn one(
     root: *mut FileProtocolV1,
     p: &Path,
     sb: bool,
-) -> Option<*const u8> {
+) -> Option<&'static [u8]> {
     unsafe {
         let mut f = null_mut();
         if ((*root).open)(root, &mut f, p.c.as_ptr(), FileMode::READ, FileAttribute::empty()) != Status::SUCCESS {
@@ -226,6 +226,6 @@ unsafe fn one(
             let _ = (bs.unload_image)(h);
             return None;
         }
-        Some((*(li as *const LoadedImageProtocol)).image_base as *const u8)
+        Some(loaded(&*(li as *const LoadedImageProtocol)))
     }
 }

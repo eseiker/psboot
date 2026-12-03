@@ -496,12 +496,15 @@ grep -aq "psboot: plugin test.psb" "$OUT/uki.log" && grep -aq "psboot: plugin ot
     { echo "uki: plugins"; grep -a "psboot: plugin" "$OUT/uki.log"; exit 1; }
 other uki
 if [ "$ARCH" != aarch64 ]; then
-    # C takes a command and shows its output; Esc goes back to the menu, which has no countdown then.
-    KEYS=c STEPS='psboot: Command?:=uname,ret;psboot: $ uname:ret;psboot: Command?:esc;psboot: Command?:ret' \
+    # C opens the command line: Tab completes one of psboot's commands, another line runs by sh, Up brings it back to
+    # run again, and what they wrote scrolls; Esc goes back to the menu, which has no countdown then.
+    KEYS=c STEPS='psboot: Command?:=lsm,tab,ret,=uname,ret;psboot: $ uname:up,ret,=hel,tab,ret,pgup,pgdn,esc;psboot: $ help:ret' \
         run fb "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
-    grep -aq 'psboot: \$ uname' "$OUT/fb.log" || { echo "fb: no command"; exit 1; }
-    # E edits the entry's kernel arguments: some at the start, some at the end.
-    KEYS=e STEPS="psboot: editing the kernel arguments:home,=psboot-test.first=1 ,end,= psboot-test.edited=1,ret" \
+    said fb | grep -aqE 'psboot: \$ lsmod.?$' && [ "$(said fb | grep -acE 'psboot: \$ uname.?$')" = 2 ] ||
+        { echo "fb: no commands, completed and brought back"; grep -a 'psboot: \$' "$OUT/fb.log"; exit 1; }
+    # E edits the entry as GRUB shows one, the caret after its linux line: an argument after the kernel's path, to the
+    # initrd line and back, another at the end, and Ctrl-x boots it.
+    KEYS=e STEPS="psboot: editing :home,ctrl-right,ctrl-right,= psboot-test.first=1,down,up,end,= psboot-test.edited=1,ctrl-x" \
         run kms "PSBOOT-QEMU-FINAL psboot-test.first=1 .*psboot-test=final.* psboot-test.edited=1" \
         "psboot.root=LABEL=kroot psboot.ui=kms"
     # Any entry but the highlighted one; the theme from the ESP, whose tile it looks for.
@@ -526,11 +529,12 @@ if [ -n "${HOSTAP:-}" ]; then
     grep -aE "psboot: (Wi-Fi|network)" "$OUT/wifi.log"
     # The access point is hidden and has another passphrase now: Wi-Fi from the menu, Other network (the last, then
     # the refresh icon), its name, the passphrase, the second entry. The corner's last icons: Wi-Fi, then power, after
-    # Advanced; with CRYPT, Unlock is before that.
+    # Advanced; with CRYPT, Unlock is before that. Wi-Fi's icon comes when wpa_supplicant runs, which the menu does not
+    # wait for: End stops the countdown, and the icon is picked after the line that says so.
     last=end,left,left,left
     [ -z "${CRYPT:-}" ] || last+=,left
-    KEYS=end,left,ret TYPE="psboot menu 42" \
-        STEPS="psboot: Wi-Fi networks:end,left,ret;psboot: Network name?:=psboot-test,ret;psboot: network: entries from:$last,ret" \
+    wifi="psboot: menu through:end;psboot: Wi-Fi: wlan0, 1 networks known:end,left,ret;psboot: Wi-Fi networks:end,left,ret"
+    TYPE="psboot menu 42" STEPS="$wifi;psboot: Network name?:=psboot-test,ret;psboot: network: entries from:$last,ret" \
         run wifi-menu "PSBOOT-QEMU-FINAL.*psboot-test=wifi-[12]" "psboot.root=LABEL=kroot psboot-test.wifi=menu"
     grep -aE "psboot: (Wi-Fi|network|Passphrase)" "$OUT/wifi-menu.log"
 fi
@@ -556,7 +560,7 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
     # UEFI, and its initrd the unit that would keep its variables.
     printf '%s\n' "dir /usr 755" "dir /usr/lib 755" "dir /usr/lib/psboot 755" \
         "file /usr/lib/psboot/uboot-shim $UBOOT_SHIM 644" \
-        "file /usr/lib/psboot/efivars $HERE/../crates/psboot-build/src/efivars.sh 644" | t cpio > "$W/uefi.cpio"
+        "file /usr/lib/psboot/efivars $HERE/../crates/psboot-build/sets/uefi/files/usr/lib/psboot/efivars 644" | t cpio > "$W/uefi.cpio"
     cat "$W/psboot.img" "$W/uefi.cpio" > "$W/psboot-uefi.img"
     INITRD="$W/psboot-uefi.img" run uboot "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
     grep -aq "PSBOOT-QEMU-EFIVARS ExecStart=/bin/sh /usr/lib/psboot/efivars setup /boot/psboot" "$OUT/uboot.log" &&
@@ -627,12 +631,17 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
         grep -aq "Booting /\\\\EFI\\\\BOOT\\\\$BOOTEFI" "$OUT/bios-pc.log" &&
             [ "$(grep -acE "efi: EFI v.* by Das U-Boot" "$OUT/bios-pc.log")" -ge 2 ] || { echo "bios-pc: not booted through U-Boot from the ESP"; exit 1; }
     fi
-    # C takes commands and shows their output; sh opens the shell, and leaving it goes back to the menu,
-    # without a countdown now; there set and save write psboot/config (the net run below boots with it), and
-    # GRUB's commands boot the kernel typed. SERIAL_KEYS: keys, then the text to wait for and the keys, and so on.
-    SERIAL_KEYS="c|Command|echo psboot \$((6 * 7))\\n|psboot 42|sh\\n|dropping|exit\\n|Arrows:|c|Command|"
-    SERIAL_KEYS+="set wait=1 psboot-test.config=1\\n|psboot: \$ set|save\\n|psboot: \$ save|"
-    SERIAL_KEYS+="root LABEL=pcroot\\n|psboot: \$ root|linux /boot/vmlinuz console=$CON psboot-test=typed\\n|"
+    # E edits the entry on the serial console too: Ctrl-c is the command line, whose exit comes back to the editor,
+    # and Esc leaves it for the menu. C takes commands and shows their output; sh opens the shell, and leaving it goes back to the menu,
+    # without a countdown now; there set and save (completed by Tab) write psboot/config (the net run below boots
+    # with it), and GRUB's commands boot the kernel typed: after root, Up brings its line back, Ctrl-a and Ctrl-k
+    # empty it, and ls shows the root among the disks. SERIAL_KEYS: keys, then the text to wait for and the keys,
+    # and so on.
+    SERIAL_KEYS="e|psboot: editing |\\x03|Command|exit\\n|: discard|\\x1b|Arrows:|"
+    SERIAL_KEYS+="c|Command|echo psboot \$((6 * 7))\\n|psboot 42|sh\\n|dropping|exit\\n|Arrows:|c|Command|"
+    SERIAL_KEYS+="set wait=1 psboot-test.config=1\\n|psboot: \$ set|sav\\x09\\n|psboot: \$ save|"
+    SERIAL_KEYS+="root LABEL=pcroot\\n|psboot: \$ root|\\x1b[A\\x01\\x0bls\\n|the root, on /mnt|"
+    SERIAL_KEYS+="linux /boot/vmlinuz console=$CON psboot-test=typed\\n|"
     SERIAL_KEYS+="psboot: \$ linux|initrd /boot/final.img\\n|psboot: \$ initrd|boot\\n"
     FW=board run board "PSBOOT-QEMU-FINAL console=$CON psboot-test=typed" "psboot.dir=LABEL=pcroot:psboot"
     unset SERIAL_KEYS

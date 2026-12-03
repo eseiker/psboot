@@ -2,27 +2,31 @@
 //! when many), the picked one on a tile with a round button under it that
 //! counts down; laid out for 1080 lines, scaled to the mode.
 use crate::Item;
-use crate::gfx::{Canvas, Fonts};
+use crate::gfx::{Canvas, Fonts, Rect};
 use crate::icons::{self, Sprite};
 use crate::osk::{self, Osk};
+use crate::pad::Profile;
 use crate::theme::{Selection, Theme};
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Mutex};
 
 /// Where the entries are: a box for each one on the screen.
 #[derive(Default)]
 pub struct Layout {
-    pub cells: Vec<Option<(f32, f32, f32, f32)>>,
+    pub cells: Vec<Option<Rect>>,
     icon: usize,
 }
 
 impl Layout {
     pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
-        self.cells.iter().position(|c| c.is_some_and(|(cx, cy, w, h)| x >= cx && x < cx + w && y >= cy && y < cy + h))
+        self.cells.iter().position(|c| c.is_some_and(|c| c.contains(x, y)))
     }
 
     /// The entry above or below `sel`, by the boxes' places.
     pub fn step(&self, sel: usize, down: bool) -> usize {
-        let Some((x, y, ..)) = self.cells.get(sel).copied().flatten() else { return sel };
-        let row = |c: &Option<(f32, f32, f32, f32)>| c.map(|(_, cy, ..)| cy);
+        let Some(Rect { x, y, .. }) = self.cells.get(sel).copied().flatten() else { return sel };
+        let row = |c: &Option<Rect>| c.map(|c| c.y);
         let next = self.cells.iter().filter_map(row).filter(|&cy| if down { cy > y } else { cy < y });
         let Some(ny) = (if down { next.reduce(f32::min) } else { next.reduce(f32::max) }) else {
             return if down { (sel + 1).min(self.cells.len() - 1) } else { sel.saturating_sub(1) };
@@ -30,7 +34,7 @@ impl Layout {
         (0..self.cells.len())
             .filter(|&i| row(&self.cells[i]) == Some(ny))
             .min_by(|&a, &b| {
-                let d = |i: usize| (self.cells[i].unwrap().0 - x).abs();
+                let d = |i: usize| (self.cells[i].unwrap().x - x).abs();
                 d(a).total_cmp(&d(b))
             })
             .unwrap_or(sel)
@@ -40,42 +44,78 @@ impl Layout {
 /// The background and icon pictures made for one size, kept between frames.
 #[derive(Default)]
 pub struct Cache {
-    bg: Option<Canvas>,
+    /// The pad there is, for its buttons in the hints.
+    pub pad: Option<Profile>,
+    bg: Option<Arc<Canvas>>,
     /// Each item's icon, by its look's name, its size and whether it is grey.
     got: Vec<Option<Got>>,
+    /// A pad's buttons that are shapes, by name, size and colour.
+    buttons: HashMap<(String, usize, u32), Option<Sprite>>,
 }
 
-type Got = (String, usize, bool, Option<Sprite>);
+/// An item's icon, and what it was made for.
+struct Got {
+    name: String,
+    size: usize,
+    off: bool,
+    icon: Option<Sprite>,
+}
 
 impl Cache {
     fn icon(&mut self, i: usize, it: &Item, t: &Theme, size: usize) -> Option<&Sprite> {
         if self.got.len() <= i {
             self.got.resize_with(i + 1, || None);
         }
-        if self.got[i].as_ref().is_none_or(|g| (&g.0[..], g.1, g.2) != (&it.look.name[..], size, it.off)) {
+        if self.got[i].as_ref().is_none_or(|g| (&g.name[..], g.size, g.off) != (&it.look.name[..], size, it.off)) {
             let own = it.look.icon.as_deref().filter(|_| it.look.own);
-            let b = own.map(Vec::from).or_else(|| t.icon(&it.look.ids)).or_else(|| it.look.icon.clone());
-            let mut sp = b.and_then(|b| icons::decode(&b, size));
-            if let Some(sp) = sp.as_mut().filter(|_| it.off) {
+            let themed = if own.is_none() { t.icon(&it.look.ids) } else { None };
+            let b = own.or(themed.as_deref()).or(it.look.icon.as_deref());
+            let mut icon = b.and_then(|b| icons::decode(b, size));
+            if let Some(sp) = icon.as_mut().filter(|_| it.off) {
                 grey(sp);
             }
-            self.got[i] = Some((it.look.name.clone(), size, it.off, sp));
+            self.got[i] = Some(Got { name: it.look.name.clone(), size, off: it.off, icon });
         }
-        self.got[i].as_ref().and_then(|g| g.3.as_ref())
+        self.got[i].as_ref().and_then(|g| g.icon.as_ref())
+    }
+
+    fn button(&mut self, name: &str, size: usize, color: u32) -> Option<&Sprite> {
+        let made = || icons::decode(button_svg(name, color)?.as_bytes(), size);
+        self.buttons.entry((name.to_string(), size, color)).or_insert_with(made).as_ref()
     }
 
     /// The theme's background on `c`.
     fn background(&mut self, c: &mut Canvas, t: &Theme) {
         if self.bg.as_ref().is_none_or(|b| (b.w, b.h) != (c.w, c.h)) {
-            let mut b = Canvas::new(c.w, c.h);
-            match t.image.as_deref().and_then(|i| icons::cover(i, c.w, c.h)) {
-                Some(s) => b.sprite(&s, 0, 0),
-                None => b.gradient(t.top, t.bottom, t.vignette),
-            }
-            self.bg = Some(b);
+            self.bg = Some(background(c.w, c.h, t));
         }
         c.px.copy_from_slice(&self.bg.as_ref().unwrap().px);
     }
+}
+
+/// The theme's background at a size. The last one made is kept from screen to screen: at 4K it is most of
+/// what a new screen takes to draw.
+fn background(w: usize, h: usize, t: &Theme) -> Arc<Canvas> {
+    type Of = (usize, usize, u32, u32, u32, Option<u64>);
+    static LAST: Mutex<Option<(Of, Arc<Canvas>)>> = Mutex::new(None);
+    let image = t.image.as_ref().map(|i| {
+        let mut h = DefaultHasher::new();
+        i.hash(&mut h);
+        h.finish()
+    });
+    let of = (w, h, t.top, t.bottom, t.vignette.to_bits(), image);
+    let mut last = LAST.lock().unwrap();
+    if let Some((_, b)) = last.as_ref().filter(|l| l.0 == of) {
+        return b.clone();
+    }
+    let mut b = Canvas::new(w, h);
+    match t.image.as_deref().and_then(|i| icons::cover(i, w, h)) {
+        Some(s) => b.sprite(&s, 0, 0),
+        None => b.gradient(t.top, t.bottom, t.vignette),
+    }
+    let b = Arc::new(b);
+    *last = Some((of, b.clone()));
+    b
 }
 
 /// Grey and a little faded, for what is not connected.
@@ -103,19 +143,31 @@ fn letter(c: &mut Canvas, f: &mut Fonts, it: &Item, x: f32, y: f32, size: f32) {
     f.text(c, true, fs, x + (size - w) / 2.0, y + size / 2.0 + fs * 0.36, 0xffffff, &t);
 }
 
-/// A pad's button (a shape, or a name on a pill), a key, and what they do.
+/// A pad's buttons by their places (`dpad`, `south`, `l1 r1`, `r2|start` for the first it has), a key, and
+/// what they do.
 pub type Hint<'a> = (&'a str, &'a str, &'a str);
 
-/// The pad's buttons as they look on it.
-fn button_svg(name: &str, color: u32) -> Option<String> {
-    let shape = match name {
+/// What the pad calls the buttons at `places`; nothing without a pad.
+fn named(pad: Option<&Profile>, places: &str) -> String {
+    let names = pad.map(|p| places.split(' ').map(|b| p.name(b)).filter(|n| !n.is_empty()).collect::<Vec<_>>());
+    names.unwrap_or_default().join(" ")
+}
+
+/// A pad's buttons that are shapes, by what a profile calls them.
+fn shape(name: &str) -> Option<&'static str> {
+    Some(match name {
         "cross" => r#"<path d="M11 11l10 10M21 11L11 21" stroke-width="2.6"/>"#,
         "circle" => r#"<circle cx="16" cy="16" r="5.5" stroke-width="2.4"/>"#,
         "square" => r#"<rect x="11" y="11" width="10" height="10" stroke-width="2.4"/>"#,
         "triangle" => r#"<path d="M16 9.5l6.5 11h-13z" stroke-width="2.4" stroke-linejoin="round"/>"#,
         "dpad" => r#"<path d="M13 6h6v7h7v6h-7v7h-6v-7H6v-6h7z" fill="currentColor" stroke="none"/>"#,
         _ => return None,
-    };
+    })
+}
+
+/// One of them as a picture in `color`.
+fn button_svg(name: &str, color: u32) -> Option<String> {
+    let shape = shape(name)?;
     let ring = if name == "dpad" { "" } else { r#"<circle cx="16" cy="16" r="14" stroke-width="1.8"/>"# };
     Some(format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" color="#{color:06x}"><g fill="none" stroke="#{color:06x}">{ring}{shape}</g></svg>"##
@@ -123,17 +175,26 @@ fn button_svg(name: &str, color: u32) -> Option<String> {
 }
 
 /// A button at `x`, its middle at `y`; how wide it is. Drawn only with `c`.
-fn button_glyph(c: Option<&mut Canvas>, f: &mut Fonts, name: &str, x: f32, y: f32, size: f32, color: u32) -> f32 {
+fn button_glyph(
+    c: Option<&mut Canvas>,
+    f: &mut Fonts,
+    cache: &mut Cache,
+    name: &str,
+    x: f32,
+    y: f32,
+    size: f32,
+    color: u32,
+) -> f32 {
     if name.is_empty() {
         return 0.0;
     }
-    if let Some(svg) = button_svg(name, color) {
-        if let Some((c, sp)) = c.zip(icons::decode(svg.as_bytes(), size as usize)) {
-            c.sprite(&sp, x.round() as i64, (y - size / 2.0).round() as i64);
+    if shape(name).is_some() {
+        if let Some((c, sp)) = c.zip(cache.button(name, size as usize, color)) {
+            c.sprite(sp, x.round() as i64, (y - size / 2.0).round() as i64);
         }
         return size;
     }
-    // L1, Options: the name on a pill.
+    // Any other name, on a pill.
     let fs = size * 0.5;
     let w = f.width(true, fs, name) + size * 0.6;
     if let Some(c) = c {
@@ -144,15 +205,19 @@ fn button_glyph(c: Option<&mut Canvas>, f: &mut Fonts, name: &str, x: f32, y: f3
 }
 
 /// The hints along the bottom, centred on `mid`, their baseline at `y`.
-fn hints(c: &mut Canvas, f: &mut Fonts, t: &Theme, mid: f32, y: f32, s: f32, hints: &[Hint]) {
+fn hints(c: &mut Canvas, f: &mut Fonts, cache: &mut Cache, t: &Theme, mid: f32, y: f32, s: f32, hints: &[Hint]) {
     let (size, fs, gap) = (30.0 * s, 22.0 * s, 10.0 * s);
-    let draw = |mut c: Option<&mut Canvas>, f: &mut Fonts, x0: f32| {
+    // One with neither a button nor a key is for a pad that is not there.
+    let pad = cache.pad.as_ref();
+    let hints: Vec<_> =
+        hints.iter().map(|h| (named(pad, h.0), h.1, h.2)).filter(|h| !(h.0.is_empty() && h.1.is_empty())).collect();
+    let mut draw = |mut c: Option<&mut Canvas>, f: &mut Fonts, x0: f32| {
         let mut x = x0;
         for (i, (pad, key, what)) in hints.iter().enumerate() {
             if i > 0 {
                 x += 40.0 * s;
             }
-            let g = button_glyph(c.as_deref_mut(), f, pad, x, y - fs * 0.36, size, t.dim);
+            let g = button_glyph(c.as_deref_mut(), f, cache, pad, x, y - fs * 0.36, size, t.dim);
             x += g + if g > 0.0 { gap } else { 0.0 };
             for (text, bold) in [(*key, true), (*what, false)].into_iter().filter(|p| !p.0.is_empty()) {
                 if let Some(c) = c.as_deref_mut() {
@@ -217,18 +282,13 @@ pub fn frame(
 
     let foot = c.h as f32 - 48.0 * s;
     let keys: &[Hint] = if back {
-        &[("dpad", "← →", "choose"), ("cross", "Enter", "pick"), ("circle", "Esc", "back")]
+        &[("dpad", "← →", "choose"), ("south", "Enter", "pick"), ("east", "Esc", "back")]
     } else if items.get(sel).is_some_and(|i| i.edit) {
-        &[
-            ("dpad", "← →", "choose"),
-            ("cross", "Enter", "start"),
-            ("triangle", "E", "edit"),
-            ("square", "C", "commands"),
-        ]
+        &[("dpad", "← →", "choose"), ("south", "Enter", "start"), ("north", "E", "edit"), ("west", "C", "commands")]
     } else {
-        &[("dpad", "← →", "choose"), ("cross", "Enter", "start"), ("square", "C", "commands")]
+        &[("dpad", "← →", "choose"), ("south", "Enter", "start"), ("west", "C", "commands")]
     };
-    hints(c, f, t, mid, foot, s, keys);
+    hints(c, f, cache, t, mid, foot, s, keys);
     // The picked entry in full: its name in the row may be cut short.
     let detail = foot - 64.0 * s;
     if let Some(it) = items.get(sel) {
@@ -251,12 +311,12 @@ pub fn frame(
     }
     for (k, &i) in tools.iter().enumerate() {
         let x = w - 36.0 * s - tw * (tools.len() - k) as f32;
-        cells[i] = Some((x, 24.0 * s, tw, th));
+        cells[i] = Some(Rect { x, y: 24.0 * s, w: tw, h: th });
     }
     let l = Layout { cells, icon: entries.icon };
     let icon = l.icon as f32;
     for (i, (it, cell)) in items.iter().zip(&l.cells).enumerate() {
-        let Some((cx, cy, cw, ch)) = *cell else { continue };
+        let Some(Rect { x: cx, y: cy, w: cw, h: ch }) = *cell else { continue };
         if it.tool {
             if i == sel {
                 c.rounded(cx, cy, cw, ch, 0.25 * small, t.selection, t.selection_alpha);
@@ -358,21 +418,43 @@ fn layout(width: f32, icon: f32, n: usize, top: f32, bottom: f32, sel: usize) ->
             let in_row = (n - r * cols).min(cols);
             let x0 = (width - in_row as f32 * cw) / 2.0;
             let gap = 0.06 * icon * k;
-            Some((x0 + col as f32 * cw + gap, y0 + (r - first) as f32 * ch, cw - 2.0 * gap, ch))
+            Some(Rect { x: x0 + col as f32 * cw + gap, y: y0 + (r - first) as f32 * ch, w: cw - 2.0 * gap, h: ch })
         })
         .collect();
     Layout { cells, icon: (icon * k).round() as usize }
 }
 
 /// Typing with the keyboard on the screen; the keys show the rest of the pad.
-pub const TYPING: &[Hint] = &[("cross", "", "type"), ("R2", "Enter", "OK"), ("circle", "Esc", "skip")];
+pub const TYPING: &[Hint] = &[("south", "", "type"), ("r2|start", "Enter", "OK"), ("east", "Esc", "skip")];
 /// The same for text to change, with a caret to move.
 pub const EDITING: &[Hint] =
-    &[("cross", "", "type"), ("L1 R1", "← →", "move"), ("R2", "Enter", "OK"), ("circle", "Esc", "back")];
+    &[("south", "", "type"), ("l1 r1", "← →", "move"), ("r2|start", "Enter", "OK"), ("east", "Esc", "back")];
 /// Text to read.
-pub const READING: &[Hint] = &[("dpad", "↑ ↓", "scroll"), ("L1 R1", "", "page"), ("cross", "Enter", "OK")];
+pub const READING: &[Hint] = &[("dpad", "↑ ↓", "scroll"), ("l1 r1", "", "page"), ("south", "Enter", "OK")];
 /// A message to read.
-pub const TELL: &[Hint] = &[("cross", "Enter", "OK"), ("circle", "Esc", "back")];
+pub const TELL: &[Hint] = &[("south", "Enter", "OK"), ("east", "Esc", "back")];
+/// The command line.
+pub const CONSOLE: &[Hint] = &[
+    ("south", "", "type"),
+    ("select", "Tab", "complete"),
+    ("", "↑ ↓", "earlier"),
+    ("l1 r1", "PgUp PgDn", "scroll"),
+    ("r2|start", "Enter", "run"),
+    ("east", "Esc", "menu"),
+];
+
+/// An entry's lines to change; with `shell`, the command line is a key away.
+pub fn entry_keys(shell: bool) -> Vec<Hint<'static>> {
+    let mut keys = vec![
+        ("south", "", "type"),
+        ("l1 r1", "← →", "move"),
+        ("select", "↑ ↓", "line"),
+        ("r2|start", "Ctrl-X", "boot"),
+    ];
+    keys.extend(shell.then_some(("", "Ctrl-C", "commands")));
+    keys.push(("east", "Esc", "discard"));
+    keys
+}
 
 /// `text` in rows of `max` wide.
 fn wrap(f: &mut Fonts, size: f32, text: &str, max: f32) -> Vec<String> {
@@ -413,7 +495,7 @@ pub fn page(
     centre(c, f, true, 34.0 * s, mid, 80.0 * s, t.text, title, bw);
     centre(c, f, true, 26.0 * s, mid, 130.0 * s, t.dim, head, bw);
     let foot = c.h as f32 - 48.0 * s;
-    hints(c, f, t, mid, foot, s, keys);
+    hints(c, f, cache, t, mid, foot, s, keys);
     let (size, line, top) = (24.0 * s, 34.0 * s, 190.0 * s);
     let rows = wrap(f, size, text, bw);
     let per = (((foot - 60.0 * s - top) / line) as usize).max(1);
@@ -449,6 +531,125 @@ fn window(f: &mut Fonts, size: f32, s: &str, at: usize, max: f32) -> (String, us
     (shown, at - a + usize::from(a > 0))
 }
 
+/// A field with the line being typed in it, `text` in bold after `label`, a caret at char `at`.
+fn field(c: &mut Canvas, f: &mut Fonts, t: &Theme, x: f32, y: f32, w: f32, h: f32, label: &str, text: &str, at: usize) {
+    let s = c.h as f32 / 1080.0;
+    // In parts of its height, 72 at 1080 lines when it is the one thing asked.
+    let (u, mid) = (h / 72.0, y + h / 2.0);
+    let (size, base) = (34.0 * u, mid + 12.0 * u);
+    c.rounded(x, y, w, h, h / 2.0, t.selection, t.selection_alpha);
+    c.outline(x, y, w, h, h / 2.0, 2.0 * s, t.selection, (t.selection_alpha * 2.5).min(1.0));
+    let lw = f.text(c, false, size, x + 32.0 * u, base, t.dim, label);
+    let x = x + 32.0 * u + lw;
+    let (shown, at) = window(f, size, text, at, w - 60.0 * u - lw);
+    f.text(c, true, size, x, base, t.text, &shown);
+    let before: String = shown.chars().take(at).collect();
+    c.rounded(x + f.width(true, size, &before), mid - 22.0 * u, 3.0 * s, 44.0 * u, 0.0, t.text, 0.8);
+}
+
+/// The size of the console's text, and how wide its rows are.
+fn console_text(c: &Canvas) -> (f32, f32) {
+    let s = c.h as f32 / 1080.0;
+    (24.0 * s, (1600.0 * s).min(c.w as f32 * 0.9))
+}
+
+/// `text` in rows as wide as the console's.
+pub fn rows(c: &Canvas, f: &mut Fonts, text: &str) -> Vec<String> {
+    let (size, bw) = console_text(c);
+    wrap(f, size, text, bw)
+}
+
+/// The command line: as many of `rows` as fit, the last one `back` rows from the end; under them the line
+/// being typed (its prompt, the text, the caret), none while a command runs; and the keyboard on the screen
+/// with `osk`. Returns the rows a page holds and the keyboard's keys' boxes.
+pub fn console(
+    c: &mut Canvas,
+    f: &mut Fonts,
+    cache: &mut Cache,
+    t: &Theme,
+    title: &str,
+    rows: &[String],
+    back: usize,
+    typed: Option<(&str, &str, usize)>,
+    osk: Option<&Osk>,
+    keys: &[Hint],
+) -> (usize, Vec<Rect>) {
+    let s = c.h as f32 / 1080.0;
+    let mid = c.w as f32 / 2.0;
+    let (size, bw) = console_text(c);
+    let x = mid - bw / 2.0;
+    cache.background(c, t);
+    centre(c, f, true, 30.0 * s, mid, 70.0 * s, t.text, title, bw);
+    let foot = c.h as f32 - 48.0 * s;
+    hints(c, f, cache, t, mid, foot, s, keys);
+    // From the bottom: the keyboard, the field over it, the rows in what is left.
+    let unit = (bw / osk::WIDTH).min(64.0 * s);
+    let keys_top = foot - 56.0 * s - if osk.is_some() { osk::HEIGHT as f32 * unit } else { 0.0 };
+    let (h, line, top) = (56.0 * s, 34.0 * s, 130.0 * s);
+    let y = keys_top - 20.0 * s - h;
+    let per = (((y - 20.0 * s - top) / line) as usize + 1).max(1);
+    let back = back.min(rows.len().saturating_sub(per));
+    let shown = &rows[rows.len().saturating_sub(back + per)..rows.len() - back];
+    for (i, r) in shown.iter().enumerate() {
+        f.text(c, false, size, x, top + line * i as f32, t.text, r);
+    }
+    if back > 0 {
+        let more = format!("↓ {back}");
+        let mw = f.width(false, size, &more);
+        f.text(c, false, size, x + bw - mw, 70.0 * s, t.dim, &more);
+    }
+    if let Some((prompt, text, at)) = typed {
+        field(c, f, t, x, y, bw, h, prompt, text, at);
+    }
+    (per, osk.map(|o| keyboard(c, f, cache, t, o, keys_top, unit)).unwrap_or_default())
+}
+
+/// An entry's `lines` to change, as GRUB's editor shows one: the line the caret is in (`at.0`, at char
+/// `at.1`) in a field, as many of the others as fit round it; `note` under them, and the keyboard on the
+/// screen with `osk`. Returns the keyboard's keys' boxes.
+pub fn entry(
+    c: &mut Canvas,
+    f: &mut Fonts,
+    cache: &mut Cache,
+    t: &Theme,
+    title: &str,
+    head: &str,
+    lines: &[String],
+    at: (usize, usize),
+    note: &str,
+    osk: Option<&Osk>,
+    keys: &[Hint],
+) -> Vec<Rect> {
+    let s = c.h as f32 / 1080.0;
+    let mid = c.w as f32 / 2.0;
+    let bw = (1500.0 * s).min(c.w as f32 * 0.9);
+    let x = mid - bw / 2.0;
+    cache.background(c, t);
+    centre(c, f, true, 34.0 * s, mid, 80.0 * s, t.text, title, bw);
+    centre(c, f, false, 26.0 * s, mid, 128.0 * s, t.dim, head, bw);
+    let foot = c.h as f32 - 48.0 * s;
+    hints(c, f, cache, t, mid, foot, s, keys);
+    // From the bottom: the keyboard, the note over it, the lines in what is left.
+    let unit = (bw / osk::WIDTH).min(64.0 * s);
+    let keys_top = foot - 56.0 * s - if osk.is_some() { osk::HEIGHT as f32 * unit } else { 0.0 };
+    centre(c, f, false, 24.0 * s, mid, keys_top - 28.0 * s, t.dim, note, bw);
+    let (h, step, top) = (56.0 * s, 66.0 * s, 170.0 * s);
+    let room = (((keys_top - 70.0 * s - top) / step) as usize).max(1);
+    let first = at.0.saturating_sub(room - 1).min(lines.len().saturating_sub(room));
+    // As the field has its text.
+    let (u, size) = (h / 72.0, 34.0 * h / 72.0);
+    for (i, l) in lines.iter().enumerate().skip(first).take(room) {
+        let y = top + step * (i - first) as f32;
+        if i == at.0 {
+            field(c, f, t, x, y, bw, h, "", l, at.1);
+        } else {
+            let l = f.fit(false, size, l, bw - 60.0 * u);
+            f.text(c, false, size, x + 32.0 * u, y + h / 2.0 + 12.0 * u, t.dim, &l);
+        }
+    }
+    osk.map(|o| keyboard(c, f, cache, t, o, keys_top, unit)).unwrap_or_default()
+}
+
 /// What is being typed (a passphrase as dots), and a keyboard on the screen
 /// with `osk`; with `typed` None, `label` and `note` alone. `keys`
 /// along the bottom. Returns the keyboard's keys' boxes.
@@ -463,7 +664,7 @@ pub fn prompt(
     note: &str,
     osk: Option<&Osk>,
     keys: &[Hint],
-) -> Vec<(f32, f32, f32, f32)> {
+) -> Vec<Rect> {
     let s = c.h as f32 / 1080.0;
     let (w, mid) = (c.w as f32, c.w as f32 / 2.0);
     let bw = (900.0 * s).min(w * 0.9);
@@ -472,25 +673,24 @@ pub fn prompt(
     cache.background(c, t);
     centre(c, f, true, 34.0 * s, mid, top, t.text, title, bw);
     centre(c, f, false, 28.0 * s, mid, top + 70.0 * s, t.text, label, bw);
-    hints(c, f, t, mid, c.h as f32 - 48.0 * s, s, keys);
+    hints(c, f, cache, t, mid, c.h as f32 - 48.0 * s, s, keys);
     let Some((typed, at)) = typed else {
         for (i, l) in note.lines().enumerate() {
             centre(c, f, false, 24.0 * s, mid, top + (130.0 + 36.0 * i as f32) * s, t.dim, l, bw);
         }
         return vec![];
     };
-    let (x, y, h) = (mid - bw / 2.0, top + 110.0 * s, 72.0 * s);
-    c.rounded(x, y, bw, h, h / 2.0, t.selection, t.selection_alpha);
-    c.outline(x, y, bw, h, h / 2.0, 2.0 * s, t.selection, (t.selection_alpha * 2.5).min(1.0));
-    let (shown, at) = window(f, 34.0 * s, typed, at, bw - 60.0 * s);
-    f.text(c, true, 34.0 * s, x + 32.0 * s, y + h / 2.0 + 12.0 * s, t.text, &shown);
-    let before: String = shown.chars().take(at).collect();
-    let cx = x + 32.0 * s + f.width(true, 34.0 * s, &before);
-    c.rounded(cx, y + h / 2.0 - 22.0 * s, 3.0 * s, 44.0 * s, 0.0, t.text, 0.8);
+    let (y, h) = (top + 110.0 * s, 72.0 * s);
+    field(c, f, t, mid - bw / 2.0, y, bw, h, "", typed, at);
     centre(c, f, false, 24.0 * s, mid, y + h + 68.0 * s, t.dim, note, bw);
     let Some(osk) = osk else { return vec![] };
-    let unit = (bw / osk::WIDTH).min(80.0 * s);
-    let (x0, y0, kh, gap) = (mid - unit * osk::WIDTH / 2.0, y + h + 120.0 * s, unit * 0.86, unit * 0.12);
+    keyboard(c, f, cache, t, osk, y + h + 120.0 * s, (bw / osk::WIDTH).min(80.0 * s))
+}
+
+/// The keyboard on the screen, its top at `y0`, a key `unit` wide. Returns its keys' boxes.
+fn keyboard(c: &mut Canvas, f: &mut Fonts, cache: &mut Cache, t: &Theme, osk: &Osk, y0: f32, unit: f32) -> Vec<Rect> {
+    let s = c.h as f32 / 1080.0;
+    let (x0, kh, gap) = (c.w as f32 / 2.0 - unit * osk::WIDTH / 2.0, unit * 0.86, unit * 0.12);
     let here = osk.at();
     osk.caps()
         .iter()
@@ -507,17 +707,18 @@ pub fn prompt(
             let size = if k.label.chars().count() > 1 { 22.0 } else { 30.0 } * s;
             // The wide keys show their pad button too.
             let pad = match k.press {
-                osk::Press::Shift => "L2",
-                osk::Press::Char(' ') => "triangle",
-                osk::Press::Delete => "square",
-                osk::Press::Done => "R2",
+                osk::Press::Shift => "l2",
+                osk::Press::Char(' ') => "north",
+                osk::Press::Delete => "west",
+                osk::Press::Done => "r2|start",
                 osk::Press::Char(_) => "",
             };
-            let (lw, gw) = (f.width(on, size, &k.label), button_glyph(None, f, pad, 0.0, 0.0, kh * 0.45, t.dim));
+            let pad = &named(cache.pad.as_ref(), pad);
+            let (lw, gw) = (f.width(on, size, &k.label), button_glyph(None, f, cache, pad, 0.0, 0.0, kh * 0.45, t.dim));
             let lx = kx + (kw - lw - if gw > 0.0 { gw + 10.0 * s } else { 0.0 }) / 2.0;
             f.text(c, on, size, lx, ky + kh / 2.0 + size * 0.36, t.text, &k.label);
-            button_glyph(Some(c), f, pad, lx + lw + 10.0 * s, ky + kh / 2.0, kh * 0.45, t.dim);
-            (kx, ky, kw, kh)
+            button_glyph(Some(c), f, cache, pad, lx + lw + 10.0 * s, ky + kh / 2.0, kh * 0.45, t.dim);
+            Rect { x: kx, y: ky, w: kw, h: kh }
         })
         .collect()
 }
@@ -531,12 +732,29 @@ mod tests {
     #[test]
     fn rows() {
         let l = layout(1920.0, 150.0, 12, 80.0, 900.0, 11);
-        let ys: Vec<f32> = l.cells.iter().flatten().map(|c| c.1).collect();
+        let ys: Vec<f32> = l.cells.iter().flatten().map(|c| c.y).collect();
         assert_eq!(ys.len(), 12);
         assert!(ys.windows(2).all(|w| w[0] <= w[1]));
-        assert_eq!(l.step(0, true), l.cells.iter().position(|c| c.unwrap().1 > ys[0]).unwrap());
+        assert_eq!(l.step(0, true), l.cells.iter().position(|c| c.unwrap().y > ys[0]).unwrap());
         let many = layout(1920.0, 150.0, 80, 80.0, 900.0, 79);
         assert!(many.cells[79].is_some() && many.cells[0].is_none());
+    }
+
+    #[test]
+    fn buttons() {
+        let (mut c, mut f, mut cache) = (Canvas::new(200, 60), Fonts::new(), Cache::default());
+        // Measured and drawn frame after frame, a shape is made once.
+        for _ in 0..3 {
+            assert_eq!(button_glyph(None, &mut f, &mut cache, "cross", 0.0, 0.0, 30.0, 0xffffff), 30.0);
+            assert_eq!(button_glyph(Some(&mut c), &mut f, &mut cache, "cross", 4.0, 30.0, 30.0, 0xffffff), 30.0);
+        }
+        assert_eq!(cache.buttons.len(), 1);
+        assert_eq!(c.px.iter().any(|&p| p != 0), cfg!(feature = "svg"));
+        // Another size or colour is another picture; a name on a pill is none.
+        button_glyph(Some(&mut c), &mut f, &mut cache, "cross", 50.0, 30.0, 20.0, 0xffffff);
+        button_glyph(Some(&mut c), &mut f, &mut cache, "cross", 90.0, 30.0, 20.0, 0xa3a9b3);
+        assert!(button_glyph(Some(&mut c), &mut f, &mut cache, "L1", 130.0, 30.0, 30.0, 0xffffff) > 30.0);
+        assert_eq!(cache.buttons.len(), 3);
     }
 
     #[test]
@@ -553,7 +771,96 @@ mod tests {
         }
     }
 
-    /// PSBOOT_UI_PPM=<file> keeps the picture, to look at; PSBOOT_UI_THEME=<dir> draws it in that theme.
+    /// PSBOOT_UI_PPM=<file> keeps the menu's picture, to look at, and the others' beside it (<file>.console);
+    /// PSBOOT_UI_THEME=<dir> draws them in that theme.
+    fn keep(c: &Canvas, name: &str) {
+        if let Some(mut p) = std::env::var_os("PSBOOT_UI_PPM") {
+            p.push(name);
+            let mut out = std::fs::File::create(p).unwrap();
+            writeln!(out, "P6 {} {} 255", c.w, c.h).unwrap();
+            let rgb: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+            out.write_all(&rgb).unwrap();
+        }
+    }
+
+    fn theme() -> Theme {
+        match std::env::var_os("PSBOOT_UI_THEME").filter(|d| !d.is_empty()) {
+            Some(d) => {
+                let d = std::path::Path::new(&d);
+                Theme::from_dir(&std::fs::read_to_string(d.join("theme.toml")).unwrap(), d)
+            }
+            None => Theme::default(),
+        }
+    }
+
+    #[test]
+    fn console_picture() {
+        let (mut c, mut f, mut cache, t) = (Canvas::new(1920, 1080), Fonts::new(), Cache::default(), theme());
+        let mut said = super::rows(
+            &c,
+            &mut f,
+            "psboot> ls\n/dev/vda1: ext4 LABEL=kroot UUID=11111111-2222-3333-4444-555555555555\n",
+        );
+        said.extend(super::rows(&c, &mut f, &"a long line of what a command wrote, to wrap; ".repeat(8)));
+        let (_, width) = console_text(&c);
+        assert!(said.len() > 3 && said.iter().all(|r| f.width(false, 24.0, r) <= width));
+        said.extend((0..40).map(|i| format!("row {i}")));
+        let typed = Some(("psboot> ", "linux /boot/vmlinuz-6.17 root=UUID=1234 rw", 12));
+        let osk = Osk::default();
+        // Fewer rows over the keyboard, each of its keys a box; the last rows unless it is scrolled back.
+        let (all, none) = console(&mut c, &mut f, &mut cache, &t, "psboot", &said, 0, typed, None, CONSOLE);
+        let (per, keys) = console(&mut c, &mut f, &mut cache, &t, "psboot", &said, 7, typed, Some(&osk), CONSOLE);
+        assert!(per > 3 && per < all && none.is_empty());
+        assert_eq!(keys.len(), osk.caps().len());
+        keep(&c, ".console");
+        // More rows back than there are.
+        console(&mut c, &mut f, &mut cache, &t, "psboot", &said[..2], 9, None, None, CONSOLE);
+    }
+
+    #[test]
+    fn entry_picture() {
+        let (mut c, mut f, mut cache, t) = (Canvas::new(1920, 1080), Fonts::new(), Cache::default(), theme());
+        let mut lines = vec![
+            format!("linux /boot/vmlinuz-6.17.9 root=UUID=1234 rw quiet {}", "console=tty0 ".repeat(12)),
+            "initrd /boot/initramfs-6.17.9.img".to_string(),
+        ];
+        let (osk, keys) = (Osk::default(), entry_keys(true));
+        assert_eq!((keys.len(), entry_keys(false).len()), (6, 5));
+        let none = entry(&mut c, &mut f, &mut cache, &t, "psboot", "Fedora Linux 43", &lines, (1, 6), "", None, &keys);
+        assert!(none.is_empty());
+        // More lines than fit over the keyboard, the caret in the last one.
+        lines.extend((0..20).map(|i| format!("line {i}")));
+        let note = "For this boot only";
+        let boxes = entry(
+            &mut c,
+            &mut f,
+            &mut cache,
+            &t,
+            "psboot",
+            "Fedora Linux 43",
+            &lines,
+            (21, 3),
+            note,
+            Some(&osk),
+            &keys,
+        );
+        assert_eq!(boxes.len(), osk.caps().len());
+        entry(
+            &mut c,
+            &mut f,
+            &mut cache,
+            &t,
+            "psboot",
+            "Fedora Linux 43",
+            &lines[..2],
+            (0, 40),
+            note,
+            Some(&osk),
+            &keys,
+        );
+        keep(&c, ".entry");
+    }
+
     #[test]
     fn picture() {
         let mut c = Canvas::new(1920, 1080);
@@ -564,7 +871,7 @@ mod tests {
         let look = |name: &str, color, icon: Option<&[u8]>| Look {
             name: name.into(),
             color,
-            icon: icon.map(Vec::from),
+            icon: icon.map(Into::into),
             ..Default::default()
         };
         let items: Vec<Item> = [
@@ -587,25 +894,13 @@ mod tests {
         .collect();
         let notes =
             ["Bluetooth: connected to DualSense Wireless Controller".to_string(), "Network: eth0: 192.168.7.20".into()];
-        let t = match std::env::var_os("PSBOOT_UI_THEME").filter(|d| !d.is_empty()) {
-            Some(d) => {
-                let d = std::path::Path::new(&d);
-                Theme::from_dir(&std::fs::read_to_string(d.join("theme.toml")).unwrap(), d)
-            }
-            None => Theme::default(),
-        };
-        let mut cache = Cache::default();
+        let (t, mut cache) = (theme(), Cache::default());
         let l = frame(&mut c, &mut f, &mut cache, &t, "ps5-bootc", &items, 1, Some((5, 8)), &notes, false);
-        let (x, y, w, h) = l.cells[1].unwrap();
+        let Rect { x, y, w, h } = l.cells[1].unwrap();
         assert_eq!(l.hit(x + w / 2.0, y + h / 2.0), Some(1));
         assert_eq!(l.hit(1.0, 1.0), None);
         assert_eq!((l.step(1, true), l.step(1, false)), (2, 5));
         c.arrow(x + w / 2.0, y + h / 2.0, 1.6);
-        if let Some(p) = std::env::var_os("PSBOOT_UI_PPM") {
-            let mut out = std::fs::File::create(p).unwrap();
-            writeln!(out, "P6 {} {} 255", c.w, c.h).unwrap();
-            let rgb: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
-            out.write_all(&rgb).unwrap();
-        }
+        keep(&c, "");
     }
 }

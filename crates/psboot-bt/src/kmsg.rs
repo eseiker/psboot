@@ -20,7 +20,8 @@ impl Kmsg {
                 Ok(n) if n > 0 => {
                     let rec = String::from_utf8_lossy(&b[..n]);
                     let msg = rec.split_once(';').map_or("", |(_, m)| m).lines().next().unwrap_or("");
-                    let want = ["Bluetooth", "btusb", "btmtk", "hidp", "playstation", "hci0"];
+                    // 0005: is the bus in a Bluetooth HID device's lines, whatever its driver.
+                    let want = ["Bluetooth", "btusb", "btmtk", "hidp", "0005:", "hci0"];
                     if want.iter().any(|w| msg.contains(w)) {
                         self.1.push(msg.to_string());
                         if self.1.len() > 3 {

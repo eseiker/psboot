@@ -13,8 +13,15 @@ find the boot entries on every disk, show a menu, and kexec the one picked.
   the menu goes on to the entry's initrd as
   `/etc/cryptsetup-keys.d/luks-<UUID>.key`, for volumes on the entry's disk.
 - **Menu**: entries as icons, picked with arrows and Enter, a mouse, a
-  touchpad or a game pad. `e` (triangle) edits the entry's kernel arguments
-  for this boot; `c` (square) opens a command line, and `help` lists it. It
+  touchpad or a game pad. `e` edits the entry for this boot as GRUB shows
+  one, its `linux` and `initrd` lines (`uki` for a unified kernel image):
+  Ctrl-x or F10 boots it, Ctrl-c or F2 is the command line, Esc leaves it.
+  `c` opens a command line like GRUB's, with its line editing keys,
+  Tab's completion and the earlier lines on Up: `help` lists psboot's
+  commands (`ls`, `root`, `search`, `linux`, `initrd`, `boot`, `insmod`...),
+  and any other line runs by sh. Under Secure Boot there is no editor, and
+  the commands that boot what is typed or load a module refuse. The hints at the
+  bottom name a pad's buttons for these once one is connected. It
   draws on `/dev/fb0`, else through KMS, else as text on the serial console.
 - **Secure Boot**: the kernel is locked down, and kexec loads only kernels
   signed by a key it trusts (built in, the firmware's db, shim's MOK list).
@@ -35,7 +42,7 @@ x86_64 and arm64, unsigned:
 | `psboot-<arch>.efi` | a unified kernel image, for UEFI |
 | `psboot-<arch>.linux`, `.initrd` | for what starts a kernel itself (SYSLINUX, U-Boot's extlinux.conf) |
 | `psboot-<arch>-minimal.efi`, `-minimal.initrd` | disks, USB, input and file systems only |
-| `psboot-<arch>-<name>.psb` | plugins: `bt`, `net`, `wifi`, `files`, `https`, and `uefi` on x86_64 |
+| `psboot-<arch>-<name>.psb` | plugins: `bt`, `net`, `pad`, `wifi`, `files`, `https`, and `uefi` on x86_64 |
 
 To try it, copy `psboot-x86_64.efi` to `EFI/BOOT/BOOTX64.EFI` (arm64:
 `BOOTAA64.EFI`) on a FAT USB drive. To install it next to the boot loader
@@ -73,6 +80,7 @@ label.
 | `psboot.shell` | a shell on the console |
 | `psboot.theme=` | a theme's name |
 | `psboot.ui=` | `text` or `kms` |
+| `psboot.rotate=` | `90`, `180` or `270`: the menu turned clockwise, for a panel on its side the kernel does not know; `0` for none |
 | `psboot.url=` | the list of entries for network boot (without it, PXE) |
 | `psboot.uefi=0` | boot without U-Boot's UEFI (below) |
 
@@ -109,7 +117,26 @@ key whose certificate is in db or the MOK list (and not in dbx or MokListX):
 `psboot-build sign <key.pem> <plugin.psb>...`. What its code hands over does
 not boot then.
 
-### Pads and Wi-Fi
+### Game pads
+
+The `pad` plugin has the pads' drivers, which the kernel loads when it
+finds one, and a profile for each kind in `usr/share/psboot/pads/`
+(`crates/psboot-build/sets/pad` here). A pad without a profile does nothing
+in the menu. A profile is a file like this one, and `pads/<name>` in
+psboot's directory adds one:
+
+```
+id 045e:*          # vendor:product of the pads it is for, in hex; * is any
+south A            # a button by its place, and what the pad calls it
+north Y 0x134      # and its key code, where the driver's is not Linux's for that place
+```
+
+The places are `south` (pick), `east` (back), `north` (edit), `west`
+(commands), `l1`, `r1`, `l2`, `r2`, `select` and `start`. The name is drawn
+in the hints: `cross`, `circle`, `square` and `triangle` as shapes, any
+other on a pill.
+
+### Bluetooth pads and Wi-Fi
 
 psboot reads no OS's pairings or Wi-Fi passwords and makes no pairings of
 its own. It takes `/psboot/connection.json` from its initramfs (a loader
@@ -122,7 +149,8 @@ in its directory (`/boot/efi/EFI/psboot/connection.json`):
  "networks": [{"ssid": "Home", "psk": "correct horse"}, {"ssid": "Cafe"}]}
 ```
 
-A paired pad connects when its PS button is pressed. The Wi-Fi icon lists
+A paired pad connects when it is switched on (a DualSense: its PS button);
+the `pad` plugin has its driver and buttons. The Wi-Fi icon lists
 the networks around; a passphrase typed there is for that boot only.
 
 ### Network boot
@@ -152,8 +180,10 @@ plugin's build.
 `psboot.theme=` or a file `theme` there. `themes/` here has two to start
 from; what one leaves out is the built-in theme's. An entry's icon is
 `.VolumeIcon.png`, `.svg` or `.icns` at the top of its file system, else
-the theme's `<id>.svg` or `.png` for its os-release `ID` (`ID-VARIANT_ID`
-first, `ID_LIKE` last), else its os-release `LOGO`, else a letter.
+`<id>.svg` or `.png` for its os-release `ID` (`ID-VARIANT_ID` first,
+`ID_LIKE` last) in the theme's `icons/` or in an icon pack
+(`icons/<pack>/` in psboot's directory: every pack, or the ones the
+theme's `icons.packs` names), else its os-release `LOGO`, else a letter.
 
 ## Without UEFI
 
@@ -172,7 +202,7 @@ psboot started without UEFI and with the `uefi` plugin wraps the entry it
 boots the same way. The variables the OS sets are kept in the root's
 `boot/psboot/ubootefi.var`: psboot adds a unit to the entry's initrd that
 saves them at shutdown, and writes nothing to the root itself. An initrd
-without systemd needs `crates/psboot-build/src/efivars.sh` as the root's
+without systemd needs the `uefi` plugin's `usr/lib/psboot/efivars` as the root's
 `boot/psboot/init`.
 
 A UKI built on `stub/`'s psboot-stub (`STUB=` for psboot-build) takes the
@@ -201,6 +231,22 @@ newest stable release: the newest of its series, a new series from its .3 on
 or once its own series is end of life), and `psboot-build`
 (`crates/psboot-build`, whose first lines list its arguments) makes the
 images above from it or from a distribution's kernel.
+
+What the initramfs and each plugin hold is a set, a directory in
+`crates/psboot-build/sets`: `<name>/set` lists its modules and programs,
+and what is under `<name>/files/` goes in as it is. `SETS=<directory>`
+adds sets, or replaces the ones of the same name: a `.psb` with a
+machine's drivers, themes or pad profiles needs no change to psboot.
+
+```
+dir drivers/gpu/drm/amd    # modules: a directory under kernel/ and all below it
+files drivers/scsi         # the ones right in a directory
+module simpledrm           # one by name, wherever it is
+always hidp                # loaded whatever the devices
+bin WPA_SUPPLICANT usr/sbin/wpa_supplicant   # a program: the variable that names the file, where it goes
+```
+
+`base` and `base-<arch>` are the initramfs' own.
 
 `crates/psboot` is the binary and a library. Everything past finding roots,
 listing entries and kexec (`psboot-core`) is a `psboot::Plugin`: the cargo

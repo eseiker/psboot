@@ -6,7 +6,7 @@ use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use base64ct::{Base64, Encoding};
 use psboot_blk::root::{Disks, Sysfs};
 use psboot_core::cpio::{self, Entry};
-use serde_json::Value;
+use psboot_json::Json;
 use sha2::Digest;
 use std::fs::{self, File};
 use std::io;
@@ -145,7 +145,7 @@ pub struct Volume {
     pub uuid: String,
     pub label: String,
     hdr: Vec<u8>,
-    json: Option<Value>,
+    json: Option<Json>,
 }
 
 fn text(b: &[u8]) -> String {
@@ -171,7 +171,7 @@ impl Volume {
                 let size = be(&hdr, 8, 8) as usize;
                 let mut j = vec![0u8; size.checked_sub(4096).filter(|&n| n < 4 << 20)?];
                 f.read_exact_at(&mut j, 4096).ok()?;
-                (Some(serde_json::from_str(&text(&j)).ok()?), text(&hdr[24..72]))
+                (Some(Json::parse(&text(&j))?), text(&hdr[24..72]))
             }
             _ => return None,
         };
@@ -231,7 +231,7 @@ impl Volume {
         let Some(t) = self.unlock(pass)? else { return Ok(false) };
         let dev = dm::create(&self.name(), &[t])?;
         psboot_core::log!("{} is open as {}", self.dev.display(), dev.display());
-        KEYS.lock().unwrap().push((self.name(), self.dev.clone(), pass.to_vec()));
+        KEYS.lock().unwrap().push(Key { name: self.name(), dev: self.dev.clone(), pass: pass.to_vec() });
         Ok(true)
     }
 }
@@ -240,35 +240,53 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn unlock2(j: &Value, f: &File, pass: &[u8], sectors: u64, dev: &Path) -> io::Result<Option<dm::Target>> {
-    let num = |v: &Value| v.as_u64().or_else(|| v.as_str()?.parse().ok());
-    let n = |v: &Value, what: &str, r: RangeInclusive<u64>| within(num(v).ok_or_else(|| bad(what))?, r, what);
-    let b64 = |v: &Value| Base64::decode_vec(v.as_str().unwrap_or_default()).map_err(|_| bad("base64"));
-    let slots = j["keyslots"].as_object().ok_or_else(|| bad("keyslots"))?;
+/// The whole numbers below this are exact in a JSON number, which psboot-json has as a float.
+const EXACT: f64 = (1u64 << 53) as f64;
+
+/// A whole number: a JSON one below EXACT, or one in a string, as LUKS2 writes those of 64 bits.
+fn num(v: &Json) -> Option<u64> {
+    match v {
+        Json::Num(n) if n.fract() == 0.0 && (0.0..EXACT).contains(n) => Some(*n as u64),
+        Json::Str(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+fn unlock2(j: &Json, f: &File, pass: &[u8], sectors: u64, dev: &Path) -> io::Result<Option<dm::Target>> {
+    let n = |v: Option<&Json>, what: &str, r: RangeInclusive<u64>| {
+        within(v.and_then(num).ok_or_else(|| bad(what))?, r, what)
+    };
+    // One that may not be there; one that is there and no number is an error, with nothing put in its place.
+    let given = |v: Option<&Json>, what: &str| v.map(|v| num(v).ok_or_else(|| bad(what))).transpose();
+    let b64 = |v: Option<&str>| Base64::decode_vec(v.unwrap_or_default()).map_err(|_| bad("base64"));
+    let slots = j.obj("keyslots").ok_or_else(|| bad("keyslots"))?;
     // LUKS2 has 32 at most.
     for (id, s) in slots.iter().take(32) {
         // Priority 0: only when asked for by number.
-        if s["type"] != "luks2" || s["priority"].as_u64() == Some(0) {
+        if s.str("type") != Some("luks2") || s.num("priority") == Some(0.0) {
             continue;
         }
-        let Some(digest) = j["digests"].as_object().and_then(|d| {
-            d.values().find(|d| d["keyslots"].as_array().is_some_and(|k| k.iter().any(|k| k == id.as_str())))
-        }) else {
+        let Some(digest) = j
+            .obj("digests")
+            .and_then(|d| d.values().find(|d| d.list("keyslots").iter().any(|k| k.as_str() == Some(id.as_str()))))
+        else {
             continue;
         };
-        let (area, kdf, af) = (&s["area"], &s["kdf"], &s["af"]);
-        let mut k = vec![0u8; n(&area["key_size"], "area key_size", KEY)? as usize];
-        let salt = b64(&kdf["salt"])?;
-        match kdf["type"].as_str().unwrap_or_default() {
+        let part = |k: &str| s.get(k).unwrap_or(&Json::Null);
+        let (area, kdf, af) = (part("area"), part("kdf"), part("af"));
+        let mut k = vec![0u8; n(area.get("key_size"), "area key_size", KEY)? as usize];
+        let salt = b64(kdf.str("salt"))?;
+        match kdf.str("type").unwrap_or_default() {
             "pbkdf2" => {
-                let rounds = n(&kdf["iterations"], "iterations", 1..=ROUNDS)? as u32;
-                Hash::named(kdf["hash"].as_str().unwrap_or_default())?.pbkdf2(pass, &salt, rounds, &mut k)
+                let rounds = n(kdf.get("iterations"), "iterations", 1..=ROUNDS)? as u32;
+                Hash::named(kdf.str("hash").unwrap_or_default())?.pbkdf2(pass, &salt, rounds, &mut k)
             }
             t @ ("argon2i" | "argon2id") => {
                 let algo = if t == "argon2i" { argon2::Algorithm::Argon2i } else { argon2::Algorithm::Argon2id };
                 let most = MEMORY.min(psboot_core::meminfo("MemTotal").map_or(MEMORY, |m| m >> 10));
-                let memory = n(&kdf["memory"], "memory", 8..=most)?;
-                let (time, cpus) = (n(&kdf["time"], "time", 1..=WORK / memory)?, n(&kdf["cpus"], "cpus", 1..=64)?);
+                let memory = n(kdf.get("memory"), "memory", 8..=most)?;
+                let time = n(kdf.get("time"), "time", 1..=WORK / memory)?;
+                let cpus = n(kdf.get("cpus"), "cpus", 1..=64)?;
                 let params = argon2::Params::new(memory as u32, time as u32, cpus as u32, Some(k.len()))
                     .map_err(|e| bad(&e.to_string()))?;
                 argon2::Argon2::new(algo, argon2::Version::V0x13, params)
@@ -277,37 +295,38 @@ fn unlock2(j: &Value, f: &File, pass: &[u8], sectors: u64, dev: &Path) -> io::Re
             }
             t => return Err(bad(&format!("KDF {t} is not supported"))),
         }
-        let len = n(&s["key_size"], "key_size", KEY)? as usize;
-        let stripes = num(&af["stripes"]).ok_or_else(|| bad("stripes"))?;
-        let at = num(&area["offset"]).ok_or_else(|| bad("area offset"))?;
-        let cipher = area["encryption"].as_str().unwrap_or_default();
-        let mk = material(f, at, &k, cipher, len, stripes, Hash::named(af["hash"].as_str().unwrap_or_default())?)?;
+        let len = n(s.get("key_size"), "key_size", KEY)? as usize;
+        let stripes = af.get("stripes").and_then(num).ok_or_else(|| bad("stripes"))?;
+        let at = area.get("offset").and_then(num).ok_or_else(|| bad("area offset"))?;
+        let cipher = area.str("encryption").unwrap_or_default();
+        let mk = material(f, at, &k, cipher, len, stripes, Hash::named(af.str("hash").unwrap_or_default())?)?;
         // An empty digest would match whatever the key.
-        let want = b64(&digest["digest"])?;
+        let want = b64(digest.str("digest"))?;
         within(want.len() as u64, 20..=64, "digest")?;
         let mut d = vec![0u8; want.len()];
-        let rounds = n(&digest["iterations"], "digest iterations", 1..=ROUNDS)? as u32;
-        Hash::named(digest["hash"].as_str().unwrap_or_default())?.pbkdf2(&mk, &b64(&digest["salt"])?, rounds, &mut d);
+        let rounds = n(digest.get("iterations"), "digest iterations", 1..=ROUNDS)? as u32;
+        Hash::named(digest.str("hash").unwrap_or_default())?.pbkdf2(&mk, &b64(digest.str("salt"))?, rounds, &mut d);
         if d != want {
             continue;
         }
-        let seg = digest["segments"]
-            .as_array()
-            .and_then(|s| s.first()?.as_str())
-            .and_then(|id| j["segments"].get(id))
+        let seg = digest
+            .list("segments")
+            .first()
+            .and_then(Json::as_str)
+            .and_then(|id| j.get("segments")?.get(id))
             .ok_or_else(|| bad("segment"))?;
-        let off = num(&seg["offset"]).ok_or_else(|| bad("segment offset"))? / 512;
-        let sector = num(&seg["sector_size"]).unwrap_or(512);
-        let cipher = seg["encryption"].as_str().filter(|c| word(c) && [512, 1024, 2048, 4096].contains(&sector));
+        let off = seg.get("offset").and_then(num).ok_or_else(|| bad("segment offset"))? / 512;
+        let sector = given(seg.get("sector_size"), "segment sector_size")?.unwrap_or(512);
+        let cipher = seg.str("encryption").filter(|c| word(c) && [512, 1024, 2048, 4096].contains(&sector));
         let cipher = cipher.ok_or_else(|| bad("segment encryption or sector_size"))?;
-        let len = match seg["size"].as_str() {
+        let len = match seg.str("size") {
             Some("dynamic") => {
                 sectors.checked_sub(off).ok_or_else(|| bad("segment offset"))? / (sector / 512) * (sector / 512)
             }
-            _ => num(&seg["size"]).ok_or_else(|| bad("segment size"))? / 512,
+            _ => seg.get("size").and_then(num).ok_or_else(|| bad("segment size"))? / 512,
         };
-        let mut params =
-            format!("{cipher} {} {} {} {off}", hex(&mk), num(&seg["iv_tweak"]).unwrap_or(0), dev.display());
+        let tweak = given(seg.get("iv_tweak"), "segment iv_tweak")?.unwrap_or(0);
+        let mut params = format!("{cipher} {} {tweak} {} {off}", hex(&mk), dev.display());
         if sector != 512 {
             params += &format!(" 1 sector_size:{sector}");
         }
@@ -325,8 +344,14 @@ pub fn locked() -> Vec<Volume> {
     all.into_iter().filter(|v| !twice.contains(&v.uuid)).collect()
 }
 
-/// Passphrases that opened volumes: the volume's name, its device, the passphrase.
-static KEYS: Mutex<Vec<(String, PathBuf, Vec<u8>)>> = Mutex::new(vec![]);
+/// A passphrase that opened a volume, with the volume's name and its device.
+struct Key {
+    name: String,
+    dev: PathBuf,
+    pass: Vec<u8>,
+}
+
+static KEYS: Mutex<Vec<Key>> = Mutex::new(vec![]);
 
 /// The whole disks `dev` is on: a partition's, those under a mapped device.
 fn disks(dev: &Path, sys: &Path) -> Vec<String> {
@@ -355,20 +380,20 @@ pub fn with_keys(initrd: &Path, dev: &Path) -> io::Result<PathBuf> {
     let sys = Path::new("/sys/class/block");
     let on = disks(dev, sys);
     let keys = KEYS.lock().unwrap();
-    let keys: Vec<_> = keys.iter().filter(|(_, d, _)| disks(d, sys).iter().any(|x| on.contains(x))).collect();
+    let keys: Vec<_> = keys.iter().filter(|k| disks(&k.dev, sys).iter().any(|x| on.contains(x))).collect();
     if keys.is_empty() {
         return Ok(initrd.into());
     }
-    let mut b = fs::read(initrd)?;
-    b.resize(b.len().next_multiple_of(4), 0);
-    let names: Vec<String> = keys.iter().map(|(n, ..)| format!("etc/cryptsetup-keys.d/{n}.key")).collect();
+    let names: Vec<String> = keys.iter().map(|k| format!("etc/cryptsetup-keys.d/{}.key", k.name)).collect();
     let dirs = [Entry::new("etc", cpio::DIR | 0o755, &[]), Entry::new("etc/cryptsetup-keys.d", cpio::DIR | 0o700, &[])];
-    b.extend(cpio::write(
-        dirs.into_iter().chain(names.iter().zip(keys.iter()).map(|(n, (.., k))| Entry::new(n, cpio::FILE | 0o400, k))),
-    ));
+    // An archive starts at a multiple of 4.
+    let len = fs::metadata(initrd)?.len();
+    let mut more = vec![0; (len.next_multiple_of(4) - len) as usize];
+    let files = names.iter().zip(&keys).map(|(n, k)| Entry::new(n, cpio::FILE | 0o400, &k.pass));
+    more.extend(cpio::write(dirs.into_iter().chain(files)));
     let out = PathBuf::from("/tmp/psboot-initrd");
     fs::create_dir_all("/tmp")?;
-    fs::write(&out, b)?;
+    cpio::append_to(initrd, &more, &out)?;
     Ok(out)
 }
 
@@ -411,38 +436,200 @@ mod tests {
         assert!(Volume::read(&img).is_none());
 
         let key = Base64::encode_string(&[0; 32]);
-        let j = serde_json::json!({
-            "keyslots": {"0": {"type": "luks2", "key_size": 64, "af": {"hash": "sha256", "stripes": 4000},
-                "area": {"encryption": "aes-xts-plain64", "key_size": 64, "offset": "32768"},
-                "kdf": {"type": "pbkdf2", "hash": "sha256", "iterations": 1, "salt": key}}},
-            "digests": {"0": {"keyslots": ["0"], "segments": ["0"], "hash": "sha256", "iterations": 1, "salt": key,
-                "digest": key}},
-            "segments": {"0": {"offset": "0", "size": "dynamic", "encryption": "aes-xts-plain64"}}
-        });
+        let header = HEADER.replace("SALT", &key).replace("DIGEST", &key);
         let f = File::open(&img).unwrap();
-        let unlock2 = |at: &str, v: Value| {
-            let mut j = j.clone();
-            *j.pointer_mut(at).unwrap() = v;
+        let unlock2 = |at: &str, v: &str| {
+            let mut j = Json::parse(&header).unwrap();
+            set(&mut j, at, Some(v));
             unlock2(&j, &f, b"any", 2048, &img)
         };
-        assert!(unlock2("/keyslots/0/type", "luks2".into()).unwrap().is_none());
+        assert!(unlock2("keyslots/0/type", r#""luks2""#).unwrap().is_none());
+        let argon = |memory: u64, time: u64| {
+            format!(r#"{{"type": "argon2id", "salt": "{key}", "memory": {memory}, "time": {time}, "cpus": 1}}"#)
+        };
         for (at, bad) in [
-            ("/keyslots/0/af/stripes", Value::from(0)),
-            ("/digests/0/digest", "".into()),
-            ("/keyslots/0/key_size", 0.into()),
-            ("/keyslots/0/area/key_size", u64::MAX.into()),
-            ("/keyslots/0/kdf/iterations", u64::MAX.into()),
-            (
-                "/keyslots/0/kdf",
-                serde_json::json!({"type": "argon2id", "salt": key, "memory": 1u64 << 40, "time": 1, "cpus": 1}),
-            ),
-            (
-                "/keyslots/0/kdf",
-                serde_json::json!({"type": "argon2id", "salt": key, "memory": 64, "time": 1u64 << 40, "cpus": 1}),
-            ),
+            ("keyslots/0/af/stripes", "0"),
+            ("digests/0/digest", r#""""#),
+            ("keyslots/0/key_size", "0"),
+            ("keyslots/0/area/key_size", "65"),
+            ("keyslots/0/area/key_size", "18446744073709551615"),
+            ("keyslots/0/kdf/iterations", "268435457"),
+            ("keyslots/0/kdf/iterations", "18446744073709551615"),
+            ("keyslots/0/kdf", &argon(1 << 40, 1)),
+            ("keyslots/0/kdf", &argon(64, 1 << 40)),
         ] {
             assert!(unlock2(at, bad).is_err(), "{at}");
         }
+        fs::remove_file(&img).unwrap();
+    }
+
+    /// A LUKS2 header's JSON with one keyslot, less its salt and digest.
+    const HEADER: &str = r#"{
+        "keyslots": {"0": {"type": "luks2", "key_size": 64, "af": {"hash": "sha256", "stripes": 4000},
+            "area": {"encryption": "aes-xts-plain64", "key_size": 64, "offset": "32768"},
+            "kdf": {"type": "pbkdf2", "hash": "sha256", "iterations": 1, "salt": "SALT"}}},
+        "digests": {"0": {"keyslots": ["0"], "segments": ["0"], "hash": "sha256", "iterations": 1, "salt": "SALT",
+            "digest": "DIGEST"}},
+        "segments": {"0": {"offset": "0", "size": "dynamic", "encryption": "aes-xts-plain64"}}
+    }"#;
+
+    /// `j` with `v` at `path`, its keys with a / between; None takes what is there out.
+    fn set(j: &mut Json, path: &str, v: Option<&str>) {
+        let mut keys: Vec<&str> = path.split('/').collect();
+        let last = keys.pop().unwrap();
+        let mut at = j;
+        for k in keys {
+            let Json::Obj(m) = at else { panic!("{path}") };
+            at = m.get_mut(k).expect(path);
+        }
+        let Json::Obj(m) = at else { panic!("{path}") };
+        match v {
+            Some(v) => m.insert(last.into(), Json::parse(v).expect(v)),
+            None => m.remove(last),
+        };
+    }
+
+    /// JSON that cryptsetup would not write: a field missing or of another type, a number that is no u64, keys
+    /// that are no numbers, more nesting than there is stack for. An error or no keyslot, and nothing guessed.
+    #[test]
+    fn json() {
+        let img = std::env::temp_dir().join(format!("psboot-luks-json-{}", std::process::id()));
+        let read = |json: &str| {
+            let mut h = vec![0u8; 1 << 20];
+            h[..8].copy_from_slice(b"LUKS\xba\xbe\0\x02");
+            h[8..16].copy_from_slice(&(1u64 << 19).to_be_bytes());
+            h[168..171].copy_from_slice(b"a-1");
+            h[4096..4096 + json.len()].copy_from_slice(json.as_bytes());
+            fs::write(&img, h).unwrap();
+            Volume::read(&img)
+        };
+        let nest = |open: &str, close: &str, n: usize| format!("{}1{}", open.repeat(n), close.repeat(n));
+        assert!(read(&nest("[", "]", 64)).is_some());
+        for bad in [
+            &nest("[", "]", 65),
+            &nest("[", "]", 100_000),
+            &nest("{\"a\":", "}", 100_000),
+            "",
+            "{",
+            "{} x",
+            "\"\\ud800\"",
+        ] {
+            assert!(read(bad).is_none(), "{:.20}", bad);
+        }
+
+        // What "any" makes of a keyslot of zeros is the volume key.
+        let salt = Base64::encode_string(&[0; 32]);
+        fs::write(&img, vec![0u8; 1 << 20]).unwrap();
+        let f = File::open(&img).unwrap();
+        let (mut k, mut d) = ([0u8; 64], [0u8; 32]);
+        Hash::Sha256.pbkdf2(b"any", &[0; 32], 1, &mut k);
+        let mk = material(&f, 32768, &k, "aes-xts-plain64", 64, 4000, Hash::Sha256).unwrap();
+        Hash::Sha256.pbkdf2(&mk, &[0; 32], 1, &mut d);
+        let header = HEADER.replace("SALT", &salt).replace("DIGEST", &Base64::encode_string(&d));
+        for n in ["1e999", "-1e999", "1e-999"] {
+            assert!(read(&header.replace("4000", n)).is_none(), "{n}");
+        }
+        let v = read(&header).unwrap();
+        let f = File::open(&img).unwrap();
+        let unlock = |j: &Json| unlock2(j, &f, b"any", 2048, &img);
+        let params = |tweak: u64, off: u64, more: &str| {
+            format!("aes-xts-plain64 {} {tweak} {} {off}{more}", hex(&mk), img.display())
+        };
+        let t = unlock(v.json.as_ref().unwrap()).unwrap().unwrap();
+        assert_eq!((t.len, t.params), (2048, params(0, 0, "")));
+        assert!(unlock2(v.json.as_ref().unwrap(), &f, b"other", 2048, &img).unwrap().is_none());
+        let with = |at: &str, v: Option<&str>| {
+            let mut j = Json::parse(&header).unwrap();
+            set(&mut j, at, v);
+            unlock(&j)
+        };
+
+        for (at, bad) in [
+            ("keyslots", &[None, Some("[]"), Some("1")][..]),
+            ("keyslots/0/area", &[None, Some(r#""x""#)]),
+            ("keyslots/0/area/key_size", &[None, Some("true"), Some("null"), Some("-1"), Some("1.5"), Some("[64]")]),
+            ("keyslots/0/area/key_size", &[Some("1e3"), Some(r#""x""#)]),
+            ("keyslots/0/key_size", &[None, Some(r#""""#), Some("15"), Some("6.4e9"), Some("{}")]),
+            ("keyslots/0/kdf", &[None, Some("[]")]),
+            ("keyslots/0/kdf/type", &[None, Some("1"), Some(r#""scrypt""#)]),
+            ("keyslots/0/kdf/hash", &[None, Some("256"), Some(r#""md5""#)]),
+            ("keyslots/0/kdf/iterations", &[None, Some("0"), Some("-1"), Some("0.5"), Some("null"), Some(r#""x""#)]),
+            ("keyslots/0/kdf/iterations", &[Some("1e300"), Some("4294967297")]),
+            ("keyslots/0/kdf/salt", &[Some(r#""*""#)]),
+            ("keyslots/0/af", &[None, Some("4000")]),
+            ("keyslots/0/af/stripes", &[None, Some("3999"), Some("4000.5"), Some("true"), Some(r#""x""#)]),
+            ("keyslots/0/af/hash", &[None, Some("1")]),
+            ("keyslots/0/area/offset", &[None, Some("true"), Some("-32768"), Some("32768.5"), Some(r#""x""#)]),
+            ("keyslots/0/area/offset", &[Some("9007199254740993"), Some("1e300"), Some(r#""18446744073709551616""#)]),
+            ("keyslots/0/area/encryption", &[None, Some("1"), Some(r#""aes-cbc-essiv:sha256""#)]),
+            ("digests/0/digest", &[None, Some("1"), Some(r#""""#), Some(r#""*""#)]),
+            ("digests/0/iterations", &[None, Some("0"), Some("1.5"), Some(r#""x""#)]),
+            ("digests/0/hash", &[None, Some("1")]),
+            ("digests/0/salt", &[Some(r#""*""#)]),
+            ("digests/0/segments", &[None, Some("[]"), Some("[0]"), Some(r#""0""#), Some(r#"["1"]"#)]),
+            ("segments", &[None, Some("[]")]),
+            ("segments/0", &[Some("null"), Some(r#""x""#)]),
+            ("segments/0/offset", &[None, Some("true"), Some("-512"), Some("512.5"), Some(r#""x""#)]),
+            ("segments/0/offset", &[Some("9007199254740993"), Some("1e300"), Some(r#""2097152""#)]),
+            ("segments/0/size", &[None, Some("true"), Some("512.5"), Some("1e300"), Some(r#""x""#)]),
+            ("segments/0/sector_size", &[Some("0"), Some("513"), Some("8192"), Some("-512"), Some("512.5")]),
+            ("segments/0/sector_size", &[Some("true"), Some("null"), Some("1e300"), Some(r#""x""#)]),
+            ("segments/0/iv_tweak", &[Some("true"), Some("null"), Some("-1"), Some("1.5"), Some(r#""x""#)]),
+            ("segments/0/iv_tweak", &[Some("9007199254740993"), Some("1e300")]),
+            ("segments/0/encryption", &[None, Some("1"), Some(r#""""#), Some(r#""aes-xts-plain64 0 /dev/sda 0""#)]),
+        ] {
+            for &bad in bad {
+                assert!(with(at, bad).is_err(), "{at} {bad:?}");
+            }
+        }
+
+        for (at, bad) in [
+            ("keyslots", &[Some("{}")][..]),
+            ("keyslots/0", &[Some("1"), Some("{}")]),
+            ("keyslots/0/type", &[None, Some("1"), Some(r#""reencrypt""#)]),
+            ("keyslots/0/priority", &[Some("0")]),
+            ("keyslots/0/kdf/salt", &[None, Some("1")]),
+            ("digests", &[None, Some("[]"), Some("{}")]),
+            ("digests/0", &[Some("1")]),
+            ("digests/0/keyslots", &[None, Some("[]"), Some("[0]"), Some(r#""0""#), Some(r#"["1"]"#)]),
+            ("digests/0/salt", &[None, Some("1")]),
+            ("digests/0/digest", &[Some(&format!("\"{salt}\""))]),
+        ] {
+            for &bad in bad {
+                assert!(with(at, bad).unwrap().is_none(), "{at} {bad:?}");
+            }
+        }
+
+        for (at, good, len, want) in [
+            ("keyslots/0/priority", "2", 2048, params(0, 0, "")),
+            ("keyslots/0/area/key_size", r#""64""#, 2048, params(0, 0, "")),
+            ("keyslots/0/area/offset", "32768", 2048, params(0, 0, "")),
+            ("segments/0/offset", r#""4096""#, 2040, params(0, 8, "")),
+            ("segments/0/offset", "1048576", 0, params(0, 2048, "")),
+            ("segments/0/size", r#""4096""#, 8, params(0, 0, "")),
+            ("segments/0/size", "9007199254740991", (1 << 44) - 1, params(0, 0, "")),
+            ("segments/0/size", r#""18446744073709551615""#, u64::MAX / 512, params(0, 0, "")),
+            ("segments/0/sector_size", "512", 2048, params(0, 0, "")),
+            ("segments/0/sector_size", "4096", 2048, params(0, 0, " 1 sector_size:4096")),
+            ("segments/0/iv_tweak", r#""18446744073709551615""#, 2048, params(u64::MAX, 0, "")),
+            ("segments/0/iv_tweak", "7", 2048, params(7, 0, "")),
+        ] {
+            let t = with(at, Some(good)).unwrap().expect(at);
+            assert_eq!((t.len, t.params), (len, want), "{at} {good}");
+        }
+
+        // A keyslot or a segment is the one its digest names, whatever the name; of keyslots, the first 32.
+        let named = |slot: &str, by: &str, more: usize| {
+            let more: String = (0..more).map(|i| format!(r#""{i:02}": {{"type": "luks2"}}, "#)).collect();
+            let h = header
+                .replace(r#""keyslots": {"0""#, &format!(r#""keyslots": {{{more}"{slot}""#))
+                .replace(r#""keyslots": ["0"]"#, &format!(r#""keyslots": ["{by}"]"#))
+                .replace(r#""0": {"offset""#, r#""": {"offset""#)
+                .replace(r#""segments": ["0"]"#, r#""segments": [""]"#);
+            unlock(&Json::parse(&h).unwrap()).unwrap().is_some()
+        };
+        assert!(named("x", "x", 0) && named("-1", "-1", 0) && !named("x", "0", 0) && !named("0", "00", 0));
+        assert!(named("x", "x", 31) && !named("x", "x", 32));
         fs::remove_file(&img).unwrap();
     }
 
@@ -512,9 +699,9 @@ mod tests {
                 Some(j) => unlock2(j, &f, b"wrong", sectors, &img),
             };
             assert!(wrong.unwrap().is_none(), "{name}");
-            for (key, bad) in [("sector_size", "0".into()), ("encryption", "aes-xts-plain64 0 /dev/sda 0".into())] {
-                let Some(mut j) = v.json.clone().filter(|_| name == "luks2-pbkdf2") else { continue };
-                j["segments"]["0"][key] = bad;
+            for (key, bad) in [("sector_size", r#""0""#), ("encryption", r#""aes-xts-plain64 0 /dev/sda 0""#)] {
+                let Some(mut j) = Volume::read(&img).unwrap().json.filter(|_| name == "luks2-pbkdf2") else { continue };
+                set(&mut j, &format!("segments/0/{key}"), Some(bad));
                 assert!(unlock2(&j, &f, pass.as_bytes(), sectors, &img).is_err(), "{name}: {key}");
             }
         }

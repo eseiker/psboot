@@ -1,0 +1,12 @@
+# Nintendo's: A, on the right, picks, as on a Switch.
+id 057e:*
+south A 0x131
+east B 0x130
+north X
+west Y
+l1 L
+r1 R
+l2 ZL
+r2 ZR
+select -
+start +

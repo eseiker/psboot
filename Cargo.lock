@@ -93,12 +93,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "boot-loader-spec"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3939f197939bd26bd97b3a28cd4c868fb330ce24302221b111830cc77bf52c8"
-
-[[package]]
 name = "bytemuck"
 version = "1.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -602,16 +596,17 @@ dependencies = [
 name = "psboot-build"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "psboot-core",
  "psboot-efi",
  "psboot-sig",
+ "psboot-ui",
 ]
 
 [[package]]
 name = "psboot-core"
 version = "0.1.0"
 dependencies = [
- "boot-loader-spec",
  "flate2",
  "libc",
  "psboot-blk",
@@ -629,7 +624,7 @@ dependencies = [
  "pbkdf2",
  "psboot-blk",
  "psboot-core",
- "serde_json",
+ "psboot-json",
  "sha1",
  "sha2",
 ]

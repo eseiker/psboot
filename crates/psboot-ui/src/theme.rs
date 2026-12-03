@@ -1,4 +1,4 @@
-//! Themes: `<name>.theme=` or the name in /etc/psboot/theme picks
+//! Themes: `psboot.theme=` or the name in /etc/psboot/theme picks
 //! /usr/share/psboot/themes/<name>/theme.toml; what it leaves out is the
 //! built-in theme's. Icons for an entry's ids come from the theme's
 //! `icons/`, then the packs it names in /usr/share/psboot/icons, then the
@@ -64,7 +64,7 @@ impl Default for Theme {
 fn parse(text: &str) -> HashMap<String, String> {
     let mut section = String::new();
     let mut out = HashMap::new();
-    for l in text.lines().map(|l| l.trim()) {
+    for l in text.lines().map(str::trim) {
         if let Some(s) = l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             section = s.trim().to_string();
         } else if let Some((k, v)) = l.split_once('=') {
@@ -79,6 +79,18 @@ fn parse(text: &str) -> HashMap<String, String> {
     out
 }
 
+/// The icon packs of `named` ("a, b"), in that order; every one there is, by name, when it names none.
+fn packs(named: &str) -> Vec<PathBuf> {
+    let dir = Path::new("/").join(SHARE).join("icons");
+    let named: Vec<&str> = named.split([',', ' ']).filter(|p| !p.is_empty() && !p.contains('/')).collect();
+    if !named.is_empty() {
+        return named.iter().map(|p| dir.join(p)).collect();
+    }
+    let mut all: Vec<PathBuf> = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    all.sort();
+    all
+}
+
 fn color(s: &str) -> Option<u32> {
     u32::from_str_radix(s.strip_prefix('#')?, 16).ok().filter(|_| s.len() == 7)
 }
@@ -88,13 +100,14 @@ impl Theme {
     pub fn load() -> Theme {
         let want = option("theme");
         let want = want.or_else(|| fs::read_to_string("/etc/psboot/theme").ok().map(|s| s.trim().to_string()));
-        let Some(want) = want.filter(|w| !w.is_empty() && !w.contains('/')) else { return Theme::default() };
+        let plain = || Theme { icons: packs(""), ..Theme::default() };
+        let Some(want) = want.filter(|w| !w.is_empty() && !w.contains('/')) else { return plain() };
         let dir = Path::new("/").join(SHARE).join("themes").join(&want);
         match fs::read_to_string(dir.join("theme.toml")) {
             Ok(t) => Theme::from_dir(&t, &dir),
             Err(e) => {
                 log!("theme {want}: {e}");
-                Theme::default()
+                plain()
             }
         }
     }
@@ -128,16 +141,7 @@ impl Theme {
         t.icon = num("layout.icon").unwrap_or(t.icon).clamp(48.0, 320.0);
         t.title = get("layout.title").map_or(t.title, |v| v == "true");
         t.fonts = file("fonts.regular").map(|r| (r.clone(), file("fonts.bold").unwrap_or(r)));
-        t.icons = [dir.join("icons")]
-            .into_iter()
-            .chain(
-                get("icons.packs")
-                    .unwrap_or_default()
-                    .split([',', ' '])
-                    .filter(|p| !p.is_empty() && !p.contains('/'))
-                    .map(|p| Path::new("/").join(SHARE).join("icons").join(p)),
-            )
-            .collect();
+        t.icons = [dir.join("icons")].into_iter().chain(packs(get("icons.packs").unwrap_or_default())).collect();
         t
     }
 
@@ -224,7 +228,7 @@ mod tests {
         assert_eq!((b.icon, b.vignette, b.image), (150.0, 0.45, None));
         assert_eq!(Theme::from_dir("[background]\nimage = \"icons/fedora.png\"\n", &dir).image.unwrap(), b"png");
         assert!(Theme::from_dir("[background]\nimage = \"icons/../icons/fedora.png\"\n", &dir).image.is_none());
-        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let ids = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
         assert_eq!(t.icon(&ids(&["bazzite", "fedora"])).unwrap(), b"png");
         assert!(t.icon(&ids(&["network"])).unwrap().starts_with(b"<svg"));
         assert!(t.icon(&ids(&["arch"])).is_none());

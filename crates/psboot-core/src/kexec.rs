@@ -1,10 +1,12 @@
 //! kexec_file_load; PSBOOT_KEXEC names a kexec-tools stand-in for tests.
-use std::ffi::CString;
+use crate::disk::{sys_mount, umount};
+use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 
 // The libc crate has no SYS_kexec_file_load for musl on arm64.
 #[cfg(target_arch = "aarch64")]
@@ -41,17 +43,15 @@ pub fn load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
 /// Whether the kernel is locked down, as Secure Boot makes it: kexec then
 /// loads only kernels signed by a key it trusts.
 pub fn locked_down() -> bool {
-    let p = Path::new("/sys/kernel/security/lockdown");
+    static LOCKED: OnceLock<bool> = OnceLock::new();
+    *LOCKED.get_or_init(read_lockdown)
+}
+
+fn read_lockdown() -> bool {
+    const AT: &CStr = c"/sys/kernel/security";
+    let p = Path::new(crate::text(AT)).join("lockdown");
     if !p.exists() {
-        unsafe {
-            libc::mount(
-                c"securityfs".as_ptr(),
-                c"/sys/kernel/security".as_ptr(),
-                c"securityfs".as_ptr(),
-                0,
-                std::ptr::null(),
-            )
-        };
+        let _ = sys_mount(Some(c"securityfs"), AT, Some(c"securityfs"), 0, None);
     }
     std::fs::read_to_string(p).is_ok_and(|s| !s.contains("[none]"))
 }
@@ -59,7 +59,7 @@ pub fn locked_down() -> bool {
 /// Does not return when it works. `before` runs once the kernel is loaded.
 pub fn exec(kernel: &Path, initrd: &Path, cmdline: &str, before: &dyn Fn()) -> io::Result<()> {
     load(kernel, initrd, cmdline)?;
-    crate::disk::umount(c"/mnt");
+    umount(crate::MNT_C);
     before();
     if let Ok(k) = std::env::var("PSBOOT_KEXEC") {
         Command::new(&k).arg("-e").status()?;

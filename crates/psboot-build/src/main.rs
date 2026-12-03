@@ -11,15 +11,15 @@
 //! else psboot reads it from the disk; UKIFY_ARGS: more ukify arguments (signing); STUB=<stub/'s psboot-stub.efi> for the UKI
 //! in place of systemd-stub (it takes the initrd a loader gives too), without ukify unless signing; WPA_SUPPLICANT=<static
 //! wpa_supplicant> (build/hostap.sh) for the wifi plugin; UBOOT_SHIM=<uboot-shim> (uefi/build.sh) for the uefi one;
-//! PSBOOT_FILES=<libpsboot_files.so> for the files one, PSBOOT_HTTPS=<libpsboot_https.so> for the https one. With
-//! UKIFY_ARGS' --secureboot-private-key the plugins are signed with it: under Secure Boot psboot takes programs only
-//! from signed ones.
+//! PSBOOT_FILES=<libpsboot_files.so> for the files one, PSBOOT_HTTPS=<libpsboot_https.so> for the https one;
+//! SETS=<directory of sets, beside or in place of sets/'s>. With UKIFY_ARGS' --secureboot-private-key the plugins are
+//! signed with it: under Secure Boot psboot takes programs only from signed ones.
 //! psboot-build sign <key.pem> <plugin.psb>...: signs plugins, with a key in db or the MOK list.
 //! psboot-build kernel <vmlinuz> <out>: arm64's plain Image, which U-Boot's booti and QEMU's -kernel take.
 use psboot_core::cpio::{self, Entry};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -28,141 +28,90 @@ type Result<T = ()> = std::result::Result<T, String>;
 /// Path, mode, bytes.
 type Files = Vec<(String, u32, Vec<u8>)>;
 
-/// A feature's modules: directories or files under kernel/, and
-/// the ones it loads whatever the devices.
+/// The sets that come with psboot-build: their files' paths under sets/, and bytes.
+const SETS: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/sets.rs"));
+
+/// What a plugin, or the initramfs itself (`base`, and `base-<arch>`), is made of: `<name>/set` says which
+/// modules and programs, and what is under `<name>/files/` goes in as it is.
+#[derive(Default)]
 struct Set {
-    name: &'static str,
-    dirs: &'static [&'static str],
-    always: &'static [&'static str],
+    name: String,
+    /// Modules under kernel/: a directory and all below it (or the module of that name), the ones right in a
+    /// directory, and ones by name wherever they are.
+    dirs: Vec<String>,
+    flat: Vec<String>,
+    named: Vec<String>,
+    /// The ones it loads whatever the devices.
+    always: Vec<String>,
     /// Programs: the variable naming the file, and where it goes.
-    bins: &'static [(&'static str, &'static str)],
-    /// Files that come with psboot: where they go, and their bytes.
-    files: &'static [(&'static str, &'static [u8])],
+    bins: Vec<(String, String)>,
+    files: Vec<(String, Vec<u8>)>,
 }
 
-const BASE: &[&str] = &[
-    "drivers/ata",
-    "drivers/block",
-    "drivers/hid",
-    "drivers/input/keyboard",
-    "drivers/input/serio",
-    "drivers/md",
-    "drivers/mmc",
-    "drivers/nvme",
-    "drivers/pci/controller",
-    "drivers/thunderbolt",
-    "drivers/usb/host",
-    "drivers/usb/storage",
-    "drivers/virtio",
-    "fs/btrfs",
-    "fs/efivarfs",
-    "fs/ext4",
-    "fs/fat",
-    "fs/nls",
-    "fs/xfs",
-    "crypto",
-];
-// Laptop touchpads: PS/2 and I2C HID behind the SoC's I2C.
-const BASE_X86: &[&str] = &["arch/x86/crypto", "drivers/i2c/busses", "drivers/input/mouse"];
-// Boards: their USB, PHYs, clocks, power and buses.
-const BASE_ARM: &[&str] = &[
-    "arch/arm64/crypto",
-    "drivers/clk",
-    "drivers/gpio",
-    "drivers/i2c",
-    "drivers/mfd",
-    "drivers/phy",
-    "drivers/pinctrl",
-    "drivers/power",
-    "drivers/regulator",
-    "drivers/reset",
-    "drivers/soc",
-    "drivers/usb/chipidea",
-    "drivers/usb/dwc2",
-    "drivers/usb/dwc3",
-    "drivers/usb/musb",
-    "drivers/usb/phy",
-];
-const FEATURES: &[Set] = &[
-    Set { name: "bt", dirs: &["drivers/bluetooth", "net/bluetooth"], always: &["hidp"], bins: &[], files: &[] },
-    // Wired: the common PC and board adapters, USB ones and VMs'; all of drivers/net/ethernet is 15 MB.
-    Set {
-        name: "net",
-        dirs: &[
-            "drivers/net/ethernet/aquantia",
-            "drivers/net/ethernet/broadcom/genet",
-            "drivers/net/ethernet/broadcom/tg3",
-            "drivers/net/ethernet/cadence",
-            "drivers/net/ethernet/freescale/fec",
-            "drivers/net/ethernet/intel/e1000",
-            "drivers/net/ethernet/intel/e1000e",
-            "drivers/net/ethernet/intel/igb",
-            "drivers/net/ethernet/intel/igc",
-            "drivers/net/ethernet/realtek",
-            "drivers/net/ethernet/stmicro",
-            "drivers/net/usb",
-            "drivers/net/virtio_net",
-            "net/packet",
-        ],
-        always: &["af_packet"],
-        bins: &[],
-        files: &[],
-    },
-    // Wi-Fi: the common PC, USB and board chips' drivers, and wpa_supplicant.
-    Set {
-        name: "wifi",
-        dirs: &[
-            "drivers/net/wireless/ath/ath9k",
-            "drivers/net/wireless/ath/ath10k",
-            "drivers/net/wireless/ath/ath11k",
-            "drivers/net/wireless/broadcom/brcm80211",
-            "drivers/net/wireless/intel/iwlwifi",
-            "drivers/net/wireless/mediatek/mt76",
-            "drivers/net/wireless/realtek/rtl8xxxu",
-            "drivers/net/wireless/realtek/rtw88",
-            "drivers/net/wireless/realtek/rtw89",
-            "drivers/net/wireless/virtual/mac80211_hwsim",
-            "net/mac80211",
-            "net/wireless",
-        ],
-        always: &[],
-        bins: &[("WPA_SUPPLICANT", "usr/sbin/wpa_supplicant")],
-        files: &[],
-    },
-    // The file browser in the Advanced menu and ISO boot: a plugin (plugins/files), exFAT and ISO 9660.
-    Set {
-        name: "files",
-        dirs: &["fs/exfat", "fs/isofs"],
-        always: &[],
-        bins: &[("PSBOOT_FILES", "usr/lib/psboot/plugins/files.so")],
-        files: &[],
-    },
-    // https:// for network boot: a plugin (plugins/https).
-    Set {
-        name: "https",
-        dirs: &[],
-        always: &[],
-        bins: &[("PSBOOT_HTTPS", "usr/lib/psboot/plugins/https.so")],
-        files: &[],
-    },
-    // UEFI for kernels started without it: U-Boot behind a bzImage header (uefi/build.sh).
-    Set {
-        name: "uefi",
-        dirs: &[],
-        always: &[],
-        bins: &[("UBOOT_SHIM", "usr/lib/psboot/uboot-shim")],
-        files: &[("usr/lib/psboot/efivars", include_bytes!("efivars.sh"))],
-    },
-];
+impl Set {
+    /// Lines of `dir <path>`, `files <path>`, `module <name>`, `always <module>` and `bin <VARIABLE> <path>`;
+    /// `#` starts a comment.
+    fn parse(name: &str, text: &str) -> Result<Set> {
+        let mut s = Set { name: name.into(), ..Default::default() };
+        for l in text.lines() {
+            let words: Vec<&str> = l.split('#').next().unwrap_or_default().split_whitespace().collect();
+            match words[..] {
+                [] => {}
+                ["dir", d] => s.dirs.push(d.into()),
+                ["files", d] => s.flat.push(d.into()),
+                ["module", m] => s.named.push(m.into()),
+                ["always", m] => s.always.push(m.into()),
+                ["bin", var, to] => s.bins.push((var.into(), to.into())),
+                _ => return Err(format!("{name}/set: {l}")),
+            }
+        }
+        Ok(s)
+    }
 
-/// Base modules by name: SCSI's own (not its many host drivers) and the
-/// firmware's framebuffer for the menu.
-fn base_file(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or_default();
-    let scsi = path.strip_prefix("kernel/drivers/scsi/").is_some_and(|r| !r.contains('/'));
-    let fb = path.starts_with("kernel/drivers/gpu/drm/")
-        && ["efidrm.", "simpledrm.", "vesadrm.", "ofdrm."].iter().any(|p| name.starts_with(p));
-    scsi || fb
+    /// Whether a module, as modules.dep names it, is one of its own.
+    fn has(&self, m: &str) -> bool {
+        let Some(m) = m.strip_prefix("kernel/") else { return false };
+        let (dir, file) = m.rsplit_once('/').unwrap_or(("", m));
+        let below = |d: &String| m.strip_prefix(d.as_str()).is_some_and(|r| r.starts_with('/') || r.starts_with(".ko"));
+        self.dirs.iter().any(below)
+            || self.flat.iter().any(|d| d == dir)
+            || self.named.iter().any(|n| file.split('.').next() == Some(n))
+    }
+}
+
+/// Every set: the ones that come with psboot-build, and `SETS=<directory>`'s in place of or beside them.
+fn sets() -> Result<Vec<Set>> {
+    let mut all: BTreeMap<String, Vec<u8>> = SETS.iter().map(|(p, b)| (p.to_string(), b.to_vec())).collect();
+    let dir = env("SETS");
+    for e in fs::read_dir(&dir).into_iter().flatten().flatten().filter(|_| !dir.is_empty()) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        all.retain(|p, _| !p.starts_with(&format!("{name}/")));
+        let mut todo = vec![e.path()];
+        while let Some(p) = todo.pop() {
+            if p.is_dir() {
+                todo.extend(fs::read_dir(&p).map_err(|e| format!("{}: {e}", p.display()))?.flatten().map(|e| e.path()));
+            } else {
+                let rel = p.strip_prefix(&dir).unwrap().to_string_lossy().into_owned();
+                all.insert(rel, fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?);
+            }
+        }
+    }
+    let mut sets: Vec<Set> = vec![];
+    for (p, b) in all {
+        let (name, rest) = p.split_once('/').ok_or(format!("{p}: not in a set"))?;
+        if sets.last().is_none_or(|s| s.name != name) {
+            sets.push(Set { name: name.into(), ..Default::default() });
+        }
+        let s = sets.last_mut().unwrap();
+        match rest.strip_prefix("files/") {
+            Some(to) => s.files.push((to.into(), b)),
+            None if rest == "set" => {
+                *s = Set { files: std::mem::take(&mut s.files), ..Set::parse(name, &String::from_utf8_lossy(&b))? }
+            }
+            None => return Err(format!("{p}: neither the set nor one of its files")),
+        }
+    }
+    Ok(sets)
 }
 
 fn main() -> ExitCode {
@@ -219,11 +168,15 @@ fn env(k: &str) -> String {
 
 fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     let arch = Some(env("ARCH")).filter(|a| !a.is_empty()).unwrap_or_else(|| std::env::consts::ARCH.into());
-    let (base_arch, efi) = match arch.as_str() {
-        "x86_64" => (BASE_X86, "x64"),
-        "aarch64" => (BASE_ARM, "aa64"),
+    let efi = match arch.as_str() {
+        "x86_64" => "x64",
+        "aarch64" => "aa64",
         a => return Err(format!("no {a}")),
     };
+    // The initramfs' own sets, and the plugins'.
+    let (base_sets, features): (Vec<Set>, Vec<Set>) = sets()?.into_iter().partition(|s| s.name.starts_with("base"));
+    let base_sets: Vec<&Set> =
+        base_sets.iter().filter(|s| s.name == "base" || s.name == format!("base-{arch}")).collect();
     let tree = Path::new(tree);
     let mods_root = ["usr/lib/modules", "lib/modules"]
         .iter()
@@ -235,7 +188,7 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     let out = Path::new(out);
     fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let with: Vec<String> = env("WITH").split(',').filter(|s| !s.is_empty()).map(String::from).collect();
-    if let Some(w) = with.iter().find(|w| !FEATURES.iter().any(|f| f.name == *w)) {
+    if let Some(w) = with.iter().find(|w| !features.iter().any(|f| f.name == **w)) {
         return Err(format!("no feature {w}"));
     }
 
@@ -243,147 +196,11 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
         run(Command::new("depmod").arg("-b").arg(mods_root.parent().unwrap().parent().unwrap()).arg(&kver))?;
     }
     let dep = fs::read_to_string(kdir.join("modules.dep")).map_err(|e| e.to_string())?;
-    let deps: BTreeMap<&str, Vec<&str>> =
-        dep.lines().filter_map(|l| l.split_once(':')).map(|(m, d)| (m, d.split_whitespace().collect())).collect();
-    let closure = |want: &dyn Fn(&str) -> bool| -> BTreeSet<&str> {
-        let mut set = BTreeSet::new();
-        let mut todo: Vec<&str> = deps.keys().copied().filter(|m| want(m)).collect();
-        while let Some(m) = todo.pop() {
-            if set.insert(m) {
-                todo.extend(deps.get(m).into_iter().flatten().copied());
-            }
-        }
-        set
-    };
-    let under = |dirs: &[&str], m: &str| {
-        dirs.iter().any(|d| m.starts_with(&format!("kernel/{d}/")) || m.starts_with(&format!("kernel/{d}.ko")))
-    };
-    let base = closure(&|m| under(BASE, m) || under(base_arch, m) || base_file(m));
-
+    let mods = modules(&dep, &base_sets, &features);
     let w = scratch()?;
-    let m = w.join("lib/modules").join(&kver);
-    // Each file of the image: in the base, or in a plugin.
-    let mut files: BTreeMap<PathBuf, Option<&str>> = BTreeMap::new();
-    let mut add = |rel: &str, what: Option<&'static str>, b: &[u8]| -> Result {
-        let p = w.join(rel);
-        fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
-        fs::write(&p, b).map_err(|e| format!("{}: {e}", p.display()))?;
-        files.insert(p, what);
-        Ok(())
-    };
-    let firmware = env("FIRMWARE") == "1";
-    let fw_dir = ["usr/lib/firmware", "lib/firmware"].iter().map(|d| tree.join(d)).find(|d| d.is_dir());
-    let mut sizes = vec![];
-    for set in [None].into_iter().chain(FEATURES.iter().map(Some)) {
-        let (mods, what) = match set {
-            None => (base.clone(), None),
-            Some(s) => {
-                let mut c = closure(&|m| under(s.dirs, m));
-                c.retain(|m| !base.contains(m));
-                (c, Some(s.name))
-            }
-        };
-        let mut wanted_fw = BTreeSet::new();
-        for rel in &mods {
-            let ko = unpack(&kdir.join(rel))?;
-            let name = rel.trim_end_matches(".zst").trim_end_matches(".xz").trim_end_matches(".gz");
-            add(&format!("lib/modules/{kver}/{name}"), what, &ko)?;
-            wanted_fw.extend(firmware_names(&ko));
-        }
-        if let (Some(s), true, Some(fw)) = (set, firmware, &fw_dir) {
-            for f in &wanted_fw {
-                for ext in ["", ".zst", ".xz"] {
-                    if let Ok(b) = fs::read(fw.join(format!("{f}{ext}"))) {
-                        add(&format!("lib/firmware/{f}{ext}"), Some(s.name), &b)?;
-                        break;
-                    }
-                }
-            }
-        }
-        // One that is only a program, without it.
-        if let Some(s) = set.filter(|s| s.dirs.is_empty() && s.bins.iter().all(|(v, _)| env(v).is_empty())) {
-            eprintln!("{}: no {}, no plugin", s.name, s.bins.iter().map(|b| b.0).collect::<Vec<_>>().join(", "));
-            continue;
-        }
-        if let Some(s) = set {
-            add(&format!("etc/psboot/features/{}", s.name), Some(s.name), (s.always.join("\n") + "\n").as_bytes())?;
-            for (var, to) in s.bins {
-                match env(var) {
-                    f if f.is_empty() => eprintln!("{}: no {var}, no {to}", s.name),
-                    f => add(to, Some(s.name), &fs::read(&f).map_err(|e| format!("{f}: {e}"))?)?,
-                }
-            }
-            for (to, b) in s.files {
-                add(to, Some(s.name), b)?;
-            }
-        }
-        sizes.push((what.unwrap_or("base"), mods.len()));
-    }
-    for f in ["modules.builtin", "modules.builtin.modinfo", "modules.order"] {
-        if let Ok(b) = fs::read(kdir.join(f)) {
-            add(&format!("lib/modules/{kver}/{f}"), None, &b)?;
-        }
-    }
-    run(Command::new("depmod").arg("-b").arg(&w).arg(&kver))?;
-    for e in fs::read_dir(&m).map_err(|e| e.to_string())?.flatten() {
-        if e.file_name().to_string_lossy().starts_with("modules.") {
-            files.insert(e.path(), None);
-        }
-    }
+    let (files, sizes) = stage(&w, tree, &kdir, &kver, &mods)?;
+    let (entries, plugins) = lists(&w, &files, &with, psboot)?;
 
-    // The base: busybox, psboot, init, the base's modules and every module's index.
-    let busybox = Some(env("BUSYBOX")).filter(|b| !b.is_empty()).or_else(|| {
-        std::env::split_paths(&env("PATH"))
-            .map(|d| d.join("busybox"))
-            .find(|p| p.exists())
-            .map(|p| p.display().to_string())
-    });
-    let busybox = busybox.ok_or("no busybox")?;
-    let read = |p: &str| fs::read(p).map_err(|e| format!("{p}: {e}"));
-    let (bb, ps) = (read(&busybox)?, read(psboot)?);
-    let mut entries: Files = ["bin", "dev", "proc", "sys", "mnt", "tmp", "lib", "lib/modules"]
-        .iter()
-        .map(|d| (d.to_string(), cpio::DIR | 0o755, vec![]))
-        .collect();
-    entries.push(("sbin".into(), cpio::LINK | 0o777, b"bin".to_vec()));
-    entries.push(("bin/busybox".into(), cpio::FILE | 0o755, bb));
-    entries.push(("bin/psboot".into(), cpio::FILE | 0o755, ps));
-    entries.push(("init".into(), cpio::FILE | 0o755, INIT.as_bytes().to_vec()));
-    let mut plugins: BTreeMap<&str, Files> = BTreeMap::new();
-    for (p, what) in &files {
-        let rel = p.strip_prefix(&w).unwrap().to_string_lossy().into_owned();
-        let b = fs::read(p).map_err(|e| e.to_string())?;
-        let mut dirs = vec![];
-        let mut d = Path::new(&rel).parent();
-        while let Some(x) = d.filter(|x| !x.as_os_str().is_empty()) {
-            dirs.push((x.to_string_lossy().into_owned(), cpio::DIR | 0o755, vec![]));
-            d = x.parent();
-        }
-        let list = match what {
-            Some(f) if !with.iter().any(|x| x == f) => plugins.entry(f).or_default(),
-            _ => &mut entries,
-        };
-        for x in dirs.into_iter().rev() {
-            if !list.iter().any(|e| e.0 == x.0) {
-                list.push(x);
-            }
-        }
-        let mode = if rel.starts_with("usr/sbin/") { 0o755 } else { 0o644 };
-        list.push((rel, cpio::FILE | mode, b));
-    }
-    let pack = |list: &Files, to: &Path| -> Result {
-        let c = cpio::write(list.iter().map(|(n, m, b)| Entry::new(n, *m, b)));
-        let mut z = Command::new("zstd")
-            .args(["-q", "-19", "-T0", "-c"])
-            .stdin(Stdio::piped())
-            .stdout(fs::File::create(to).map_err(|e| e.to_string())?)
-            .spawn()
-            .map_err(|e| format!("zstd: {e}"))?;
-        z.stdin.take().unwrap().write_all(&c).map_err(|e| e.to_string())?;
-        run_wait(z)?;
-        println!("{}: {} KiB", to.display(), fs::metadata(to).map_or(0, |m| m.len() / 1024));
-        Ok(())
-    };
     let name = Some(env("NAME")).filter(|n| !n.is_empty()).unwrap_or(format!("psboot-{arch}"));
     let initrd = out.join(format!("{name}.initrd"));
     pack(&entries, &initrd)?;
@@ -405,6 +222,179 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     }
     let _ = fs::remove_dir_all(&w);
 
+    let pe = kernel(&arch, tree, &kdir, &kver, out)?;
+    uki(efi, &kver, &pe, &initrd, cmdline, &ukify_args, &out.join(format!("{name}.efi")))
+}
+
+/// The base's modules (None) and each feature's, with the ones modules.dep (`dep`) says they need.
+fn modules<'a>(dep: &'a str, base: &[&Set], features: &'a [Set]) -> Vec<(Option<&'a Set>, BTreeSet<&'a str>)> {
+    let deps: BTreeMap<&str, Vec<&str>> =
+        dep.lines().filter_map(|l| l.split_once(':')).map(|(m, d)| (m, d.split_whitespace().collect())).collect();
+    let closure = |want: &dyn Fn(&str) -> bool| -> BTreeSet<&str> {
+        let mut set = BTreeSet::new();
+        let mut todo: Vec<&str> = deps.keys().copied().filter(|m| want(m)).collect();
+        while let Some(m) = todo.pop() {
+            if set.insert(m) {
+                todo.extend(deps.get(m).into_iter().flatten().copied());
+            }
+        }
+        set
+    };
+    // A plugin's own are not the base's, though in one of its directories.
+    let base = closure(&|m| base.iter().any(|s| s.has(m)) && !features.iter().any(|s| s.has(m)));
+    let mut all = vec![];
+    for s in features {
+        let mut c = closure(&|m| s.has(m));
+        c.retain(|m| !base.contains(m));
+        all.push((Some(s), c));
+    }
+    all.insert(0, (None, base));
+    all
+}
+
+/// Each file of the image, and whether it is the base's (None) or a feature's.
+type Staged<'a> = BTreeMap<PathBuf, Option<&'a str>>;
+
+/// The image's files under `w`: each set's modules unpacked (with FIRMWARE=1 a feature's firmware from the tree),
+/// its programs and files, and the modules' indexes. With them, how many modules each set has.
+fn stage<'a>(
+    w: &Path,
+    tree: &Path,
+    kdir: &Path,
+    kver: &str,
+    mods: &[(Option<&'a Set>, BTreeSet<&str>)],
+) -> Result<(Staged<'a>, Vec<(&'a str, usize)>)> {
+    let m = w.join("lib/modules").join(kver);
+    let mut files: Staged = BTreeMap::new();
+    let mut add = |rel: &str, what, b: &[u8]| -> Result {
+        let p = w.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
+        fs::write(&p, b).map_err(|e| format!("{}: {e}", p.display()))?;
+        files.insert(p, what);
+        Ok(())
+    };
+    let firmware = env("FIRMWARE") == "1";
+    let fw_dir = ["usr/lib/firmware", "lib/firmware"].iter().map(|d| tree.join(d)).find(|d| d.is_dir());
+    let mut sizes = vec![];
+    for (set, mods) in mods {
+        let what = set.map(|s| s.name.as_str());
+        let mut wanted_fw = BTreeSet::new();
+        for rel in mods {
+            let ko = unpack(&kdir.join(rel))?;
+            let name = rel.trim_end_matches(".zst").trim_end_matches(".xz").trim_end_matches(".gz");
+            add(&format!("lib/modules/{kver}/{name}"), what, &ko)?;
+            wanted_fw.extend(firmware_names(&ko));
+        }
+        if let (Some(_), true, Some(fw)) = (set, firmware, &fw_dir) {
+            for f in &wanted_fw {
+                for ext in ["", ".zst", ".xz"] {
+                    if let Ok(b) = fs::read(fw.join(format!("{f}{ext}"))) {
+                        add(&format!("lib/firmware/{f}{ext}"), what, &b)?;
+                        break;
+                    }
+                }
+            }
+        }
+        // One that is a program and no modules, without it.
+        let no_bin = |s: &&Set| !s.bins.is_empty() && s.bins.iter().all(|(v, _)| env(v).is_empty());
+        if let Some(s) = set.filter(|_| mods.is_empty()).filter(no_bin) {
+            eprintln!(
+                "{}: no {}, no plugin",
+                s.name,
+                s.bins.iter().map(|b| b.0.as_str()).collect::<Vec<_>>().join(", ")
+            );
+            continue;
+        }
+        if let Some(s) = set {
+            add(&format!("etc/psboot/features/{}", s.name), what, (s.always.join("\n") + "\n").as_bytes())?;
+            for (var, to) in &s.bins {
+                match env(var) {
+                    f if f.is_empty() => eprintln!("{}: no {var}, no {to}", s.name),
+                    f => add(to, what, &fs::read(&f).map_err(|e| format!("{f}: {e}"))?)?,
+                }
+            }
+            for (to, b) in &s.files {
+                add(to, what, b)?;
+            }
+        }
+        sizes.push((what.unwrap_or("base"), mods.len()));
+    }
+    for f in ["modules.builtin", "modules.builtin.modinfo", "modules.order"] {
+        if let Ok(b) = fs::read(kdir.join(f)) {
+            add(&format!("lib/modules/{kver}/{f}"), None, &b)?;
+        }
+    }
+    run(Command::new("depmod").arg("-b").arg(w).arg(kver))?;
+    for e in fs::read_dir(&m).map_err(|e| e.to_string())?.flatten() {
+        if e.file_name().to_string_lossy().starts_with("modules.") {
+            files.insert(e.path(), None);
+        }
+    }
+    Ok((files, sizes))
+}
+
+/// The initramfs' list (busybox, psboot, init, the base's files and those of the features in `with`: every
+/// module's index is the base's), and each other feature's, its plugin.
+fn lists<'a>(w: &Path, files: &Staged<'a>, with: &[String], psboot: &str) -> Result<(Files, BTreeMap<&'a str, Files>)> {
+    let busybox = Some(env("BUSYBOX")).filter(|b| !b.is_empty()).or_else(|| {
+        std::env::split_paths(&env("PATH"))
+            .map(|d| d.join("busybox"))
+            .find(|p| p.exists())
+            .map(|p| p.display().to_string())
+    });
+    let busybox = busybox.ok_or("no busybox")?;
+    let read = |p: &str| fs::read(p).map_err(|e| format!("{p}: {e}"));
+    let (bb, ps) = (read(&busybox)?, read(psboot)?);
+    let mut entries: Files = ["bin", "dev", "proc", "sys", "mnt", "tmp", "lib", "lib/modules"]
+        .iter()
+        .map(|d| (d.to_string(), cpio::DIR | 0o755, vec![]))
+        .collect();
+    entries.push(("sbin".into(), cpio::LINK | 0o777, b"bin".to_vec()));
+    entries.push(("bin/busybox".into(), cpio::FILE | 0o755, bb));
+    entries.push(("bin/psboot".into(), cpio::FILE | 0o755, ps));
+    entries.push(("init".into(), cpio::FILE | 0o755, INIT.as_bytes().to_vec()));
+    let mut plugins: BTreeMap<&str, Files> = BTreeMap::new();
+    for (p, what) in files {
+        let rel = p.strip_prefix(w).unwrap().to_string_lossy().into_owned();
+        let b = fs::read(p).map_err(|e| e.to_string())?;
+        let mut dirs = vec![];
+        let mut d = Path::new(&rel).parent();
+        while let Some(x) = d.filter(|x| !x.as_os_str().is_empty()) {
+            dirs.push((x.to_string_lossy().into_owned(), cpio::DIR | 0o755, vec![]));
+            d = x.parent();
+        }
+        let list = match what {
+            Some(f) if !with.iter().any(|x| x == f) => plugins.entry(f).or_default(),
+            _ => &mut entries,
+        };
+        for x in dirs.into_iter().rev() {
+            if !list.iter().any(|e| e.0 == x.0) {
+                list.push(x);
+            }
+        }
+        let mode = if rel.starts_with("usr/sbin/") { 0o755 } else { 0o644 };
+        list.push((rel, cpio::FILE | mode, b));
+    }
+    Ok((entries, plugins))
+}
+
+/// `list` as a cpio archive, zstd, at `to`.
+fn pack(list: &Files, to: &Path) -> Result {
+    let c = cpio::write(list.iter().map(|(n, m, b)| Entry::new(n, *m, b)));
+    let mut z = Command::new("zstd")
+        .args(["-q", "-19", "-T0", "-c"])
+        .stdin(Stdio::piped())
+        .stdout(fs::File::create(to).map_err(|e| e.to_string())?)
+        .spawn()
+        .map_err(|e| format!("zstd: {e}"))?;
+    z.stdin.take().unwrap().write_all(&c).map_err(|e| e.to_string())?;
+    run_wait(z)?;
+    println!("{}: {} KiB", to.display(), fs::metadata(to).map_or(0, |m| m.len() / 1024));
+    Ok(())
+}
+
+/// The tree's kernel as `psboot-<arch>.linux` in `out`; returns the one a UKI is made of.
+fn kernel(arch: &str, tree: &Path, kdir: &Path, kver: &str, out: &Path) -> Result<PathBuf> {
     let vmlinuz = [kdir.join("vmlinuz"), tree.join(format!("boot/vmlinuz-{kver}"))]
         .into_iter()
         .find(|p| p.exists())
@@ -415,7 +405,11 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     // systemd-stub takes an EFI zboot image as it is.
     let mut head = [0u8; 8];
     fs::File::open(&vmlinuz).and_then(|mut f| f.read_exact(&mut head)).map_err(|e| e.to_string())?;
-    let pe = if &head[4..8] == b"zimg" { vmlinuz } else { linux };
+    Ok(if &head[4..8] == b"zimg" { vmlinuz } else { linux })
+}
+
+/// The UKI at `to`, of the kernel `pe` and `initrd`: on STUB without ukify, unless UKIFY_ARGS (signing) are given.
+fn uki(efi: &str, kver: &str, pe: &Path, initrd: &Path, cmdline: &str, ukify_args: &str, to: &Path) -> Result {
     // Under Secure Boot, the stub ignores load options when the UKI has a command line; a signed one needs its own,
     // locked down: psboot's kernel has no distribution's patch that does it under Secure Boot.
     let cmdline = match (ukify_args.contains("--secureboot-"), cmdline) {
@@ -425,20 +419,20 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     };
     let cmdline = cmdline.as_str();
     let osrel = format!("ID=psboot\nNAME=psboot\nPRETTY_NAME=\"psboot ({kver})\"\n");
-    let (stub, uki) = (env("STUB"), out.join(format!("{name}.efi")));
+    let stub = env("STUB");
     if !stub.is_empty() && ukify_args.is_empty() {
         let read = |p: &Path| fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
-        let (linux, initrd) = (read(&pe)?, read(&initrd)?);
+        let (linux, initrd) = (read(pe)?, read(initrd)?);
         let mut parts = vec![(".osrel", osrel.as_bytes())];
         if !cmdline.is_empty() {
             parts.push((".cmdline", cmdline.as_bytes()));
         }
         parts.extend([(".initrd", &initrd[..]), (".linux", &linux[..])]);
         let b = psboot_core::uki::build(&read(Path::new(&stub))?, &parts).map_err(|e| format!("{stub}: {e}"))?;
-        return fs::write(&uki, b).map_err(|e| format!("{}: {e}", uki.display()));
+        return fs::write(to, b).map_err(|e| format!("{}: {e}", to.display()));
     }
     let mut u = Command::new("ukify");
-    u.args(["build", "--efi-arch", efi, "--linux"]).arg(&pe).arg("--initrd").arg(&initrd);
+    u.args(["build", "--efi-arch", efi, "--linux"]).arg(pe).arg("--initrd").arg(initrd);
     if !stub.is_empty() {
         u.args(["--stub", &stub]);
     }
@@ -447,7 +441,7 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     }
     // A kernel signed on its own would start without the UKI's command line, not locked down.
     u.arg("--os-release").arg(osrel).arg("--no-sign-kernel");
-    u.args(ukify_args.split_whitespace()).arg("--output").arg(uki);
+    u.args(ukify_args.split_whitespace()).arg("--output").arg(to);
     run(u.stdout(Stdio::null()))
 }
 
@@ -478,22 +472,26 @@ fn run_wait(mut c: std::process::Child) -> Result {
 
 /// A module uncompressed, for busybox's modprobe.
 fn unpack(p: &Path) -> Result<Vec<u8>> {
-    let b = fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
-    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or_default();
-    if ext == "ko" {
-        return Ok(b);
+    let at = |e: io::Error| format!("{}: {e}", p.display());
+    let read = || fs::read(p).map_err(at);
+    match p.extension().and_then(|e| e.to_str()).unwrap_or_default() {
+        "ko" => read(),
+        "zst" => psboot_core::unzstd(&read()?, u64::MAX).map_err(at),
+        "gz" => {
+            let mut ko = vec![];
+            flate2::read::MultiGzDecoder::new(&read()?[..]).read_to_end(&mut ko).map_err(at)?;
+            Ok(ko)
+        }
+        // No crate of psboot's reads it.
+        "xz" => {
+            let o = Command::new("xz").args(["-d", "-c"]).arg(p).output().map_err(|e| format!("xz: {e}"))?;
+            if !o.status.success() {
+                return Err(format!("xz -d {}: {}", p.display(), o.status));
+            }
+            Ok(o.stdout)
+        }
+        _ => Err(format!("{}: unknown compression", p.display())),
     }
-    let tool = match ext {
-        "zst" => "zstd",
-        "xz" => "xz",
-        "gz" => "gzip",
-        _ => return Err(format!("{}: unknown compression", p.display())),
-    };
-    let o = Command::new(tool).args(["-d", "-c"]).arg(p).output().map_err(|e| format!("{tool}: {e}"))?;
-    if !o.status.success() {
-        return Err(format!("{tool} -d {}: {}", p.display(), o.status));
-    }
-    Ok(o.stdout)
 }
 
 /// `firmware=` of a module's .modinfo.
@@ -536,12 +534,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pads() {
+        let all = sets().unwrap();
+        let pad = all.iter().find(|s| s.name == "pad").unwrap();
+        assert_eq!(pad.files.len(), 4);
+        for (to, b) in &pad.files {
+            assert!(
+                to.starts_with("usr/share/psboot/pads/") && psboot_ui::pad::add(std::str::from_utf8(b).unwrap()),
+                "{to}"
+            );
+        }
+    }
+
+    /// What zstd, gzip and xz make of a module is the module again, as their -d has it.
+    #[test]
+    fn unpacks() {
+        let dir = scratch().unwrap();
+        // What packs well, then what does not.
+        let mut ko = b"\x7fELF\0license=GPL\0firmware=rtl_bt/a.bin\0".repeat(4000);
+        let mut x = 1u32;
+        ko.extend((0..200_000).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        }));
+        let plain = dir.join("m.ko");
+        fs::write(&plain, &ko).unwrap();
+        assert!(unpack(&plain).unwrap() == ko);
+        for (tool, ext) in [("zstd", "zst"), ("gzip", "gz"), ("xz", "xz")] {
+            let Ok(o) = Command::new(tool).arg("-c").arg(&plain).output() else { continue };
+            let p = dir.join(format!("m.ko.{ext}"));
+            // A file may be one frame after another.
+            fs::write(&p, [&o.stdout[..], &o.stdout].concat()).unwrap();
+            assert!(unpack(&p).unwrap() == [&ko[..], &ko].concat(), "{ext}");
+            fs::write(&p, &o.stdout[..o.stdout.len() / 2]).unwrap();
+            assert!(unpack(&p).is_err(), "{ext}");
+        }
+        assert!(unpack(&dir.join("m.ko.bz2")).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn modinfo() {
         assert_eq!(firmware_names(b"\0license=GPL\0firmware=rtl_bt/a.bin\0firmware=b\0x"), ["rtl_bt/a.bin", "b"]);
-        assert!(base_file("kernel/drivers/scsi/sd_mod.ko.xz"));
-        assert!(!base_file("kernel/drivers/scsi/qla2xxx/qla2xxx.ko.xz"));
-        assert!(base_file("kernel/drivers/gpu/drm/tiny/simpledrm.ko.zst"));
-        assert!(!base_file("kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko.zst"));
+    }
+
+    #[test]
+    fn set() {
+        let all = sets().unwrap();
+        let base = all.iter().find(|s| s.name == "base").unwrap();
+        for m in [
+            "kernel/drivers/scsi/sd_mod.ko.xz",
+            "kernel/drivers/gpu/drm/tiny/simpledrm.ko.zst",
+            "kernel/drivers/hid/hid-sony.ko",
+            "kernel/crypto/xts.ko",
+            "kernel/fs/nls/nls_utf8.ko",
+        ] {
+            assert!(base.has(m), "{m}");
+        }
+        for m in [
+            "kernel/drivers/scsi/qla2xxx/qla2xxx.ko.xz",
+            "kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko.zst",
+            "kernel/drivers/hidden/x.ko",
+            "kernel/fs/nls_other/x.ko",
+            "updates/drivers/ata/x.ko",
+        ] {
+            assert!(!base.has(m), "{m}");
+        }
+        let pad = all.iter().find(|s| s.name == "pad").unwrap();
+        assert!(pad.has("kernel/drivers/hid/hid-sony.ko") && !pad.has("kernel/drivers/hid/hid-sony-x.ko"));
+        let s = Set::parse("x", "dir a/b # c\nalways m\nbin V usr/sbin/v\n").unwrap();
+        assert_eq!(
+            (s.dirs, s.always, s.bins),
+            (vec!["a/b".to_string()], vec!["m".to_string()], vec![("V".into(), "usr/sbin/v".into())])
+        );
+        assert!(Set::parse("x", "dir\n").is_err() && Set::parse("x", "file a b\n").is_err());
     }
 
     #[test]

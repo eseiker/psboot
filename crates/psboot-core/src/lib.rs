@@ -12,6 +12,7 @@ pub mod kexec;
 pub mod modules;
 pub mod uki;
 
+use std::ffi::CStr;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -19,7 +20,20 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 /// Where a root is mounted while it is looked at.
-pub const MNT: &str = "/mnt";
+pub const MNT_C: &CStr = c"/mnt";
+/// [`MNT_C`] as text.
+pub const MNT: &str = text(MNT_C);
+
+/// Where efivarfs is.
+pub(crate) const EFIVARS: &CStr = c"/sys/firmware/efi/efivars";
+
+/// A mount point as text: each is named once, as mount(2) takes it.
+pub(crate) const fn text(at: &CStr) -> &str {
+    match at.to_str() {
+        Ok(s) => s,
+        Err(_) => panic!("a mount point that is not text"),
+    }
+}
 
 /// Where themes and icon packs are, from the initramfs, plugins or psboot's directory ([`home`]).
 pub const SHARE: &str = "usr/share/psboot";
@@ -47,7 +61,7 @@ pub fn option(key: &str) -> Option<String> {
 
 fn option_in(s: &str, key: &str) -> Option<String> {
     s.split_whitespace().rev().find_map(|a| {
-        let (k, v) = a.split_once('=')?;
+        let (k, Some(v)) = config::key_value(a) else { return None };
         (k.strip_prefix("psboot.")? == key).then(|| v.to_string())
     })
 }
@@ -60,9 +74,9 @@ pub fn cmdline() -> String {
 
 /// The part of [`cmdline`] that whoever started psboot gave it.
 pub fn kernel_cmdline() -> String {
-    let own =
-        std::env::var("PSBOOT_CMDLINE").unwrap_or_else(|_| fs::read_to_string("/proc/cmdline").unwrap_or_default());
-    own.trim().to_string()
+    static PROC: OnceLock<String> = OnceLock::new();
+    let proc = || PROC.get_or_init(|| fs::read_to_string("/proc/cmdline").unwrap_or_default()).clone();
+    std::env::var("PSBOOT_CMDLINE").unwrap_or_else(|_| proc()).trim().to_string()
 }
 
 /// A regular file opened to read: a link on a disk may lead to a FIFO or a device, which is an error, not a wait.
@@ -78,6 +92,22 @@ pub fn read_all(r: impl Read, cap: u64) -> io::Result<Vec<u8>> {
         return Err(io::Error::other(format!("more than {cap} bytes")));
     }
     Ok(b)
+}
+
+/// Every zstd frame of `b`, as zstd -d gives them; an error past `cap` bytes. A frame's checksum is not checked.
+pub fn unzstd(mut b: &[u8], cap: u64) -> io::Result<Vec<u8>> {
+    use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+    let mut out = vec![];
+    while !b.is_empty() {
+        match ruzstd::decoding::StreamingDecoder::new(&mut b) {
+            Ok(frame) => out.extend(read_all(frame, cap - out.len() as u64)?),
+            Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame { length, .. })) => {
+                b = b.get(length as usize..).ok_or(io::ErrorKind::UnexpectedEof)?
+            }
+            Err(e) => return Err(io::Error::other(e)),
+        }
+    }
+    Ok(out)
 }
 
 /// A small file of a disk that is not trusted: a regular file, not a link, of at most `cap` bytes.
@@ -104,16 +134,8 @@ pub fn room() -> u64 {
 
 /// Mounts efivarfs, unless it is (it has variables).
 pub fn efivarfs() {
-    if fs::read_dir("/sys/firmware/efi/efivars").is_ok_and(|mut d| d.next().is_some()) {
+    if fs::read_dir(text(EFIVARS)).is_ok_and(|mut d| d.next().is_some()) {
         return;
     }
-    unsafe {
-        libc::mount(
-            c"efivarfs".as_ptr(),
-            c"/sys/firmware/efi/efivars".as_ptr(),
-            c"efivarfs".as_ptr(),
-            0,
-            std::ptr::null(),
-        )
-    };
+    let _ = disk::sys_mount(Some(c"efivarfs"), EFIVARS, Some(c"efivarfs"), 0, None);
 }

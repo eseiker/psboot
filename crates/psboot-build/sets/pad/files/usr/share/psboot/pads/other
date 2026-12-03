@@ -1,0 +1,12 @@
+# Any other pad, by where its buttons are.
+id *
+south A
+east B
+north Y
+west X
+l1 L1
+r1 R1
+l2 L2
+r2 R2
+select Select
+start Start

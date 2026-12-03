@@ -2,27 +2,35 @@
 //! console; input from evdev (keyboards, game pads by cable or Bluetooth,
 //! mice, touchpads).
 #![allow(clippy::too_many_arguments)]
-use osk::{Osk, Press};
+use osk::Osk;
 use pointer::{Act, Cursor};
 pub use psboot_core::icon::Look;
 use psboot_core::{log, option};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::ops::{Deref, DerefMut};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
+use turn::Turn;
 
 mod fb;
 mod gfx;
 mod icons;
 mod kms;
+pub mod line;
 mod look;
 mod osk;
+pub mod pad;
 mod pointer;
 pub mod theme;
+mod turn;
+mod typing;
+
+pub use typing::{Console, Edited, ask, ask_text, edit, edit_entry};
 
 const TTY: &str = "/dev/tty0";
 const KDFONTOP: libc::Ioctl = 0x4b72;
@@ -46,10 +54,12 @@ pub enum Choice {
     /// One of the small icons in the corner.
     Tool(usize),
     Shell,
-    /// Esc or circle, when [`choose`] was asked to go back.
+    /// Esc, or a pad's button for it, when [`choose`] was asked to go back.
     Back,
     /// An entry's options, to change before it boots.
     Edit(usize),
+    /// [`Menu::news`] said so: what was picked then, and the seconds left of the countdown.
+    News(usize, Option<u64>),
 }
 
 /// The menu's modules, loading in the background.
@@ -102,6 +112,12 @@ fn serial() -> bool {
 }
 
 static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// The machine's panel is mounted turned: the menu is drawn turned by `degrees` clockwise (90, 180 or 270),
+/// where `psboot.rotate=` does not say.
+pub fn rotate(degrees: u16) {
+    turn::TOLD.store(degrees, Ordering::Relaxed);
+}
 
 pub fn quiet(on: bool) {
     if QUIET.swap(on, Ordering::Relaxed) != on {
@@ -165,7 +181,7 @@ enum Key {
 /// Linux input event codes.
 fn key(kind: u16, code: u16, value: i32) -> Option<Key> {
     match (kind, code, value) {
-        // EV_ABS ABS_HAT0Y: the DualSense's d-pad.
+        // EV_ABS ABS_HAT0X and Y: a pad's d-pad.
         (3, 0x11, -1) => Some(Key::Up),
         (3, 0x11, 1) => Some(Key::Down),
         (3, 0x10, -1) => Some(Key::Left),
@@ -180,14 +196,14 @@ fn key(kind: u16, code: u16, value: i32) -> Option<Key> {
             106 | 0x223 => Key::Right,
             102 | 104 => Key::First,
             107 | 109 => Key::Last,
-            // Enter, keypad Enter, cross, options.
-            28 | 96 | 0x130 | 0x13b => Key::Boot,
-            // C, square.
-            46 | 0x134 => Key::Shell,
-            // E, triangle.
-            18 | 0x133 => Key::Edit,
-            // Esc, circle, Back.
-            1 | 0x131 | 158 => Key::Back,
+            // Enter, keypad Enter.
+            28 | 96 | pad::SOUTH | pad::START => Key::Boot,
+            // C.
+            46 | pad::WEST => Key::Shell,
+            // E.
+            18 | pad::NORTH => Key::Edit,
+            // Esc, Back.
+            1 | 158 | pad::EAST => Key::Back,
             _ => Key::Other,
         }),
         _ => None,
@@ -216,66 +232,82 @@ struct Dev {
     file: File,
     kind: pointer::Kind,
     track: pointer::Track,
+    /// Its profile, of [`Inputs`]', when it is a game pad.
+    pad: Option<usize>,
 }
 
-/// Keys from a terminal on a serial console.
-fn term_keys(b: &[u8]) -> Vec<Key> {
-    let mut out = vec![];
-    let mut i = 0;
-    while i < b.len() {
-        let k = match &b[i..] {
-            [0x1b, b'[' | b'O', c, ..] => {
-                i += 2;
-                match c {
-                    b'A' => Key::Up,
-                    b'B' => Key::Down,
-                    b'C' => Key::Right,
-                    b'D' => Key::Left,
-                    b'H' => Key::First,
-                    b'F' => Key::Last,
-                    _ => Key::Other,
-                }
-            }
-            [b'\r' | b'\n', ..] => Key::Boot,
-            [b'c', ..] => Key::Shell,
-            [b'e', ..] => Key::Edit,
-            [0x1b] => Key::Back,
-            _ => Key::Other,
-        };
-        out.push(k);
-        i += 1;
+/// What a key of a terminal on the serial console is in the menu.
+fn term_key(k: line::Key) -> Key {
+    use line::Key as T;
+    match k {
+        T::Up => Key::Up,
+        T::Down => Key::Down,
+        T::Left => Key::Left,
+        T::Right => Key::Right,
+        T::Home | T::PageUp => Key::First,
+        T::End | T::PageDown => Key::Last,
+        T::Enter => Key::Boot,
+        T::Char('c') => Key::Shell,
+        T::Char('e') => Key::Edit,
+        T::Esc => Key::Back,
+        _ => Key::Other,
     }
-    out
 }
 
-/// The serial console, read a key at a time, and how it was before.
-struct Term(File, libc::termios);
+/// A terminal read a key at a time, without echo, until dropped.
+struct Raw(libc::c_int, libc::termios);
 
-impl Term {
-    fn open() -> Option<Term> {
-        let f = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open("/dev/console").ok()?;
+impl Raw {
+    /// None when `fd` is no terminal.
+    fn on(fd: libc::c_int) -> Option<Raw> {
         let mut t: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::tcgetattr(f.as_raw_fd(), &mut t) } != 0 {
+        if unsafe { libc::tcgetattr(fd, &mut t) } != 0 {
             return None;
         }
         let mut raw = t;
-        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
-        raw.c_iflag &= !libc::ICRNL;
-        unsafe { libc::tcsetattr(f.as_raw_fd(), libc::TCSANOW, &raw) };
-        Some(Term(f, t))
+        // Ctrl-c, Ctrl-s and Ctrl-v are keys like the others.
+        raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN);
+        raw.c_iflag &= !(libc::ICRNL | libc::IXON);
+        (raw.c_cc[libc::VMIN], raw.c_cc[libc::VTIME]) = (1, 0);
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) };
+        Some(Raw(fd, t))
     }
 }
 
-impl Drop for Term {
+impl Drop for Raw {
     fn drop(&mut self) {
-        unsafe { libc::tcsetattr(self.0.as_raw_fd(), libc::TCSANOW, &self.1) };
+        unsafe { libc::tcsetattr(self.0, libc::TCSANOW, &self.1) };
     }
 }
 
-/// Event devices, and the serial console's keys for the menu.
-struct Inputs(Vec<Dev>, Option<Term>);
+/// The serial console's keys.
+struct Term {
+    /// First: dropped before the file is closed.
+    _raw: Raw,
+    file: File,
+    keys: line::Decoder,
+}
+
+impl Term {
+    fn open() -> Option<Term> {
+        let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open("/dev/console").ok()?;
+        Some(Term { _raw: Raw::on(file.as_raw_fd())?, file, keys: Default::default() })
+    }
+}
+
+/// Event devices, the serial console's keys for the menu, and the pads' profiles.
+struct Inputs(Vec<Dev>, Option<Term>, Vec<pad::Profile>);
 
 impl Inputs {
+    fn new(term: Option<Term>) -> Inputs {
+        Inputs(vec![], term, pad::profiles())
+    }
+
+    /// The profile of the pad that came last.
+    fn pad(&self) -> Option<&pad::Profile> {
+        self.0.iter().rev().find_map(|d| d.pad).map(|i| &self.2[i])
+    }
+
     /// Opens event devices it does not have yet; true when there were new ones.
     fn scan(&mut self) -> bool {
         let mut new = false;
@@ -289,7 +321,8 @@ impl Inputs {
             if let Ok(f) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&p) {
                 // Keys stay out of the console underneath.
                 unsafe { libc::ioctl(f.as_raw_fd(), EVIOCGRAB, 1) };
-                self.0.push(Dev { path: p, kind: pointer::kind(&f), file: f, track: Default::default() });
+                let (kind, pad) = (pointer::kind(&f), pad::find(&self.2, &f));
+                self.0.push(Dev { path: p, kind, file: f, track: Default::default(), pad });
                 new = true;
             }
         }
@@ -297,25 +330,27 @@ impl Inputs {
     }
 
     /// Keys typed on the serial console.
-    fn term(&mut self) -> Vec<Key> {
+    fn term(&mut self) -> Vec<line::Key> {
+        let Some(t) = &mut self.1 else { return vec![] };
         let mut b = [0u8; 64];
-        match &mut self.1 {
-            Some(t) => t.0.read(&mut b).map_or(vec![], |n| term_keys(&b[..n])),
-            None => vec![],
+        match t.file.read(&mut b) {
+            Ok(n @ 1..) => t.keys.feed(&b[..n]),
+            // Nothing came after what it waits on: an Esc was the key, not the start of an arrow's.
+            _ => t.keys.flush(),
         }
     }
 
-    /// Type, code, value; and what they did to the cursor.
+    /// Type, code, value, a pad's keys as its profile has them; and what they did to the cursor.
     fn events(&mut self, wait: Duration, cur: &mut Cursor) -> (Vec<(u16, u16, i32)>, Vec<Act>) {
         let mut fds: Vec<_> = self
             .0
             .iter()
             .map(|d| &d.file)
-            .chain(self.1.as_ref().map(|t| &t.0))
+            .chain(self.1.as_ref().map(|t| &t.file))
             .map(|f| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 })
             .collect();
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, wait.as_millis() as _) };
-        let (mut out, mut acts) = (vec![], vec![]);
+        let (mut out, mut acts, profiles) = (vec![], vec![], &self.2);
         self.0.retain_mut(|d| {
             let mut b = [0u8; 24 * 32];
             match d.file.read(&mut b) {
@@ -324,7 +359,11 @@ impl Inputs {
                         let u = |i: usize| u16::from_ne_bytes([e[i], e[i + 1]]);
                         let ev = (u(16), u(18), i32::from_ne_bytes(e[20..24].try_into().unwrap()));
                         acts.extend(cur.event(d.kind, &mut d.track, ev));
-                        out.push(ev);
+                        out.extend(match (d.pad, ev) {
+                            (Some(p), (1, code, v)) => profiles[p].key(code).map(|c| (1, c, v)),
+                            (None, (kind, code, _)) if pad::stray(kind, code) => None,
+                            _ => Some(ev),
+                        });
                     }
                     true
                 }
@@ -335,7 +374,24 @@ impl Inputs {
     }
 }
 
-fn draw(tty: &mut File, title: &str, items: &[Item], sel: usize, left: Option<u64>, notes: &[String], back: bool) {
+/// A key, and the pad's button at `place` when it has one.
+fn or(pad: Option<&pad::Profile>, key: &str, place: &str) -> String {
+    match pad.map(|p| p.name(place)).filter(|n| !n.is_empty()) {
+        Some(n) => format!("{key} or {n}"),
+        None => key.to_string(),
+    }
+}
+
+fn draw(
+    tty: &mut File,
+    pad: Option<&pad::Profile>,
+    title: &str,
+    items: &[Item],
+    sel: usize,
+    left: Option<u64>,
+    notes: &[String],
+    back: bool,
+) {
     let (rows, cols) = size(tty);
     let w = cols.saturating_sub(4).max(20);
     let room = rows.saturating_sub(10 + notes.len()).max(1);
@@ -349,12 +405,13 @@ fn draw(tty: &mut File, title: &str, items: &[Item], sel: usize, left: Option<u6
         s += &format!("  {mark}{line}\x1b[0m\x1b[K\n");
     }
     s += "\x1b[K\n";
+    let or = |key: &str, place: &str| or(pad, key, place);
     let keys = if back {
-        "Arrows: choose   Enter or cross: pick   Esc or circle: back"
-    } else if items.get(sel).is_some_and(|i| i.edit) {
-        "Arrows: choose   Enter, cross or options: boot   e or triangle: edit   c or square: commands"
+        format!("Arrows: choose   {}: pick   {}: back", or("Enter", "south"), or("Esc", "east"))
     } else {
-        "Arrows: choose   Enter, cross or options: boot   c or square: commands"
+        let edit = items.get(sel).is_some_and(|i| i.edit).then(|| format!("   {}: edit", or("e", "north")));
+        let (boot, commands) = (or("Enter", "south"), or("c", "west"));
+        format!("Arrows: choose   {boot}: boot{}   {commands}: commands", edit.unwrap_or_default())
     };
     s += &fit(&format!("  {keys}"), cols);
     s += "\x1b[K\n\x1b[K\n";
@@ -390,36 +447,46 @@ impl Pixels {
         }
     }
 
-    fn show(&mut self, c: &gfx::Canvas) {
+    /// How the kernel says a picture is turned for the panel.
+    fn panel(&self) -> Turn {
         match self {
-            Pixels::Fb(f) => f.show(c),
-            Pixels::Kms(k) => {
-                if let Err(e) = k.show(c) {
-                    log!("KMS menu: {e}");
-                }
-            }
+            Pixels::Fb(_) => kms::panel(),
+            Pixels::Kms(k) => k.turn,
+        }
+    }
+
+    /// The part `a` of `c` to the screen.
+    fn show(&mut self, c: &gfx::Canvas, turn: Turn, a: gfx::Area) {
+        match self {
+            Pixels::Fb(f) => f.show(c, turn, a),
+            Pixels::Kms(k) => k.show(c, turn, a),
         }
     }
 }
 
 struct Pic {
     px: Pixels,
+    /// The picture is upright; the screen has it turned.
+    turn: Turn,
     c: gfx::Canvas,
-    /// The menu without the cursor.
-    base: gfx::Canvas,
+    /// Where the cursor is drawn, and the picture under it.
+    under: Option<(gfx::Area, Vec<u32>)>,
     f: gfx::Fonts,
     cache: look::Cache,
     theme: theme::Theme,
     layout: look::Layout,
     /// The keyboard's keys on the screen.
-    keys: Vec<(f32, f32, f32, f32)>,
+    keys: Vec<gfx::Rect>,
 }
 
 /// Where the menu goes: a picture on /dev/fb0, else through KMS, else text
-/// on the console; <name>.ui=kms tries KMS first, <name>.ui=text only text.
+/// on the console; psboot.ui=kms tries KMS first, psboot.ui=text only text.
+/// The picture is turned as psboot.rotate= says, else [`rotate`], else the kernel.
 struct Out {
     tty: File,
     pic: Option<Pic>,
+    /// The pad whose buttons the hints name.
+    pad: Option<pad::Profile>,
 }
 
 impl Out {
@@ -434,20 +501,22 @@ impl Out {
             match Pixels::open(how, &tty) {
                 Ok(p) => {
                     log!("menu through {how}");
+                    let turn = Turn::wanted().unwrap_or_else(|| p.panel());
                     let (w, h) = p.size();
-                    let (c, base) = (gfx::Canvas::new(w, h), gfx::Canvas::new(w, h));
+                    let (w, h) = turn.size(w, h);
                     let theme = theme::Theme::load();
                     let pic = Pic {
                         px: p,
-                        c,
-                        base,
+                        turn,
+                        c: gfx::Canvas::new(w, h),
+                        under: None,
                         f: gfx::Fonts::with(theme.fonts.as_ref()),
                         cache: Default::default(),
                         theme,
                         layout: Default::default(),
                         keys: vec![],
                     };
-                    return Out { tty, pic: Some(pic) };
+                    return Out { tty, pic: Some(pic), pad: None };
                 }
                 Err(e) => log!("no {how} menu: {e}"),
             }
@@ -458,12 +527,24 @@ impl Out {
 
     fn text(mut tty: File) -> Out {
         let _ = tty.write_all(b"\x1b[2J");
-        Out { tty, pic: None }
+        Out { tty, pic: None, pad: None }
+    }
+
+    /// The pad there is now; true when it is another than before, for the hints to be drawn again.
+    fn pad(&mut self, pad: Option<&pad::Profile>) -> bool {
+        if self.pad.as_ref() == pad {
+            return false;
+        }
+        self.pad = pad.cloned();
+        if let Some(p) = &mut self.pic {
+            p.cache.pad = self.pad.clone();
+        }
+        true
     }
 
     /// A cursor for the picture's size.
     fn cursor(&self) -> Cursor {
-        self.pic.as_ref().map_or(Cursor::new(0, 0), |p| Cursor::new(p.c.w, p.c.h))
+        self.pic.as_ref().map_or(Cursor::new(0, 0), |p| Cursor::new(p.c.w, p.c.h).turned(p.turn))
     }
 
     /// `left`: seconds left, of how many; `back`: Esc goes back.
@@ -479,22 +560,33 @@ impl Out {
     ) {
         match &mut self.pic {
             Some(p) => {
-                let (c, f, cache, t) = (&mut p.base, &mut p.f, &mut p.cache, &p.theme);
+                let (c, f, cache, t) = (&mut p.c, &mut p.f, &mut p.cache, &p.theme);
                 p.layout = look::frame(c, f, cache, t, title, items, sel, left, notes, back);
-                self.point(cur);
+                self.fresh(cur);
             }
-            None => draw(&mut self.tty, title, items, sel, left.map(|l| l.0), notes, back),
+            None => draw(&mut self.tty, self.pad.as_ref(), title, items, sel, left.map(|l| l.0), notes, back),
         }
     }
 
-    /// The cursor moved.
+    /// The picture was drawn again: all of it to the screen, the cursor on it.
+    fn fresh(&mut self, cur: &Cursor) {
+        if let Some(p) = &mut self.pic {
+            p.under = cur.shown.then(|| p.c.arrow(cur.x, cur.y, 1.6 * p.c.h as f32 / 1080.0));
+            p.px.show(&p.c, p.turn, p.c.all());
+        }
+    }
+
+    /// The cursor moved: where it was and where it is now go to the screen.
     fn point(&mut self, cur: &Cursor) {
         if let Some(p) = &mut self.pic {
-            p.c.px.copy_from_slice(&p.base.px);
-            if cur.shown {
-                p.c.arrow(cur.x, cur.y, 1.6 * p.c.h as f32 / 1080.0);
+            let was = p.under.take().map(|(a, px)| {
+                p.c.restore(a, &px);
+                a
+            });
+            p.under = cur.shown.then(|| p.c.arrow(cur.x, cur.y, 1.6 * p.c.h as f32 / 1080.0));
+            for a in was.into_iter().chain(p.under.as_ref().map(|u| u.0)) {
+                p.px.show(&p.c, p.turn, a);
             }
-            p.px.show(&p.c);
         }
     }
 
@@ -524,20 +616,105 @@ impl Out {
     ) {
         match &mut self.pic {
             Some(p) => {
-                p.keys =
-                    look::prompt(&mut p.base, &mut p.f, &mut p.cache, &p.theme, title, label, typed, note, osk, keys);
-                self.point(cur);
+                p.keys = look::prompt(&mut p.c, &mut p.f, &mut p.cache, &p.theme, title, label, typed, note, osk, keys);
+                self.fresh(cur);
             }
             None => {
                 let (t, at) = typed.unwrap_or_default();
-                let (a, b) = t.split_at(byte(t, at));
-                let s = format!(
-                    "\x1b[H\x1b[J\n  {title}\n\n  {label}\n\n  {a}\x1b[7m{}\x1b[0m{}\n\n  {note}\n",
-                    b.chars().next().unwrap_or(' '),
-                    b.chars().skip(1).collect::<String>()
-                )
-                .replace('•', "*");
+                let typed = caret(t, at, size(&self.tty).1.saturating_sub(4));
+                let s = format!("\x1b[H\x1b[J\n  {title}\n\n  {label}\n\n  {typed}\n\n  {note}\n").replace('•', "*");
                 let _ = self.tty.write_all(s.as_bytes());
+            }
+        }
+    }
+
+    /// An entry's `lines` to change, the caret in line `at.0` at char `at.1`; `shell`: the command line is
+    /// a key away.
+    fn entry(
+        &mut self,
+        title: &str,
+        head: &str,
+        lines: &[String],
+        at: (usize, usize),
+        note: &str,
+        osk: Option<&Osk>,
+        cur: &Cursor,
+        shell: bool,
+    ) {
+        match &mut self.pic {
+            Some(p) => {
+                let (c, f, cache, t) = (&mut p.c, &mut p.f, &mut p.cache, &p.theme);
+                p.keys = look::entry(c, f, cache, t, title, head, lines, at, note, osk, &look::entry_keys(shell));
+                self.fresh(cur);
+            }
+            None => {
+                let (rows, cols) = size(&self.tty);
+                let (w, room) = (cols.saturating_sub(4), rows.saturating_sub(10).max(1));
+                let first = at.0.saturating_sub(room - 1).min(lines.len().saturating_sub(room));
+                let mut s = format!("\x1b[H\x1b[?25l\n  {title}: {head}\x1b[K\n\x1b[K\n");
+                for (i, l) in lines.iter().enumerate().skip(first).take(room) {
+                    let l = if i == at.0 { caret(l, at.1, w) } else { line::window(l, 0, w).0 };
+                    s += &format!("  {l}\x1b[K\n");
+                }
+                let (boot, back) = (or(self.pad.as_ref(), "Ctrl-x", "r2|start"), or(self.pad.as_ref(), "Esc", "east"));
+                let commands = if shell { "   Ctrl-c: commands" } else { "" };
+                let keys = format!("Up, Down: line   {boot}: boot{commands}   {back}: discard");
+                let fit = |s: &str| s.chars().take(w).collect::<String>();
+                s += &format!("\x1b[K\n  {}\x1b[K\n\x1b[K\n  {}\x1b[K\n\x1b[J", fit(&keys), fit(note));
+                let _ = self.tty.write_all(s.as_bytes());
+            }
+        }
+    }
+
+    /// `text` in rows as wide as the console's.
+    fn rows(&mut self, text: &str) -> Vec<String> {
+        match &mut self.pic {
+            Some(p) => look::rows(&p.c, &mut p.f, text),
+            None => {
+                let w = size(&self.tty).1.saturating_sub(4).max(20);
+                let row = |l: &str| -> Vec<String> {
+                    let cs: Vec<char> = l.replace('\t', "    ").chars().filter(|c| !c.is_control()).collect();
+                    if cs.is_empty() { vec![String::new()] } else { cs.chunks(w).map(|c| c.iter().collect()).collect() }
+                };
+                text.lines().flat_map(row).collect()
+            }
+        }
+    }
+
+    /// The command line: `rows`, the last one shown `back` rows from the end, and under them the line being
+    /// typed (its prompt, the text, the caret), none while a command runs. Returns the rows a page holds.
+    fn console(
+        &mut self,
+        title: &str,
+        rows: &[String],
+        back: usize,
+        typed: Option<(&str, &str, usize)>,
+        osk: Option<&Osk>,
+        cur: &Cursor,
+    ) -> usize {
+        match &mut self.pic {
+            Some(p) => {
+                let (c, f, cache, t) = (&mut p.c, &mut p.f, &mut p.cache, &p.theme);
+                let (per, keys) = look::console(c, f, cache, t, title, rows, back, typed, osk, look::CONSOLE);
+                p.keys = keys;
+                self.fresh(cur);
+                per
+            }
+            None => {
+                let (n, cols) = size(&self.tty);
+                let per = n.saturating_sub(6).max(1);
+                let back = back.min(rows.len().saturating_sub(per));
+                let mut s = format!("\x1b[H\x1b[?25l\n  {title}\x1b[K\n\x1b[K\n");
+                for r in &rows[rows.len().saturating_sub(back + per)..rows.len() - back] {
+                    s += &format!("  {r}\x1b[K\n");
+                }
+                if let Some((prompt, text, at)) = typed {
+                    let room = cols.saturating_sub(4 + prompt.chars().count());
+                    s += &format!("  {prompt}{}\x1b[K\n", caret(text, at, room));
+                }
+                s += "\x1b[J";
+                let _ = self.tty.write_all(s.as_bytes());
+                per
             }
         }
     }
@@ -546,9 +723,8 @@ impl Out {
     fn page(&mut self, title: &str, head: &str, text: &str, first: usize) -> (usize, usize) {
         match &mut self.pic {
             Some(p) => {
-                let r =
-                    look::page(&mut p.base, &mut p.f, &mut p.cache, &p.theme, title, head, text, first, look::READING);
-                self.point(&Cursor::new(0, 0));
+                let r = look::page(&mut p.c, &mut p.f, &mut p.cache, &p.theme, title, head, text, first, look::READING);
+                self.fresh(&Cursor::new(0, 0));
                 r
             }
             None => {
@@ -565,24 +741,89 @@ impl Out {
     }
 
     /// The console back, empty.
-    fn done(mut self) {
+    fn done(&mut self) {
         self.pic = None;
         let _ = self.tty.write_all(b"\x1b[2J\x1b[H\x1b[?25h");
     }
 }
 
-/// Shows the entries until one is picked, or `secs` go by without input (none: no countdown). `tools` gives
-/// small icons for the corner (Wi-Fi, Bluetooth) and `notes` lines under them, asked again each second; with
-/// `back`, Esc returns [`Choice::Back`].
-pub fn choose(
-    title: &str,
-    entries: &[Item],
-    tools: &dyn Fn() -> Vec<Item>,
-    default: usize,
-    secs: Option<u64>,
-    notes: &dyn Fn() -> Vec<String>,
-    back: bool,
-) -> Choice {
+/// The screen for one thing shown on it, the kernel's messages quiet meanwhile; dropped, the console is back
+/// and they are as before.
+struct OnScreen {
+    out: Out,
+    was: bool,
+}
+
+impl OnScreen {
+    /// None without a screen.
+    fn open() -> Option<OnScreen> {
+        if !connected() {
+            return None;
+        }
+        let tty = OpenOptions::new().write(true).open(TTY).ok()?;
+        let was = QUIET.load(Ordering::Relaxed);
+        quiet(true);
+        Some(OnScreen { out: Out::open(tty), was })
+    }
+}
+
+impl Deref for OnScreen {
+    type Target = Out;
+
+    fn deref(&self) -> &Out {
+        &self.out
+    }
+}
+
+impl DerefMut for OnScreen {
+    fn deref_mut(&mut self) -> &mut Out {
+        &mut self.out
+    }
+}
+
+impl Drop for OnScreen {
+    fn drop(&mut self) {
+        self.out.done();
+        quiet(self.was);
+    }
+}
+
+/// What [`choose`] shows.
+pub struct Menu<'a> {
+    pub title: &'a str,
+    pub entries: &'a [Item],
+    /// Small icons for the corner (Wi-Fi, Bluetooth), asked again each second.
+    pub tools: &'a dyn Fn() -> Vec<Item>,
+    /// The entry picked at first.
+    pub default: usize,
+    /// Seconds without input until the picked entry is taken; none: no countdown.
+    pub secs: Option<u64>,
+    /// Lines under the corner's icons, asked again each second.
+    pub notes: &'a dyn Fn() -> Vec<String>,
+    /// Esc returns [`Choice::Back`].
+    pub back: bool,
+    /// Asked each second: true ends the menu with [`Choice::News`], for one with other entries.
+    pub news: &'a dyn Fn() -> bool,
+}
+
+impl Default for Menu<'_> {
+    fn default() -> Self {
+        Menu {
+            title: "",
+            entries: &[],
+            tools: &Vec::new,
+            default: 0,
+            secs: None,
+            notes: &Vec::new,
+            back: false,
+            news: &|| false,
+        }
+    }
+}
+
+/// Shows the entries until one is picked, or the menu's seconds go by without input.
+pub fn choose(menu: Menu) -> Choice {
+    let Menu { title, entries, tools, default, secs, notes, back, news } = menu;
     let n = entries.len();
     let mut items = entries.to_vec();
     let pick = |i: usize| if i < n { Choice::Boot(i) } else { Choice::Tool(i - n) };
@@ -594,8 +835,9 @@ pub fn choose(
     };
     let mut out = if screen { Out::open(tty) } else { Out::text(tty) };
     let mut cur = out.cursor();
-    let mut inputs = Inputs(vec![], serial().then(Term::open).flatten());
+    let mut inputs = Inputs::new(serial().then(Term::open).flatten());
     inputs.scan();
+    out.pad(inputs.pad());
     let (start, mut sel, mut counting) = (Instant::now(), default, secs.is_some());
     let mut shown = None;
     let choice = loop {
@@ -606,6 +848,9 @@ pub fn choose(
         // Each second too, for the notes and icons.
         let now = (sel, left, start.elapsed().as_secs());
         if shown != Some(now) {
+            if news() {
+                break Choice::News(sel, left);
+            }
             items.truncate(n);
             items.extend(tools().into_iter().map(|t| Item { tool: true, ..t }));
             sel = sel.min(items.len().saturating_sub(1));
@@ -615,6 +860,9 @@ pub fn choose(
         // A pad that just connected counts as input.
         if inputs.scan() {
             counting = false;
+        }
+        if out.pad(inputs.pad()) {
+            shown = None;
         }
         let mut picked = None;
         let (events, acts) = inputs.events(Duration::from_millis(100), &mut cur);
@@ -627,7 +875,7 @@ pub fn choose(
                 _ => out.point(&cur),
             }
         }
-        let typed = inputs.term();
+        let typed = inputs.term().into_iter().map(term_key);
         for k in events.into_iter().filter_map(|(t, c, v)| key(t, c, v)).chain(typed) {
             counting = false;
             match k {
@@ -660,67 +908,63 @@ pub fn again() -> Vec<Item> {
     vec![Item { title: "Search again".into(), look, ..Default::default() }]
 }
 
+/// The byte offset of char `at`.
+fn byte(s: &str, at: usize) -> usize {
+    s.char_indices().nth(at).map_or(s.len(), |(b, _)| b)
+}
+
+/// A line being typed, for a terminal: as much as `width` columns hold, the char at the caret in reverse.
+fn caret(text: &str, at: usize, width: usize) -> String {
+    let (shown, at) = line::window(text, at, width);
+    let (before, after) = shown.split_at(byte(&shown, at));
+    let mut after = after.chars();
+    format!("{before}\x1b[7m{}\x1b[0m{}", after.next().unwrap_or(' '), after.as_str())
+}
+
 /// A message on the screen, or the console, while something takes a while; gone when dropped.
-pub struct Busy(Option<(Out, bool)>);
+pub struct Busy {
+    _out: Option<OnScreen>,
+}
 
 pub fn busy(title: &str, text: &str, note: &str) -> Busy {
     log!("{text}");
-    let tty = if connected() { OpenOptions::new().write(true).open(TTY).ok() } else { None };
-    Busy(tty.map(|tty| {
-        let was = QUIET.load(Ordering::Relaxed);
-        quiet(true);
-        let mut out = Out::open(tty);
+    let mut out = OnScreen::open();
+    if let Some(out) = &mut out {
         out.prompt(title, text, None, note, None, &Cursor::new(0, 0), &[]);
-        (out, was)
-    }))
-}
-
-impl Drop for Busy {
-    fn drop(&mut self) {
-        if let Some((o, was)) = self.0.take() {
-            o.done();
-            quiet(was);
-        }
     }
+    Busy { _out: out }
 }
 
 /// A message on the screen until Enter, Esc or a pad's button; on the console, only logged.
 pub fn tell(title: &str, label: &str, note: &str) {
     log!("{label}");
-    if !connected() {
-        return;
-    }
-    let Ok(tty) = OpenOptions::new().write(true).open(TTY) else { return };
-    let was = QUIET.load(Ordering::Relaxed);
-    quiet(true);
-    let mut out = Out::open(tty);
-    out.prompt(title, label, None, note, None, &Cursor::new(0, 0), look::TELL);
-    let mut inputs = Inputs(vec![], None);
+    let Some(mut out) = OnScreen::open() else { return };
+    let mut inputs = Inputs::new(None);
     let mut no_cursor = Cursor::new(0, 0);
-    while !inputs
-        .events(Duration::from_millis(100), &mut no_cursor)
-        .0
-        .iter()
-        .any(|&(kind, code, v)| kind == 1 && v == 1 && matches!(code, 1 | 28 | 96 | 158 | 0x130 | 0x131 | 0x13b))
-    {
+    let ok = |&(kind, code, v): &(u16, u16, i32)| {
+        kind == 1 && v == 1 && matches!(code, 1 | 28 | 96 | 158 | pad::SOUTH | pad::EAST | pad::START)
+    };
+    let mut shown = false;
+    loop {
         inputs.scan();
+        if out.pad(inputs.pad()) || !shown {
+            out.prompt(title, label, None, note, None, &no_cursor, look::TELL);
+            shown = true;
+        }
+        if inputs.events(Duration::from_millis(100), &mut no_cursor).0.iter().any(ok) {
+            break;
+        }
     }
-    out.done();
-    quiet(was);
 }
 
-/// Text to read on the screen, from its end, scrolled with the arrows or d-pad and a page at a time with
-/// L1 and R1, until Enter, Esc or a pad's button; on the console, only printed.
+/// Text to read on the screen, from its end, scrolled with the arrows or d-pad and a page at a time, until
+/// Enter, Esc or a pad's button; on the console, only printed.
 pub fn show(title: &str, head: &str, text: &str) {
-    let tty = if connected() { OpenOptions::new().write(true).open(TTY).ok() } else { None };
-    let Some(tty) = tty else {
+    let Some(mut out) = OnScreen::open() else {
         println!("{text}");
         return;
     };
-    let was = QUIET.load(Ordering::Relaxed);
-    quiet(true);
-    let mut out = Out::open(tty);
-    let mut inputs = Inputs(vec![], None);
+    let mut inputs = Inputs::new(None);
     let mut no_cursor = Cursor::new(0, 0);
     let (mut first, mut dirty, mut per) = (usize::MAX, true, 1);
     'read: loop {
@@ -729,14 +973,15 @@ pub fn show(title: &str, head: &str, text: &str) {
             dirty = false;
         }
         inputs.scan();
+        dirty |= out.pad(inputs.pad());
         for (kind, code, v) in inputs.events(Duration::from_millis(100), &mut no_cursor).0 {
             let before = first;
             match (kind, code, v) {
                 (1, _, 0) => {}
-                (1, 1 | 28 | 96 | 158 | 0x130 | 0x131 | 0x13b | 0x139, _) => break 'read,
-                // L1, Page Up; R1, Page Down.
-                (1, 0x136 | 104, _) => first = first.saturating_sub(per),
-                (1, 0x137 | 109, _) => first += per,
+                (1, 1 | 28 | 96 | 158 | pad::SOUTH | pad::EAST | pad::START | pad::R2, _) => break 'read,
+                // Page Up, Page Down.
+                (1, 104 | pad::L1, _) => first = first.saturating_sub(per),
+                (1, 109 | pad::R1, _) => first += per,
                 _ => match key(kind, code, v) {
                     Some(Key::Up) => first = first.saturating_sub(1),
                     Some(Key::Down) => first += 1,
@@ -747,195 +992,6 @@ pub fn show(title: &str, head: &str, text: &str) {
             }
             dirty |= first != before;
         }
-    }
-    out.done();
-    quiet(was);
-}
-
-/// A passphrase typed on a keyboard: on the screen when there is one,
-/// else on the console; None for Esc.
-pub fn ask(title: &str, label: &str, note: &str) -> Option<String> {
-    ask_as(title, label, note, false, "")
-}
-
-/// The same for text that is shown as it is typed, such as a network's name.
-pub fn ask_text(title: &str, label: &str, note: &str) -> Option<String> {
-    ask_as(title, label, note, true, "")
-}
-
-/// Shown text to change, starting as `text`.
-pub fn edit(title: &str, label: &str, note: &str, text: &str) -> Option<String> {
-    ask_as(title, label, note, true, text)
-}
-
-fn ask_as(title: &str, label: &str, note: &str, shown: bool, text: &str) -> Option<String> {
-    if connected()
-        && let Ok(tty) = OpenOptions::new().write(true).open(TTY)
-    {
-        let was = QUIET.load(Ordering::Relaxed);
-        quiet(true);
-        let typed = ask_screen(tty, title, label, note, shown, text);
-        quiet(was);
-        return typed;
-    }
-    ask_console(label, note, shown, text)
-}
-
-/// The byte offset of char `at`.
-fn byte(s: &str, at: usize) -> usize {
-    s.char_indices().nth(at).map_or(s.len(), |(b, _)| b)
-}
-
-fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool, text: &str) -> Option<String> {
-    let mut out = Out::open(tty);
-    let mut inputs = Inputs(vec![], None);
-    let mut cur = out.cursor();
-    let (mut s, mut shift, mut osk, mut dirty) = (text.to_string(), false, Osk::default(), true);
-    // The caret, in chars.
-    let mut at = s.chars().count();
-    let done = loop {
-        if dirty {
-            let typed = if shown { s.clone() } else { "•".repeat(s.chars().count()) };
-            let keys = if text.is_empty() { look::TYPING } else { look::EDITING };
-            out.prompt(title, label, Some((&typed, at)), note, Some(&osk), &cur, keys);
-            dirty = false;
-        }
-        let put = |s: &mut String, at: &mut usize, c: char| {
-            s.insert(byte(s, *at), c);
-            *at += 1;
-        };
-        let back = |s: &mut String, at: &mut usize| {
-            if *at == 0 {
-                return false;
-            }
-            *at -= 1;
-            s.remove(byte(s, *at));
-            true
-        };
-        inputs.scan();
-        let (mut done, mut press) = (None, false);
-        let (events, acts) = inputs.events(Duration::from_millis(100), &mut cur);
-        if !acts.is_empty() {
-            let hit = out.pic.as_ref().and_then(|p| {
-                p.keys.iter().position(|&(x, y, w, h)| cur.x >= x && cur.x < x + w && cur.y >= y && cur.y < y + h)
-            });
-            match hit {
-                Some(i) if acts.iter().any(|a| matches!(a, Act::Click)) => {
-                    osk.select(i);
-                    press = true;
-                }
-                _ => out.point(&cur),
-            }
-        }
-        for (kind, code, v) in events {
-            dirty |= match (kind, code, v) {
-                (1, 42 | 54, _) => {
-                    shift = v != 0;
-                    false
-                }
-                (1, 0x110..=0x117, _) | (1, _, 0) => false,
-                // Enter, options, R2.
-                (1, 28 | 96 | 0x13b | 0x139, _) => {
-                    done = Some(Some(std::mem::take(&mut s)));
-                    false
-                }
-                // Esc, circle, Back.
-                (1, 1 | 0x131 | 158, _) => {
-                    done = Some(None);
-                    false
-                }
-                // Backspace, square.
-                (1, 14 | 0x134, _) => back(&mut s, &mut at),
-                // Delete.
-                (1, 111, _) if at < s.chars().count() => {
-                    s.remove(byte(&s, at));
-                    true
-                }
-                // Triangle.
-                (1, 0x133, _) => {
-                    put(&mut s, &mut at, ' ');
-                    true
-                }
-                // The caret: arrows, Home, End on a keyboard; L1, R1 on a pad.
-                (1, 105 | 0x136, _) => {
-                    at = at.saturating_sub(1);
-                    true
-                }
-                (1, 106 | 0x137, _) => {
-                    at = (at + 1).min(s.chars().count());
-                    true
-                }
-                (1, 102, _) => {
-                    at = 0;
-                    true
-                }
-                (1, 107, _) => {
-                    at = s.chars().count();
-                    true
-                }
-                // Cross.
-                (1, 0x130, _) => {
-                    press = true;
-                    false
-                }
-                // L2.
-                (1, 0x138, _) => {
-                    osk.shift = !osk.shift;
-                    true
-                }
-                (1, c, _) if let Some(t) = typed(c, shift) => {
-                    put(&mut s, &mut at, t);
-                    true
-                }
-                _ => key(kind, code, v).map(|k| osk.step(&k)).is_some(),
-            };
-        }
-        if press {
-            dirty = true;
-            match osk.press() {
-                Press::Char(c) => put(&mut s, &mut at, c),
-                Press::Delete => drop(back(&mut s, &mut at)),
-                Press::Done => done = Some(Some(std::mem::take(&mut s))),
-                Press::Shift => {}
-            }
-        }
-        if let Some(d) = done {
-            break d;
-        }
-    };
-    out.done();
-    done
-}
-
-/// `text`, if any, is kept when nothing is typed.
-fn ask_console(label: &str, note: &str, shown: bool, text: &str) -> Option<String> {
-    if !note.is_empty() {
-        println!("{note}");
-    }
-    if !text.is_empty() {
-        println!("Now: {text}\nEnter keeps it, or type it anew.");
-    }
-    print!("{label}: ");
-    let _ = io::stdout().flush();
-    let mut t: libc::termios = unsafe { std::mem::zeroed() };
-    let echo = !shown && unsafe { libc::tcgetattr(0, &mut t) } == 0;
-    if echo {
-        let mut quiet = t;
-        quiet.c_lflag &= !libc::ECHO;
-        unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) };
-    }
-    let mut line = String::new();
-    let read = io::stdin().read_line(&mut line);
-    if echo {
-        unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
-    }
-    println!();
-    match read {
-        Ok(n) if n > 0 => Some(match line.trim_end_matches(['\n', '\r']) {
-            "" => text.to_string(),
-            l => l.to_string(),
-        }),
-        _ => None,
     }
 }
 
@@ -954,14 +1010,16 @@ mod tests {
         assert_eq!(key(1, 0x130, 1), Some(Key::Boot));
         assert_eq!((key(1, 0x133, 1), key(1, 18, 1)), (Some(Key::Edit), Some(Key::Edit)));
         assert_eq!((key(1, 1, 1), key(1, 0x131, 1)), (Some(Key::Back), Some(Key::Back)));
-        assert_eq!(term_keys(b"\x1b"), [Key::Back]);
         assert_eq!(key(3, 0x10, 1), Some(Key::Right));
         assert_eq!((key(1, 46, 1), key(1, 0x134, 1)), (Some(Key::Shell), Some(Key::Shell)));
         assert_eq!(key(1, 0x110, 1), None);
+        let mut d = line::Decoder::default();
+        let term = |b: &[u8], d: &mut line::Decoder| d.feed(b).into_iter().map(term_key).collect::<Vec<_>>();
         assert_eq!(
-            term_keys(b"\x1b[B\x1bOA\x1b[C\rcex"),
-            [Key::Down, Key::Up, Key::Right, Key::Boot, Key::Shell, Key::Edit, Key::Other]
+            term(b"\x1b[B\x1bOA\x1b[C\rcex\x10\x1b[5~\x1b", &mut d),
+            [Key::Down, Key::Up, Key::Right, Key::Boot, Key::Shell, Key::Edit, Key::Other, Key::Up, Key::First]
         );
+        assert_eq!(d.flush().into_iter().map(term_key).collect::<Vec<_>>(), [Key::Back]);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! kernel asks /sbin/modprobe for itself.
 use crate::log;
 use std::fs;
+use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -22,13 +23,24 @@ pub fn autoload() {
     thread::spawn(move || {
         let mut b = [0u8; 8192];
         loop {
-            let n = unsafe { libc::recv(fd, b.as_mut_ptr().cast(), b.len(), 0) };
-            if n <= 0 {
-                continue;
+            // The devices that came together, in one modprobe.
+            let (mut aliases, mut flags) = (vec![], 0);
+            loop {
+                let n = unsafe { libc::recv(fd, b.as_mut_ptr().cast(), b.len(), flags) };
+                match (n, io::Error::last_os_error().raw_os_error()) {
+                    (1.., _) => aliases.extend(added(&b[..n as usize]).map(String::from)),
+                    (0, _) => {}
+                    (_, Some(libc::EAGAIN)) if flags != 0 => break,
+                    (_, Some(libc::EINTR)) => continue,
+                    // Events were lost: the devices there are, again.
+                    (_, Some(libc::ENOBUFS)) => coldplug(),
+                    (_, e) => return log!("uevents: error {e:?}; no drivers for new devices"),
+                }
+                flags = libc::MSG_DONTWAIT;
             }
-            if let Some(a) = added(&b[..n as usize]) {
-                modprobe(&[a]);
-            }
+            aliases.sort();
+            aliases.dedup();
+            modprobe(&aliases);
         }
     });
 }

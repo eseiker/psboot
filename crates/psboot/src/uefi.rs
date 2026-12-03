@@ -11,6 +11,10 @@ impl Plugin for Uefi {
         "uefi"
     }
 
+    fn options(&self) -> &'static [&'static str] {
+        &["uefi"]
+    }
+
     fn boot(&self, b: &Boot) {
         if psboot_core::option("uefi").as_deref() == Some("0") {
             return;

@@ -1,0 +1,2 @@
+# https:// for network boot (plugins/https).
+bin PSBOOT_HTTPS usr/lib/psboot/plugins/https.so

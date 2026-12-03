@@ -1,5 +1,5 @@
-//! Just enough JSON for what a payload hands over in memory and what psboot keeps: ps5-linux-loader's
-//! ps5-bt-sync.json, `{"devices": [{"peer": .., "key": ..}], ..}`, and the like; and what plugins say.
+//! Just enough JSON for what a payload hands over in memory and what psboot keeps: connection.json,
+//! `{"devices": [{"peer": .., "key": ..}], ..}`, and the like; and what plugins say.
 #![no_std]
 extern crate alloc;
 use alloc::collections::BTreeMap;
@@ -32,11 +32,15 @@ impl Json {
         }
     }
 
-    pub fn str(&self, k: &str) -> Option<&str> {
-        match self.get(k)? {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
             Json::Str(s) => Some(s),
             _ => None,
         }
+    }
+
+    pub fn str(&self, k: &str) -> Option<&str> {
+        self.get(k)?.as_str()
     }
 
     pub fn num(&self, k: &str) -> Option<f64> {
@@ -51,6 +55,14 @@ impl Json {
         match self.get(k) {
             Some(Json::List(l)) => l,
             _ => &[],
+        }
+    }
+
+    /// The object under `k`: its keys in order, each with its value.
+    pub fn obj(&self, k: &str) -> Option<&BTreeMap<String, Json>> {
+        match self.get(k)? {
+            Json::Obj(m) => Some(m),
+            _ => None,
         }
     }
 }
@@ -133,7 +145,11 @@ impl Parser<'_> {
             b'n' => self.word("null", Json::Null),
             _ => {
                 let n = self.0[self.1..].iter().take_while(|b| b"+-.eE0123456789".contains(b)).count();
-                let v = core::str::from_utf8(&self.0[self.1..self.1 + n]).ok()?.parse().ok()?;
+                let t = core::str::from_utf8(&self.0[self.1..self.1 + n]).ok()?;
+                let v: f64 = t.parse().ok()?;
+                // One past what a float holds is no number: it would be an infinity, or a 0 that was not written.
+                let digits = t.bytes().take_while(|b| !b"eE".contains(b)).any(|b| (b'1'..=b'9').contains(&b));
+                (v.is_finite() && (v != 0.0) == digits).then_some(())?;
                 self.1 += n;
                 Some(Json::Num(v))
             }
@@ -200,8 +216,14 @@ mod tests {
         assert_eq!((n.str("ssid"), n.str("psk")), (Some("Café \"5G\""), Some("a\\b")));
         assert_eq!(j.num("n"), Some(-15.0));
         assert!(j.list("none").is_empty());
+        let slots = Json::parse(r#"{"slots": {"10": "c", "2": "d", "1": "b", "0": {}, "1": "a"}, "n": 1}"#).unwrap();
+        let got: Vec<_> = slots.obj("slots").unwrap().iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(got, [("0", None), ("1", Some("a")), ("10", Some("c")), ("2", Some("d"))]);
+        assert!(slots.obj("n").is_none() && slots.obj("none").is_none() && Json::Null.obj("slots").is_none());
         assert_eq!(Json::parse(&quote("x\"\\\n")), Some(Json::Str("x\"\\\n".into())));
         assert!(Json::parse("{\"a\":1,}").is_none() && Json::parse("[1] x").is_none());
+        assert!(["1e999", "-1e999", "1e-999", "[0.0e0, 5e-999]"].iter().all(|n| Json::parse(n).is_none()));
+        assert_eq!(Json::parse("[0, -0.0, 0e999, 5e-324]"), Json::parse("[0, 0, 0, 5e-324]"));
         let deep = |n: usize| Json::parse(&format!("{}1{}", "[".repeat(n), "]".repeat(n)));
         assert!(deep(DEPTH).is_some() && deep(DEPTH + 1).is_none() && deep(50_000).is_none());
         assert!(Json::parse(&"{\"a\":".repeat(50_000)).is_none() && Json::parse(r#""\ud800\u0041""#).is_none());

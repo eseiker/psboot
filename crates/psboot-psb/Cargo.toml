@@ -10,4 +10,6 @@ publish.workspace = true
 libc.workspace = true
 psboot-core.workspace = true
 psboot-sig.workspace = true
+
+[dev-dependencies]
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
