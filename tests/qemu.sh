@@ -26,7 +26,7 @@
 # HOSTAP=<build/hostap.sh's out> adds a network boot over Wi-Fi (mac80211_hwsim, hostapd, WPA3).
 # UBOOT_SHIM=<uefi/build.sh's out> adds one through U-Boot's UEFI, psboot started without any; with PSBOOT_OUT,
 # a BIOS PC's disk whose MBR starts the shim.
-# PSBOOT_FILES=<psboot-files, static> adds its plugin to the initrd and a run that boots the root's kernel from the
+# PSBOOT_FILES=<libpsboot_files.so> adds the plugin to the initrd and a run that boots the root's kernel from the
 # Advanced menu's file browser.
 # STUB=<psboot-stub.efi> builds psboot's UKIs on it; through U-Boot, one with a cpio appended, which it takes as more of its initrd.
 # On arm64 (ARCH=aarch64, default: this machine's) OVMF is AAVMF; no BIOS, Secure Boot or LUKS runs.
@@ -177,9 +177,8 @@ INIT
     echo "file /bin/psboot $PSBOOT 755"
     for m in "$W"/mods/*.ko; do echo "file /lib/${m##*/} $m 644"; done
     if [ -n "${PSBOOT_FILES:-}" ]; then
-        echo /usr/libexec/psboot-files > "$W/files-plugin"
-        printf '%s\n' "dir /usr 755" "dir /usr/libexec 755" "file /usr/libexec/psboot-files $(realpath "$PSBOOT_FILES") 755" \
-            "dir /etc 755" "dir /etc/psboot 755" "dir /etc/psboot/plugins 755" "file /etc/psboot/plugins/files $W/files-plugin 644"
+        printf '%s\n' "dir /usr 755" "dir /usr/lib 755" "dir /usr/lib/psboot 755" "dir /usr/lib/psboot/plugins 755" \
+            "file /usr/lib/psboot/plugins/files.so $(realpath "$PSBOOT_FILES") 644"
     fi
     if [ -n "${HOSTAP:-}" ]; then
         printf '%s\n' "${WIFI[@]}" "dir /srv 755" "dir /srv/loader 755" "dir /srv/loader/entries 755" \

@@ -1,0 +1,24 @@
+# Plugins: no_std shared objects psboot loads (crates/psboot-plugin). Apart from the crates' workspace, which
+# builds psboot static and with std.
+[workspace]
+resolver = "3"
+members = ["files"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/eseiker/psboot"
+publish = false
+
+[workspace.dependencies]
+psboot-plugin = { path = "../crates/psboot-plugin" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"
+
+[profile.dev]
+panic = "abort"

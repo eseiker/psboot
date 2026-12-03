@@ -13,13 +13,14 @@ pub mod firmware;
 pub mod handoff;
 pub mod icon;
 pub mod image;
-pub mod json;
+pub use psboot_json as json;
 pub mod kexec;
 #[cfg_attr(not(feature = "luks"), path = "off/luks.rs")]
 pub mod luks;
 #[cfg_attr(not(feature = "lvm"), path = "off/lvm.rs")]
 pub mod lvm;
 pub mod modules;
+pub mod so;
 pub mod uki;
 
 use std::fs;

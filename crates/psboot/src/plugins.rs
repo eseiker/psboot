@@ -1,105 +1,142 @@
-//! Plugins ([`psboot_plugin`]): started as the menu comes up, their items in the Advanced menu; psboot shows
-//! what they ask for once one is picked, and boots what they hand it.
+//! Plugins ([`psboot_plugin`]): shared objects loaded into psboot as the menu comes up, their items in the Advanced
+//! menu; psboot shows what they ask for once one is picked, and boots what they hand it.
 use crate::{Boot, Opts, Platform, launch, log, ui};
-use psboot_core::{cpio, kexec, uki};
-use psboot_plugin::{DIR, FromPlugin, Item, ToPlugin};
+use psboot_blk::probe::probe;
+use psboot_blk::root::{Disks, Sysfs};
+use psboot_core::{cpio, disk, kexec, so, uki};
+use psboot_plugin::{DIR, Disk, FromPlugin, Host, Item, ToPlugin, VERSION};
+use std::alloc::{Layout, alloc, dealloc};
+use std::cell::RefCell;
+use std::ffi::CString;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::thread;
-use std::time::{Duration, Instant};
 
 const COLOR: u32 = 0x2463b5;
+/// Where plugins mount disks.
+const MOUNTS: &str = "/run/psboot-plugins";
+
+type Start = unsafe extern "C" fn(*const Host) -> u32;
+type Pick = unsafe extern "C" fn(*const u8, usize);
 
 struct Plugin {
     name: String,
-    child: Child,
-    to: ChildStdin,
-    /// Taken while psboot talks with it.
-    from: Option<Receiver<FromPlugin>>,
+    pick: Pick,
     items: Vec<Item>,
 }
 
 static PLUGINS: Mutex<Vec<Plugin>> = Mutex::new(vec![]);
+static MOUNTED: Mutex<Vec<String>> = Mutex::new(vec![]);
+static HOST: Host = Host { version: VERSION, alloc: host_alloc, free: host_free, call: host_call };
 
-/// Starts the plugins named in DIR that are not running yet.
-pub fn start() {
-    let mut names: Vec<PathBuf> =
-        fs::read_dir(Path::new("/").join(DIR)).into_iter().flatten().flatten().map(|e| e.path()).collect();
-    names.sort();
-    let mut list = PLUGINS.lock().unwrap();
-    for f in names {
-        let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        if list.iter().any(|p| p.name == name) {
-            continue;
-        }
-        let cmd = fs::read_to_string(&f).unwrap_or_default();
-        let words: Vec<&str> = cmd.split_whitespace().collect();
-        let Some((exe, args)) = words.split_first() else { continue };
-        let child =
-            Command::new(exe).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
-        let mut child = match child {
-            Ok(c) => c,
-            Err(e) => {
-                log!("plugin {name}: {exe}: {e}");
-                continue;
-            }
-        };
-        let (tx, rx) = channel();
-        let out = child.stdout.take().unwrap();
-        let who = name.clone();
-        thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                match FromPlugin::parse(&line) {
-                    Some(m) => {
-                        if tx.send(m).is_err() {
-                            break;
-                        }
-                    }
-                    None => log!("plugin {who}: {line}"),
-                }
-            }
-        });
-        let mut to = child.stdin.take().unwrap();
-        let hello = ToPlugin::Hello { arch: std::env::consts::ARCH.into(), locked: kexec::locked_down() };
-        let _ = writeln!(to, "{}", hello.line());
-        log!("plugin {name}");
-        list.push(Plugin { name, child, to, from: Some(rx), items: vec![] });
+/// The plugin psboot is in, and what a boot it asks for needs.
+struct In {
+    k: usize,
+    boot: Option<(&'static dyn Platform, *const Opts)>,
+    busy: Option<ui::Busy>,
+}
+
+thread_local! {
+    static IN: RefCell<Option<In>> = const { RefCell::new(None) };
+}
+
+unsafe extern "C" fn host_alloc(n: usize, align: usize) -> *mut u8 {
+    Layout::from_size_align(n.max(1), align).map_or(std::ptr::null_mut(), |l| unsafe { alloc(l) })
+}
+
+unsafe extern "C" fn host_free(p: *mut u8, n: usize, align: usize) {
+    if let Ok(l) = Layout::from_size_align(n.max(1), align) {
+        unsafe { dealloc(p, l) }
     }
 }
 
-/// What a plugin says outside a pick.
-fn note(p: &mut Plugin, m: FromPlugin) {
-    match m {
-        FromPlugin::Item(i) => match p.items.iter_mut().find(|x| x.id == i.id) {
-            Some(x) => *x = i,
-            None => p.items.push(i),
-        },
-        FromPlugin::Log(t) => log!("{}: {t}", p.name),
-        _ => {}
+unsafe extern "C" fn host_call(p: *const u8, n: usize, len: *mut usize) -> *mut u8 {
+    let line = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(p, n) }).into_owned();
+    let Some(m) = FromPlugin::parse(&line) else {
+        log!("a plugin said: {line}");
+        return std::ptr::null_mut();
+    };
+    let answer = answer(m).line();
+    let out = unsafe { host_alloc(answer.len(), 1) };
+    if !out.is_null() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(answer.as_ptr(), out, answer.len());
+            *len = answer.len();
+        }
     }
+    out
+}
+
+/// What psboot exports to plugins, besides [`Host`]: what core and alloc call for.
+fn export(name: &str) -> Option<usize> {
+    unsafe extern "C" fn never() -> ! {
+        std::process::abort()
+    }
+    Some(match name {
+        "memcpy" => libc::memcpy as *const () as usize,
+        "memmove" => libc::memmove as *const () as usize,
+        "memset" => libc::memset as *const () as usize,
+        "memcmp" | "bcmp" => libc::memcmp as *const () as usize,
+        "strlen" => libc::strlen as *const () as usize,
+        // core's prebuilt landing pads name these; a plugin never unwinds.
+        "_Unwind_Resume" | "rust_eh_personality" => never as *const () as usize,
+        _ => return None,
+    })
+}
+
+/// Loads the plugins in DIR that are not loaded yet.
+pub fn start() {
+    let mut files: Vec<PathBuf> =
+        fs::read_dir(Path::new("/").join(DIR)).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    files.sort();
+    for f in files {
+        let name = f.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        if PLUGINS.lock().unwrap().iter().any(|p| p.name == name) {
+            continue;
+        }
+        let loaded = fs::read(&f).and_then(|b| so::load(&b, &export));
+        let found = loaded.map(|o| (o.symbol("psboot_plugin_start"), o.symbol("psboot_plugin_pick")));
+        let (start, pick) = match found {
+            Ok((Some(s), Some(p))) => unsafe {
+                (std::mem::transmute::<usize, Start>(s), std::mem::transmute::<usize, Pick>(p))
+            },
+            Ok(_) => {
+                log!("plugin {name}: not a psboot plugin");
+                continue;
+            }
+            Err(e) => {
+                log!("plugin {name}: {e}");
+                continue;
+            }
+        };
+        let k = {
+            let mut list = PLUGINS.lock().unwrap();
+            list.push(Plugin { name: name.clone(), pick, items: vec![] });
+            list.len() - 1
+        };
+        let v = inside(k, None, || unsafe { start(&HOST) });
+        if v != VERSION {
+            log!("plugin {name}: made for psboot's plugin version {v}, not {VERSION}");
+            PLUGINS.lock().unwrap()[k].items.clear();
+            continue;
+        }
+        log!("plugin {name}");
+    }
+}
+
+/// Runs `f` as plugin `k`.
+fn inside<T>(k: usize, boot: Option<(&'static dyn Platform, *const Opts)>, f: impl FnOnce() -> T) -> T {
+    IN.with(|i| *i.borrow_mut() = Some(In { k, boot, busy: None }));
+    let r = f();
+    IN.with(|i| *i.borrow_mut() = None);
+    r
 }
 
 /// The plugins' items for `place`, by plugin.
 pub fn items(place: &str) -> Vec<(usize, Item)> {
-    let mut list = PLUGINS.lock().unwrap();
-    let mut out = vec![];
-    for (k, p) in list.iter_mut().enumerate() {
-        // Its first items may be on their way.
-        let end = Instant::now() + Duration::from_millis(200);
-        while let Some(rx) = &p.from {
-            let wait = if p.items.is_empty() { end.saturating_duration_since(Instant::now()) } else { Duration::ZERO };
-            match rx.recv_timeout(wait) {
-                Ok(m) => note(p, m),
-                Err(_) => break,
-            }
-        }
-        out.extend(p.items.iter().filter(|i| i.place == place).map(|i| (k, i.clone())));
-    }
-    out
+    let list = PLUGINS.lock().unwrap();
+    let all = list.iter().enumerate().flat_map(|(k, p)| p.items.iter().map(move |i| (k, i)));
+    all.filter(|(_, i)| i.place == place).map(|(k, i)| (k, i.clone())).collect()
 }
 
 pub fn ui_item(i: &Item) -> ui::Item {
@@ -113,82 +150,124 @@ pub fn ui_item(i: &Item) -> ui::Item {
     }
 }
 
-fn send(k: usize, m: &ToPlugin) {
-    if let Some(p) = PLUGINS.lock().unwrap().get_mut(k) {
-        let _ = writeln!(p.to, "{}", m.line());
+/// Item `id` of plugin `k` was picked: shows what it asks for until it returns, boots what it hands over.
+pub fn pick(p: &'static dyn Platform, o: &Opts, k: usize, id: &str) {
+    let Some(f) = PLUGINS.lock().unwrap().get(k).map(|p| p.pick) else { return };
+    inside(k, Some((p, o)), || unsafe { f(id.as_ptr(), id.len()) });
+}
+
+fn answer(m: FromPlugin) -> ToPlugin {
+    let busy = matches!(m, FromPlugin::Busy { .. });
+    let (k, booting) = IN.with(|i| {
+        let mut i = i.borrow_mut();
+        let i = i.as_mut().expect("a plugin called outside of psboot's calls");
+        if !busy && !matches!(m, FromPlugin::Log(_) | FromPlugin::Item(_)) {
+            i.busy = None;
+        }
+        (i.k, i.boot)
+    });
+    let Some((p, o)) = booting else {
+        // Loading: only its items.
+        return match m {
+            FromPlugin::Item(i) => {
+                note(k, i);
+                ToPlugin::Ok
+            }
+            FromPlugin::Log(t) => {
+                log!("{t}");
+                ToPlugin::Ok
+            }
+            _ => ToPlugin::Error("not while psboot loads plugins".into()),
+        };
+    };
+    let title = p.title();
+    match m {
+        FromPlugin::Item(i) => {
+            note(k, i);
+            ToPlugin::Ok
+        }
+        FromPlugin::Log(t) => {
+            log!("{t}");
+            ToPlugin::Ok
+        }
+        FromPlugin::Panic(t) => {
+            log!("a plugin panicked: {t}");
+            std::process::exit(1);
+        }
+        FromPlugin::Choose { head, items, default } => {
+            log!("{head}");
+            let shown: Vec<ui::Item> = items.iter().map(ui_item).collect();
+            if shown.is_empty() {
+                return ToPlugin::Back;
+            }
+            let d = default.min(shown.len() - 1);
+            match ui::choose(&head, &shown, &Vec::new, d, None, &Vec::new, true) {
+                ui::Choice::Boot(i) => ToPlugin::Chose(i),
+                _ => ToPlugin::Back,
+            }
+        }
+        FromPlugin::Ask { label, note, text, secret } => {
+            log!("{label}?");
+            let typed = match (secret, text.is_empty()) {
+                (true, _) => ui::ask(title, &label, &note),
+                (false, true) => ui::ask_text(title, &label, &note),
+                (false, false) => ui::edit(title, &label, &note, &text),
+            };
+            typed.map_or(ToPlugin::Back, ToPlugin::Typed)
+        }
+        FromPlugin::Busy { text, note } => {
+            let b = ui::busy(title, &text, &note);
+            IN.with(|i| i.borrow_mut().as_mut().map(|i| i.busy = Some(b)));
+            ToPlugin::Ok
+        }
+        FromPlugin::Tell { label, note } => {
+            ui::tell(title, &label, &note);
+            ToPlugin::Ok
+        }
+        FromPlugin::Show { head, text } => {
+            ui::show(title, &head, &text);
+            ToPlugin::Ok
+        }
+        FromPlugin::Disks => ToPlugin::Disks(disks()),
+        FromPlugin::Mount(dev) => mount(&dev).map_or_else(ToPlugin::Error, ToPlugin::Text),
+        FromPlugin::Uki(path) => match uki::info(Path::new(&path)) {
+            Ok(i) => ToPlugin::Text(i.cmdline),
+            Err(e) => ToPlugin::Error(e.to_string()),
+        },
+        FromPlugin::Boot { title: what, kernel, initrd, cmdline, root } => {
+            ToPlugin::Error(boot(p, unsafe { &*o }, what, &kernel, &initrd, &cmdline, &root))
+        }
     }
 }
 
-/// Item `id` of plugin `k` was picked: shows what it asks for until it is done, boots what it hands over.
-pub fn pick(p: &'static dyn Platform, o: &Opts, k: usize, id: &str) {
-    let Some(rx) = PLUGINS.lock().unwrap().get_mut(k).and_then(|p| p.from.take()) else { return };
-    send(k, &ToPlugin::Pick(id.into()));
-    let title = p.title();
-    let mut busy = None;
-    loop {
-        let m = match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(m) => m,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => {
-                log!("the plugin ended");
-                break;
-            }
-        };
-        if !matches!(m, FromPlugin::Item(_) | FromPlugin::Log(_)) {
-            busy = None;
+fn note(k: usize, i: Item) {
+    if let Some(p) = PLUGINS.lock().unwrap().get_mut(k) {
+        match p.items.iter_mut().find(|x| x.id == i.id) {
+            Some(x) => *x = i,
+            None => p.items.push(i),
         }
-        let answer = match m {
-            FromPlugin::Done => break,
-            FromPlugin::Item(_) | FromPlugin::Log(_) => {
-                if let Some(pl) = PLUGINS.lock().unwrap().get_mut(k) {
-                    note(pl, m);
-                }
-                continue;
-            }
-            FromPlugin::Choose { head, items, default } => {
-                log!("{head}");
-                let shown: Vec<ui::Item> = items.iter().map(ui_item).collect();
-                if shown.is_empty() {
-                    ToPlugin::Back
-                } else {
-                    let d = default.min(shown.len() - 1);
-                    match ui::choose(&head, &shown, &Vec::new, d, None, &Vec::new, true) {
-                        ui::Choice::Boot(i) => ToPlugin::Chose(i),
-                        _ => ToPlugin::Back,
-                    }
-                }
-            }
-            FromPlugin::Ask { label, note, text, secret } => {
-                log!("{label}?");
-                let typed = match (secret, text.is_empty()) {
-                    (true, _) => ui::ask(title, &label, &note),
-                    (false, true) => ui::ask_text(title, &label, &note),
-                    (false, false) => ui::edit(title, &label, &note, &text),
-                };
-                typed.map_or(ToPlugin::Back, ToPlugin::Typed)
-            }
-            FromPlugin::Busy { text, note } => {
-                busy = Some(ui::busy(title, &text, &note));
-                continue;
-            }
-            FromPlugin::Tell { label, note } => {
-                ui::tell(title, &label, &note);
-                ToPlugin::Ok
-            }
-            FromPlugin::Show { head, text } => {
-                ui::show(title, &head, &text);
-                ToPlugin::Ok
-            }
-            FromPlugin::Boot { title: what, kernel, initrd, cmdline, root } => {
-                ToPlugin::Error(boot(p, o, what, &kernel, &initrd, &cmdline, &root))
-            }
-        };
-        send(k, &answer);
     }
-    drop(busy);
-    if let Some(pl) = PLUGINS.lock().unwrap().get_mut(k) {
-        pl.from = Some(rx);
+}
+
+fn disks() -> Vec<Disk> {
+    let found = Sysfs.devices().into_iter().filter_map(|d| probe(&d).map(|f| (d, f)));
+    found.map(|(d, f)| Disk { dev: d.display().to_string(), label: f.label, kind: f.kind.into() }).collect()
+}
+
+/// Mounts `dev` read-only under MOUNTS, once.
+fn mount(dev: &str) -> Result<String, String> {
+    let dev = Path::new(dev);
+    if !disks().iter().any(|d| Path::new(&d.dev) == dev) {
+        return Err(format!("{}: no file system", dev.display()));
     }
+    let at = format!("{MOUNTS}/{}", dev.file_name().unwrap_or_default().to_string_lossy());
+    let mut mounted = MOUNTED.lock().unwrap();
+    if !mounted.contains(&at) {
+        fs::create_dir_all(&at).map_err(|e| e.to_string())?;
+        disk::peek_at(dev, &at, true).map_err(|e| e.to_string())?;
+        mounted.push(at.clone());
+    }
+    Ok(at)
 }
 
 /// Kexecs what a plugin handed over; returns why not.
@@ -227,19 +306,12 @@ fn boot(
     launch(p, o, b, &given)
 }
 
-/// Asks each to stop, then ends the ones still running after a second.
+/// Unmounts what plugins mounted.
 pub fn stop() {
-    let Ok(mut list) = PLUGINS.lock() else { return };
-    for p in list.iter_mut() {
-        let _ = writeln!(p.to, "{}", ToPlugin::Stop.line());
-    }
-    let end = Instant::now() + Duration::from_secs(1);
-    for p in list.iter_mut() {
-        while Instant::now() < end && matches!(p.child.try_wait(), Ok(None)) {
-            thread::sleep(Duration::from_millis(20));
+    let Ok(mut mounted) = MOUNTED.lock() else { return };
+    for at in mounted.drain(..).rev() {
+        if let Ok(c) = CString::new(at) {
+            disk::umount(&c);
         }
-        let _ = p.child.kill();
-        let _ = p.child.wait();
     }
-    list.clear();
 }

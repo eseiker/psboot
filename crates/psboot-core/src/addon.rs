@@ -1,9 +1,9 @@
-//! Addons: `.psb` files, cpio archives (zstd or not), in `psboot/addons/` on a file system
+//! Plugins (addons): `.psb` files, cpio archives (zstd or not), in `psboot/addons/` on a file system
 //! psboot looks at (the ESP it came from, the PS5's FAT), unpacked into its
-//! root, or put in the initramfs when it is made. An addon turns features
+//! root, or put in the initramfs when it is made. One turns features
 //! on: `etc/psboot/features/<name>` names one and lists modules to load that
-//! no device asks for, `etc/psboot/plugins/<name>` starts a plugin (psboot_plugin); kernel modules, firmware
-//! and other files come along.
+//! no device asks for, `usr/lib/psboot/plugins/<name>.so` is code psboot loads (psboot_plugin); kernel modules,
+//! firmware and other files come along.
 //! One made for another kernel is left out. Themes and icon packs in
 //! `psboot/themes/` and `psboot/icons/`, the theme's name in
 //! `psboot/theme` and pairings and networks in `psboot/connection.json` are
@@ -16,7 +16,7 @@ use std::sync::Mutex;
 
 pub const DIR: &str = "psboot/addons";
 const FEATURES: &str = "etc/psboot/features";
-const PLUGINS: &str = "etc/psboot/plugins";
+const PLUGINS: &str = "usr/lib/psboot/plugins";
 /// Where themes and icon packs are, from the initramfs, addons or file systems.
 pub const SHARE: &str = "usr/share/psboot";
 
@@ -90,7 +90,7 @@ fn unpack(f: &Path, root: &Path, kver: &str) -> io::Result<()> {
     }
     // Under Secure Boot, programs run only from the signed image.
     if crate::kexec::locked_down() && entries.iter().any(|e| e.name.trim_start_matches('/').starts_with(PLUGINS)) {
-        return Err(io::Error::other("it has plugins, which only run from psboot's own image under Secure Boot"));
+        return Err(io::Error::other("it has code, which only loads from psboot's own image under Secure Boot"));
     }
     cpio::unpack(&entries, root).map(|_| ())
 }

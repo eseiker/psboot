@@ -28,5 +28,6 @@ psboot-bt = { workspace = true, optional = true }
 psboot-net = { workspace = true, optional = true }
 psboot-core.workspace = true
 psboot-ui.workspace = true
+psboot-blk.workspace = true
 psboot-plugin.workspace = true
 libc.workspace = true

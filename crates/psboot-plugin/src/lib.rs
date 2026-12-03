@@ -1,11 +1,32 @@
-//! psboot's plugins: programs in addons (`etc/psboot/plugins/<name>` holds the command that starts one) that
-//! talk to psboot in lines of JSON on their stdin and stdout. psboot draws everything; a plugin offers items
-//! and, once one is picked, asks psboot to show lists and prompts, until it is done or asks for a boot.
-use psboot_core::json::{Json, quote};
-use std::io::{self, BufRead, Write};
+//! psboot's plugins: shared objects in plugins (.psb), under `usr/lib/psboot/plugins/<name>.so`, that psboot loads
+//! into itself as GRUB loads its modules. A plugin is `no_std`: what it needs from psboot, it asks for through
+//! [`Host::call`] in JSON. psboot draws everything; a plugin offers items and, once one is picked, asks psboot to
+//! show lists and prompts, until it returns or asks for a boot. [`plugin!`] makes one.
+#![no_std]
+extern crate alloc;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::alloc::{GlobalAlloc, Layout};
+use psboot_json::{Json, quote};
 
-/// Where plugins are named, under the initramfs' root.
-pub const DIR: &str = "etc/psboot/plugins";
+/// Where plugins are, under the initramfs' root.
+pub const DIR: &str = "usr/lib/psboot/plugins";
+
+/// Raised when [`Host`] changes.
+pub const VERSION: u32 = 1;
+
+/// What psboot hands a plugin as it starts it.
+#[repr(C)]
+pub struct Host {
+    pub version: u32,
+    pub alloc: unsafe extern "C" fn(usize, usize) -> *mut u8,
+    pub free: unsafe extern "C" fn(*mut u8, usize, usize),
+    /// A [`FromPlugin`] line; its [`ToPlugin`] answer, allocated by `alloc` with align 1, its length in the last
+    /// argument.
+    pub call: unsafe extern "C" fn(*const u8, usize, *mut usize) -> *mut u8,
+}
 
 /// Something to pick: in a plugin's [`Item`]s, or in a list it shows.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -22,24 +43,28 @@ pub struct Item {
     pub off: bool,
 }
 
-/// What psboot says.
+/// A disk psboot found a file system on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Disk {
+    pub dev: String,
+    pub label: String,
+    /// "ext4", "vfat"...
+    pub kind: String,
+}
+
+/// psboot's answers.
 #[derive(Debug, PartialEq)]
 pub enum ToPlugin {
-    Hello {
-        arch: String,
-        locked: bool,
-    },
-    /// The item with this id was picked.
-    Pick(String),
     /// Item n of the list shown.
     Chose(usize),
     Typed(String),
     /// Esc on a list or prompt.
     Back,
-    /// A message was read, a boot was refused.
     Ok,
     Error(String),
-    Stop,
+    Disks(Vec<Disk>),
+    /// Where a disk was mounted, a UKI's cmdline.
+    Text(String),
 }
 
 /// What a plugin says.
@@ -47,8 +72,6 @@ pub enum ToPlugin {
 pub enum FromPlugin {
     /// Its item, new or changed (by id).
     Item(Item),
-    /// Done with the pick: back to the menu.
-    Done,
     /// A list to pick one of; answered by Chose or Back.
     Choose {
         head: String,
@@ -77,6 +100,12 @@ pub enum FromPlugin {
         head: String,
         text: String,
     },
+    /// The disks with a file system.
+    Disks,
+    /// Mounts a disk read-only (unmounted as psboot ends); answered by Text or Error.
+    Mount(String),
+    /// A UKI's cmdline; answered by Text or Error.
+    Uki(String),
     /// Boot this; answered by Error when it cannot.
     Boot {
         title: String,
@@ -86,6 +115,8 @@ pub enum FromPlugin {
         root: String,
     },
     Log(String),
+    /// The plugin panicked: psboot ends.
+    Panic(String),
 }
 
 fn fields(pairs: &[(&str, String)]) -> String {
@@ -128,40 +159,45 @@ fn str_of(j: &Json, k: &str) -> String {
     j.str(k).unwrap_or_default().to_string()
 }
 
+impl Disk {
+    fn json(&self) -> String {
+        fields(&[("dev", q(&self.dev)), ("label", q(&self.label)), ("kind", q(&self.kind))])
+    }
+}
+
 impl ToPlugin {
     pub fn line(&self) -> String {
         match self {
-            ToPlugin::Hello { arch, locked } => {
-                fields(&[("hello", "1".into()), ("arch", q(arch)), ("locked", locked.to_string())])
-            }
-            ToPlugin::Pick(id) => fields(&[("pick", q(id))]),
             ToPlugin::Chose(n) => fields(&[("chose", n.to_string())]),
             ToPlugin::Typed(t) => fields(&[("typed", q(t))]),
             ToPlugin::Back => fields(&[("back", "true".into())]),
             ToPlugin::Ok => fields(&[("ok", "true".into())]),
             ToPlugin::Error(e) => fields(&[("error", q(e))]),
-            ToPlugin::Stop => fields(&[("stop", "true".into())]),
+            ToPlugin::Disks(d) => {
+                let list: Vec<String> = d.iter().map(Disk::json).collect();
+                fields(&[("disks", format!("[{}]", list.join(",")))])
+            }
+            ToPlugin::Text(t) => fields(&[("text", q(t))]),
         }
     }
 
     pub fn parse(line: &str) -> Option<ToPlugin> {
         let j = Json::parse(line)?;
-        Some(if j.get("hello").is_some() {
-            ToPlugin::Hello { arch: str_of(&j, "arch"), locked: j.get("locked") == Some(&Json::Bool(true)) }
-        } else if let Some(id) = j.str("pick") {
-            ToPlugin::Pick(id.into())
-        } else if let Some(n) = j.num("chose") {
+        Some(if let Some(n) = j.num("chose") {
             ToPlugin::Chose(n as usize)
         } else if let Some(t) = j.str("typed") {
             ToPlugin::Typed(t.into())
         } else if let Some(e) = j.str("error") {
             ToPlugin::Error(e.into())
+        } else if let Some(t) = j.str("text") {
+            ToPlugin::Text(t.into())
+        } else if j.get("disks").is_some() {
+            let d = |v: &Json| Disk { dev: str_of(v, "dev"), label: str_of(v, "label"), kind: str_of(v, "kind") };
+            ToPlugin::Disks(j.list("disks").iter().map(d).collect())
         } else if j.get("back").is_some() {
             ToPlugin::Back
         } else if j.get("ok").is_some() {
             ToPlugin::Ok
-        } else if j.get("stop").is_some() {
-            ToPlugin::Stop
         } else {
             return None;
         })
@@ -172,7 +208,10 @@ impl FromPlugin {
     pub fn line(&self) -> String {
         match self {
             FromPlugin::Item(i) => fields(&[("item", i.json())]),
-            FromPlugin::Done => fields(&[("done", "true".into())]),
+            FromPlugin::Disks => fields(&[("disks", "true".into())]),
+            FromPlugin::Mount(d) => fields(&[("mount", q(d))]),
+            FromPlugin::Uki(p) => fields(&[("uki", q(p))]),
+            FromPlugin::Panic(t) => fields(&[("panic", q(t))]),
             FromPlugin::Choose { head, items, default } => {
                 let list: Vec<String> = items.iter().map(Item::json).collect();
                 let c = fields(&[
@@ -213,9 +252,16 @@ impl FromPlugin {
         let Json::Obj(m) = &j else { return None };
         let (k, v) = m.iter().next()?;
         let s = |k| str_of(v, k);
+        let text = || match v {
+            Json::Str(t) => t.clone(),
+            _ => String::new(),
+        };
         Some(match k.as_str() {
             "item" => FromPlugin::Item(Item::from(v)),
-            "done" => FromPlugin::Done,
+            "disks" => FromPlugin::Disks,
+            "mount" => FromPlugin::Mount(text()),
+            "uki" => FromPlugin::Uki(text()),
+            "panic" => FromPlugin::Panic(text()),
             "choose" => FromPlugin::Choose {
                 head: s("head"),
                 items: v.list("items").iter().map(Item::from).collect(),
@@ -237,112 +283,171 @@ impl FromPlugin {
                 cmdline: s("cmdline"),
                 root: s("root"),
             },
-            "log" => FromPlugin::Log(match v {
-                Json::Str(t) => t.clone(),
-                _ => String::new(),
-            }),
+            "log" => FromPlugin::Log(text()),
             _ => return None,
         })
     }
 }
 
-/// A plugin's end of the conversation: what psboot says on stdin, what it says back on stdout.
-pub struct Host {
-    input: io::Lines<io::StdinLock<'static>>,
-    pub arch: String,
-    pub locked: bool,
+static mut HOST: *const Host = core::ptr::null();
+
+/// Keeps psboot's [`Host`]; [`plugin!`] does.
+///
+/// # Safety
+/// `h` lives as long as the plugin.
+pub unsafe fn set_host(h: *const Host) {
+    unsafe { HOST = h };
 }
 
-impl Host {
-    /// Waits for psboot's hello.
-    pub fn new() -> Host {
-        let mut h = Host { input: io::stdin().lock().lines(), arch: String::new(), locked: false };
-        while let Some(m) = h.said() {
-            if let ToPlugin::Hello { arch, locked } = m {
-                (h.arch, h.locked) = (arch, locked);
-                break;
-            }
-        }
-        h
-    }
+fn host() -> &'static Host {
+    unsafe { &*HOST }
+}
 
-    pub fn send(&self, m: &FromPlugin) {
-        let mut o = io::stdout().lock();
-        let _ = writeln!(o, "{}", m.line());
-        let _ = o.flush();
+/// Asks psboot; its answer, None when it makes no sense.
+pub fn call(m: &FromPlugin) -> Option<ToPlugin> {
+    let line = m.line();
+    let mut n = 0;
+    let h = host();
+    let p = unsafe { (h.call)(line.as_ptr(), line.len(), &mut n) };
+    if p.is_null() {
+        return None;
     }
+    let answer = core::str::from_utf8(unsafe { core::slice::from_raw_parts(p, n) }).ok().and_then(ToPlugin::parse);
+    unsafe { (h.free)(p, n, 1) };
+    answer
+}
 
-    /// The next message; None when psboot is gone or says stop.
-    pub fn said(&mut self) -> Option<ToPlugin> {
-        loop {
-            let line = self.input.next()?.ok()?;
-            match ToPlugin::parse(&line) {
-                Some(ToPlugin::Stop) => return None,
-                Some(m) => return Some(m),
-                None => continue,
-            }
-        }
-    }
+/// Adds or changes (by id) one of its items.
+pub fn item(i: Item) {
+    call(&FromPlugin::Item(i));
+}
 
-    fn answer(&mut self, m: FromPlugin) -> Option<ToPlugin> {
-        self.send(&m);
-        self.said()
-    }
-
-    /// The item picked, None for Esc.
-    pub fn choose(&mut self, head: &str, items: Vec<Item>, default: usize) -> Option<usize> {
-        match self.answer(FromPlugin::Choose { head: head.into(), items, default })? {
-            ToPlugin::Chose(n) => Some(n),
-            _ => None,
-        }
-    }
-
-    /// The text typed, None for Esc.
-    pub fn ask(&mut self, label: &str, note: &str, text: &str) -> Option<String> {
-        let ask = FromPlugin::Ask { label: label.into(), note: note.into(), text: text.into(), secret: false };
-        match self.answer(ask)? {
-            ToPlugin::Typed(t) => Some(t),
-            _ => None,
-        }
-    }
-
-    pub fn tell(&mut self, label: &str, note: &str) {
-        self.answer(FromPlugin::Tell { label: label.into(), note: note.into() });
-    }
-
-    pub fn busy(&self, text: &str) {
-        self.send(&FromPlugin::Busy { text: text.into(), note: String::new() });
-    }
-
-    pub fn log(&self, text: &str) {
-        self.send(&FromPlugin::Log(text.into()));
-    }
-
-    /// Asks psboot to boot; returns why it did not.
-    pub fn boot(&mut self, title: &str, kernel: &str, initrd: &str, cmdline: &str, root: &str) -> String {
-        let b = FromPlugin::Boot {
-            title: title.into(),
-            kernel: kernel.into(),
-            initrd: initrd.into(),
-            cmdline: cmdline.into(),
-            root: root.into(),
-        };
-        match self.answer(b) {
-            Some(ToPlugin::Error(e)) => e,
-            _ => "psboot did not boot it".into(),
-        }
+/// The item picked, None for Esc.
+pub fn choose(head: &str, items: Vec<Item>, default: usize) -> Option<usize> {
+    match call(&FromPlugin::Choose { head: head.into(), items, default })? {
+        ToPlugin::Chose(n) => Some(n),
+        _ => None,
     }
 }
 
-impl Default for Host {
-    fn default() -> Self {
-        Self::new()
+/// The text typed, starting as `text`; None for Esc.
+pub fn ask(label: &str, note: &str, text: &str) -> Option<String> {
+    let ask = FromPlugin::Ask { label: label.into(), note: note.into(), text: text.into(), secret: false };
+    match call(&ask)? {
+        ToPlugin::Typed(t) => Some(t),
+        _ => None,
     }
+}
+
+pub fn tell(label: &str, note: &str) {
+    call(&FromPlugin::Tell { label: label.into(), note: note.into() });
+}
+
+/// Shown until the next call.
+pub fn busy(text: &str) {
+    call(&FromPlugin::Busy { text: text.into(), note: String::new() });
+}
+
+pub fn log(text: &str) {
+    call(&FromPlugin::Log(text.into()));
+}
+
+pub fn disks() -> Vec<Disk> {
+    match call(&FromPlugin::Disks) {
+        Some(ToPlugin::Disks(d)) => d,
+        _ => vec![],
+    }
+}
+
+fn text(m: FromPlugin) -> Result<String, String> {
+    match call(&m) {
+        Some(ToPlugin::Text(t)) => Ok(t),
+        Some(ToPlugin::Error(e)) => Err(e),
+        _ => Err("psboot did not answer".into()),
+    }
+}
+
+/// Where `dev` is mounted, read-only.
+pub fn mount(dev: &str) -> Result<String, String> {
+    text(FromPlugin::Mount(dev.into()))
+}
+
+/// The cmdline of the UKI `path`; an error when it is none.
+pub fn uki(path: &str) -> Result<String, String> {
+    text(FromPlugin::Uki(path.into()))
+}
+
+/// Asks psboot to boot; returns why it did not.
+pub fn boot(title: &str, kernel: &str, initrd: &str, cmdline: &str, root: &str) -> String {
+    let b = FromPlugin::Boot {
+        title: title.into(),
+        kernel: kernel.into(),
+        initrd: initrd.into(),
+        cmdline: cmdline.into(),
+        root: root.into(),
+    };
+    match call(&b) {
+        Some(ToPlugin::Error(e)) => e,
+        _ => "psboot did not boot it".into(),
+    }
+}
+
+/// A plugin's allocator: psboot's.
+pub struct Alloc;
+
+unsafe impl GlobalAlloc for Alloc {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        unsafe { (host().alloc)(l.size(), l.align()) }
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        unsafe { (host().free)(p, l.size(), l.align()) }
+    }
+}
+
+/// A plugin's panic: psboot logs it and ends.
+pub fn panicked(i: &core::panic::PanicInfo) -> ! {
+    // psboot ends on it.
+    call(&FromPlugin::Panic(format!("{i}")));
+    loop {
+        core::hint::spin_loop()
+    }
+}
+
+/// The plugin's entry points: `$start()` as psboot loads it (it adds its items), `$pick(id)` once one of its items
+/// is picked (it returns to go back to the menu); its allocator and panic handler.
+#[macro_export]
+macro_rules! plugin {
+    ($start:path, $pick:path) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn psboot_plugin_start(h: *const $crate::Host) -> u32 {
+            unsafe { $crate::set_host(h) };
+            $start();
+            $crate::VERSION
+        }
+
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn psboot_plugin_pick(id: *const u8, n: usize) {
+            let id = unsafe { core::slice::from_raw_parts(id, n) };
+            $pick(core::str::from_utf8(id).unwrap_or_default())
+        }
+
+        #[cfg(not(test))]
+        #[global_allocator]
+        static ALLOC: $crate::Alloc = $crate::Alloc;
+
+        #[cfg(not(test))]
+        #[panic_handler]
+        fn panic(i: &core::panic::PanicInfo) -> ! {
+            $crate::panicked(i)
+        }
+    };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn round_trips() {
@@ -350,7 +455,10 @@ mod tests {
             Item { id: "a".into(), place: "advanced".into(), title: "Browse \"files\"".into(), ..Default::default() };
         let from = [
             FromPlugin::Item(item.clone()),
-            FromPlugin::Done,
+            FromPlugin::Disks,
+            FromPlugin::Mount("/dev/vda1".into()),
+            FromPlugin::Uki("/a b.efi".into()),
+            FromPlugin::Panic("at x".into()),
             FromPlugin::Choose { head: "kroot: /".into(), items: vec![item.clone(), Item::default()], default: 1 },
             FromPlugin::Ask { label: "Arguments".into(), note: String::new(), text: "quiet".into(), secret: true },
             FromPlugin::Busy { text: "x".into(), note: "y".into() },
@@ -369,14 +477,13 @@ mod tests {
             assert_eq!(FromPlugin::parse(&m.line()), Some(m));
         }
         let to = [
-            ToPlugin::Hello { arch: "x86_64".into(), locked: true },
-            ToPlugin::Pick("browse".into()),
             ToPlugin::Chose(3),
             ToPlugin::Typed("a b".into()),
             ToPlugin::Back,
             ToPlugin::Ok,
             ToPlugin::Error("no".into()),
-            ToPlugin::Stop,
+            ToPlugin::Disks(vec![Disk { dev: "/dev/vda".into(), label: "a".into(), kind: "ext4".into() }]),
+            ToPlugin::Text("/run/x".into()),
         ];
         for m in to {
             assert_eq!(ToPlugin::parse(&m.line()), Some(m));

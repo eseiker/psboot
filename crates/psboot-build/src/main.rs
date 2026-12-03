@@ -11,7 +11,7 @@
 //! else psboot reads it from the disk; UKIFY_ARGS: more ukify arguments (signing); STUB=<stub/'s psboot-stub.efi> for the UKI
 //! in place of systemd-stub (it takes the initrd a loader gives too), without ukify unless signing; WPA_SUPPLICANT=<static
 //! wpa_supplicant> (build/hostap.sh) for the wifi addon; UBOOT_SHIM=<uboot-shim> (uefi/build.sh) for the uefi one;
-//! PSBOOT_FILES=<psboot-files, static> for the files one.
+//! PSBOOT_FILES=<libpsboot_files.so> for the files one.
 //! psboot-build kernel <vmlinuz> <out>: arm64's plain Image, which U-Boot's booti and QEMU's -kernel take.
 use psboot_core::cpio::{self, Entry};
 use std::collections::{BTreeMap, BTreeSet};
@@ -125,13 +125,13 @@ const FEATURES: &[Set] = &[
         bins: &[("WPA_SUPPLICANT", "usr/sbin/wpa_supplicant")],
         files: &[],
     },
-    // The file browser in the Advanced menu: a plugin of its own (psboot-files).
+    // The file browser in the Advanced menu: a plugin (crates/psboot-files).
     Set {
         name: "files",
         dirs: &[],
         always: &[],
-        bins: &[("PSBOOT_FILES", "usr/libexec/psboot-files")],
-        files: &[("etc/psboot/plugins/files", b"/usr/libexec/psboot-files\n")],
+        bins: &[("PSBOOT_FILES", "usr/lib/psboot/plugins/files.so")],
+        files: &[],
     },
     // UEFI for kernels started without it: U-Boot behind a bzImage header (uefi/build.sh).
     Set {
@@ -343,7 +343,7 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
                 list.push(x);
             }
         }
-        let mode = if rel.starts_with("usr/sbin/") || rel.starts_with("usr/libexec/") { 0o755 } else { 0o644 };
+        let mode = if rel.starts_with("usr/sbin/") { 0o755 } else { 0o644 };
         list.push((rel, cpio::FILE | mode, b));
     }
     let pack = |list: &Files, to: &Path| -> Result {
