@@ -2,7 +2,8 @@
 //! .dtbauto sections add to this UKI's, from \loader\addons\ on the file
 //! system this UKI came from, then from <this UKI>.extra.d\, each in name
 //! order. LoadImage checks them (under Secure Boot: the firmware's keys, or
-//! shim's). One whose .uname is not this UKI's is left out.
+//! shim's). As there, one with a .linux (a UKI) or whose .uname is not this
+//! UKI's is left out.
 use crate::{pages, rd, section};
 use core::ffi::c_void;
 use core::ptr::{self, null, null_mut};
@@ -156,6 +157,7 @@ unsafe fn from(
                 break;
             }
             if let Some(b) = one(bs, image, dev, root, p, sb)
+                && section(b, b".linux").is_none()
                 && (uname.is_none() || section(b, b".uname").is_none_or(|u| Some(u) == uname))
             {
                 a.base[a.n] = b;
