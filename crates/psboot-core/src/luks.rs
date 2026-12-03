@@ -10,11 +10,32 @@ use serde_json::Value;
 use sha2::Digest;
 use std::fs::{self, File};
 use std::io;
+use std::ops::RangeInclusive;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const MAGIC: &[u8] = b"LUKS\xba\xbe";
+/// What LUKS splits a key into; with none, the key would be the same whatever the passphrase.
+const STRIPES: u64 = 4000;
+/// What a real volume keeps to: a key's bytes, PBKDF2's rounds, Argon2's memory (KiB) and memory × passes.
+const KEY: RangeInclusive<u64> = 16..=64;
+const ROUNDS: u64 = 1 << 28;
+const MEMORY: u64 = 4 << 20;
+const WORK: u64 = 1 << 30;
+
+fn bad(what: &str) -> io::Error {
+    io::Error::other(format!("LUKS header: {what}"))
+}
+
+fn within(v: u64, r: RangeInclusive<u64>, what: &str) -> io::Result<u64> {
+    if r.contains(&v) { Ok(v) } else { Err(bad(what)) }
+}
+
+/// A UUID or a cipher: nothing that adds words to a device mapper table or leaves a directory.
+fn word(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || b":_-()".contains(&c))
+}
 
 #[derive(Clone, Copy)]
 enum Hash {
@@ -108,10 +129,11 @@ fn xts_decrypt(key: &[u8], data: &mut [u8]) -> io::Result<()> {
 }
 
 /// A keyslot's key material, decrypted and merged into the volume key.
-fn material(f: &File, at: u64, key: &[u8], cipher: &str, len: usize, stripes: usize, h: Hash) -> io::Result<Vec<u8>> {
+fn material(f: &File, at: u64, key: &[u8], cipher: &str, len: usize, stripes: u64, h: Hash) -> io::Result<Vec<u8>> {
     if cipher != "aes-xts-plain64" {
         return Err(io::Error::other(format!("keyslot cipher {cipher} is not supported")));
     }
+    let stripes = within(stripes, STRIPES..=STRIPES, "stripes")? as usize;
     let mut m = vec![0u8; (len * stripes).next_multiple_of(512)];
     f.read_exact_at(&mut m, at)?;
     xts_decrypt(key, &mut m)?;
@@ -127,7 +149,8 @@ pub struct Volume {
 }
 
 fn text(b: &[u8]) -> String {
-    String::from_utf8_lossy(b.split(|&c| c == 0).next().unwrap_or_default()).trim().to_string()
+    let s = String::from_utf8_lossy(b.split(|&c| c == 0).next().unwrap_or_default());
+    s.trim().chars().filter(|c| !c.is_control()).collect()
 }
 
 fn be(b: &[u8], at: usize, n: usize) -> u64 {
@@ -152,7 +175,8 @@ impl Volume {
             }
             _ => return None,
         };
-        Some(Volume { dev: dev.into(), uuid: text(&hdr[168..208]), label, hdr, json })
+        let uuid = text(&hdr[168..208]);
+        word(&uuid).then(|| Volume { dev: dev.into(), uuid, label, hdr, json })
     }
 
     /// The name systemd-cryptsetup gives it from rd.luks.uuid=.
@@ -178,19 +202,21 @@ impl Volume {
         let h = &self.hdr;
         let cipher = format!("{}-{}", text(&h[8..40]), text(&h[40..72]));
         let hash = Hash::named(&text(&h[72..104]))?;
-        let (payload, len) = (be(h, 104, 4), be(h, 108, 4) as usize);
+        let (payload, len) = (be(h, 104, 4), within(be(h, 108, 4), KEY, "key size")? as usize);
+        let rounds = |v: u64| within(v, 1..=ROUNDS, "iterations").map(|v| v as u32);
+        let size = sectors.checked_sub(payload).filter(|_| word(&cipher)).ok_or_else(|| bad("payload or cipher"))?;
         for s in h[208..208 + 8 * 48].chunks_exact(48) {
             if be(s, 0, 4) != 0x00ac_71f3 {
                 continue;
             }
             let mut k = vec![0u8; len];
-            hash.pbkdf2(pass, &s[8..40], be(s, 4, 4) as u32, &mut k);
-            let mk = material(f, be(s, 40, 4) * 512, &k, &cipher, len, be(s, 44, 4) as usize, hash)?;
+            hash.pbkdf2(pass, &s[8..40], rounds(be(s, 4, 4))?, &mut k);
+            let mk = material(f, be(s, 40, 4) * 512, &k, &cipher, len, be(s, 44, 4), hash)?;
             let mut d = [0u8; 20];
-            hash.pbkdf2(&mk, &h[132..164], be(h, 164, 4) as u32, &mut d);
+            hash.pbkdf2(&mk, &h[132..164], rounds(be(h, 164, 4))?, &mut d);
             if d == h[112..132] {
                 let params = format!("{cipher} {} 0 {} {payload}", hex(&mk), self.dev.display());
-                return Ok(Some(dm::Target { start: 0, len: sectors - payload, kind: "crypt", params }));
+                return Ok(Some(dm::Target { start: 0, len: size, kind: "crypt", params }));
             }
         }
         Ok(None)
@@ -198,6 +224,10 @@ impl Volume {
 
     /// Opens it read-only; false for a wrong passphrase.
     pub fn open(&self, pass: &[u8]) -> io::Result<bool> {
+        // Another with an open one's UUID (a copy, a fake) would pass for it, and its passphrase go to that disk.
+        if self.is_open() {
+            return Err(io::Error::other(format!("a volume with the UUID {} is open already", self.uuid)));
+        }
         let Some(t) = self.unlock(pass)? else { return Ok(false) };
         let dev = dm::create(&self.name(), &[t])?;
         crate::log!("{} is open as {}", self.dev.display(), dev.display());
@@ -211,11 +241,12 @@ fn hex(b: &[u8]) -> String {
 }
 
 fn unlock2(j: &Value, f: &File, pass: &[u8], sectors: u64, dev: &Path) -> io::Result<Option<dm::Target>> {
-    let bad = |what: &str| io::Error::other(format!("LUKS2 header: {what}"));
     let num = |v: &Value| v.as_u64().or_else(|| v.as_str()?.parse().ok());
+    let n = |v: &Value, what: &str, r: RangeInclusive<u64>| within(num(v).ok_or_else(|| bad(what))?, r, what);
     let b64 = |v: &Value| Base64::decode_vec(v.as_str().unwrap_or_default()).map_err(|_| bad("base64"));
     let slots = j["keyslots"].as_object().ok_or_else(|| bad("keyslots"))?;
-    for (id, s) in slots {
+    // LUKS2 has 32 at most.
+    for (id, s) in slots.iter().take(32) {
         // Priority 0: only when asked for by number.
         if s["type"] != "luks2" || s["priority"].as_u64() == Some(0) {
             continue;
@@ -226,17 +257,19 @@ fn unlock2(j: &Value, f: &File, pass: &[u8], sectors: u64, dev: &Path) -> io::Re
             continue;
         };
         let (area, kdf, af) = (&s["area"], &s["kdf"], &s["af"]);
-        let mut k = vec![0u8; num(&area["key_size"]).ok_or_else(|| bad("key_size"))? as usize];
+        let mut k = vec![0u8; n(&area["key_size"], "area key_size", KEY)? as usize];
         let salt = b64(&kdf["salt"])?;
         match kdf["type"].as_str().unwrap_or_default() {
             "pbkdf2" => {
-                let rounds = num(&kdf["iterations"]).ok_or_else(|| bad("iterations"))? as u32;
+                let rounds = n(&kdf["iterations"], "iterations", 1..=ROUNDS)? as u32;
                 Hash::named(kdf["hash"].as_str().unwrap_or_default())?.pbkdf2(pass, &salt, rounds, &mut k)
             }
             t @ ("argon2i" | "argon2id") => {
                 let algo = if t == "argon2i" { argon2::Algorithm::Argon2i } else { argon2::Algorithm::Argon2id };
-                let n = |k: &str| num(&kdf[k]).ok_or_else(|| bad(k)).map(|v| v as u32);
-                let params = argon2::Params::new(n("memory")?, n("time")?, n("cpus")?, Some(k.len()))
+                let most = MEMORY.min(crate::meminfo("MemTotal").map_or(MEMORY, |m| m >> 10));
+                let memory = n(&kdf["memory"], "memory", 8..=most)?;
+                let (time, cpus) = (n(&kdf["time"], "time", 1..=WORK / memory)?, n(&kdf["cpus"], "cpus", 1..=64)?);
+                let params = argon2::Params::new(memory as u32, time as u32, cpus as u32, Some(k.len()))
                     .map_err(|e| bad(&e.to_string()))?;
                 argon2::Argon2::new(algo, argon2::Version::V0x13, params)
                     .hash_password_into(pass, &salt, &mut k)
@@ -244,14 +277,16 @@ fn unlock2(j: &Value, f: &File, pass: &[u8], sectors: u64, dev: &Path) -> io::Re
             }
             t => return Err(bad(&format!("KDF {t} is not supported"))),
         }
-        let len = num(&s["key_size"]).ok_or_else(|| bad("key_size"))? as usize;
-        let stripes = num(&af["stripes"]).ok_or_else(|| bad("stripes"))? as usize;
+        let len = n(&s["key_size"], "key_size", KEY)? as usize;
+        let stripes = num(&af["stripes"]).ok_or_else(|| bad("stripes"))?;
         let at = num(&area["offset"]).ok_or_else(|| bad("area offset"))?;
         let cipher = area["encryption"].as_str().unwrap_or_default();
         let mk = material(f, at, &k, cipher, len, stripes, Hash::named(af["hash"].as_str().unwrap_or_default())?)?;
+        // An empty digest would match whatever the key.
         let want = b64(&digest["digest"])?;
+        within(want.len() as u64, 20..=64, "digest")?;
         let mut d = vec![0u8; want.len()];
-        let rounds = num(&digest["iterations"]).ok_or_else(|| bad("digest iterations"))? as u32;
+        let rounds = n(&digest["iterations"], "digest iterations", 1..=ROUNDS)? as u32;
         Hash::named(digest["hash"].as_str().unwrap_or_default())?.pbkdf2(&mk, &b64(&digest["salt"])?, rounds, &mut d);
         if d != want {
             continue;
@@ -263,17 +298,16 @@ fn unlock2(j: &Value, f: &File, pass: &[u8], sectors: u64, dev: &Path) -> io::Re
             .ok_or_else(|| bad("segment"))?;
         let off = num(&seg["offset"]).ok_or_else(|| bad("segment offset"))? / 512;
         let sector = num(&seg["sector_size"]).unwrap_or(512);
+        let cipher = seg["encryption"].as_str().filter(|c| word(c) && [512, 1024, 2048, 4096].contains(&sector));
+        let cipher = cipher.ok_or_else(|| bad("segment encryption or sector_size"))?;
         let len = match seg["size"].as_str() {
-            Some("dynamic") => (sectors - off) / (sector / 512) * (sector / 512),
+            Some("dynamic") => {
+                sectors.checked_sub(off).ok_or_else(|| bad("segment offset"))? / (sector / 512) * (sector / 512)
+            }
             _ => num(&seg["size"]).ok_or_else(|| bad("segment size"))? / 512,
         };
-        let mut params = format!(
-            "{} {} {} {} {off}",
-            seg["encryption"].as_str().unwrap_or_default(),
-            hex(&mk),
-            num(&seg["iv_tweak"]).unwrap_or(0),
-            dev.display()
-        );
+        let mut params =
+            format!("{cipher} {} {} {} {off}", hex(&mk), num(&seg["iv_tweak"]).unwrap_or(0), dev.display());
         if sector != 512 {
             params += &format!(" 1 sector_size:{sector}");
         }
@@ -284,7 +318,11 @@ fn unlock2(j: &Value, f: &File, pass: &[u8], sectors: u64, dev: &Path) -> io::Re
 
 /// Every LUKS volume not open yet.
 pub fn locked() -> Vec<Volume> {
-    Sysfs.devices().iter().filter_map(|d| Volume::read(d)).filter(|v| !v.is_open()).collect()
+    let all: Vec<Volume> = Sysfs.devices().iter().filter_map(|d| Volume::read(d)).filter(|v| !v.is_open()).collect();
+    // Two with one UUID: one has a copy of the other's header, and its passphrase would open either.
+    let twice: Vec<String> =
+        all.iter().filter(|v| all.iter().filter(|o| o.uuid == v.uuid).count() > 1).map(|v| v.uuid.clone()).collect();
+    all.into_iter().filter(|v| !twice.contains(&v.uuid)).collect()
 }
 
 /// Passphrases that opened volumes: the volume's name, its device, the passphrase.
@@ -338,6 +376,75 @@ pub fn with_keys(initrd: &Path, dev: &Path) -> io::Result<PathBuf> {
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
+
+    /// Headers made to open with any passphrase, or to ask for more than there is.
+    #[test]
+    fn fakes() {
+        let img = std::env::temp_dir().join(format!("psboot-luks-fake-{}", std::process::id()));
+        let mut h = vec![0u8; 1 << 20];
+        let put = |h: &mut [u8], at: usize, b: &[u8]| h[at..at + b.len()].copy_from_slice(b);
+        put(&mut h, 0, b"LUKS\xba\xbe\0\x01aes");
+        put(&mut h, 40, b"xts-plain64");
+        put(&mut h, 72, b"sha256");
+        put(&mut h, 104, &[0, 0, 0, 8, 0, 0, 0, 64]);
+        // The digest of a key of zeros, which is what no stripes make.
+        let mut d = [0u8; 20];
+        Hash::Sha256.pbkdf2(&[0; 64], &[0; 32], 1, &mut d);
+        put(&mut h, 112, &d);
+        put(&mut h, 164, &[0, 0, 0, 1, b'a', b'-', b'1']);
+        put(&mut h, 208, &[0, 0xac, 0x71, 0xf3, 0, 0, 0, 1]);
+        put(&mut h, 208 + 40, &[0, 0, 0, 1, 0, 0, 0, 0]);
+        let unlock1 = |h: &[u8]| {
+            fs::write(&img, h).unwrap();
+            Volume::read(&img).unwrap().unlock1(&File::open(&img).unwrap(), b"any", 2048)
+        };
+        assert!(unlock1(&h).is_err(), "no stripes");
+        put(&mut h, 208 + 44, &4000u32.to_be_bytes());
+        assert!(unlock1(&h).unwrap().is_none());
+        for (at, bad) in [(108, [0xff; 4]), (108, [0; 4]), (104, [0xff; 4]), (208 + 4, [0xff; 4]), (40, *b"a b\0")] {
+            let mut h = h.clone();
+            put(&mut h, at, &bad);
+            assert!(unlock1(&h).is_err(), "{at}");
+        }
+        put(&mut h, 168, b"../x");
+        fs::write(&img, &h).unwrap();
+        assert!(Volume::read(&img).is_none());
+
+        let key = Base64::encode_string(&[0; 32]);
+        let j = serde_json::json!({
+            "keyslots": {"0": {"type": "luks2", "key_size": 64, "af": {"hash": "sha256", "stripes": 4000},
+                "area": {"encryption": "aes-xts-plain64", "key_size": 64, "offset": "32768"},
+                "kdf": {"type": "pbkdf2", "hash": "sha256", "iterations": 1, "salt": key}}},
+            "digests": {"0": {"keyslots": ["0"], "segments": ["0"], "hash": "sha256", "iterations": 1, "salt": key,
+                "digest": key}},
+            "segments": {"0": {"offset": "0", "size": "dynamic", "encryption": "aes-xts-plain64"}}
+        });
+        let f = File::open(&img).unwrap();
+        let unlock2 = |at: &str, v: Value| {
+            let mut j = j.clone();
+            *j.pointer_mut(at).unwrap() = v;
+            unlock2(&j, &f, b"any", 2048, &img)
+        };
+        assert!(unlock2("/keyslots/0/type", "luks2".into()).unwrap().is_none());
+        for (at, bad) in [
+            ("/keyslots/0/af/stripes", Value::from(0)),
+            ("/digests/0/digest", "".into()),
+            ("/keyslots/0/key_size", 0.into()),
+            ("/keyslots/0/area/key_size", u64::MAX.into()),
+            ("/keyslots/0/kdf/iterations", u64::MAX.into()),
+            (
+                "/keyslots/0/kdf",
+                serde_json::json!({"type": "argon2id", "salt": key, "memory": 1u64 << 40, "time": 1, "cpus": 1}),
+            ),
+            (
+                "/keyslots/0/kdf",
+                serde_json::json!({"type": "argon2id", "salt": key, "memory": 64, "time": 1u64 << 40, "cpus": 1}),
+            ),
+        ] {
+            assert!(unlock2(at, bad).is_err(), "{at}");
+        }
+        fs::remove_file(&img).unwrap();
+    }
 
     /// cryptsetup makes the volumes; their volume keys must match.
     #[test]
@@ -405,6 +512,11 @@ mod tests {
                 Some(j) => unlock2(j, &f, b"wrong", sectors, &img),
             };
             assert!(wrong.unwrap().is_none(), "{name}");
+            for (key, bad) in [("sector_size", "0".into()), ("encryption", "aes-xts-plain64 0 /dev/sda 0".into())] {
+                let Some(mut j) = v.json.clone().filter(|_| name == "luks2-pbkdf2") else { continue };
+                j["segments"]["0"][key] = bad;
+                assert!(unlock2(&j, &f, pass.as_bytes(), sectors, &img).is_err(), "{name}: {key}");
+            }
         }
         let _ = fs::remove_dir_all(&dir);
     }
