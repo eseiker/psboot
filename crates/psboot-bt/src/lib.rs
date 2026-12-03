@@ -1,9 +1,9 @@
-//! A Bluetooth DualSense for the menu, without bluetoothd: the link keys go
+//! A Bluetooth game pad for the menu, without bluetoothd: the link keys go
 //! to the kernel over the management socket, the adapter takes
-//! connections, and the pad's two HID channels go to hidp, where
-//! hid-playstation picks it up. The pad connects on its own when its PS
-//! button is pressed, as to any host that has its keys. A pad in pairing
-//! mode pairs from the menu.
+//! connections, and the pad's two HID channels go to hidp, where its HID
+//! driver picks it up (hid-playstation, a DualSense). The pad connects on
+//! its own when it is woken (a DualSense's PS button), as to any host that
+//! has its keys. A pad in pairing mode pairs from the menu.
 mod hid;
 mod keys;
 mod kmsg;
@@ -18,9 +18,11 @@ pub use trace::trace;
 use hid::add;
 use sdp::sdp_server;
 use sock::{Mgmt, accept, listen, recv};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, sleep};
@@ -99,21 +101,33 @@ fn adapter() -> io::Result<(Mgmt, u16)> {
     }
 }
 
-/// USB IDs of the PS5s' Bluetooth chips.
-const CHIPS: [&str; 3] = ["0e8d:3603", "0e8d:3605", "1286:2059"];
 const USBDEVFS_RESET: libc::Ioctl = 0x5514;
 
-/// A USB port reset of the Bluetooth chip.
-fn usb_reset() {
-    for d in fs::read_dir("/sys/bus/usb/devices").into_iter().flatten().flatten() {
-        let r = |f: &str| fs::read_to_string(d.path().join(f)).unwrap_or_default();
-        let id = format!("{}:{}", r("idVendor").trim(), r("idProduct").trim());
-        if !CHIPS.contains(&id.as_str()) {
-            continue;
+/// The USB Bluetooth adapters under `sys` (/sys), by bus and device number: the devices with an interface that
+/// btusb drives or that is an HCI one by its class (e0/01/01).
+fn adapters(sys: &Path) -> BTreeSet<(u32, u32)> {
+    let devices = sys.join("bus/usb/devices");
+    let read = |p: PathBuf| fs::read_to_string(p).unwrap_or_default().trim().to_string();
+    let mut found = BTreeSet::new();
+    for i in fs::read_dir(&devices).into_iter().flatten().flatten() {
+        let name = i.file_name().to_string_lossy().into_owned();
+        // An interface is <device>:<configuration>.<interface>.
+        let Some((dev, _)) = name.split_once(':') else { continue };
+        let class = ["bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol"].map(|f| read(i.path().join(f)));
+        let btusb = fs::read_link(i.path().join("driver")).is_ok_and(|d| d.ends_with("btusb"));
+        let number = |f: &str| read(devices.join(dev).join(f)).parse::<u32>();
+        if (btusb || class == ["e0", "01", "01"])
+            && let (Ok(bus), Ok(dev)) = (number("busnum"), number("devnum"))
+        {
+            found.insert((bus, dev));
         }
-        let (Ok(bus), Ok(dev)) = (r("busnum").trim().parse::<u32>(), r("devnum").trim().parse::<u32>()) else {
-            continue;
-        };
+    }
+    found
+}
+
+/// A USB port reset of each of `adapters`.
+fn usb_reset(adapters: &BTreeSet<(u32, u32)>) {
+    for (bus, dev) in adapters {
         if let Ok(f) = fs::OpenOptions::new().write(true).open(format!("/dev/bus/usb/{bus:03}/{dev:03}")) {
             unsafe { libc::ioctl(f.as_raw_fd(), USBDEVFS_RESET) };
         }
@@ -155,8 +169,10 @@ fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
             Err(_) if !reset && start.elapsed() > Duration::from_secs(8) => {
                 reset = true;
                 fail("the adapter did not come up; resetting it".into());
+                // Found before btusb goes: its interfaces say which devices it drove.
+                let found = adapters(Path::new("/sys"));
                 let _ = std::process::Command::new("rmmod").arg("btusb").status();
-                usb_reset();
+                usb_reset(&found);
                 load();
             }
             Err(_) => sleep(Duration::from_millis(500)),
@@ -275,6 +291,34 @@ fn event(m: &Mgmt, index: u16) {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    #[test]
+    fn adapters() {
+        let sys = std::env::temp_dir().join(format!("psboot-bt-{}", std::process::id()));
+        let devices = sys.join("bus/usb/devices");
+        let add = |name: &str, files: &[(&str, &str)]| {
+            fs::create_dir_all(devices.join(name)).unwrap();
+            files.iter().for_each(|(f, v)| fs::write(devices.join(name).join(f), format!("{v}\n")).unwrap());
+        };
+        let hci = [("bInterfaceClass", "e0"), ("bInterfaceSubClass", "01"), ("bInterfaceProtocol", "01")];
+        let other = [("bInterfaceClass", "ff"), ("bInterfaceSubClass", "01"), ("bInterfaceProtocol", "01")];
+        // An adapter by its class, with two interfaces; one by its driver; a device that is neither.
+        add("1-2", &[("busnum", "1"), ("devnum", "3")]);
+        add("1-2:1.0", &hci);
+        add("1-2:1.1", &hci);
+        add("2-1.4", &[("busnum", "2"), ("devnum", "17")]);
+        add("2-1.4:1.0", &other);
+        std::os::unix::fs::symlink("../../drivers/btusb", devices.join("2-1.4:1.0/driver")).unwrap();
+        add("3-1", &[("busnum", "3"), ("devnum", "2")]);
+        add("3-1:1.0", &other);
+        std::os::unix::fs::symlink("../../drivers/usbhid", devices.join("3-1:1.0/driver")).unwrap();
+        add("usb1", &[("busnum", "1"), ("devnum", "1")]);
+        let found = super::adapters(&sys);
+        fs::remove_dir_all(&sys).unwrap();
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), [(1, 3), (2, 17)]);
+    }
+
     #[test]
     fn page_scan() {
         assert_eq!(super::page_scan(), [0, 0, 2, 1, 0, 1, 0, 2, 0x12, 0, 2, 0, 2, 0x12, 0]);
