@@ -266,7 +266,8 @@ if [ -n "${CRYPT:-}" ]; then
 fi
 
 # psboot as a UKI on an ESP of its own, the firmware's default boot file;
-# with SB=1 signed with the test's key. On STUB when given.
+# with SB=1 signed with the test's key. On STUB when given, with two of
+# systemd-stub's addons, one signed (with SB) and one not.
 uefi_disk() { # <kernel arguments>
     local sign=()
     [ -z "${SB:-}" ] || sign=(--secureboot-private-key "$W/db.key" --secureboot-certificate "$W/db.crt")
@@ -275,6 +276,13 @@ uefi_disk() { # <kernel arguments>
     truncate -s 160M "$W/boot.img"
     mkfs.vfat -n PSBOOT "$W/boot.img" > /dev/null
     mmd -i "$W/boot.img" ::/EFI ::/EFI/BOOT
+    if [ -n "${STUB:-}" ]; then
+        local a=/usr/lib/systemd/boot/efi/addon$EFI.efi.stub
+        ukify build --stub $a --cmdline psboot-test.addon=signed "${sign[@]}" --output "$W/a.addon.efi" > /dev/null
+        ukify build --stub $a --cmdline psboot-test.addon=unsigned --output "$W/b.addon.efi" > /dev/null
+        mmd -i "$W/boot.img" ::/loader ::/loader/addons
+        mcopy -i "$W/boot.img" "$W/a.addon.efi" "$W/b.addon.efi" ::/loader/addons/
+    fi
     local g=6b6f6f74-0000-4000-8000-000000000001
     if [ "${SB:-}" = shim ]; then
         # Microsoft's keys start the distribution's shim, which starts psboot
@@ -422,6 +430,12 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
     echo "$name: $(grep -oE "$want" "$W/serial" | tail -1)"
 }
 
+# With STUB, psboot's command line ends with what its addons add.
+addons() { # <name> <the end>
+    [ -z "${STUB:-}" ] || grep -aqE "Command line: .*$2[[:space:]]*\$" "$OUT/$1.log" ||
+        { echo "$1: not '$2' from the addons"; grep -a "Command line:" "$OUT/$1.log"; exit 1; }
+}
+
 # arm64 (emulated: GitHub's arm runners have no KVM) only runs what differs
 # by architecture: a UKI's zboot kernel unpacked for kexec, and the pc and
 # board runs below.
@@ -459,6 +473,7 @@ fi
 if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ]; then
     # fb0 and KMS both find virtio-gpu's output unlit after it took over from the firmware's.
     FW=uefi run uefi "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
+    addons uefi "psboot-test.addon=signed psboot-test.addon=unsigned"
     FW=uefi run uefi-kms "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.ui=kms"
     # The entry's kernel still has EFI runtime services after the kexec.
     grep -aE "^\[ +[0-9.]+\] efi: EFI v" "$OUT/uefi.log" | tail -1
@@ -506,13 +521,15 @@ if [ -n "${OVMF_SB:-}" ] && [ -n "${OVMF:-}" ]; then
     # db and refuses an unsigned one. (Ubuntu's own kernel needs its CA from
     # shim's MOK list, which this firmware does not have.)
     SB=1 FW=uefi run sb-own "PSBOOT-QEMU-FINAL.*psboot-test=own" "psboot.root=LABEL=kroot psboot.entry=0-own"
+    addons sb-own psboot-test.addon=signed
     grep -q "psboot: locked down" "$OUT/sb-own.log" || { echo "sb-own: not locked down"; exit 1; }
     # Kernel messages printed from their own thread would split psboot's line.
     SB=1 FW=uefi run sb-unsigned "kexec refused [^ ]*vmlinuz-unsigned" \
         "psboot.root=LABEL=kroot psboot.entry=0-unsigned loglevel=1"
     # SHIM=<shimx64.efi signed by Microsoft>: started through it, psboot
     # boots the distribution's kernel, whose CA shim hands on.
-    [ -z "${SHIM:-}" ] || SB=shim FW=uefi run sb-shim "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
+    [ -z "${SHIM:-}" ] || { SB=shim FW=uefi run sb-shim "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot" &&
+        addons sb-shim psboot-test.addon=signed; }
 fi
 if [ -n "${PSBOOT_OUT:-}" ]; then
     MINIMAL=psboot-$ARCH-minimal

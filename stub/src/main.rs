@@ -2,12 +2,18 @@
 //! arguments it was given (else its .cmdline) and, as its initrd, its .initrd
 //! with any initrd that what started it registered (a loader's cpio after
 //! psboot's own), where systemd-stub keeps only its own. Under Secure Boot,
-//! like systemd-stub, only its own sections, and .linux past the firmware's check.
+//! like systemd-stub, only its own sections and verified addons', and .linux
+//! past the firmware's check. systemd-stub's addons (addon.rs), .ucode and
+//! DeviceTrees (dt.rs) work as there.
 //! Build: cargo build --release --target x86_64-unknown-uefi (or aarch64-unknown-uefi).
 #![no_std]
 #![no_main]
 
+mod addon;
+mod dt;
+
 use core::ffi::c_void;
+use core::iter::once;
 use core::ptr::{self, null, null_mut};
 use uefi_raw::protocol::device_path::DevicePathProtocol;
 use uefi_raw::protocol::loaded_image::LoadedImageProtocol;
@@ -74,13 +80,13 @@ unsafe fn rd<T: Copy>(a: *const u8) -> T {
     unsafe { ptr::read_unaligned(a as *const T) }
 }
 
-/// The section named `name` of the PE image loaded at `base`, as loaded.
-unsafe fn section(base: *const u8, name: &[u8]) -> Option<&'static [u8]> {
+/// The sections named `name` of the PE image loaded at `base`, as loaded.
+unsafe fn sections(base: *const u8, name: &[u8]) -> impl Iterator<Item = &'static [u8]> {
     unsafe {
         let pe = base.add(rd::<u32>(base.add(0x3c)) as usize);
         let n = rd::<u16>(pe.add(6)) as usize;
         let first = pe.add(0x18 + rd::<u16>(pe.add(0x14)) as usize);
-        (0..n).map(|i| first.add(i * 40)).find_map(|s| {
+        (0..n).map(move |i| first.add(i * 40)).filter_map(move |s| {
             let id = core::slice::from_raw_parts(s, 8);
             (id.starts_with(name) && id[name.len()..].iter().all(|&b| b == 0)).then(|| {
                 core::slice::from_raw_parts(base.add(rd::<u32>(s.add(12)) as usize), rd::<u32>(s.add(8)) as usize)
@@ -89,14 +95,20 @@ unsafe fn section(base: *const u8, name: &[u8]) -> Option<&'static [u8]> {
     }
 }
 
-unsafe fn pages(bs: &BootServices, len: usize) -> Result<*mut u8, Status> {
+unsafe fn section(base: *const u8, name: &[u8]) -> Option<&'static [u8]> {
+    unsafe { sections(base, name).next() }
+}
+
+unsafe fn pages_of(bs: &BootServices, len: usize, ty: MemoryType) -> Result<*mut u8, Status> {
     let mut a = 0;
-    match unsafe {
-        (bs.allocate_pages)(AllocateType::ANY_PAGES, MemoryType::LOADER_DATA, len.div_ceil(4096).max(1), &mut a)
-    } {
+    match unsafe { (bs.allocate_pages)(AllocateType::ANY_PAGES, ty, len.div_ceil(4096).max(1), &mut a) } {
         Status::SUCCESS => Ok(a as *mut u8),
         s => Err(s),
     }
+}
+
+unsafe fn pages(bs: &BootServices, len: usize) -> Result<*mut u8, Status> {
+    unsafe { pages_of(bs, len, MemoryType::LOADER_DATA) }
 }
 
 /// The initrd registered before this stub ran, taken off its device path.
@@ -136,9 +148,22 @@ struct Security2 {
 
 const SECURITY: Guid = guid!("a46423e3-4617-49f1-b9ff-d1bfa9115839");
 const SECURITY2: Guid = guid!("94ab2f58-1438-4ef1-9152-18941a3a0e68");
+const SHIM_LOCK: Guid = guid!("605dab50-e046-4300-abb6-3dd810dd8b23");
 
-/// .linux, which the firmware verified with the rest of this image, and what checked images before.
+#[cfg(target_arch = "x86_64")]
+type Verify = unsafe extern "sysv64" fn(*const c_void, u32) -> Status;
+#[cfg(not(target_arch = "x86_64"))]
+type Verify = unsafe extern "C" fn(*const c_void, u32) -> Status;
+
+/// shim's protocol: checks an image with its keys (its MOK list too).
+#[repr(C)]
+struct ShimLock {
+    verify: Verify,
+}
+
+/// .linux, which the firmware verified with the rest of this image, shim's check, and what checked images before.
 static mut TRUSTED: (*const u8, usize) = (null(), 0);
+static mut SHIM: Option<Verify> = None;
 static mut AUTH: Option<unsafe extern "efiapi" fn(*const Security, u32, *const DevicePathProtocol) -> Status> = None;
 static mut AUTH2: Option<
     unsafe extern "efiapi" fn(*const Security2, *const DevicePathProtocol, *mut c_void, usize, Boolean) -> Status,
@@ -159,9 +184,12 @@ unsafe extern "efiapi" fn auth2(
     size: usize,
     boot: Boolean,
 ) -> Status {
-    match unsafe { (TRUSTED, AUTH2) } {
-        ((t, n), _) if t == buf as *const u8 && n == size => Status::SUCCESS,
-        (_, Some(f)) => unsafe { f(this, file, buf, size, boot) },
+    match unsafe { (TRUSTED, SHIM, AUTH2) } {
+        ((t, n), ..) if !t.is_null() && t == buf as *const u8 && n == size => Status::SUCCESS,
+        (_, Some(v), _) if u32::try_from(size).is_ok_and(|n| unsafe { v(buf, n) } == Status::SUCCESS) => {
+            Status::SUCCESS
+        }
+        (.., Some(f)) => unsafe { f(this, file, buf, size, boot) },
         _ => Status::SECURITY_VIOLATION,
     }
 }
@@ -174,13 +202,25 @@ fn secure_boot(st: &SystemTable) -> bool {
     s == Status::SUCCESS && v == 1
 }
 
-/// Loads .linux, under Secure Boot past the firmware's check of it: that
-/// was this image's (as systemd-stub does).
-unsafe fn load(bs: &BootServices, image: Handle, linux: &[u8], sb: bool) -> Result<Handle, Status> {
+/// Loads an image: under Secure Boot one shim's keys pass too, and a
+/// `trusted` one (.linux: the firmware checked this image) past the checks,
+/// as systemd-stub does.
+unsafe fn load(
+    bs: &BootServices,
+    image: Handle,
+    path: *const DevicePathProtocol,
+    data: &[u8],
+    sb: bool,
+    trusted: bool,
+) -> Result<Handle, Status> {
     unsafe {
         let (mut s1, mut s2): (*mut c_void, *mut c_void) = (null_mut(), null_mut());
         if sb {
-            TRUSTED = (linux.as_ptr(), linux.len());
+            TRUSTED = if trusted { (data.as_ptr(), data.len()) } else { (null(), 0) };
+            let mut shim: *mut c_void = null_mut();
+            if (bs.locate_protocol)(&SHIM_LOCK, null_mut(), &mut shim) == Status::SUCCESS {
+                SHIM = Some((*(shim as *const ShimLock)).verify);
+            }
             if (bs.locate_protocol)(&SECURITY, null_mut(), &mut s1) == Status::SUCCESS {
                 let s = &mut *(s1 as *mut Security);
                 AUTH = Some(s.auth);
@@ -193,12 +233,16 @@ unsafe fn load(bs: &BootServices, image: Handle, linux: &[u8], sb: bool) -> Resu
             }
         }
         let mut kernel: Handle = null_mut();
-        let r = ok((bs.load_image)(Boolean(0), image, null(), linux.as_ptr(), linux.len(), &mut kernel));
+        let r = ok((bs.load_image)(Boolean(0), image, path, data.as_ptr(), data.len(), &mut kernel));
         if let Some(f) = AUTH {
             (*(s1 as *mut Security)).auth = f;
         }
         if let Some(f) = AUTH2 {
             (*(s2 as *mut Security2)).auth = f;
+        }
+        (AUTH, AUTH2, SHIM, TRUSTED) = (None, None, None, (null(), 0));
+        if r.is_err() && !kernel.is_null() {
+            let _ = (bs.unload_image)(kernel);
         }
         r.map(|_| kernel)
     }
@@ -244,6 +288,14 @@ unsafe extern "efiapi" fn main(image: Handle, st: *const SystemTable) -> Status 
     s
 }
 
+/// Up to this many parts make the initrd.
+const PARTS: usize = 2 * addon::MAX + 3;
+
+/// A section's text: up to its NUL, without the spaces around it.
+fn text(s: &[u8]) -> &[u8] {
+    s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())].trim_ascii()
+}
+
 unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
     unsafe {
         let bs = &*(*st).boot_services;
@@ -253,23 +305,36 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
         let base = li.image_base as *const u8;
         let linux = section(base, b".linux").ok_or(Status::LOAD_ERROR)?;
 
-        let own = section(base, b".initrd").unwrap_or(&[]);
-        // Under Secure Boot only what was verified: this image's command line and initrd.
+        // Under Secure Boot only what was verified: this image's sections and the addons'.
         let sb = secure_boot(&*st);
+        let addons = addon::load(bs, image, li, sb);
+        let all = || once(base).chain(addons.iter());
         let before = match previous(bs)? {
             _ if sb => &[][..],
             b => b,
         };
         led(2);
-        if !own.is_empty() || !before.is_empty() {
-            let at = own.len().next_multiple_of(4);
-            let buf = pages(bs, at + before.len())?;
-            ptr::copy_nonoverlapping(own.as_ptr(), buf, own.len());
-            ptr::write_bytes(buf.add(own.len()), 0, at - own.len());
-            ptr::copy_nonoverlapping(before.as_ptr(), buf.add(at), before.len());
+        // Microcode first, then the initrds, the one given last.
+        let mut parts = [&[][..]; PARTS];
+        let mut n = 0;
+        for p in all().filter_map(|b| section(b, b".ucode")).chain(all().filter_map(|b| section(b, b".initrd"))) {
+            parts[n] = p;
+            n += 1;
+        }
+        parts[n] = before;
+        let parts = &parts[..=n];
+        let len: usize = parts.iter().map(|p| p.len().next_multiple_of(4)).sum();
+        if len > 0 {
+            let buf = pages(bs, len)?;
+            let mut at = 0;
+            for p in parts {
+                ptr::copy_nonoverlapping(p.as_ptr(), buf.add(at), p.len());
+                ptr::write_bytes(buf.add(at + p.len()), 0, p.len().next_multiple_of(4) - p.len());
+                at += p.len().next_multiple_of(4);
+            }
             let initrd = &raw mut INITRD;
             (*initrd).data = buf;
-            (*initrd).len = at + before.len();
+            (*initrd).len = len;
             let mut h: Handle = null_mut();
             let path = &INITRD_PATH as *const _ as *const c_void;
             ok((bs.install_protocol_interface)(
@@ -286,29 +351,59 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
             ))?;
         }
 
+        // The last .dtb, or a .dtbauto for the firmware's machine, of this image and then the addons.
+        let fw = dt::firmware(&*st);
+        let machine = fw.and_then(dt::compatible);
+        let tree = all().fold(None, |t, b| {
+            let auto = sections(b, b".dtbauto").find(|d| machine.is_some() && dt::compatible(d) == machine);
+            auto.or(section(b, b".dtb")).or(t)
+        });
+        let tree = tree.is_some_and(|d| dt::install(bs, d).is_ok());
+
         led(3);
-        let kernel = load(bs, image, linux, sb)?;
+        let kernel = load(bs, image, null(), linux, sb, true)?;
         led(4);
         let mut kli: *mut c_void = null_mut();
         ok((bs.handle_protocol)(kernel, &LoadedImageProtocol::GUID, &mut kli))?;
         let kli = &mut *(kli as *mut LoadedImageProtocol);
-        // The arguments given (UCS-2, NUL included), else .cmdline.
+        // The arguments given (UCS-2), else .cmdline, then the addons'.
         let cmdline = section(base, b".cmdline");
-        if li.load_options_size > 2 && !(sb && cmdline.is_some()) {
-            kli.load_options = li.load_options;
-            kli.load_options_size = li.load_options_size;
-        } else if let Some(c) = cmdline {
-            let c = &c[..c.iter().position(|&b| b == 0).unwrap_or(c.len())];
-            let w = pages(bs, (c.len() + 1) * 2)? as *mut u16;
-            for (i, &b) in c.iter().enumerate() {
-                *w.add(i) = b as u16;
+        let given = if li.load_options_size > 2 && !(sb && cmdline.is_some()) {
+            let o = core::slice::from_raw_parts(li.load_options as *const u16, li.load_options_size as usize / 2);
+            &o[..o.iter().position(|&c| c == 0).unwrap_or(o.len())]
+        } else {
+            &[]
+        };
+        let own = if given.is_empty() { cmdline.map_or(&[][..], text) } else { &[] };
+        let extra = || addons.iter().filter_map(|b| section(b, b".cmdline")).map(text).filter(|t| !t.is_empty());
+        let len = given.len() + own.len() + extra().map(|t| t.len() + 1).sum::<usize>();
+        if len > 0 {
+            let w = pages(bs, (len + 1) * 2)? as *mut u16;
+            let mut at = 0;
+            for c in given.iter().copied().chain(own.iter().map(|&b| b as u16)) {
+                *w.add(at) = c;
+                at += 1;
             }
-            *w.add(c.len()) = 0;
+            for t in extra() {
+                if at > 0 {
+                    *w.add(at) = b' ' as u16;
+                    at += 1;
+                }
+                for &b in t {
+                    *w.add(at) = b as u16;
+                    at += 1;
+                }
+            }
+            *w.add(at) = 0;
             kli.load_options = w as *const c_void;
-            kli.load_options_size = ((c.len() + 1) * 2) as u32;
+            kli.load_options_size = ((at + 1) * 2) as u32;
         }
         led(5);
-        Ok((bs.start_image)(kernel, null_mut(), null_mut()))
+        let s = (bs.start_image)(kernel, null_mut(), null_mut());
+        if tree {
+            dt::restore(bs, fw.map_or(null(), |d| d.as_ptr()));
+        }
+        Ok(s)
     }
 }
 

@@ -212,7 +212,11 @@ with psboot as the initrd: its UKI, or its kernel (EFI stub) with its
 initrd after it. What follows the PE file is its initrd, so a loader's
 appended cpio reaches psboot too; a UKI takes it when built on `stub/`'s
 psboot-stub (`STUB=` for psboot-build; systemd-stub keeps to its own
-initrd). psboot then
+initrd). psboot-stub also takes systemd-stub's addons (`*.addon.efi` in
+`loader/addons/` and `<UKI>.extra.d/`, made with `ukify`; under Secure
+Boot only signed ones) and its `.dtb`, `.dtbauto` and `.ucode` sections:
+a board whose firmware's DeviceTree needs replacing gets a `.dtb` addon
+on its own ESP. psboot then
 runs on U-Boot's UEFI and boots entries with kexec, which keeps it, and
 puts the root's saved variables back through efivarfs first. So everywhere
 the same psboot starts as an EFI application; only what is under it
