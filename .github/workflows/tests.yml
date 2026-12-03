@@ -64,20 +64,21 @@ jobs:
         run: |
           RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release -p psboot --target x86_64-unknown-linux-gnu
           bash build/hostap.sh work/hostap
-          rustup target add x86_64-unknown-none
+          rustup target add x86_64-unknown-none x86_64-unknown-uefi
           sh uefi/build.sh work/uboot-shim
+          cargo build -q --locked --release --manifest-path stub/Cargo.toml --target x86_64-unknown-uefi
           # The PS5 build (ps5-bootc makes it): that it compiles.
           UBOOT_BIN=/dev/null cargo build -q --locked --release --manifest-path uefi/Cargo.toml --target x86_64-unknown-none --features ps5
           mkdir -p work/fedora/usr/lib
           sudo cp -r "$(sudo podman image mount quay.io/fedora/fedora-bootc:45)/usr/lib/modules" work/fedora/usr/lib/
           sudo chown -R "$USER" work/fedora
-          export WPA_SUPPLICANT=work/hostap/wpa_supplicant UBOOT_SHIM=work/uboot-shim
+          export WPA_SUPPLICANT=work/hostap/wpa_supplicant UBOOT_SHIM=work/uboot-shim STUB=stub/target/x86_64-unknown-uefi/release/psboot-stub.efi
           # Minimal (the base, and every feature as an addon), then the default (bt, net and wifi in it).
           NAME=psboot-x86_64-minimal cargo run -q --locked -p psboot-build -- target/x86_64-unknown-linux-gnu/release/psboot work/fedora work/psboot
           WITH=bt,net,wifi cargo run -q --locked -p psboot-build -- target/x86_64-unknown-linux-gnu/release/psboot work/fedora work/psboot
       - name: psboot boots entries through its menu (fb0, KMS), UKIs from an ESP, the bootc install, LUKS and LVM; started by UEFI, with Secure Boot, and BIOS; PC, board; over wired and Wi-Fi networks
         run: |
-          KVM=1 HOSTAP=work/hostap UBOOT_SHIM=work/uboot-shim BOOTC_DISK=work/bootc.img OVMF=/usr/share/OVMF/OVMF_CODE_4M.fd SYSLINUX=/usr/lib/syslinux CRYPT=1 \
+          KVM=1 HOSTAP=work/hostap UBOOT_SHIM=work/uboot-shim STUB=stub/target/x86_64-unknown-uefi/release/psboot-stub.efi BOOTC_DISK=work/bootc.img OVMF=/usr/share/OVMF/OVMF_CODE_4M.fd SYSLINUX=/usr/lib/syslinux CRYPT=1 \
             OVMF_SB=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd SHIM=/usr/lib/shim/shimx64.efi.signed.latest \
             PSBOOT_OUT=work/psboot bash tests/qemu.sh target/x86_64-unknown-linux-gnu/release/psboot work/kernel work/shots
       - uses: actions/upload-artifact@v4
@@ -113,7 +114,9 @@ jobs:
         run: |
           RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release -p psboot --target aarch64-unknown-linux-gnu
           bash build/hostap.sh work/hostap
-          export WPA_SUPPLICANT=work/hostap/wpa_supplicant
+          export WPA_SUPPLICANT=work/hostap/wpa_supplicant STUB=stub/target/aarch64-unknown-uefi/release/psboot-stub.efi
+          rustup target add aarch64-unknown-uefi
+          cargo build -q --locked --release --manifest-path stub/Cargo.toml --target aarch64-unknown-uefi
           NAME=psboot-aarch64-minimal cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-gnu/release/psboot work/fedora work/psboot
           WITH=bt,net,wifi cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-gnu/release/psboot work/fedora work/psboot
       - name: psboot boots entries (Fedora's zboot kernel) through its menu, UKIs from an ESP; started by UEFI; PC, board

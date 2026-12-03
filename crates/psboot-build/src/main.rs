@@ -8,7 +8,8 @@
 //! Usage: psboot-build <psboot, static> <tree with (usr/)lib/modules/<kver>> <out> [<kernel arguments>]
 //! ARCH=x86_64|aarch64 (default: this machine's); BUSYBOX=<static busybox>; WITH=<features in the
 //! initramfs, comma-separated>; NAME=<the initrd's and UKI's name, psboot-<arch> by default>; FIRMWARE=1: the features' firmware from the tree's (usr/)lib/firmware,
-//! else psboot reads it from the disk; UKIFY_ARGS: more ukify arguments (signing); WPA_SUPPLICANT=<static
+//! else psboot reads it from the disk; UKIFY_ARGS: more ukify arguments (signing); STUB=<stub/'s psboot-stub.efi> for the UKI
+//! in place of systemd-stub (it takes the initrd a loader gives too); WPA_SUPPLICANT=<static
 //! wpa_supplicant> (build/hostap.sh) for the wifi addon; UBOOT_SHIM=<uboot-shim> (uefi/build.sh) for the uefi one.
 //! psboot-build kernel <vmlinuz> <out>: arm64's plain Image, which U-Boot's booti and QEMU's -kernel take.
 use psboot_core::cpio::{self, Entry};
@@ -371,10 +372,14 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     fs::File::open(&vmlinuz).and_then(|mut f| f.read_exact(&mut head)).map_err(|e| e.to_string())?;
     let pe = if &head[4..8] == b"zimg" { vmlinuz } else { linux };
     let ukify_args = env("UKIFY_ARGS");
-    // Under Secure Boot, systemd-stub ignores load options when the UKI has a command line; a signed one needs its own.
+    // Under Secure Boot, the stub ignores load options when the UKI has a command line; a signed one needs its own.
     let cmdline = if cmdline.is_empty() && ukify_args.contains("--secureboot-") { "psboot.menu=8" } else { cmdline };
     let mut u = Command::new("ukify");
     u.args(["build", "--efi-arch", efi, "--linux"]).arg(&pe).arg("--initrd").arg(&initrd);
+    let stub = env("STUB");
+    if !stub.is_empty() {
+        u.args(["--stub", &stub]);
+    }
     if !cmdline.is_empty() {
         u.args(["--cmdline", cmdline]);
     }
