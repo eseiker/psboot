@@ -1,7 +1,8 @@
 // A container image booted the way the page does it, under Node: a registry
 // on localhost serves a two-layer arm64 image (gzip and zstd, with
 // whiteouts), pull unpacks it onto an empty disk, and psboot boots the
-// entry it wrote. Needs tar, cargo.
+// entry it wrote. What is not what its digest names is refused. Needs tar,
+// cargo.
 // Usage: node container-test.mjs <psboot for aarch64, static>
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -89,9 +90,14 @@ const index = Buffer.from(JSON.stringify({ schemaVersion: 2, mediaType: "applica
 // And an image with no index, for amd64 only.
 const amd64 = Buffer.from(JSON.stringify({ schemaVersion: 2, mediaType: "application/vnd.oci.image.manifest.v1+json",
   config: add("application/vnd.oci.image.config.v1+json", Buffer.from('{"architecture":"amd64","os":"linux"}')), layers }));
+// And one of the first layer only, for badlayer.
+const one = Buffer.from(JSON.stringify({ schemaVersion: 2, mediaType: "application/vnd.oci.image.manifest.v1+json", config, layers: [layers[0]] }));
 const server = createServer((req, res) => {
-  const m = /^\/docker\.io\/v2\/library\/(testos|amd64os)\/(manifests|blobs)\/(.+)$/.exec(req.url);
-  const body = m?.[3] === "latest" ? (m[1] === "testos" ? index : amd64) : m && blobs.get(m[3]);
+  const m = /^\/docker\.io\/v2\/library\/(testos|amd64os|badmanifest|badlayer)\/(manifests|blobs)\/(.+)$/.exec(req.url);
+  const body = m?.[3] === "latest" ? { amd64os: amd64, badlayer: one }[m[1]] ?? index : m && blobs.get(m[3]);
+  // badmanifest's arm64 manifest and badlayer's layer are of the right size, and not what their digests name.
+  if (body && [`badmanifest ${arm64.digest}`, `badlayer ${layers[0].digest}`].includes(`${m[1]} ${m[3]}`))
+    return res.writeHead(200).end(Buffer.concat([body.subarray(1), body.subarray(0, 1)]));
   const from = Number(/^bytes=(\d+)-$/.exec(req.headers.range ?? "")?.[1] ?? 0);
   // The first download of the biggest layer is cut halfway.
   if (body && m[3] === layers[1].digest && !cut++)
@@ -130,8 +136,13 @@ try {
   console.log(e.message);
 }
 const other = await pull({ kernel, stage, disk, ref: "amd64os", proxy, label: "psb-test" }).catch((e) => e.message);
+const badManifest = await pull({ kernel, stage, disk, ref: "badmanifest", proxy, label: "psb-test" }).catch((e) => e.message);
+const badLayer = await pull({ kernel, stage, disk, ref: "badlayer", proxy, label: "psb-test", attach: show }).catch((e) => e.message);
 server.close();
 check(other === "amd64os is for amd64 only, not arm64", "an image for another architecture is refused before it is pulled");
+check(badManifest === `${arm64.digest}: the registry sent something else`, "a manifest that is not what its digest names is refused");
+check(badLayer === `badlayer was not unpacked: ${layers[0].digest}: the registry sent something else`,
+  "a layer that is not what its digest names is not unpacked, and the pull fails");
 check(pulled === arm64.digest, "pull unpacks the arm64 image of an index onto the disk");
 check(cut === 2, "a download cut halfway goes on where it stopped");
 check(flushes > 1 && !unsaved, "the disk is saved between layers and after the last write");
