@@ -33,6 +33,9 @@ for g in getty serial-getty; do
     printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin root --noclear --keep-baud 115200,57600,38400,9600 - $TERM\n' \
         > "/c/etc/systemd/system/$g@.service.d/psboot.conf"
 done
+# Full redraws and GTK's older GL renderer: with virgl on the page's WebGL2,
+# mutter leaves stale regions and GTK's ngl drops backgrounds.
+printf 'CLUTTER_PAINT=disable-clipped-redraws\nGSK_RENDERER=gl\n' >> /c/etc/environment
 mkdir -p /c/loader/entries
 {
     echo "title $(get title)"
