@@ -151,14 +151,18 @@ pub fn text(url: &str) -> io::Result<String> {
     Ok(s)
 }
 
-/// `url` to the file `to`, which is in memory: half of what is free past 64 MiB at most, within half an hour.
+/// How big a file in memory may be: half of what is free past 64 MiB.
+pub fn room() -> u64 {
+    let free = fs::read_to_string("/proc/meminfo").ok().and_then(|m| available(&m));
+    free.map_or(1 << 30, |f| f.saturating_sub(64 << 20) / 2)
+}
+
+/// `url` to the file `to`, which is in memory: [`room`] at most, within half an hour.
 pub fn file(url: &str, to: &Path) -> io::Result<u64> {
     if let Some(d) = to.parent() {
         fs::create_dir_all(d)?;
     }
-    let free = fs::read_to_string("/proc/meminfo").ok().and_then(|m| available(&m));
-    let max = free.map_or(1 << 30, |f| f.saturating_sub(64 << 20) / 2);
-    get(url, &mut File::create(to)?, max, Duration::from_secs(1800)).inspect_err(|_| {
+    get(url, &mut File::create(to)?, room(), Duration::from_secs(1800)).inspect_err(|_| {
         let _ = fs::remove_file(to);
     })
 }

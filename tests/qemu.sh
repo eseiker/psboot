@@ -347,6 +347,16 @@ bios_disk() { # <kernel arguments>
 pc_disk() {
     mkdir -p "$W/pc/boot/loader/entries" "$W/pc/psboot/plugins"
     cp "$PSBOOT_OUT/psboot-$ARCH-bt.psb" "$PSBOOT_OUT/psboot-$ARCH-net.psb" "$W/pc/psboot/plugins/"
+    # With the https plugin, a certificate of the test's own for its server.
+    if [ -e "$PSBOOT_OUT/psboot-$ARCH-https.psb" ]; then
+        cp "$PSBOOT_OUT/psboot-$ARCH-https.psb" "$W/pc/psboot/plugins/"
+        openssl req -x509 -newkey rsa:2048 -nodes -days 7 -subj /CN=psboot-test-ca -keyout "$W/ca.key" -out "$W/ca.crt" 2> /dev/null
+        openssl req -newkey rsa:2048 -nodes -subj /CN=psboot-test -keyout "$W/https.key" 2> /dev/null |
+            openssl x509 -req -CA "$W/ca.crt" -CAkey "$W/ca.key" -days 7 -out "$W/https.crt" \
+                -extfile <(printf 'subjectAltName=IP:10.0.2.2\nextendedKeyUsage=serverAuth\n') 2> /dev/null
+        printf '%s\n' "dir etc 755" "dir etc/psboot 755" "dir etc/psboot/certs 755" "file etc/psboot/certs/test.pem $W/ca.crt 644" |
+            t cpio > "$W/pc/psboot/plugins/certs.psb"
+    fi
     cp "$VMLINUZ" "$W/pc/boot/vmlinuz"
     cp "$W/final.img" "$W/pc/boot/final.img"
     for v in 1 2; do
@@ -631,6 +641,15 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
     kill $!
     grep -aq "psboot: network: entries from http://10.0.2.2:8088/entries.txt" "$OUT/net.log" ||
         { echo "net: no entries from the network"; grep -a "psboot: \(plugin\|network\)" "$OUT/net.log"; exit 1; }
+    # The same over HTTPS, by the plugin.
+    if [ -e "$W/https.crt" ]; then
+        (cd "$W/http" && exec timeout 600 openssl s_server -quiet -WWW -accept 8443 -cert "$W/https.crt" -key "$W/https.key") &
+        NET=https://10.0.2.2:8443/entries.txt FW=board run https "PSBOOT-QEMU-FINAL.*psboot-test=net-1" \
+            "psboot.root=net psboot.entry=net-1 psboot.dir=LABEL=pcroot:psboot"
+        kill $!
+        grep -aq "psboot: network: entries from https://10.0.2.2:8443/entries.txt" "$OUT/https.log" ||
+            { echo "https: no entries"; grep -a "psboot: \(plugin\|network\|https\)" "$OUT/https.log"; exit 1; }
+    fi
 fi
 [ -z "${BOOTC_DISK:-}" ] && exit
 # psboot passes arguments it does not know on to the entry; the entry has

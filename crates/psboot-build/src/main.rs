@@ -11,8 +11,9 @@
 //! else psboot reads it from the disk; UKIFY_ARGS: more ukify arguments (signing); STUB=<stub/'s psboot-stub.efi> for the UKI
 //! in place of systemd-stub (it takes the initrd a loader gives too), without ukify unless signing; WPA_SUPPLICANT=<static
 //! wpa_supplicant> (build/hostap.sh) for the wifi plugin; UBOOT_SHIM=<uboot-shim> (uefi/build.sh) for the uefi one;
-//! PSBOOT_FILES=<libpsboot_files.so> for the files one. With UKIFY_ARGS' --secureboot-private-key the plugins are signed
-//! with it: under Secure Boot psboot takes programs only from signed ones.
+//! PSBOOT_FILES=<libpsboot_files.so> for the files one, PSBOOT_HTTPS=<libpsboot_https.so> for the https one. With
+//! UKIFY_ARGS' --secureboot-private-key the plugins are signed with it: under Secure Boot psboot takes programs only
+//! from signed ones.
 //! psboot-build sign <key.pem> <plugin.psb>...: signs plugins, with a key in db or the MOK list.
 //! psboot-build kernel <vmlinuz> <out>: arm64's plain Image, which U-Boot's booti and QEMU's -kernel take.
 use psboot_core::cpio::{self, Entry};
@@ -134,6 +135,14 @@ const FEATURES: &[Set] = &[
         dirs: &[],
         always: &[],
         bins: &[("PSBOOT_FILES", "usr/lib/psboot/plugins/files.so")],
+        files: &[],
+    },
+    // https:// for network boot: a plugin (plugins/https).
+    Set {
+        name: "https",
+        dirs: &[],
+        always: &[],
+        bins: &[("PSBOOT_HTTPS", "usr/lib/psboot/plugins/https.so")],
         files: &[],
     },
     // UEFI for kernels started without it: U-Boot behind a bzImage header (uefi/build.sh).

@@ -1,0 +1,18 @@
+[package]
+name = "psboot-https"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+psboot-plugin.workspace = true
+rustix = { version = "1.1", default-features = false, features = ["fs", "net", "time", "alloc"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+# getrandom's syscall only: no fallback to /dev/urandom.
+getrandom = { version = "0.2", features = ["linux_disable_fallback"] }

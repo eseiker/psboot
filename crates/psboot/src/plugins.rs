@@ -30,6 +30,8 @@ struct Object {
 }
 
 static PLUGINS: Mutex<Vec<Object>> = Mutex::new(vec![]);
+/// The disks are scanned: every .psb's plugins are loaded.
+static SCANNED: AtomicBool = AtomicBool::new(false);
 /// The items shown last, by place: their plugin and id.
 static SHOWN: Mutex<Vec<(Place, usize, String)>> = Mutex::new(vec![]);
 static MOUNTED: Mutex<Vec<String>> = Mutex::new(vec![]);
@@ -73,6 +75,8 @@ unsafe extern "C" fn host_call(p: *const u8, n: usize, len: *mut usize) -> *mut 
     out
 }
 
+static STACK_GUARD: usize = 0x2f8a_51c3_e06d_94b7_u64 as usize;
+
 /// What psboot exports to plugins, besides [`Host`]: what core and alloc call for.
 fn export(name: &str) -> Option<usize> {
     unsafe extern "C" fn never() -> ! {
@@ -84,6 +88,12 @@ fn export(name: &str) -> Option<usize> {
         "memset" => libc::memset as *const () as usize,
         "memcmp" | "bcmp" => libc::memcmp as *const () as usize,
         "strlen" => libc::strlen as *const () as usize,
+        // getrandom's; ring's on arm64; C code built with a stack protector.
+        "syscall" => libc::syscall as *const () as usize,
+        "__errno_location" => libc::__errno_location as *const () as usize,
+        "getauxval" => libc::getauxval as *const () as usize,
+        "__stack_chk_fail" => never as *const () as usize,
+        "__stack_chk_guard" => &STACK_GUARD as *const usize as usize,
         // core's prebuilt landing pads name these; a plugin never unwinds.
         "_Unwind_Resume" | "rust_eh_personality" => never as *const () as usize,
         _ => return None,
@@ -132,6 +142,7 @@ impl crate::Plugin for Files {
             load();
         }
         all(|| Hook::Scanned(roots.iter().map(info).collect()));
+        SCANNED.store(true, Ordering::Relaxed);
     }
 
     fn roots(&self) -> Vec<Root> {
@@ -256,6 +267,27 @@ fn call(k: usize, picked: bool, h: Hook) -> Answer {
     })
 }
 
+/// `url` into `to` by the plugin that takes it, `max` bytes at most: its size, None when none does. Waits for the
+/// plugins of .psb files first.
+#[cfg_attr(not(feature = "net"), allow(dead_code))]
+pub fn get(url: &str, to: &Path, max: u64) -> Option<Result<u64, String>> {
+    for _ in 0..600 {
+        if SCANNED.load(Ordering::Relaxed) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let n = PLUGINS.lock().unwrap().len();
+    (0..n).find_map(|k| {
+        let to = to.display().to_string();
+        match call(k, false, Hook::Get { url: url.into(), to, max }) {
+            Answer::Size(n) => Some(Ok(n)),
+            Answer::Error(e) => Some(Err(e)),
+            _ => None,
+        }
+    })
+}
+
 /// Calls the hook of every plugin, in the order they loaded.
 fn all(h: impl Fn() -> Hook) -> Vec<(usize, Answer)> {
     let n = PLUGINS.lock().unwrap().len();
@@ -335,6 +367,7 @@ fn answer(m: FromPlugin) -> ToPlugin {
             std::thread::spawn(move || call(k, false, Hook::Thread(id)));
             ToPlugin::Ok
         }
+        FromPlugin::Resolve(host) => resolve(&host),
         FromPlugin::Log(t) => {
             log!("{t}");
             ToPlugin::Ok
@@ -387,6 +420,19 @@ fn answer(m: FromPlugin) -> ToPlugin {
             ToPlugin::Error(boot(what, &kernel, &initrd, &cmdline, &root))
         }
     }
+}
+
+#[cfg(feature = "net")]
+fn resolve(host: &str) -> ToPlugin {
+    match psboot_net::dns::resolve(host) {
+        Ok(a) => ToPlugin::Text(a.to_string()),
+        Err(e) => ToPlugin::Error(e.to_string()),
+    }
+}
+
+#[cfg(not(feature = "net"))]
+fn resolve(_: &str) -> ToPlugin {
+    ToPlugin::Error("psboot has no network".into())
 }
 
 fn disks() -> Vec<Disk> {
