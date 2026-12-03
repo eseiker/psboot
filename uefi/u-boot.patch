@@ -1,3 +1,60 @@
+diff --git a/arch/arm/Kconfig b/arch/arm/Kconfig
+index 93a0c663..1d972126 100644
+--- a/arch/arm/Kconfig
++++ b/arch/arm/Kconfig
+@@ -2257,6 +2257,20 @@ config ARCH_GXP
+ 	select OF_CONTROL
+ 	imply CMD_DM
+ 
++config ARCH_PSBOOT_ARM64
++	bool "psboot: any arm64 machine whose firmware boots a Linux kernel"
++	select ARM64
++	select BOARD_LATE_INIT
++	select DM
++	select DM_SERIAL
++	select LINUX_KERNEL_IMAGE_HEADER
++	select OF_BOARD
++	select OF_CONTROL
++	select POSITION_INDEPENDENT
++	select SAVE_PREV_BL_FDT_ADDR
++	select SYSRESET
++	select SYSRESET_PSCI
++
+ endchoice
+ 
+ config SUPPORT_PASSING_ATAGS
+@@ -2486,6 +2500,7 @@ source "board/cavium/thunderx/Kconfig"
+ source "board/eets/pdu001/Kconfig"
+ source "board/emulation/qemu-arm/Kconfig"
+ source "board/emulation/qemu-sbsa/Kconfig"
++source "board/psboot/arm64/Kconfig"
+ source "board/nxp/ls2080aqds/Kconfig"
+ source "board/nxp/ls2080ardb/Kconfig"
+ source "board/nxp/ls1088a/Kconfig"
+diff --git a/arch/arm/dts/Makefile b/arch/arm/dts/Makefile
+index 22f10c8e..6cb17fce 100644
+--- a/arch/arm/dts/Makefile
++++ b/arch/arm/dts/Makefile
+@@ -1148,6 +1148,7 @@ endif
+ dtb-$(CONFIG_TARGET_EA_LPC3250DEVKITV2) += lpc3250-ea3250.dtb
+ 
+ dtb-$(CONFIG_TARGET_QEMU_ARM_64BIT) += qemu-arm64.dtb
++dtb-$(CONFIG_ARCH_PSBOOT_ARM64) += psboot-arm64.dtb
+ 
+ dtb-$(CONFIG_TARGET_CORSTONE1000) += corstone1000-mps3.dtb \
+ 				corstone1000-fvp.dtb
+diff --git a/arch/arm/dts/psboot-arm64.dts b/arch/arm/dts/psboot-arm64.dts
+new file mode 100644
+index 00000000..b6969100
+--- /dev/null
++++ b/arch/arm/dts/psboot-arm64.dts
+@@ -0,0 +1,6 @@
++// SPDX-License-Identifier: GPL-2.0+ OR MIT
++/* Empty: psboot-arm64 runs on the DeviceTree its firmware gives. */
++/dts-v1/;
++
++/ {
++};
 diff --git a/arch/x86/lib/e820.c b/arch/x86/lib/e820.c
 index bcc5f6f3..29946284 100644
 --- a/arch/x86/lib/e820.c
@@ -21,6 +78,186 @@ index bcc5f6f3..29946284 100644
  
  			lmb_add(start, size);
  		}
+diff --git a/board/psboot/arm64/Kconfig b/board/psboot/arm64/Kconfig
+new file mode 100644
+index 00000000..70065e6c
+--- /dev/null
++++ b/board/psboot/arm64/Kconfig
+@@ -0,0 +1,21 @@
++if ARCH_PSBOOT_ARM64
++
++config SYS_BOARD
++	default "arm64"
++
++config SYS_VENDOR
++	default "psboot"
++
++config SYS_CONFIG_NAME
++	default "psboot-arm64"
++
++config TEXT_BASE
++	default 0x0
++
++config DEFAULT_DEVICE_TREE
++	default "psboot-arm64"
++
++config LNX_KRNL_IMG_TEXT_OFFSET_BASE
++	default 0x0
++
++endif
+diff --git a/board/psboot/arm64/Makefile b/board/psboot/arm64/Makefile
+new file mode 100644
+index 00000000..dcfc2937
+--- /dev/null
++++ b/board/psboot/arm64/Makefile
+@@ -0,0 +1 @@
++obj-y += board.o
+diff --git a/board/psboot/arm64/board.c b/board/psboot/arm64/board.c
+new file mode 100644
+index 00000000..e2a0ec91
+--- /dev/null
++++ b/board/psboot/arm64/board.c
+@@ -0,0 +1,140 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * psboot's U-Boot for any arm64 machine whose firmware boots a Linux kernel:
++ * started as one (an Image, with a DeviceTree in x0 and an initrd in its
++ * /chosen), it runs on that DeviceTree and boots the initrd, psboot.efi,
++ * through its UEFI, with /chosen's bootargs as the load options.
++ */
++#include <env.h>
++#include <fdtdec.h>
++#include <init.h>
++#include <lmb.h>
++#include <log.h>
++#include <asm/armv8/mmu.h>
++#include <asm/global_data.h>
++#include <linux/libfdt.h>
++#include <linux/sizes.h>
++
++DECLARE_GLOBAL_DATA_PTR;
++
++/* RAM, and devices around it up to 1 TiB. */
++/* Filled before relocation: in .data, which relocation copies. */
++static struct mm_region map[2 * CONFIG_NR_DRAM_BANKS + 2] __section(".data");
++struct mm_region *mem_map = map;
++
++int board_fdt_blob_setup(void **fdtp)
++{
++	void *fdt = (void *)(uintptr_t)get_prev_bl_fdt_addr();
++
++	if (!fdt || fdt_check_header(fdt))
++		panic("psboot: no DeviceTree in x0\n");
++	*fdtp = fdt;
++	return 0;
++}
++
++int dram_init(void)
++{
++	return fdtdec_setup_mem_size_base_lowest();
++}
++
++static void add(int *n, u64 start, u64 end, u64 attrs)
++{
++	if (end <= start || *n >= ARRAY_SIZE(map) - 1)
++		return;
++	map[*n] = (struct mm_region){ .virt = start, .phys = start, .size = end - start, .attrs = attrs };
++	(*n)++;
++}
++
++int dram_init_banksize(void)
++{
++	const u64 dev = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) | PTE_BLOCK_NON_SHARE | PTE_BLOCK_PXN | PTE_BLOCK_UXN;
++	const u64 ram = PTE_BLOCK_MEMTYPE(MT_NORMAL) | PTE_BLOCK_INNER_SHARE;
++	u64 at = 0;
++	int i, j, n = 0;
++	int ret = fdtdec_setup_memory_banksize();
++
++	if (ret)
++		return ret;
++	/* The banks in address order. */
++	for (i = 1; i < CONFIG_NR_DRAM_BANKS && gd->dram[i].size; i++)
++		for (j = i; j > 0 && gd->dram[j].start < gd->dram[j - 1].start; j--) {
++			typeof(gd->dram[0]) t = gd->dram[j];
++
++			gd->dram[j] = gd->dram[j - 1];
++			gd->dram[j - 1] = t;
++		}
++	for (i = 0; i < CONFIG_NR_DRAM_BANKS && gd->dram[i].size; i++) {
++		add(&n, at, gd->dram[i].start, dev);
++		add(&n, gd->dram[i].start, gd->dram[i].start + gd->dram[i].size, ram);
++		at = gd->dram[i].start + gd->dram[i].size;
++	}
++	add(&n, at, 1ULL << 40, dev);
++	map[n] = (struct mm_region){ 0 };
++	return 0;
++}
++
++u64 get_page_table_size(void)
++{
++	return SZ_1M;
++}
++
++static u64 chosen_addr(const void *fdt, int node, const char *name)
++{
++	int len;
++	const fdt32_t *p = fdt_getprop(fdt, node, name, &len);
++
++	if (p && len == 8)
++		return fdt64_to_cpu(*(const fdt64_t *)p);
++	return p && len == 4 ? fdt32_to_cpu(*p) : 0;
++}
++
++#define alloc(size, addr) lmb_alloc_mem(LMB_MEM_ALLOC_ANY, SZ_2M, addr, size, LMB_NONE)
++
++int board_late_init(void)
++{
++	void *fdt = (void *)gd->fdt_blob;
++	int chosen = fdt_path_offset(fdt, "/chosen");
++	const char *args;
++	phys_addr_t addr;
++	u64 start, end;
++
++	if (chosen >= 0) {
++		args = fdt_getprop(fdt, chosen, "bootargs", NULL);
++		if (args)
++			env_set("bootargs", args);
++		start = chosen_addr(fdt, chosen, "linux,initrd-start");
++		end = chosen_addr(fdt, chosen, "linux,initrd-end");
++		if (start && end > start) {
++			/* Kept from what U-Boot and UEFI allocate; the kernel finds it in UEFI's table, not here. */
++			addr = start;
++			lmb_alloc_mem(LMB_MEM_ALLOC_ADDR, 0, &addr, end - start, LMB_NONE);
++			env_set_hex("rd", start);
++			env_set_hex("rdsz", end - start);
++			fdt_delprop(fdt, chosen, "linux,initrd-start");
++			fdt_delprop(fdt, chosen, "linux,initrd-end");
++		}
++	}
++	/* Where bootflow loads what it finds. */
++	if (!alloc(SZ_128M, &addr)) {
++		env_set_hex("kernel_addr_r", addr);
++		env_set_hex("loadaddr", addr);
++	}
++	if (!alloc(SZ_128M, &addr))
++		env_set_hex("ramdisk_addr_r", addr);
++	if (!alloc(SZ_64M, &addr)) {
++		env_set_hex("kernel_comp_addr_r", addr);
++		env_set_hex("kernel_comp_size", SZ_64M);
++	}
++	if (!alloc(SZ_4M, &addr))
++		env_set_hex("scriptaddr", addr);
++	if (!alloc(SZ_4M, &addr))
++		env_set_hex("pxefile_addr_r", addr);
++	if (!alloc(SZ_2M, &addr))
++		env_set_hex("fdt_addr_r", addr);
++	return 0;
++}
++
++int board_init(void)
++{
++	return 0;
++}
 diff --git a/drivers/block/blkmap.c b/drivers/block/blkmap.c
 index 473c65b5..88e0c379 100644
 --- a/drivers/block/blkmap.c
@@ -53,3 +290,13 @@ index 473c65b5..88e0c379 100644
  }
  
  static ulong blkmap_blk_read_slice(struct blkmap *bm, struct blkmap_slice *bms,
+diff --git a/include/configs/psboot-arm64.h b/include/configs/psboot-arm64.h
+new file mode 100644
+index 00000000..aa4b5b42
+--- /dev/null
++++ b/include/configs/psboot-arm64.h
+@@ -0,0 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __PSBOOT_ARM64_H
++#define __PSBOOT_ARM64_H
++#endif
