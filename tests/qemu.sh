@@ -537,13 +537,13 @@ if [ -n "${HOSTAP:-}" ]; then
     run wifi "PSBOOT-QEMU-FINAL.*psboot-test=wifi-2" "psboot.root=net psboot.entry=wifi-2 psboot-test.wifi"
     grep -aE "psboot: (Wi-Fi|network)" "$OUT/wifi.log"
     # The access point is hidden and has another passphrase now: Wi-Fi from the menu, Other network (the last, then
-    # the refresh icon), its name, the passphrase, the second entry. The corner's last icons: Wi-Fi, then power, after
-    # Advanced; with CRYPT, Unlock is before that. Wi-Fi's icon comes when wpa_supplicant runs, which the menu does not
-    # wait for: End stops the countdown, and the icon is picked after the line that says so.
-    last=end,left,left,left
-    [ -z "${CRYPT:-}" ] || last+=,left
+    # the refresh icon), its name, the passphrase, then Network, its first entry, and yes to booting what nothing
+    # checks. The menu's last: Network, Advanced, and in the corner Wi-Fi, then power. Wi-Fi's icon comes when
+    # wpa_supplicant runs, which the menu does not wait for: End stops the countdown, and the icon is picked after the
+    # line that says so.
     wifi="psboot: menu through:end;psboot: Wi-Fi: wlan0, 1 networks known:end,left,ret;psboot: Wi-Fi networks:end,left,ret"
-    TYPE="psboot menu 42" STEPS="$wifi;psboot: Network name?:=psboot-test,ret;psboot: network: entries from:$last,ret" \
+    wifi+=";psboot: Network name?:=psboot-test,ret;psboot: network: entries from:end,left,left,left,ret"
+    TYPE="psboot menu 42" STEPS="$wifi;psboot: Network: 2 entries:ret;psboot: Boot Wi-Fi entry:ret" \
         run wifi-menu "PSBOOT-QEMU-FINAL.*psboot-test=wifi-[12]" "psboot.root=LABEL=kroot psboot-test.wifi=menu"
     grep -aE "psboot: (Wi-Fi|network|Passphrase)" "$OUT/wifi-menu.log"
 fi
@@ -679,6 +679,13 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
     "$BUSYBOX" httpd -f -p 127.0.0.1:8088 -h "$W/http" &
     NET=http://10.0.2.2:8088/entries.txt FW=board run net "PSBOOT-QEMU-FINAL.*psboot-test=net-2.* psboot-test.config=1" \
         "psboot.root=net psboot.entry=net-2 psboot.dir=LABEL=pcroot:psboot"
+    # In the menu its entries are behind Network, where the countdown is with psboot.root=net. Nothing checks HTTP:
+    # the second one (net-1) asks first, Esc goes back to the menu with Network picked, and the first boots once
+    # agreed to.
+    SERIAL_KEYS="\\x1b[B\\r|Boot Network entry 1?|\\x1b|Arrows:|\\r|Network: 2 entries|\\r|Boot Network entry 2?|\\r"
+    NET=http://10.0.2.2:8088/entries.txt FW=board run net-menu "PSBOOT-QEMU-FINAL.*psboot-test=net-2" \
+        "psboot.root=net psboot.dir=LABEL=pcroot:psboot"
+    unset SERIAL_KEYS
     kill $!
     grep -aq "psboot: network: entries from http://10.0.2.2:8088/entries.txt" "$OUT/net.log" ||
         { echo "net: no entries from the network"; grep -a "psboot: \(plugin\|network\)" "$OUT/net.log"; exit 1; }

@@ -215,6 +215,33 @@ fn text(url: &str) -> Result<String, String> {
     String::from_utf8(t).map_err(|_| format!("{url}: not text"))
 }
 
+/// A URL's scheme and server.
+fn origin(url: &str) -> &str {
+    let host = url.find("://").map_or(0, |i| i + 3);
+    &url[..url[host..].find('/').map_or(url.len(), |i| host + i)]
+}
+
+/// Why an entry whose files come from `base` is not to be trusted. One is when the user named its server
+/// (`named`: psboot.url=) and https vouches for that server, or when Secure Boot checks all of it: a unified
+/// kernel image (`uki`), locked down (`locked`).
+fn doubt(base: &str, named: bool, uki: bool, locked: bool) -> Option<String> {
+    let https = base.starts_with("https://");
+    if (uki && locked) || (named && https) {
+        return None;
+    }
+    let from = origin(base);
+    let mut why = match https {
+        true => {
+            format!("{from} is a server this network named, not psboot.url=:\nanyone on it can have named another.")
+        }
+        false => format!("Nothing checks what comes from {from}:\nanyone on this network can have put it there."),
+    };
+    if locked {
+        why += "\nSecure Boot checks its kernel, not its initrd or arguments.";
+    }
+    Some(why)
+}
+
 impl Plugin for Network {
     fn name(&self) -> &'static str {
         "net"
@@ -260,6 +287,26 @@ impl Plugin for Network {
     /// What was still on its way then.
     fn late(&self) -> Vec<Root> {
         self.fetched(Duration::ZERO)
+    }
+
+    /// Its entries are behind one Network item.
+    fn folder(&self, root: &Root) -> Option<ui::Item> {
+        let from = self.0.lock().unwrap().base.clone().unwrap_or_default();
+        (root.dev == Path::new(DIR)).then(|| ui::Item {
+            title: "Network".into(),
+            root: origin(&from).into(),
+            look: Look::system("network", "Network", COLOR),
+            ..Default::default()
+        })
+    }
+
+    fn untrusted(&self, root: &Root, n: usize) -> Option<String> {
+        if root.dev != Path::new(DIR) {
+            return None;
+        }
+        let uki = crate::bls::entries_in(&root.dev).get(n).is_some_and(|(_, e)| e.linux.is_empty());
+        let s = self.0.lock().unwrap();
+        doubt(s.base.as_deref().unwrap_or("the network"), s.url.is_some(), uki, crate::kexec::locked_down())
     }
 
     fn fetch(&self, root: &Path, files: &[String]) -> Result<(), String> {
@@ -319,6 +366,27 @@ mod tests {
         assert_eq!(local("/loader/entries/a.conf").unwrap().1, Path::new(DIR).join("loader/entries/a.conf"));
         assert!(local("../../usr/lib/psboot/plugins/x.so").is_err());
         assert!(local("a/../../x").is_err());
+    }
+
+    #[test]
+    fn trust() {
+        assert_eq!(origin("http://10.0.2.2:8088/a/entries.txt"), "http://10.0.2.2:8088");
+        assert_eq!(origin("tftp://10.0.2.2/"), "tftp://10.0.2.2");
+        assert_eq!(origin("https://boot.example"), "https://boot.example");
+        // The user's own https server; a signed unified kernel image under Secure Boot, wherever it is from.
+        assert_eq!(doubt("https://boot.example/list", true, false, true), None);
+        assert_eq!(doubt("tftp://10.0.2.2/", false, true, true), None);
+        // A server DHCP named, http and TFTP, and a unified kernel image nothing checks.
+        assert!(doubt("https://boot.example/list", false, false, false).unwrap().contains("https://boot.example is"));
+        assert!(doubt("http://10.0.2.2:8088/list", true, false, false).unwrap().contains("from http://10.0.2.2:8088:"));
+        assert!(doubt("tftp://10.0.2.2/", false, true, false).is_some());
+        assert!(doubt("tftp://10.0.2.2/", false, false, true).unwrap().ends_with("not its initrd or arguments."));
+        let n = Network(Mutex::new(State { url: None, asked: false, done: None, started: true, base: None }));
+        let root = |dev: &str| Root { dev: dev.into(), spec: String::new(), name: String::new(), entries: vec![] };
+        assert!(n.folder(&root("/dev/vda1")).is_none() && n.untrusted(&root("/dev/vda1"), 0).is_none());
+        n.0.lock().unwrap().base = Some("tftp://10.0.2.2/".into());
+        assert_eq!(n.folder(&root(DIR)).unwrap().root, "tftp://10.0.2.2");
+        assert!(n.untrusted(&root(DIR), 0).is_some());
     }
 
     #[test]

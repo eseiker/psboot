@@ -194,6 +194,17 @@ pub trait Plugin: Sync {
         vec![]
     }
 
+    /// The one item before Advanced that `root`'s entries are behind, when they are not among the menu's own.
+    fn folder(&self, _root: &Root) -> Option<ui::Item> {
+        None
+    }
+
+    /// Why entry `n` of `root` is not to be trusted, a line or more: its icon is marked, and picked in the
+    /// menu it boots only once that is read and agreed to.
+    fn untrusted(&self, _root: &Root, _n: usize) -> Option<String> {
+        None
+    }
+
     /// Every root found; returns kernel arguments for the entry, unless the command line has them already.
     fn arguments(&self, _roots: &[Root]) -> Vec<String> {
         vec![]
@@ -359,10 +370,19 @@ fn scan() -> Vec<Root> {
     roots
 }
 
+/// An entry in the menu: its root, which one it is there, and why to ask before it boots.
+#[derive(Clone)]
+struct At {
+    dev: PathBuf,
+    want: String,
+    title: String,
+    why: Option<String>,
+}
+
 enum Pick {
-    Entry(PathBuf, String),
+    Entry(At),
     /// The same, to change first.
-    Edit(PathBuf, String),
+    Edit(At),
     Item(&'static dyn Plugin, Place, usize),
     /// Roots that came while the menu was up, the entry picked then and the seconds left of the countdown.
     More(Vec<Root>, Option<usize>, Option<u64>),
@@ -404,27 +424,82 @@ fn shell() -> Pick {
     plugins().iter().find(|p| p.name() == "commands").map_or(Pick::Again, |p| Pick::Item(*p, Place::Advanced, 0))
 }
 
-/// The boot menu; `secs` None for no countdown.
-fn menu(roots: &[Root], dev: &Path, secs: Option<u64>, picked: Option<usize>) -> Pick {
-    let mut shown = vec![];
-    let mut at = vec![];
+/// The entries of `roots` as a menu shows them, and where each is.
+fn listed<'a>(roots: impl Iterator<Item = &'a Root>) -> (Vec<ui::Item>, Vec<At>) {
     // Locked down, the kernel's arguments stay as signed.
     let edit = !kexec::locked_down();
+    let (mut shown, mut at) = (vec![], vec![]);
     for r in roots {
         for (n, e) in r.entries.iter().enumerate() {
+            let why = plugins().iter().find_map(|p| p.untrusted(r, n));
             shown.push(ui::Item {
                 title: e.title.clone(),
                 root: r.name.clone(),
                 look: e.look.clone(),
                 edit,
+                warn: why.is_some(),
                 ..Default::default()
             });
-            at.push((r.dev.clone(), (n + 1).to_string()));
+            at.push(At { dev: r.dev.clone(), want: (n + 1).to_string(), title: e.title.clone(), why });
         }
     }
+    (shown, at)
+}
+
+/// The seconds went by: the configuration's choice, not asked about.
+fn waited(a: &At) -> Pick {
+    Pick::Entry(At { why: None, ..a.clone() })
+}
+
+fn notes() -> Vec<String> {
+    kexec::locked_down().then(|| "Secure Boot: only signed kernels boot".to_string()).into_iter().collect()
+}
+
+/// Asks before an entry that is not to be trusted boots.
+fn sure(a: &At) -> bool {
+    a.why.as_ref().is_none_or(|why| ui::confirm(title(), &format!("Boot {}?", a.title), why))
+}
+
+/// The entries of a root behind `folder`, a menu of their own.
+fn within(r: &Root, folder: &ui::Item, secs: Option<u64>) -> Pick {
+    let (shown, at) = listed(std::iter::once(r));
+    log!("{}: {} entries", folder.title, shown.len());
+    match ui::choose(ui::Menu {
+        title: &folder.title,
+        entries: &shown,
+        secs,
+        notes: &notes,
+        back: true,
+        ..Default::default()
+    }) {
+        ui::Choice::Boot(i) => Pick::Entry(at[i].clone()),
+        ui::Choice::Waited(i) => waited(&at[i]),
+        ui::Choice::Edit(i) => Pick::Edit(at[i].clone()),
+        ui::Choice::Shell => shell(),
+        _ => Pick::Again,
+    }
+}
+
+/// The boot menu; `secs` None for no countdown.
+fn menu(roots: &[Root], dev: &Path, secs: Option<u64>, picked: Option<usize>) -> Pick {
+    let folders: Vec<(&Root, ui::Item)> =
+        roots.iter().filter_map(|r| plugins().iter().find_map(|p| p.folder(r)).map(|f| (r, f))).collect();
+    let behind = |r: &Root| folders.iter().position(|f| std::ptr::eq(f.0, r));
+    let own = || roots.iter().filter(|r| behind(r).is_none());
+    let (mut shown, at) = listed(own());
     let entries = shown.len();
     let more = items(Place::Entries);
     shown.extend(more.iter().map(|m| m.item.clone()));
+    let first = shown.len();
+    shown.extend(folders.iter().map(|f| f.1.clone()));
+    // The root to boot is behind one: the countdown is there, and after it that item is the picked one.
+    let default = match roots.iter().find(|r| r.dev == dev).and_then(behind) {
+        Some(k) if secs.is_some() && picked.is_none() => return within(folders[k].0, &folders[k].1, secs),
+        Some(k) => first + k,
+        None => {
+            own().take_while(|r| r.dev != dev).map(|r| r.entries.len()).sum::<usize>().min(entries.saturating_sub(1))
+        }
+    };
     if !items(Place::Advanced).is_empty() {
         let look = ui::Look::system("advanced", "Advanced", GRAY);
         shown.push(ui::Item {
@@ -440,22 +515,18 @@ fn menu(roots: &[Root], dev: &Path, secs: Option<u64>, picked: Option<usize>) ->
         let off = (!items(Place::Power).is_empty()).then_some(power);
         items(Place::Corner).into_iter().map(|c| c.item).chain(off).collect()
     };
-    let default = roots.iter().take_while(|r| r.dev != dev).map(|r| r.entries.len()).sum::<usize>();
-    let default = picked.unwrap_or(default);
     let late = RefCell::new(vec![]);
     let news = || {
         late.borrow_mut().extend(plugins().iter().flat_map(|p| p.late()));
         !late.borrow().is_empty()
     };
-    let lockdown = kexec::locked_down().then(|| "Secure Boot: only signed kernels boot".to_string());
-    let notes = || lockdown.clone().into_iter().collect();
     // Nothing to count down to.
     let secs = secs.filter(|_| entries > 0);
     match ui::choose(ui::Menu {
         title: title(),
         entries: &shown,
         tools: &tools,
-        default: default.min(entries.saturating_sub(1)),
+        default: picked.unwrap_or(default),
         secs,
         notes: &notes,
         back: false,
@@ -467,15 +538,19 @@ fn menu(roots: &[Root], dev: &Path, secs: Option<u64>, picked: Option<usize>) ->
             Some(c) => Pick::Item(c.plugin, Place::Corner, c.n),
             None => submenu(Place::Power),
         },
-        ui::Choice::Boot(i) if i < entries => Pick::Entry(at[i].0.clone(), at[i].1.clone()),
-        ui::Choice::Boot(i) => match more.get(i - entries) {
-            Some(m) => Pick::Item(m.plugin, Place::Entries, m.n),
-            None => {
-                log!("Advanced");
-                submenu(Place::Advanced)
+        ui::Choice::Boot(i) if i < entries => Pick::Entry(at[i].clone()),
+        ui::Choice::Waited(i) if i < entries => waited(&at[i]),
+        ui::Choice::Boot(i) | ui::Choice::Waited(i) => {
+            match (more.get(i - entries), folders.get(i.saturating_sub(first))) {
+                (Some(m), _) => Pick::Item(m.plugin, Place::Entries, m.n),
+                (None, Some((r, f))) => within(r, f, None),
+                (None, None) => {
+                    log!("Advanced");
+                    submenu(Place::Advanced)
+                }
             }
-        },
-        ui::Choice::Edit(i) => Pick::Edit(at[i].0.clone(), at[i].1.clone()),
+        }
+        ui::Choice::Edit(i) => Pick::Edit(at[i].clone()),
         ui::Choice::Shell => shell(),
         ui::Choice::Back => Pick::Again,
     }
@@ -523,14 +598,16 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
                     (picked, secs) = (at, left);
                     continue;
                 }
-                Pick::Entry(d, n) => {
-                    (dev, want) = (d, n);
-                    break;
+                Pick::Entry(a) => {
+                    if sure(&a) {
+                        (dev, want) = (a.dev, a.want);
+                        break;
+                    }
                 }
-                Pick::Edit(d, n) => {
-                    edited = edit(&o, &args, &d, &n);
+                Pick::Edit(a) => {
+                    edited = edit(&o, &args, &a.dev, &a.want).filter(|_| sure(&a));
                     if edited.is_some() {
-                        (dev, want) = (d, n);
+                        (dev, want) = (a.dev, a.want);
                         break;
                     }
                 }
