@@ -7,7 +7,7 @@ use psboot_core::addon::SHARE;
 use psboot_core::{log, option};
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Selection {
@@ -105,8 +105,11 @@ impl Theme {
         let k = parse(text);
         let mut t = Theme::default();
         let get = |key: &str| k.get(key).map(String::as_str);
-        let num = |key: &str| get(key).and_then(|v| v.parse::<f32>().ok());
-        let file = |key: &str| get(key).filter(|f| !f.contains("..")).and_then(|f| fs::read(dir.join(f)).ok());
+        // "nan" is a number to parse, and passes clamp.
+        let num = |key: &str| get(key).and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite());
+        // Below the theme: joined, "/dev/zero" would be read as it is.
+        let below = |f: &&str| Path::new(f).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+        let file = |key: &str| get(key).filter(below).and_then(|f| fs::read(dir.join(f)).ok());
         if let Some(c) = get("background.color").and_then(color) {
             (t.top, t.bottom) = (c, c);
         }
@@ -214,6 +217,14 @@ mod tests {
         let t = Theme::from_dir(k, &dir);
         assert_eq!((t.top, t.bottom, t.vignette), (0x102030, Theme::default().bottom, 0.2));
         assert_eq!((t.style, t.icon, t.title), (Selection::Ring, 128.0, true));
+        let bad = format!(
+            "[layout]\nicon = nan\n[background]\nvignette = inf\nimage = \"{}\"\n",
+            dir.join("icons/fedora.png").display()
+        );
+        let b = Theme::from_dir(&bad, &dir);
+        assert_eq!((b.icon, b.vignette, b.image), (150.0, 0.45, None));
+        assert_eq!(Theme::from_dir("[background]\nimage = \"icons/fedora.png\"\n", &dir).image.unwrap(), b"png");
+        assert!(Theme::from_dir("[background]\nimage = \"icons/../icons/fedora.png\"\n", &dir).image.is_none());
         let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(t.icon(&ids(&["bazzite", "fedora"])).unwrap(), b"png");
         assert!(t.icon(&ids(&["network"])).unwrap().starts_with(b"<svg"));
