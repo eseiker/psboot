@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@v5
       - name: The crates, on files, loop devices and dm
         run: |
-          sh .github/apt.sh install e2fsprogs fdisk dosfstools cryptsetup-bin lvm2 exfatprogs xorriso
+          sh .github/apt.sh install e2fsprogs fdisk dosfstools cryptsetup-bin lvm2 exfatprogs ntfs-3g xorriso
           cargo test --workspace --locked -- --include-ignored
           cargo test --locked --manifest-path plugins/Cargo.toml
           # Each built-in plugin builds without the others.

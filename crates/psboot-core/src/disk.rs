@@ -180,7 +180,9 @@ fn mount_with(dev: &Path, at: &CStr, flags: libc::c_ulong, data: Option<&str>, k
     if dev.is_dir() {
         return sys_mount(Some(&node), at, None, libc::MS_BIND, None);
     }
-    let (kind, data) = (c(kind.unwrap_or("ext4"))?, data.map(c).transpose()?);
+    // Linux's NTFS is ntfs3.
+    let kind = if kind == Some("ntfs") { "ntfs3" } else { kind.unwrap_or("ext4") };
+    let (kind, data) = (c(kind)?, data.map(c).transpose()?);
     sys_mount(Some(&node), at, Some(&kind), flags | KEPT, data.as_deref())
 }
 
