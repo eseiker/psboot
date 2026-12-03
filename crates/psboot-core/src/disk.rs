@@ -4,6 +4,7 @@ use boot_loader_spec::BLSEntry;
 use psboot_blk::gpt;
 use psboot_blk::probe::{Fs, probe};
 use psboot_blk::root::{Disks, Part, Sysfs};
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
@@ -111,16 +112,24 @@ pub fn mapped(name: &str) -> Option<PathBuf> {
 /// Where another root is mounted to look at it.
 const OTHER: &str = "/tmp/psboot-root";
 
+/// The looks read from other roots in one scan: by device, subvolume, ostree deployment and the UKI's os-release.
+type Looks = HashMap<(PathBuf, Option<String>, Option<String>, Option<String>), icon::Look>;
+
 /// How the entry looks: from its own tree when that has an os-release, else
 /// from the root= it names (a root apart from /boot, in a subvolume, on LVM,
 /// in an opened LUKS volume), mounted read-only for it.
-fn look(e: &BLSEntry, dev: &Path) -> icon::Look {
+fn look(e: &BLSEntry, dev: &Path, seen: &mut Looks) -> icon::Look {
     let opts = bls::options(e);
     let (tree, uki) = (bls::deployment(&opts), bls::uki_osrel(e));
     let arg = |k: &str| opts.iter().find_map(|a| a.strip_prefix(k));
     let other = (!icon::has_release(&tree)).then(|| arg("root=").and_then(node)).flatten().filter(|d| d != dev);
     let Some(d) = other else { return icon::look(&tree, uki.as_deref()) };
     let subvol = arg("rootflags=").and_then(|f| f.split(',').find_map(|o| o.strip_prefix("subvol=")));
+    // A root's entries mostly name the one tree: it is mounted and read once.
+    let key = (d.clone(), subvol.map(String::from), arg("ostree=").map(String::from), uki.clone());
+    if let Some(l) = seen.get(&key) {
+        return l.clone();
+    }
     fs::create_dir_all(OTHER).ok();
     if peek_at(&d, OTHER, subvol.is_some()).is_err() {
         return icon::look(&tree, uki.as_deref());
@@ -131,6 +140,7 @@ fn look(e: &BLSEntry, dev: &Path) -> icon::Look {
     }
     let l = icon::look(&t, uki.as_deref());
     umount(c"/tmp/psboot-root");
+    seen.insert(key, l.clone());
     l
 }
 
@@ -138,16 +148,18 @@ fn look(e: &BLSEntry, dev: &Path) -> icon::Look {
 const KEPT: libc::c_ulong = libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC;
 
 fn mount_with(dev: &Path, at: &str, flags: libc::c_ulong, data: Option<&str>) -> io::Result<()> {
-    let c = |s: &str| CString::new(s).unwrap();
+    // An entry's options are a disk's text: a NUL in them is an error, not psboot's end.
+    let c = |s: &str| CString::new(s).map_err(io::Error::other);
+    let node = c(dev.to_str().ok_or_else(|| io::Error::other("a name that is not text"))?)?;
+    let at = c(at)?;
     if dev.is_dir() {
-        let (dev, at) = (c(dev.to_str().unwrap_or_default()), c(at));
-        let r = unsafe { libc::mount(dev.as_ptr(), at.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };
+        let r = unsafe { libc::mount(node.as_ptr(), at.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };
         return if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
     }
-    let fstype = probe(dev).map_or("ext4", |f| f.kind);
-    let (dev, data) = (c(dev.to_str().unwrap_or_default()), data.map(c));
+    let fstype = c(probe(dev).map_or("ext4", |f| f.kind))?;
+    let data = data.map(c).transpose()?;
     let data = data.as_ref().map_or(std::ptr::null(), |d| d.as_ptr().cast());
-    let r = unsafe { libc::mount(dev.as_ptr(), c(at).as_ptr(), c(fstype).as_ptr(), flags | KEPT, data) };
+    let r = unsafe { libc::mount(node.as_ptr(), at.as_ptr(), fstype.as_ptr(), flags | KEPT, data) };
     if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
@@ -202,7 +214,7 @@ pub fn dir_root(dir: &Path, name: &str, look: &icon::Look) -> Option<Root> {
 /// Every root with BLS entries; `each` sees every file system, mounted on /mnt.
 pub fn scan(each: &mut dyn FnMut(&Path, &Path)) -> Vec<Root> {
     let parts = Sysfs.partitions();
-    let mut roots = vec![];
+    let (mut roots, mut looks) = (vec![], Looks::new());
     crate::home::find();
     for dev in Sysfs.devices() {
         let Some(f) = probe(&dev) else { continue };
@@ -221,7 +233,11 @@ pub fn scan(each: &mut dyn FnMut(&Path, &Path)) -> Vec<Root> {
                 .map_or_else(|| dev.display().to_string(), String::from);
             let entries = list
                 .iter()
-                .map(|(c, e)| Entry { id: bls::entry_id(c, e), title: bls::title(c, e), look: look(e, &dev) })
+                .map(|(c, e)| Entry {
+                    id: bls::entry_id(c, e),
+                    title: bls::title(c, e),
+                    look: look(e, &dev, &mut looks),
+                })
                 .collect();
             roots.push(Root { dev: dev.clone(), spec, name, entries });
         }

@@ -5,6 +5,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 
 // The libc crate has no SYS_kexec_file_load for musl on arm64.
 #[cfg(target_arch = "aarch64")]
@@ -41,6 +42,11 @@ pub fn load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
 /// Whether the kernel is locked down, as Secure Boot makes it: kexec then
 /// loads only kernels signed by a key it trusts.
 pub fn locked_down() -> bool {
+    static LOCKED: OnceLock<bool> = OnceLock::new();
+    *LOCKED.get_or_init(read_lockdown)
+}
+
+fn read_lockdown() -> bool {
     let p = Path::new("/sys/kernel/security/lockdown");
     if !p.exists() {
         unsafe {

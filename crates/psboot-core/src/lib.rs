@@ -61,9 +61,9 @@ pub fn cmdline() -> String {
 
 /// The part of [`cmdline`] that whoever started psboot gave it.
 pub fn kernel_cmdline() -> String {
-    let own =
-        std::env::var("PSBOOT_CMDLINE").unwrap_or_else(|_| fs::read_to_string("/proc/cmdline").unwrap_or_default());
-    own.trim().to_string()
+    static PROC: OnceLock<String> = OnceLock::new();
+    let proc = || PROC.get_or_init(|| fs::read_to_string("/proc/cmdline").unwrap_or_default()).clone();
+    std::env::var("PSBOOT_CMDLINE").unwrap_or_else(|_| proc()).trim().to_string()
 }
 
 /// A regular file opened to read: a link on a disk may lead to a FIFO or a device, which is an error, not a wait.

@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::OnceLock;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub fn fail(msg: impl std::fmt::Display) -> ! {
     ui::quiet(false);
@@ -45,9 +45,9 @@ pub fn fail(msg: impl std::fmt::Display) -> ! {
 const AGAIN: &str = "/tmp/psboot-again";
 const GRAY: u32 = 0x6b7280;
 
-/// What the kernel command line asks of the boot loader: psboot.root=, .entry=, .menu=, .wait=, .shell
-/// (or with [`name`] for psboot); a plugin reads its own with [`psboot_core::option`], and psboot.dir= is
-/// [`psboot_core::home`]'s. `pass` is for the entry's kernel.
+/// What the kernel command line asks of the boot loader: psboot.root=, .entry=, .menu=, .wait=, .shell;
+/// a plugin reads its own with [`psboot_core::option`], and psboot.dir= is [`psboot_core::home`]'s. `pass` is
+/// for the entry's kernel.
 pub struct Opts {
     pub root: Option<String>,
     pub entry: Option<String>,
@@ -292,8 +292,18 @@ pub fn builtin() -> Vec<&'static dyn Plugin> {
 /// psboot.root= when given, else the first root by its partition type.
 pub fn find_root(o: &Opts) -> PathBuf {
     let wait = o.wait.unwrap_or(30);
+    let until = Instant::now() + Duration::from_secs(wait);
     let mut asked = false;
-    for _ in 0..wait {
+    let blocks = || fs::read_dir("/sys/class/block").into_iter().flatten().flatten().map(|e| e.file_name()).collect();
+    let (mut seen, mut tried): (Vec<_>, Option<Instant>) = (vec![], None);
+    while Instant::now() < until {
+        // Once a second, and as soon as a disk or a partition shows up.
+        let now = blocks();
+        if now == seen && tried.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            sleep(Duration::from_millis(100));
+            continue;
+        }
+        (seen, tried) = (now, Some(Instant::now()));
         each(|p| p.devices());
         let dev = match &o.root {
             Some(r) => disk::find(r),
@@ -305,10 +315,9 @@ pub fn find_root(o: &Opts) -> PathBuf {
         if !asked && let Some(more) = plugins().iter().find_map(|p| p.unlock()) {
             asked = true;
             if more {
-                continue;
+                tried = None;
             }
         }
-        sleep(Duration::from_secs(1));
     }
     if let Some(r) = &o.root
         && let Some(d) = disk::by_type()
