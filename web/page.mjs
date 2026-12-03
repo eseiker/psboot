@@ -119,6 +119,8 @@ async function images(kernel) {
     const disk = await openDataDisk({ name: label, template, size: 32 * 2 ** 30 });
     await relabel(disk, label);
     const stage = new Uint8Array(await (await fetch("pull.cpio")).arrayBuffer());
+    // Kept storage has more room in some browsers (Firefox), and is not evicted.
+    await navigator.storage?.persist?.().catch(() => {});
     await pull({
       kernel, stage, disk, ref, label, proxy: PROXY,
       attach(v) {
@@ -127,6 +129,11 @@ async function images(kernel) {
         v.onOutput((b) => term.write(b));
       },
       log: (m) => status(`Pulling ${ref}: ${m}`),
+    }).catch(async (e) => {
+      // The disk is in the browser's storage, IndexedDB or OPFS alike: its quota is the limit.
+      const q = await navigator.storage?.estimate?.().catch(() => null);
+      const gb = (n) => (n / 2 ** 30).toFixed(1);
+      throw q?.quota ? new Error(`${e.message} (this site may keep ${gb(q.quota)} GB here, ${gb(q.usage)} GB used)`) : e;
     });
     vm = null;
     list.push({ ref, label });
