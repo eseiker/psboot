@@ -1,8 +1,9 @@
 name: kernel-bump
 
-# kernel/version follows kernel.org's stable releases: the newest of its series, or a newer series once that is at .3
-# (its first releases carry the regressions). Each arch's config goes through `build/kernel.sh update` on its own
-# runner, and a change becomes the kernel-bump pull request, which tests then checks.
+# kernel/version follows kernel.org's stable releases: the newest of its series (fixes, security ones too, land there),
+# or a newer series once that is at .3 (its first releases carry the regressions) or once its own series is end of
+# life. Each arch's config goes through `build/kernel.sh update` on its own runner, and a change becomes the
+# kernel-bump pull request, which tests then checks.
 
 on:
   schedule:
@@ -30,8 +31,9 @@ jobs:
           v="$(curl -fsSL https://www.kernel.org/releases.json | jq -r --arg cur "$(cat kernel/version)" '
             def v: split(".") | map(tonumber) | .[2] //= 0;
             ($cur | v) as $c
-            | [.releases[] | select(.moniker == "stable" or .moniker == "longterm") | .version
-               | select((v[:2]) == $c[:2] or ((v[:2]) > $c[:2] and v[2] >= 3))]
+            | [.releases[] | select(.moniker == "stable" or .moniker == "longterm")] as $r
+            | ([$r[] | select((.version | v[:2]) == $c[:2] and (.iseol | not))] | length > 0) as $live
+            | [$r[] | .version | select((v[:2]) == $c[:2] or ((v[:2]) > $c[:2] and (v[2] >= 3 or ($live | not))))]
             | max_by(v) // $cur')"
           echo "kernel/version $(cat kernel/version) -> $v"
           echo "v=$v" >> "$GITHUB_OUTPUT"
