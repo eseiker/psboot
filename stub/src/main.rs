@@ -248,31 +248,32 @@ unsafe fn load(
     }
 }
 
-/// Under U-Boot from psboot's PS5 shim: its LED function, for "go ${led} <n>".
-static mut LED: usize = 0;
+/// Under U-Boot from psboot's uboot-shim: its platform's hook, which shows the steps of the boot.
+static mut HOOK: usize = 0;
 
-/// The PS5 shim's BDA: 1 at 0x4e8, its LED function in its block at 0x4e0.
-unsafe fn find_led(st: &SystemTable) {
+/// uboot-shim's (uefi/src/lib.rs): its magic at MAPSAVE, the hook at bda::HOOK, inside RESV.
+unsafe fn find_hook(st: &SystemTable) {
     let v = st.firmware_vendor;
     let uboot = !v.is_null() && (0..10).all(|i| unsafe { *v.add(i) } == b"Das U-Boot"[i] as u16);
     if cfg!(target_arch = "x86_64") && uboot {
-        let (ps5, f) = unsafe { (ptr::read_volatile(0x4e8 as *const u32), ptr::read_volatile(0x4e0 as *const u64)) };
-        if ps5 == 1 && (0x80_0000..0x90_0000).contains(&f) {
-            unsafe { LED = f as usize };
+        let (magic, f) =
+            unsafe { (ptr::read_volatile(0x84_7000 as *const [u8; 8]), ptr::read_volatile(0x4e0 as *const u64)) };
+        if magic == *b"SHIMMAP1" && (0x80_0000..0x90_0000).contains(&f) {
+            unsafe { HOOK = f as usize };
         }
     }
 }
 
-/// The power LED shows how far this stub got: blue 1, white 2, orange 4.
-fn led(n: u8) {
+/// How far this stub got, for the hook, as U-Boot's "go <hook> <n>" calls it.
+fn step(n: u8) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        if LED == 0 {
+        if HOOK == 0 {
             return;
         }
         let arg = [b'0' + n, 0];
         let argv = [c"go".as_ptr().cast::<u8>(), arg.as_ptr()];
-        let f: unsafe extern "sysv64" fn(i32, *const *const u8) -> i64 = core::mem::transmute(LED);
+        let f: unsafe extern "sysv64" fn(i32, *const *const u8) -> i64 = core::mem::transmute(HOOK);
         f(2, argv.as_ptr());
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -281,10 +282,10 @@ fn led(n: u8) {
 
 #[unsafe(export_name = "efi_main")]
 unsafe extern "efiapi" fn main(image: Handle, st: *const SystemTable) -> Status {
-    unsafe { find_led(&*st) };
-    led(1);
+    unsafe { find_hook(&*st) };
+    step(1);
     let s = unsafe { run(image, st) }.unwrap_or_else(|s| s);
-    led(6);
+    step(6);
     s
 }
 
@@ -313,7 +314,7 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
             _ if sb => &[][..],
             b => b,
         };
-        led(2);
+        step(2);
         // Microcode first, then the initrds, the one given last.
         let mut parts = [&[][..]; PARTS];
         let mut n = 0;
@@ -367,9 +368,9 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
         let spin = tree.or(fw).is_some_and(dt::spin_table);
         let tree = tree.is_some_and(|d| dt::install(bs, d).is_ok());
 
-        led(3);
+        step(3);
         let kernel = load(bs, image, null(), linux, sb, true)?;
-        led(4);
+        step(4);
         let mut kli: *mut c_void = null_mut();
         ok((bs.handle_protocol)(kernel, &LoadedImageProtocol::GUID, &mut kli))?;
         let kli = &mut *(kli as *mut LoadedImageProtocol);
@@ -408,7 +409,7 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
             kli.load_options = w as *const c_void;
             kli.load_options_size = ((at + 1) * 2) as u32;
         }
-        led(5);
+        step(5);
         if let Some(entry) = handover {
             return handover_boot(bs, kernel, st, kli, linux, entry);
         }

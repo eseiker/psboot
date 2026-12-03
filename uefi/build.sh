@@ -4,8 +4,8 @@
 # aarch64: U-Boot alone (board/psboot/arm64 from u-boot.patch), itself an arm64
 # Linux Image that runs on the DeviceTree its firmware gives and boots the initrd.
 # UBOOT=<U-Boot tree> uses that tree as it is; else U-Boot at u-boot.rev,
-# with u-boot.patch, is fetched into a temporary directory. PS5=1 builds
-# for the PS5 (src/ps5.rs). Needs Rust's x86_64-unknown-none target.
+# with u-boot.patch, is fetched into a temporary directory. SHIM=<crate> builds a
+# machine's own final crate in place of pc/. Needs Rust's x86_64-unknown-none target.
 set -eu
 out=$(realpath "$1")
 cfg=psboot cross=
@@ -31,10 +31,10 @@ if [ "$cfg" = psboot_arm64 ]; then
   exit
 fi
 UBOOT_BIN=$(realpath "$UBOOT/u-boot.bin") cargo build -q --release --locked --target x86_64-unknown-none \
-  --manifest-path "$here/Cargo.toml" --target-dir "$work/target" ${PS5:+--features ps5}
+  --manifest-path "${SHIM:-$here/pc}/Cargo.toml" --target-dir "$work/target"
 cd "$work"
 ld -T "$here/shim.ld" -static -z noexecstack --no-warn-rwx-segments --gc-sections -u _start \
-  target/x86_64-unknown-none/release/libuboot_shim.a -o shim.elf
+  target/x86_64-unknown-none/release/*.a -o shim.elf
 # Linked at 0 and loaded anywhere: only the GOT (head.s fixes it) may hold addresses.
 bad=$(readelf -SW shim.elf | awk '$8 ~ /A/ && $2 !~ /^\.(text|rodata|got|bss)$/ {print $2}')
 [ -z "$bad" ] || { echo "shim.elf: unexpected $bad" >&2; exit 1; }
@@ -43,7 +43,7 @@ gcc -c "$here/setup.S" -o setup.o
 ld -Ttext=0 -static setup.o -o setup.elf
 objcopy -O binary -j .text setup.elf setup.bin
 end=$((0x$(nm shim.elf | awk '$3=="_end"{print $1}')))
-# Loaded at 0x100000 (ps5-linux-loader, BIOS loaders) or 0x200000 (kexec): stay below RESV.
+# Loaded at 0x100000 (BIOS loaders) or 0x200000 (kexec): stay below RESV.
 [ $((0x200000 + end)) -le $((0x800000)) ] || { echo "shim too big: overlaps RESV" >&2; exit 1; }
 # The header's syssize (16-byte units) and init_size, little-endian.
 le32() {

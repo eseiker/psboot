@@ -77,8 +77,6 @@ jobs:
           rustup target add x86_64-unknown-none x86_64-unknown-uefi
           sh uefi/build.sh work/uboot-shim
           cargo build -q --locked --release --manifest-path stub/Cargo.toml --target x86_64-unknown-uefi
-          # The PS5 build (ps5-bootc makes it): that it compiles.
-          UBOOT_BIN=/dev/null cargo build -q --locked --release --manifest-path uefi/Cargo.toml --target x86_64-unknown-none --features ps5
           export PSBOOT_FILES=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_files.so WPA_SUPPLICANT=work/hostap/wpa_supplicant UBOOT_SHIM=work/uboot-shim STUB=stub/target/x86_64-unknown-uefi/release/psboot-stub.efi
           # Minimal (the base, and every feature as an addon), then the default (bt, net and wifi in it).
           NAME=psboot-x86_64-minimal cargo run -q --locked -p psboot-build -- target/x86_64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
