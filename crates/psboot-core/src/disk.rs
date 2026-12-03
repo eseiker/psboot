@@ -127,6 +127,9 @@ fn look(e: &BLSEntry, dev: &Path) -> icon::Look {
     l
 }
 
+/// On every file system of a disk: nothing on it is run, and its device nodes are not psboot's.
+const KEPT: libc::c_ulong = libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC;
+
 fn mount_with(dev: &Path, at: &str, flags: libc::c_ulong, data: Option<&str>) -> io::Result<()> {
     let c = |s: &str| CString::new(s).unwrap();
     if dev.is_dir() {
@@ -137,7 +140,7 @@ fn mount_with(dev: &Path, at: &str, flags: libc::c_ulong, data: Option<&str>) ->
     let fstype = probe(dev).map_or("ext4", |f| f.kind);
     let (dev, data) = (c(dev.to_str().unwrap_or_default()), data.map(c));
     let data = data.as_ref().map_or(std::ptr::null(), |d| d.as_ptr().cast());
-    let r = unsafe { libc::mount(dev.as_ptr(), c(at).as_ptr(), c(fstype).as_ptr(), flags, data) };
+    let r = unsafe { libc::mount(dev.as_ptr(), c(at).as_ptr(), c(fstype).as_ptr(), flags | KEPT, data) };
     if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
@@ -150,7 +153,9 @@ pub fn remount_rw() -> bool {
 }
 
 pub fn remount_rw_at(at: &CStr) -> bool {
-    let r = unsafe { libc::mount(std::ptr::null(), at.as_ptr(), std::ptr::null(), libc::MS_REMOUNT, std::ptr::null()) };
+    let r = unsafe {
+        libc::mount(std::ptr::null(), at.as_ptr(), std::ptr::null(), libc::MS_REMOUNT | KEPT, std::ptr::null())
+    };
     r == 0
 }
 
