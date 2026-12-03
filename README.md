@@ -199,9 +199,10 @@ shim with an ESP image holding the entry's kernel and initrd and
 stub with the same arguments. `psboot.uefi=0` boots without
 it; a root's own `boot/psboot/uboot-shim` goes first (to try another U-Boot).
 A root's `boot/psboot/once` holds arguments for the next boot only, for when
-the boot loader's command line is out of the OS's reach: `psboot.uefi=` there
-wins, the rest go to the kernel (and the shim). psboot removes it before
-booting, so a boot it breaks is not tried again.
+the boot loader's command line is out of the OS's reach. Its words come after
+psboot/config's, for this boot: psboot's (`psboot.`, or the platform's prefix,
+e.g. `ps5boot.hop=0`) as options, the rest to the kernel (and the shim).
+psboot removes it before booting, so a boot it breaks is not tried again.
 The OS has efivarfs and efibootmgr. To keep its variables, psboot adds the
 addon's `efivars` script and a unit to the initrd on the ESP; psboot writes
 nothing to the root for it. systemd in the initrd runs it, and it puts a unit

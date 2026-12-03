@@ -9,6 +9,8 @@ use std::sync::Mutex;
 
 /// The file system's device, and the words.
 static CONFIG: Mutex<Option<(PathBuf, Vec<String>)>> = Mutex::new(None);
+/// Words for this boot only, from the root's psboot/once; after the file's, so they win.
+static ONCE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn key(w: &str) -> &str {
     w.split_once('=').map_or(w, |(k, _)| k)
@@ -28,14 +30,27 @@ pub fn words() -> Vec<String> {
 }
 
 /// In place of a word with the same key, else at the end.
-pub fn set(w: &str) -> Result<(), String> {
-    let mut c = CONFIG.lock().unwrap();
-    let (_, ws) = c.as_mut().ok_or("no file system has a psboot directory")?;
+fn put(ws: &mut Vec<String>, w: &str) {
     match ws.iter_mut().find(|x| key(x) == key(w)) {
         Some(x) => *x = w.into(),
         None => ws.push(w.into()),
     }
+}
+
+pub fn set(w: &str) -> Result<(), String> {
+    let mut c = CONFIG.lock().unwrap();
+    let (_, ws) = c.as_mut().ok_or("no file system has a psboot directory")?;
+    put(ws, w);
     Ok(())
+}
+
+/// A word for this boot only; `save` leaves it out.
+pub fn once(w: &str) {
+    put(&mut ONCE.lock().unwrap(), w);
+}
+
+pub fn once_words() -> Vec<String> {
+    ONCE.lock().unwrap().clone()
 }
 
 pub fn unset(k: &str) -> bool {
