@@ -9,7 +9,9 @@
 //! `psboot/themes/` and `psboot/icons/`, the theme's name in
 //! `psboot/theme` and pairings and networks in `psboot/connection.json` are
 //! copied to where psboot looks for them, /etc/psboot.
-use crate::{cpio, log, sig};
+pub mod sig;
+
+use psboot_core::{SHARE, cpio, kexec, log};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,8 +19,6 @@ use std::sync::Mutex;
 
 pub const DIR: &str = "psboot/addons";
 const FEATURES: &str = "etc/psboot/features";
-/// Where themes and icon packs are, from the initramfs, addons or file systems.
-pub const SHARE: &str = "usr/share/psboot";
 
 /// The archives unpacked so far, by file name.
 static DONE: Mutex<Vec<String>> = Mutex::new(vec![]);
@@ -46,7 +46,7 @@ fn load_into(top: &Path, root: &Path, kver: &str) -> Vec<String> {
             let to = root.join(SHARE).join(d).join(e.file_name());
             // Not a link to a directory: that may be psboot's own root.
             let dir = e.file_type().is_ok_and(|t| t.is_dir());
-            if dir && !to.exists() && copy(&e.path(), &to, &mut crate::room()).is_ok() {
+            if dir && !to.exists() && copy(&e.path(), &to, &mut psboot_core::room()).is_ok() {
                 log!("{d}: {}", e.file_name().to_string_lossy());
             }
         }
@@ -55,7 +55,7 @@ fn load_into(top: &Path, root: &Path, kver: &str) -> Vec<String> {
     for (f, cap) in [("theme", 64 << 10), ("connection.json", 1 << 20)] {
         let to = root.join("etc/psboot").join(f);
         if !to.exists()
-            && let Ok(b) = crate::read_file(top.join("psboot").join(f), cap)
+            && let Ok(b) = psboot_core::read_file(top.join("psboot").join(f), cap)
             && fs::create_dir_all(root.join("etc/psboot")).is_ok()
         {
             let _ = fs::write(to, b);
@@ -80,9 +80,9 @@ fn load_into(top: &Path, root: &Path, kver: &str) -> Vec<String> {
 }
 
 fn unpack(f: &Path, root: &Path, kver: &str) -> io::Result<()> {
-    let b = crate::read_file(f, crate::room())?;
+    let b = psboot_core::read_file(f, psboot_core::room())?;
     let (b, s) = sig::split(&b);
-    let locked = crate::kexec::locked_down();
+    let locked = kexec::locked_down();
     if let (true, Some(s)) = (locked, s) {
         sig::verify(b, s).map_err(|e| io::Error::other(format!("its signature: {e}")))?;
     }
@@ -128,10 +128,10 @@ fn copy(from: &Path, to: &Path, room: &mut u64) -> io::Result<()> {
 
 /// Every frame, as zstd -T0 may write more than one.
 fn unzstd(mut b: &[u8]) -> io::Result<Vec<u8>> {
-    let (mut out, room) = (vec![], crate::room());
+    let (mut out, room) = (vec![], psboot_core::room());
     while !b.is_empty() {
         let d = ruzstd::decoding::StreamingDecoder::new(&mut b).map_err(io::Error::other)?;
-        out.extend(crate::read_all(d, room - out.len() as u64)?);
+        out.extend(psboot_core::read_all(d, room - out.len() as u64)?);
     }
     Ok(out)
 }
@@ -150,7 +150,7 @@ pub fn modules(feature: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cpio::{DIR as D, Entry, FILE};
+    use psboot_core::cpio::{DIR as D, Entry, FILE};
 
     #[test]
     fn loads_once_and_for_its_kernel() {
@@ -195,14 +195,14 @@ mod tests {
         std::os::unix::fs::symlink("/dev/zero", at("zero")).unwrap();
         let fifo = std::ffi::CString::new(at("fifo").to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        assert_eq!(crate::read_text(at("file"), 5).unwrap(), "12345");
+        assert_eq!(psboot_core::read_text(at("file"), 5).unwrap(), "12345");
         for (n, cap) in [("file", 4), ("link", 5), ("zero", 5), ("fifo", 5), ("none", 5)] {
-            assert!(crate::read_file(at(n), cap).is_err(), "{n}");
+            assert!(psboot_core::read_file(at(n), cap).is_err(), "{n}");
         }
         // A kernel may be a link to one, not to a device or a FIFO.
-        assert!(crate::open_file(&at("link"), 0).is_ok());
-        assert!(crate::open_file(&at("zero"), 0).is_err() && crate::open_file(&at("fifo"), 0).is_err());
-        assert!(crate::read_all(&[0u8; 9][..], 8).is_err() && crate::read_all(&[0u8; 8][..], 8).is_ok());
+        assert!(psboot_core::open_file(&at("link"), 0).is_ok());
+        assert!(psboot_core::open_file(&at("zero"), 0).is_err() && psboot_core::open_file(&at("fifo"), 0).is_err());
+        assert!(psboot_core::read_all(&[0u8; 9][..], 8).is_err() && psboot_core::read_all(&[0u8; 8][..], 8).is_ok());
         fs::remove_dir_all(dir).unwrap();
     }
 }

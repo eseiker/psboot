@@ -14,6 +14,8 @@ mod handoff;
 mod loaded;
 #[cfg(feature = "net")]
 mod network;
+#[cfg(feature = "plugins")]
+mod so;
 #[cfg(feature = "uefi")]
 mod uefi;
 #[cfg(any(feature = "luks", feature = "lvm"))]

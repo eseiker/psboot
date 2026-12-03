@@ -569,13 +569,26 @@ name = "psboot"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "psboot-addon",
  "psboot-blk",
  "psboot-bt",
  "psboot-core",
+ "psboot-dm",
+ "psboot-efi",
  "psboot-json",
  "psboot-net",
  "psboot-plugin",
  "psboot-ui",
+]
+
+[[package]]
+name = "psboot-addon"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "psboot-core",
+ "ruzstd",
+ "sha2",
 ]
 
 [[package]]
@@ -593,26 +606,46 @@ dependencies = [
 name = "psboot-build"
 version = "0.1.0"
 dependencies = [
+ "psboot-addon",
  "psboot-core",
+ "psboot-efi",
 ]
 
 [[package]]
 name = "psboot-core"
 version = "0.1.0"
 dependencies = [
+ "boot-loader-spec",
+ "flate2",
+ "libc",
+ "psboot-blk",
+ "ruzstd",
+]
+
+[[package]]
+name = "psboot-dm"
+version = "0.1.0"
+dependencies = [
  "aes",
  "argon2",
  "base64ct",
- "boot-loader-spec",
- "fatfs",
- "flate2",
  "libc",
  "pbkdf2",
  "psboot-blk",
- "ruzstd",
+ "psboot-core",
  "serde_json",
  "sha1",
  "sha2",
+]
+
+[[package]]
+name = "psboot-efi"
+version = "0.1.0"
+dependencies = [
+ "fatfs",
+ "libc",
+ "psboot-blk",
+ "psboot-core",
 ]
 
 [[package]]

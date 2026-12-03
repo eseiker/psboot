@@ -10,10 +10,12 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::cpio::{self, Entry};
+pub mod bios;
+
+use psboot_core::cpio::{self, Entry};
 
 /// Where a root keeps ubootefi.var, init and maybe its own uboot-shim.
-pub use crate::config::DIR;
+pub use psboot_core::config::DIR;
 /// The uefi addon's shim, for kernels that no UEFI (or only U-Boot's) started.
 pub const BUILTIN: &str = "/usr/lib/psboot/uboot-shim";
 /// The uefi addon's script that saves the variables (psboot-build's efivars.sh).
@@ -123,31 +125,15 @@ fn firmware() -> Firmware {
     if !Path::new("/sys/firmware/efi").exists() {
         return Firmware::None;
     }
-    efivarfs();
+    psboot_core::efivarfs();
     if Path::new("/sys/firmware/efi/efivars").join(VAR_TO_FILE).exists() { Firmware::UBoot } else { Firmware::Real }
-}
-
-/// Mounts efivarfs, unless it is (it has variables).
-pub fn efivarfs() {
-    if fs::read_dir("/sys/firmware/efi/efivars").is_ok_and(|mut d| d.next().is_some()) {
-        return;
-    }
-    unsafe {
-        libc::mount(
-            c"efivarfs".as_ptr(),
-            c"/sys/firmware/efi/efivars".as_ptr(),
-            c"efivarfs".as_ptr(),
-            0,
-            std::ptr::null(),
-        )
-    };
 }
 
 /// U-Boot keeps its variables in memory only. Started from an ESP that does
 /// not have the root's ubootefi.var (a loader's), it does not know them: the
 /// non-volatile ones that the runtime can set go back through efivarfs.
 fn restore(file: &Path) {
-    let Ok(b) = crate::read_file(file, 1 << 20) else {
+    let Ok(b) = psboot_core::read_file(file, 1 << 20) else {
         return;
     };
     let (mut set, mut failed) = (0, 0);
@@ -160,12 +146,12 @@ fn restore(file: &Path) {
             Ok(()) => set += 1,
             Err(e) => {
                 failed += 1;
-                crate::log!("cannot set EFI variable {name}: {e}");
+                psboot_core::log!("cannot set EFI variable {name}: {e}");
             }
         }
     }
     if set + failed > 0 {
-        crate::log!("{set} EFI variables from {}{}", file.display(), if failed > 0 { ", some not" } else { "" });
+        psboot_core::log!("{set} EFI variables from {}{}", file.display(), if failed > 0 { ", some not" } else { "" });
     }
 }
 

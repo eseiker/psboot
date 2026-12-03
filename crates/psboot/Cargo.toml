@@ -10,7 +10,7 @@ publish.workspace = true
 [features]
 default = ["addons", "bt", "commands", "handoff", "luks", "lvm", "net", "plugins", "svg", "uefi", "wifi"]
 # .psb addons from the disks, and features turned on by etc/psboot/features.
-addons = []
+addons = ["dep:psboot-addon"]
 # A Bluetooth game pad in the menu.
 bt = ["dep:psboot-bt", "dep:psboot-json"]
 # Wired networking: entries from an HTTP server (<prefix>.url=).
@@ -18,8 +18,8 @@ net = ["dep:psboot-net"]
 # Wi-Fi for that, through wpa_supplicant (build/hostap.sh) in the wifi addon.
 wifi = ["net", "dep:psboot-json"]
 # Roots in LUKS volumes and on LVM.
-luks = ["psboot-core/luks"]
-lvm = ["psboot-core/lvm"]
+luks = ["dep:psboot-dm", "psboot-dm/luks"]
+lvm = ["dep:psboot-dm", "psboot-dm/lvm"]
 # Icons in SVG (resvg, about 1 MB).
 svg = ["psboot-ui/svg"]
 # The menu's command line.
@@ -29,10 +29,13 @@ handoff = []
 # Plugins loaded from .so files (psboot-plugin).
 plugins = ["dep:psboot-plugin"]
 # Entries booted with UEFI, through U-Boot behind a shim.
-uefi = []
+uefi = ["dep:psboot-efi"]
 
 [dependencies]
+psboot-addon = { workspace = true, optional = true }
 psboot-bt = { workspace = true, optional = true }
+psboot-dm = { workspace = true, optional = true }
+psboot-efi = { workspace = true, optional = true }
 psboot-json = { workspace = true, optional = true }
 psboot-net = { workspace = true, optional = true }
 psboot-core.workspace = true

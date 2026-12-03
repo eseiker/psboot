@@ -55,7 +55,7 @@ struct Trust {
 static TRUST: OnceLock<Trust> = OnceLock::new();
 
 fn trust() -> Trust {
-    crate::efi::efivarfs();
+    psboot_core::efivarfs();
     let var = |name: &str, guid: &str| {
         let b = fs::read(Path::new("/sys/firmware/efi/efivars").join(format!("{name}-{guid}"))).ok()?;
         b.get(4..).map(<[u8]>::to_vec)
@@ -77,7 +77,7 @@ fn trust() -> Trust {
         .filter_map(|c| {
             let k = add_key(c);
             if k.is_none() {
-                crate::log!("a Secure Boot certificate the kernel does not take: {}", io::Error::last_os_error());
+                psboot_core::log!("a Secure Boot certificate the kernel does not take: {}", io::Error::last_os_error());
             }
             k
         })

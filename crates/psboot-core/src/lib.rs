@@ -1,24 +1,14 @@
 //! A kexec boot loader's parts that know no platform: roots, their BLS
 //! entries, kexec.
-pub mod addon;
-pub mod bios;
 pub mod bls;
 pub mod config;
 pub mod cpio;
 pub mod disk;
-pub mod dm;
-pub mod efi;
 pub mod firmware;
 pub mod icon;
 pub mod image;
 pub mod kexec;
-#[cfg_attr(not(feature = "luks"), path = "off/luks.rs")]
-pub mod luks;
-#[cfg_attr(not(feature = "lvm"), path = "off/lvm.rs")]
-pub mod lvm;
 pub mod modules;
-pub mod sig;
-pub mod so;
 pub mod uki;
 
 use std::fs::{self, File};
@@ -29,6 +19,9 @@ use std::sync::OnceLock;
 
 /// Where a root is mounted while it is looked at.
 pub const MNT: &str = "/mnt";
+
+/// Where themes and icon packs are, from the initramfs, addons or file systems.
+pub const SHARE: &str = "usr/share/psboot";
 
 static NAME: OnceLock<&'static str> = OnceLock::new();
 
@@ -104,4 +97,20 @@ pub fn meminfo(key: &str) -> Option<u64> {
 /// What unpacking (an addon, a kernel) may come to: half the memory that is free.
 pub fn room() -> u64 {
     meminfo("MemAvailable").map_or(512 << 20, |m| m / 2)
+}
+
+/// Mounts efivarfs, unless it is (it has variables).
+pub fn efivarfs() {
+    if fs::read_dir("/sys/firmware/efi/efivars").is_ok_and(|mut d| d.next().is_some()) {
+        return;
+    }
+    unsafe {
+        libc::mount(
+            c"efivarfs".as_ptr(),
+            c"/sys/firmware/efi/efivars".as_ptr(),
+            c"efivarfs".as_ptr(),
+            0,
+            std::ptr::null(),
+        )
+    };
 }

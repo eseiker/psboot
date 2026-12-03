@@ -1,7 +1,8 @@
-//! Addons ([`psboot_core::addon`]): unpacked from every file system as the disks are scanned; the drivers of a
+//! Addons ([`psboot_addon`]): unpacked from every file system as the disks are scanned; the drivers of a
 //! feature are there when the initramfs or an addon names it.
 use crate::{Plugin, Root};
-use psboot_core::{addon, firmware, modules};
+use psboot_addon as addon;
+use psboot_core::{firmware, modules};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
