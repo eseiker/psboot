@@ -199,12 +199,15 @@ shim with an ESP image holding the entry's kernel and initrd and
 stub with the same arguments. `psboot.uefi=0` boots without
 it; a root's own `boot/psboot/uboot-shim` goes first (to try another U-Boot).
 The shim can also start psboot itself, as a loader would start a kernel,
-with an ESP image holding psboot's kernel as `vmlinuz` and its initrd as
-`initrd.img` for the initrd: psboot then runs on U-Boot's UEFI and boots
-entries with kexec, which keeps it, and puts the root's saved variables
-back through efivarfs first (U-Boot only knows what its ESP had). What
-follows the ESP image in the shim's initrd (a cpio that a loader appends)
-goes after `initrd.img`.
+with psboot as the initrd: its UKI, or its kernel (EFI stub) with its
+initrd after it. What follows the PE file is its initrd (systemd-stub adds
+it to its own), so a loader's appended cpio reaches psboot too. psboot then
+runs on U-Boot's UEFI and boots entries with kexec, which keeps it, and
+puts the root's saved variables back through efivarfs first. So everywhere
+the same psboot starts as an EFI application; only what is under it
+differs. An initrd that is an ESP image instead has U-Boot start its
+`EFI/BOOT/BOOTX64.EFI`, else its `vmlinuz` with its `initrd.img`, and what
+follows the image goes after `initrd.img`.
 A root's `boot/psboot/once` holds arguments for the next boot only, for when
 the boot loader's command line is out of the OS's reach. Its words come after
 psboot/config's, for this boot: psboot's (`psboot.`, or the platform's prefix,
