@@ -8,7 +8,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -64,14 +64,16 @@ fn unescape(s: &str) -> Vec<u8> {
     out
 }
 
-/// Types keys on a QEMU serial console once psboot's menu shows there, then reads it until QEMU is gone.
+/// Types keys on a QEMU serial console once psboot's menu shows there, then reads it until QEMU is gone, or
+/// for four minutes without a step.
 fn serial_keys(socket: &str, keys: &str, more: &[&str]) -> Result {
     let mut s = connect(socket)?;
     s.set_read_timeout(Some(Duration::from_secs(1))).map_err(|e| e.to_string())?;
     let mut steps = vec![("Booting the highlighted entry", keys)];
     steps.extend(more.chunks(2).map(|p| (p[0], p[1])));
     let (mut seen, mut sent, mut buf) = (Vec::new(), 0, [0; 4096]);
-    loop {
+    let mut last = Instant::now();
+    while last.elapsed() < Duration::from_secs(240) {
         let n = match s.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
@@ -86,7 +88,7 @@ fn serial_keys(socket: &str, keys: &str, more: &[&str]) -> Result {
             sleep(Duration::from_secs(1));
             s.write_all(&unescape(keys)).map_err(|e| e.to_string())?;
             println!("serial: {text}: {keys}");
-            (sent, seen) = (sent + 1, vec![]);
+            (sent, seen, last) = (sent + 1, vec![], Instant::now());
         }
     }
     if sent == steps.len() { Ok(()) } else { Err(format!("no '{}' on the serial console", steps[sent].0)) }
