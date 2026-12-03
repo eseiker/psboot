@@ -39,13 +39,12 @@ macro_rules! log {
     ($($a:tt)*) => { println!("{}: {}", $crate::name(), format!($($a)*)) };
 }
 
-/// The last `psboot.<key>=` or `<name>.<key>=` on [`cmdline`].
+/// The last `psboot.<key>=` on [`cmdline`].
 pub fn option(key: &str) -> Option<String> {
     let s = cmdline();
     s.split_whitespace().rev().find_map(|a| {
         let (k, v) = a.split_once('=')?;
-        let k = k.strip_prefix("psboot.").or_else(|| k.strip_prefix(name())?.strip_prefix('.'))?;
-        (k == key).then(|| v.to_string())
+        (k.strip_prefix("psboot.")? == key).then(|| v.to_string())
     })
 }
 

@@ -164,10 +164,10 @@ pub fn remount_rw_at(at: &CStr) -> bool {
 
 pub struct Root {
     pub dev: PathBuf,
-    /// How <name>.root= names it.
+    /// How psboot.root= names it.
     pub spec: String,
     pub name: String,
-    /// In <name>.entry= order.
+    /// In psboot.entry= order.
     pub entries: Vec<Entry>,
 }
 
@@ -177,7 +177,7 @@ pub struct Entry {
     pub look: icon::Look,
 }
 
-/// How <name>.root= names a file system: PARTUUID=, else UUID=, else its node.
+/// How psboot.root= names a file system: PARTUUID=, else UUID=, else its node.
 pub fn spec(dev: &Path, part: Option<&Part>, f: &Fs) -> String {
     match part.filter(|p| !p.entry.uuid.is_empty()) {
         Some(p) => format!("PARTUUID={}", p.entry.uuid),

@@ -86,9 +86,9 @@ pub fn opts() -> Opts {
     o
 }
 
-/// `key` without psboot. or [`name`] and a dot: one of psboot's own.
+/// `key` without psboot.: one of psboot's own.
 fn own(key: &str) -> Option<&str> {
-    [name(), "psboot"].iter().find_map(|p| key.strip_prefix(p)?.strip_prefix('.'))
+    key.strip_prefix("psboot.")
 }
 
 /// The entry picked, about to be kexec'd.
@@ -486,7 +486,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     psboot_core::firmware::release();
     mount(&dev).unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
     if o.shell {
-        fail(format!("{}.shell is set; root is mounted on /mnt", name()));
+        fail("psboot.shell is set; root is mounted on /mnt".to_string());
     }
 
     let list = bls::entries();
