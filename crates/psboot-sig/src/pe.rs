@@ -327,6 +327,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs root, for the kernel's keyrings"]
     fn signed_by_a_trusted_key() {
         if !kernel() {
             return;
@@ -391,6 +392,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs root, for the kernel's keyrings"]
     fn forged() {
         if !kernel() {
             return;
@@ -419,6 +421,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs root, for the kernel's keyrings"]
     fn revoked() {
         if !kernel() {
             return;

@@ -446,7 +446,7 @@ struct Pic {
 }
 
 /// Where the menu goes: a picture on /dev/fb0, else through KMS, else text
-/// on the console; <name>.ui=kms tries KMS first, <name>.ui=text only text.
+/// on the console; psboot.ui=kms tries KMS first, psboot.ui=text only text.
 struct Out {
     tty: File,
     pic: Option<Pic>,
