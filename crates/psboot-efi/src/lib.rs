@@ -58,8 +58,7 @@ pub fn wrap(root: &Path, kernel: &Path, initrd: &Path, cmdline: &str, tmp: &Path
             initrd.to_path_buf()
         } else {
             let out = tmp.join("initrd");
-            fs::copy(initrd, &out)?;
-            File::options().append(true).open(&out)?.write_all(&more)?;
+            cpio::append_to(initrd, &more, &out)?;
             out
         };
         return Ok(Some(Boot { kernel: kernel.into(), initrd, cmdline, shim: false }));
@@ -366,6 +365,13 @@ mod tests {
     fn saver_follows_the_initrd() {
         let b = saver(b"script", "/sysroot/boot/psboot", 5);
         assert_eq!(&b[..3], &[0; 3]);
+        let d = std::env::temp_dir().join(format!("psboot-efi-saver-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("initrd"), b"07070").unwrap();
+        cpio::append_to(&d.join("initrd"), &b, &d.join("out")).unwrap();
+        let both = fs::read(d.join("out")).unwrap();
+        assert_eq!((&both[..8], &both[8..]), (&b"07070\0\0\0"[..], &b[3..]));
+        fs::remove_dir_all(&d).unwrap();
         let e = cpio::read(&b[3..]).unwrap();
         let file = |n: &str| e.iter().find(|e| e.name == n).map(|e| (e.mode, e.data));
         assert_eq!(file("usr/lib/psboot/efivars"), Some((cpio::FILE | 0o755, &b"script"[..])));

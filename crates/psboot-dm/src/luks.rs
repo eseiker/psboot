@@ -378,16 +378,17 @@ pub fn with_keys(initrd: &Path, dev: &Path) -> io::Result<PathBuf> {
     if keys.is_empty() {
         return Ok(initrd.into());
     }
-    let mut b = fs::read(initrd)?;
-    b.resize(b.len().next_multiple_of(4), 0);
     let names: Vec<String> = keys.iter().map(|(n, ..)| format!("etc/cryptsetup-keys.d/{n}.key")).collect();
     let dirs = [Entry::new("etc", cpio::DIR | 0o755, &[]), Entry::new("etc/cryptsetup-keys.d", cpio::DIR | 0o700, &[])];
-    b.extend(cpio::write(
+    // An archive starts at a multiple of 4.
+    let len = fs::metadata(initrd)?.len();
+    let mut more = vec![0; (len.next_multiple_of(4) - len) as usize];
+    more.extend(cpio::write(
         dirs.into_iter().chain(names.iter().zip(keys.iter()).map(|(n, (.., k))| Entry::new(n, cpio::FILE | 0o400, k))),
     ));
     let out = PathBuf::from("/tmp/psboot-initrd");
     fs::create_dir_all("/tmp")?;
-    fs::write(&out, b)?;
+    cpio::append_to(initrd, &more, &out)?;
     Ok(out)
 }
 

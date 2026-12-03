@@ -53,6 +53,13 @@ pub fn write<'a>(entries: impl IntoIterator<Item = Entry<'a>>) -> Vec<u8> {
     b
 }
 
+/// `initrd` with `more` after it, as `out`: copied, not read into memory. `more` begins with the zeros that put
+/// its archive at a multiple of 4.
+pub fn append_to(initrd: &Path, more: &[u8], out: &Path) -> io::Result<()> {
+    fs::copy(initrd, out)?;
+    io::Write::write_all(&mut fs::File::options().append(true).open(out)?, more)
+}
+
 fn bad(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("cpio: {why}"))
 }
