@@ -55,10 +55,18 @@ const end = await boot({
     vm = v;
     console.error(`\n[login] ${what} at ${s()} s`);
     let tail = "";
+    let sos = false;
     v.onOutput((x) => {
       process.stdout.write(x);
       tail = (tail + new TextDecoder().decode(x)).slice(-300);
-      if (/dropping to a shell|Entering emergency mode/.test(tail)) v.stop();
+      if (/dropping to a shell/.test(tail)) v.stop();
+      if (!sos && /Entering emergency mode/.test(tail)) {
+        // What failed, from the emergency shell (root has no password).
+        sos = true;
+        setTimeout(() => v.write("\n"), 2000);
+        setTimeout(() => v.write("systemctl --failed --no-pager; journalctl -b --no-pager -p warning | tail -n 60; echo DONE-\"\"-BLAME\n"), 5000);
+        setTimeout(() => v.stop(), 60000);
+      }
       if (!ok && /login: $/.test(tail)) {
         console.error(`\n[login] login prompt at ${s()} s`);
         ok = true;
