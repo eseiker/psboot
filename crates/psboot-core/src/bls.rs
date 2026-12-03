@@ -204,7 +204,7 @@ pub fn title(conf: &Path, e: &BLSEntry) -> String {
     e.title.as_ref().map_or_else(|| conf.display().to_string(), |t| value(t).to_string())
 }
 
-/// <name>.entry=: a number from 1, or an entry id.
+/// psboot.entry=: a number from 1, or an entry id.
 pub fn pick<'a>(list: &'a [(PathBuf, BLSEntry)], want: &str) -> Result<&'a (PathBuf, BLSEntry), String> {
     if let Ok(n) = want.parse::<usize>() {
         return list.get(n.wrapping_sub(1)).ok_or_else(|| format!("no BLS entry number {n}"));
