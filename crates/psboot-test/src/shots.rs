@@ -15,6 +15,34 @@ use std::time::{Duration, Instant};
 
 const SEL: [u8; 3] = [0x2f, 0x6f, 0xed];
 
+/// `log` without the kernel's own lines ("[    3.402587] ...\n"): the kernel writes them to the serial port in the
+/// middle of a line of psboot's.
+fn without_kernel_lines(log: &str) -> String {
+    let mut out = String::with_capacity(log.len());
+    let mut rest = log;
+    while let Some(i) = rest.find('[') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let stamp = after.find("] ").map(|j| &after[..j]);
+        let kernel = stamp.is_some_and(|t| {
+            let t = t.trim_start();
+            t.split_once('.').is_some_and(|(a, b)| {
+                !a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())
+            })
+        });
+        match (kernel, after.find('\n')) {
+            (true, Some(n)) => rest = &after[n + 1..],
+            (true, None) => rest = "",
+            (false, _) => {
+                out.push('[');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn run(qmp: &str, serial: &str, out: &str, keys: Option<&str>) -> Result {
     for _ in 0..100 {
         if Path::new(qmp).exists() {
@@ -34,7 +62,7 @@ pub fn run(qmp: &str, serial: &str, out: &str, keys: Option<&str>) -> Result {
         if Instant::now() > end {
             return Err("no 'psboot: booting' in time".into());
         }
-        let log = fs::read(serial).map(|l| String::from_utf8_lossy(&l).into_owned()).unwrap_or_default();
+        let log = fs::read(serial).map(|l| without_kernel_lines(&String::from_utf8_lossy(&l))).unwrap_or_default();
         if log.contains("psboot: booting") || log.contains("Kernel panic") {
             break;
         }
@@ -144,4 +172,17 @@ fn png(path: &str, w: usize, h: usize, rgb: &[u8]) -> Result {
     e.set_color(png::ColorType::Rgb);
     e.set_depth(png::BitDepth::Eight);
     e.write_header().and_then(|mut wr| wr.write_image_data(rgb)).map_err(|e| format!("{path}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_lines_inside_ours() {
+        let log =
+            "psboot: editing [    3.402587] EXT4-fs (vda): unmounting filesystem 63.\nthe kernel arguments of x\n";
+        assert_eq!(without_kernel_lines(log), "psboot: editing the kernel arguments of x\n");
+        assert_eq!(without_kernel_lines("[    0.000000] Command line: a\npsboot: [x] [1.] ok"), "psboot: [x] [1.] ok");
+    }
 }
