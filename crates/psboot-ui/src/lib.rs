@@ -2,7 +2,7 @@
 //! console; input from evdev (keyboards, game pads by cable or Bluetooth,
 //! mice, touchpads).
 #![allow(clippy::too_many_arguments)]
-use osk::{Osk, Press};
+use osk::Osk;
 use pointer::{Act, Cursor};
 pub use psboot_core::icon::Look;
 use psboot_core::{log, option};
@@ -19,11 +19,15 @@ mod fb;
 mod gfx;
 mod icons;
 mod kms;
+pub mod line;
 mod look;
 mod osk;
 pub mod pad;
 mod pointer;
 pub mod theme;
+mod typing;
+
+pub use typing::{ask, ask_text, edit};
 
 const TTY: &str = "/dev/tty0";
 const KDFONTOP: libc::Ioctl = 0x4b72;
@@ -221,57 +225,62 @@ struct Dev {
     pad: Option<usize>,
 }
 
-/// Keys from a terminal on a serial console.
-fn term_keys(b: &[u8]) -> Vec<Key> {
-    let mut out = vec![];
-    let mut i = 0;
-    while i < b.len() {
-        let k = match &b[i..] {
-            [0x1b, b'[' | b'O', c, ..] => {
-                i += 2;
-                match c {
-                    b'A' => Key::Up,
-                    b'B' => Key::Down,
-                    b'C' => Key::Right,
-                    b'D' => Key::Left,
-                    b'H' => Key::First,
-                    b'F' => Key::Last,
-                    _ => Key::Other,
-                }
-            }
-            [b'\r' | b'\n', ..] => Key::Boot,
-            [b'c', ..] => Key::Shell,
-            [b'e', ..] => Key::Edit,
-            [0x1b] => Key::Back,
-            _ => Key::Other,
-        };
-        out.push(k);
-        i += 1;
+/// What a key of a terminal on the serial console is in the menu.
+fn term_key(k: line::Key) -> Key {
+    use line::Key as T;
+    match k {
+        T::Up => Key::Up,
+        T::Down => Key::Down,
+        T::Left => Key::Left,
+        T::Right => Key::Right,
+        T::Home | T::PageUp => Key::First,
+        T::End | T::PageDown => Key::Last,
+        T::Enter => Key::Boot,
+        T::Char('c') => Key::Shell,
+        T::Char('e') => Key::Edit,
+        T::Esc => Key::Back,
+        _ => Key::Other,
     }
-    out
 }
 
-/// The serial console, read a key at a time, and how it was before.
-struct Term(File, libc::termios);
+/// A terminal read a key at a time, without echo, until dropped.
+struct Raw(libc::c_int, libc::termios);
 
-impl Term {
-    fn open() -> Option<Term> {
-        let f = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open("/dev/console").ok()?;
+impl Raw {
+    /// None when `fd` is no terminal.
+    fn on(fd: libc::c_int) -> Option<Raw> {
         let mut t: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::tcgetattr(f.as_raw_fd(), &mut t) } != 0 {
+        if unsafe { libc::tcgetattr(fd, &mut t) } != 0 {
             return None;
         }
         let mut raw = t;
-        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
-        raw.c_iflag &= !libc::ICRNL;
-        unsafe { libc::tcsetattr(f.as_raw_fd(), libc::TCSANOW, &raw) };
-        Some(Term(f, t))
+        // Ctrl-c, Ctrl-s and Ctrl-v are keys like the others.
+        raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN);
+        raw.c_iflag &= !(libc::ICRNL | libc::IXON);
+        (raw.c_cc[libc::VMIN], raw.c_cc[libc::VTIME]) = (1, 0);
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) };
+        Some(Raw(fd, t))
     }
 }
 
-impl Drop for Term {
+impl Drop for Raw {
     fn drop(&mut self) {
-        unsafe { libc::tcsetattr(self.0.as_raw_fd(), libc::TCSANOW, &self.1) };
+        unsafe { libc::tcsetattr(self.0, libc::TCSANOW, &self.1) };
+    }
+}
+
+/// The serial console's keys.
+struct Term {
+    /// First: dropped before the file is closed.
+    _raw: Raw,
+    file: File,
+    keys: line::Decoder,
+}
+
+impl Term {
+    fn open() -> Option<Term> {
+        let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open("/dev/console").ok()?;
+        Some(Term { _raw: Raw::on(file.as_raw_fd())?, file, keys: Default::default() })
     }
 }
 
@@ -310,11 +319,13 @@ impl Inputs {
     }
 
     /// Keys typed on the serial console.
-    fn term(&mut self) -> Vec<Key> {
+    fn term(&mut self) -> Vec<line::Key> {
+        let Some(t) = &mut self.1 else { return vec![] };
         let mut b = [0u8; 64];
-        match &mut self.1 {
-            Some(t) => t.0.read(&mut b).map_or(vec![], |n| term_keys(&b[..n])),
-            None => vec![],
+        match t.file.read(&mut b) {
+            Ok(n @ 1..) => t.keys.feed(&b[..n]),
+            // Nothing came after what it waits on: an Esc was the key, not the start of an arrow's.
+            _ => t.keys.flush(),
         }
     }
 
@@ -324,7 +335,7 @@ impl Inputs {
             .0
             .iter()
             .map(|d| &d.file)
-            .chain(self.1.as_ref().map(|t| &t.0))
+            .chain(self.1.as_ref().map(|t| &t.file))
             .map(|f| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 })
             .collect();
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, wait.as_millis() as _) };
@@ -675,7 +686,7 @@ pub fn choose(
                 _ => out.point(&cur),
             }
         }
-        let typed = inputs.term();
+        let typed = inputs.term().into_iter().map(term_key);
         for k in events.into_iter().filter_map(|(t, c, v)| key(t, c, v)).chain(typed) {
             counting = false;
             match k {
@@ -706,6 +717,11 @@ pub fn choose(
 pub fn again() -> Vec<Item> {
     let look = Look::system("refresh", "Search again", 0x6b7280);
     vec![Item { title: "Search again".into(), look, ..Default::default() }]
+}
+
+/// The byte offset of char `at`.
+fn byte(s: &str, at: usize) -> usize {
+    s.char_indices().nth(at).map_or(s.len(), |(b, _)| b)
 }
 
 /// A message on the screen, or the console, while something takes a while; gone when dropped.
@@ -806,191 +822,6 @@ pub fn show(title: &str, head: &str, text: &str) {
     quiet(was);
 }
 
-/// A passphrase typed on a keyboard: on the screen when there is one,
-/// else on the console; None for Esc.
-pub fn ask(title: &str, label: &str, note: &str) -> Option<String> {
-    ask_as(title, label, note, false, "")
-}
-
-/// The same for text that is shown as it is typed, such as a network's name.
-pub fn ask_text(title: &str, label: &str, note: &str) -> Option<String> {
-    ask_as(title, label, note, true, "")
-}
-
-/// Shown text to change, starting as `text`.
-pub fn edit(title: &str, label: &str, note: &str, text: &str) -> Option<String> {
-    ask_as(title, label, note, true, text)
-}
-
-fn ask_as(title: &str, label: &str, note: &str, shown: bool, text: &str) -> Option<String> {
-    if connected()
-        && let Ok(tty) = OpenOptions::new().write(true).open(TTY)
-    {
-        let was = QUIET.load(Ordering::Relaxed);
-        quiet(true);
-        let typed = ask_screen(tty, title, label, note, shown, text);
-        quiet(was);
-        return typed;
-    }
-    ask_console(label, note, shown, text)
-}
-
-/// The byte offset of char `at`.
-fn byte(s: &str, at: usize) -> usize {
-    s.char_indices().nth(at).map_or(s.len(), |(b, _)| b)
-}
-
-fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool, text: &str) -> Option<String> {
-    let mut out = Out::open(tty);
-    let mut inputs = Inputs::new(None);
-    let mut cur = out.cursor();
-    let (mut s, mut shift, mut osk, mut dirty) = (text.to_string(), false, Osk::default(), true);
-    // The caret, in chars.
-    let mut at = s.chars().count();
-    let done = loop {
-        if dirty {
-            let typed = if shown { s.clone() } else { "•".repeat(s.chars().count()) };
-            let keys = if text.is_empty() { look::TYPING } else { look::EDITING };
-            out.prompt(title, label, Some((&typed, at)), note, Some(&osk), &cur, keys);
-            dirty = false;
-        }
-        let put = |s: &mut String, at: &mut usize, c: char| {
-            s.insert(byte(s, *at), c);
-            *at += 1;
-        };
-        let back = |s: &mut String, at: &mut usize| {
-            if *at == 0 {
-                return false;
-            }
-            *at -= 1;
-            s.remove(byte(s, *at));
-            true
-        };
-        inputs.scan();
-        dirty |= out.pad(inputs.pad());
-        let (mut done, mut press) = (None, false);
-        let (events, acts) = inputs.events(Duration::from_millis(100), &mut cur);
-        if !acts.is_empty() {
-            let hit = out.pic.as_ref().and_then(|p| {
-                p.keys.iter().position(|&(x, y, w, h)| cur.x >= x && cur.x < x + w && cur.y >= y && cur.y < y + h)
-            });
-            match hit {
-                Some(i) if acts.iter().any(|a| matches!(a, Act::Click)) => {
-                    osk.select(i);
-                    press = true;
-                }
-                _ => out.point(&cur),
-            }
-        }
-        for (kind, code, v) in events {
-            dirty |= match (kind, code, v) {
-                (1, 42 | 54, _) => {
-                    shift = v != 0;
-                    false
-                }
-                (1, 0x110..=0x117, _) | (1, _, 0) => false,
-                // Enter.
-                (1, 28 | 96 | pad::START | pad::R2, _) => {
-                    done = Some(Some(std::mem::take(&mut s)));
-                    false
-                }
-                // Esc, Back.
-                (1, 1 | 158 | pad::EAST, _) => {
-                    done = Some(None);
-                    false
-                }
-                // Backspace.
-                (1, 14 | pad::WEST, _) => back(&mut s, &mut at),
-                // Delete.
-                (1, 111, _) if at < s.chars().count() => {
-                    s.remove(byte(&s, at));
-                    true
-                }
-                (1, pad::NORTH, _) => {
-                    put(&mut s, &mut at, ' ');
-                    true
-                }
-                // The caret: arrows, Home, End.
-                (1, 105 | pad::L1, _) => {
-                    at = at.saturating_sub(1);
-                    true
-                }
-                (1, 106 | pad::R1, _) => {
-                    at = (at + 1).min(s.chars().count());
-                    true
-                }
-                (1, 102, _) => {
-                    at = 0;
-                    true
-                }
-                (1, 107, _) => {
-                    at = s.chars().count();
-                    true
-                }
-                (1, pad::SOUTH, _) => {
-                    press = true;
-                    false
-                }
-                (1, pad::L2, _) => {
-                    osk.shift = !osk.shift;
-                    true
-                }
-                (1, c, _) if let Some(t) = typed(c, shift) => {
-                    put(&mut s, &mut at, t);
-                    true
-                }
-                _ => key(kind, code, v).map(|k| osk.step(&k)).is_some(),
-            };
-        }
-        if press {
-            dirty = true;
-            match osk.press() {
-                Press::Char(c) => put(&mut s, &mut at, c),
-                Press::Delete => drop(back(&mut s, &mut at)),
-                Press::Done => done = Some(Some(std::mem::take(&mut s))),
-                Press::Shift => {}
-            }
-        }
-        if let Some(d) = done {
-            break d;
-        }
-    };
-    out.done();
-    done
-}
-
-/// `text`, if any, is kept when nothing is typed.
-fn ask_console(label: &str, note: &str, shown: bool, text: &str) -> Option<String> {
-    if !note.is_empty() {
-        println!("{note}");
-    }
-    if !text.is_empty() {
-        println!("Now: {text}\nEnter keeps it, or type it anew.");
-    }
-    print!("{label}: ");
-    let _ = io::stdout().flush();
-    let mut t: libc::termios = unsafe { std::mem::zeroed() };
-    let echo = !shown && unsafe { libc::tcgetattr(0, &mut t) } == 0;
-    if echo {
-        let mut quiet = t;
-        quiet.c_lflag &= !libc::ECHO;
-        unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) };
-    }
-    let mut line = String::new();
-    let read = io::stdin().read_line(&mut line);
-    if echo {
-        unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
-    }
-    println!();
-    match read {
-        Ok(n) if n > 0 => Some(match line.trim_end_matches(['\n', '\r']) {
-            "" => text.to_string(),
-            l => l.to_string(),
-        }),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1006,14 +837,16 @@ mod tests {
         assert_eq!(key(1, 0x130, 1), Some(Key::Boot));
         assert_eq!((key(1, 0x133, 1), key(1, 18, 1)), (Some(Key::Edit), Some(Key::Edit)));
         assert_eq!((key(1, 1, 1), key(1, 0x131, 1)), (Some(Key::Back), Some(Key::Back)));
-        assert_eq!(term_keys(b"\x1b"), [Key::Back]);
         assert_eq!(key(3, 0x10, 1), Some(Key::Right));
         assert_eq!((key(1, 46, 1), key(1, 0x134, 1)), (Some(Key::Shell), Some(Key::Shell)));
         assert_eq!(key(1, 0x110, 1), None);
+        let mut d = line::Decoder::default();
+        let term = |b: &[u8], d: &mut line::Decoder| d.feed(b).into_iter().map(term_key).collect::<Vec<_>>();
         assert_eq!(
-            term_keys(b"\x1b[B\x1bOA\x1b[C\rcex"),
-            [Key::Down, Key::Up, Key::Right, Key::Boot, Key::Shell, Key::Edit, Key::Other]
+            term(b"\x1b[B\x1bOA\x1b[C\rcex\x10\x1b[5~\x1b", &mut d),
+            [Key::Down, Key::Up, Key::Right, Key::Boot, Key::Shell, Key::Edit, Key::Other, Key::Up, Key::First]
         );
+        assert_eq!(d.flush().into_iter().map(term_key).collect::<Vec<_>>(), [Key::Back]);
     }
 
     #[test]
