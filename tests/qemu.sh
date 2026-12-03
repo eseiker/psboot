@@ -513,11 +513,12 @@ if [ -n "${HOSTAP:-}" ]; then
     grep -aE "psboot: (Wi-Fi|network)" "$OUT/wifi.log"
     # The access point is hidden and has another passphrase now: Wi-Fi from the menu, Other network (the last, then
     # the refresh icon), its name, the passphrase, the second entry. The corner's last icons: Wi-Fi, then power, after
-    # Advanced; with CRYPT, Unlock is before that.
+    # Advanced; with CRYPT, Unlock is before that. Wi-Fi's icon comes when wpa_supplicant runs, which the menu does not
+    # wait for: End stops the countdown, and the icon is picked after the line that says so.
     last=end,left,left,left
     [ -z "${CRYPT:-}" ] || last+=,left
-    KEYS=end,left,ret TYPE="psboot menu 42" \
-        STEPS="psboot: Wi-Fi networks:end,left,ret;psboot: Network name?:=psboot-test,ret;psboot: network: entries from:$last,ret" \
+    wifi="psboot: menu through:end;psboot: Wi-Fi: wlan0, 1 networks known:end,left,ret;psboot: Wi-Fi networks:end,left,ret"
+    TYPE="psboot menu 42" STEPS="$wifi;psboot: Network name?:=psboot-test,ret;psboot: network: entries from:$last,ret" \
         run wifi-menu "PSBOOT-QEMU-FINAL.*psboot-test=wifi-[12]" "psboot.root=LABEL=kroot psboot-test.wifi=menu"
     grep -aE "psboot: (Wi-Fi|network|Passphrase)" "$OUT/wifi-menu.log"
 fi

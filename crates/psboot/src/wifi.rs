@@ -12,8 +12,8 @@ use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::thread::sleep;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 const SUPPLICANT: &str = "/usr/sbin/wpa_supplicant";
@@ -30,9 +30,11 @@ pub struct Known {
 
 pub struct Wifi {
     running: Mutex<Vec<(String, Child)>>,
+    /// Its thread is looking for the interfaces.
+    starting: AtomicBool,
 }
 
-pub static WIFI: Wifi = Wifi { running: Mutex::new(vec![]) };
+pub static WIFI: Wifi = Wifi { running: Mutex::new(vec![]), starting: AtomicBool::new(false) };
 
 /// The networks in a connection.json: `{"networks": [{"ssid": .., "psk": ..}]}` (no psk: open).
 fn known(text: &str) -> Vec<Known> {
@@ -254,6 +256,56 @@ impl Wifi {
         self.running.lock().unwrap().first().map(|r| r.0.clone())
     }
 
+    /// Starts wpa_supplicant on each wireless interface, with the networks handed over.
+    fn start(&self) {
+        if !Path::new(SUPPLICANT).exists() {
+            log!("Wi-Fi: no wpa_supplicant");
+            return;
+        }
+        let mut known: Vec<Known> = vec![];
+        for k in texts().iter().flat_map(|t| self::known(t)) {
+            if !known.iter().any(|x| x.ssid == k.ssid) {
+                known.push(k);
+            }
+        }
+        // Drivers load as the disks are scanned, and take a moment for their firmware.
+        let end = Instant::now() + Duration::from_secs(3);
+        let mut links = wireless();
+        while links.is_empty() && Instant::now() < end {
+            sleep(Duration::from_millis(100));
+            links = wireless();
+        }
+        fs::create_dir_all("/run").ok();
+        let written = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(CONF)
+            .and_then(|mut f| f.write_all(conf(&known).as_bytes()));
+        if let Err(e) = written {
+            log!("Wi-Fi: {CONF}: {e}");
+            return;
+        }
+        for i in links {
+            let c = Command::new(SUPPLICANT)
+                .args(["-i", &i, "-c", CONF, "-D", "nl80211"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            match c {
+                Ok(c) => {
+                    log!("Wi-Fi: {i}, {} networks known", known.len());
+                    self.running.lock().unwrap().push((i, c));
+                }
+                Err(e) => log!("Wi-Fi: {e}"),
+            }
+        }
+        if !known.is_empty() && !self.running.lock().unwrap().is_empty() {
+            network::NET.bring_up();
+        }
+    }
+
     /// Connects to `s`, asking its passphrase when it has none or the one it has is wrong.
     fn join(&self, c: &Ctrl, ev: &Ctrl, s: &Seen, title: &str) -> bool {
         let n = name(&s.ssid);
@@ -343,56 +395,15 @@ impl Plugin for Wifi {
         "wifi"
     }
 
+    /// In a thread: the menu does not wait for an interface the machine may not have.
     fn scanned(&self, _roots: &[Root]) {
-        if self.running() || !has_modules("wifi") {
+        if self.running() || !has_modules("wifi") || self.starting.swap(true, Ordering::Relaxed) {
             return;
         }
-        if !Path::new(SUPPLICANT).exists() {
-            log!("Wi-Fi: no wpa_supplicant");
-            return;
-        }
-        let mut known: Vec<Known> = vec![];
-        for k in texts().iter().flat_map(|t| self::known(t)) {
-            if !known.iter().any(|x| x.ssid == k.ssid) {
-                known.push(k);
-            }
-        }
-        // Drivers load as the disks are scanned, and take a moment for their firmware.
-        let end = Instant::now() + Duration::from_secs(3);
-        let mut links = wireless();
-        while links.is_empty() && Instant::now() < end {
-            sleep(Duration::from_millis(100));
-            links = wireless();
-        }
-        fs::create_dir_all("/run").ok();
-        let written = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(CONF)
-            .and_then(|mut f| f.write_all(conf(&known).as_bytes()));
-        if let Err(e) = written {
-            log!("Wi-Fi: {CONF}: {e}");
-            return;
-        }
-        for i in links {
-            let c = Command::new(SUPPLICANT)
-                .args(["-i", &i, "-c", CONF, "-D", "nl80211"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-            match c {
-                Ok(c) => {
-                    log!("Wi-Fi: {i}, {} networks known", known.len());
-                    self.running.lock().unwrap().push((i, c));
-                }
-                Err(e) => log!("Wi-Fi: {e}"),
-            }
-        }
-        if !known.is_empty() && !self.running.lock().unwrap().is_empty() {
-            network::NET.bring_up();
-        }
+        thread::spawn(|| {
+            WIFI.start();
+            WIFI.starting.store(false, Ordering::Relaxed);
+        });
     }
 
     /// Only while no cable is in: the wired network's icon is there then.
