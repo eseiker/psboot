@@ -1,7 +1,7 @@
 // The page: unkernel's display and console for psboot and what it boots.
 import { bundledBoot, checkSupport, domCodeToLinux, fetchRoutes, openDataDisk, openDistroDisk, openHttpDisk, resetDataDisk } from "unkernel";
 import { pull, relabel } from "./container.mjs";
-import { boot } from "./host.mjs";
+import { boot, within } from "./host.mjs";
 
 const $ = (id) => document.getElementById(id);
 const screen = $("screen");
@@ -73,10 +73,14 @@ const fileDisk = (f) => ({
 // With the samples, psboot gets the sample disks (samples.json, from
 // build.sh) and network entries (entries.txt) from http://psboot.web/, which
 // is this page's directory; an entry's web.image= is unkernel's distro image
-// to attach when it boots. All are read over HTTP as they are used.
+// to attach when it boots. All are read over HTTP as they are used. A guest
+// names the path: one that leads to another host or out of the directory
+// (/https://host/, //host/) is not fetched.
 const net = fetchRoutes(undefined, {
   "psboot.web": async (req) => {
-    const r = await fetch(new URL(new URL(req.url).pathname.slice(1), location.href));
+    const u = within(new URL(req.url).pathname, location.href);
+    if (!u) return new Response("", { status: 404 });
+    const r = await fetch(u);
     const b = await r.arrayBuffer();
     return new Response(b, { status: r.status, headers: { "content-length": String(b.byteLength) } });
   },

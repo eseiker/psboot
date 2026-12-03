@@ -11,7 +11,7 @@ import { gzipSync, zstdCompressSync } from "node:zlib";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bundledBoot, fetchRoutes, openDisk } from "unkernel/node";
-import { boot } from "./host.mjs";
+import { boot, flatten, within } from "./host.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const w = mkdtempSync(join(tmpdir(), "psboot-unkernel-"));
@@ -123,6 +123,21 @@ check(/will not boot it: no runtime here boots this kernel/.test(r.out) && r.boo
 
 r = await run(null, null, true);
 check(r.modes.includes("psboot:true") && /booted: .*test=os/.test(r.out), "the menu draws on the display, then boots the default");
+
+const rd = readFileSync(join(root, "os.zst"));
+const corrupt = Buffer.from(rd);
+corrupt.write("zzzzzzzz", 54, "latin1");
+const refused = (b) => {
+  try {
+    flatten(b);
+  } catch (e) {
+    return /cut short or corrupt/.test(e.message);
+  }
+};
+check(refused(rd.subarray(0, 4096)) && refused(corrupt), "an initramfs cut short or corrupt is refused");
+const page = "https://h/p/index.html?x";
+check(within("/a/b", page)?.href === "https://h/p/a/b" && ["/https://o/x", "///o/x", "//x"].every((p) => !within(p, page)),
+  "a guest's path for the page's files stays on its host and under its directory");
 
 rmSync(w, { recursive: true, force: true });
 if (fails.length) {
