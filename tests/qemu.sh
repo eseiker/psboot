@@ -634,6 +634,13 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
         { echo "board: not saved"; grep -a "psboot/config\|psboot: \\$ save" "$OUT/board.log"; exit 1; }
     grep -aq "psboot: plugin psboot-$ARCH-bt.psb" "$OUT/board.log" ||
         { echo "board: no Bluetooth plugin"; grep -a "psboot: plugin" "$OUT/board.log"; exit 1; }
+    # Locked down, as under Secure Boot: the entry's kernel is not signed for it, and neither then nor on the
+    # command line is there a shell; halt ends it.
+    SERIAL_KEYS="\\r|no shell; the menu again||Arrows:|c|Command|sh\\n|only psboot's commands|uname\\n|psboot: \$ uname|halt\\n"
+    FW=board run board-locked "Secure Boot: no shell, only psboot's commands" "lockdown=integrity psboot.dir=LABEL=pcroot:psboot"
+    unset SERIAL_KEYS
+    grep -aq "psboot: Secure Boot: no shell; the menu again" "$OUT/board-locked.log" &&
+        ! grep -aq "psboot: dropping to a shell" "$OUT/board-locked.log" || { echo "board-locked: a shell"; exit 1; }
     # Network boot: the wired drivers from the plugin on the disk, the
     # entries and then the second one's kernel and initrd over HTTP.
     mkdir -p "$W/http/loader/entries"

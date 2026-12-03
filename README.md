@@ -19,8 +19,8 @@ find the boot entries on every disk, show a menu, and kexec the one picked.
   `c` opens a command line like GRUB's, with its line editing keys,
   Tab's completion and the earlier lines on Up: `help` lists psboot's
   commands (`ls`, `root`, `search`, `linux`, `initrd`, `boot`, `insmod`...),
-  and any other line runs by sh. Under Secure Boot there is no editor, and
-  the commands that boot what is typed or load a module refuse. The hints at the
+  and any other line runs by sh. Under Secure Boot there is no editor and
+  no shell, and the commands that boot what is typed or load a module refuse. The hints at the
   bottom name a pad's buttons for these once one is connected. It
   draws on `/dev/fb0`, else through KMS, else as text on the serial console.
 - **Secure Boot**: the kernel is locked down, and kexec loads only kernels
@@ -77,7 +77,7 @@ label.
 | `psboot.entry=` | the entry to boot, by its file name |
 | `psboot.menu=` | seconds the menu waits (8); 0 for no menu |
 | `psboot.wait=` | seconds to wait for the root (30) |
-| `psboot.shell` | a shell on the console |
+| `psboot.shell` | a shell on the console; not under Secure Boot |
 | `psboot.theme=` | a theme's name |
 | `psboot.ui=` | `text` or `kms` |
 | `psboot.rotate=` | `90`, `180` or `270`: the menu turned clockwise, for a panel on its side the kernel does not know; `0` for none |
