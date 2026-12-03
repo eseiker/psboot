@@ -202,7 +202,9 @@ The shim can also start psboot itself, as a loader would start a kernel,
 with an ESP image holding psboot's kernel as `vmlinuz` and its initrd as
 `initrd.img` for the initrd: psboot then runs on U-Boot's UEFI and boots
 entries with kexec, which keeps it, and puts the root's saved variables
-back through efivarfs first (U-Boot only knows what its ESP had).
+back through efivarfs first (U-Boot only knows what its ESP had). What
+follows the ESP image in the shim's initrd (a cpio that a loader appends)
+goes after `initrd.img`.
 A root's `boot/psboot/once` holds arguments for the next boot only, for when
 the boot loader's command line is out of the OS's reach: `psboot.uefi=` there
 wins, the rest go to the kernel (and the shim). psboot removes it before

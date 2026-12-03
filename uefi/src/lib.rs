@@ -43,6 +43,8 @@ mod bda {
     pub const LED: u64 = 0x4e0;
     /// 1: U-Boot's preboot for the PS5.
     pub const PS5: u64 = 0x4e8;
+    /// What follows the ESP image, for after its initrd.img: address, size.
+    pub const MORE: u64 = 0x4b0;
     /// The ESP image: address, size.
     pub const ESP: u64 = 0x4f0;
 }
@@ -177,7 +179,7 @@ pub unsafe extern "C" fn idmap(pt: *mut u64, low_gib: u64, x: u64, y: u64) -> u6
     *pml5 = pml4 as u64 | 3;
     *pml4 = pdpt as u64 | 3;
     *pml4.add(1) = pdpt.add(512) as u64 | 3;
-    let gib_pages = __cpuid(0x8000_0001).edx & 1 << 26 != 0;
+    let gib_pages = gib_pages();
     let mut pd = pt.add(2048);
     for g in 0..1024u64 {
         if gib_pages {
@@ -193,6 +195,10 @@ pub unsafe extern "C" fn idmap(pt: *mut u64, low_gib: u64, x: u64, y: u64) -> u6
     let cr4: u64;
     asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
     if cr4 & 1 << 12 != 0 { pml5 as u64 } else { pml4 as u64 }
+}
+
+fn gib_pages() -> bool {
+    __cpuid(0x8000_0001).edx & 1 << 26 != 0
 }
 
 /// Uncached, for MMIO.
@@ -263,6 +269,22 @@ pub unsafe extern "C" fn shim_main(bp: u64) -> u64 {
     let rda = if rdsz == 0 { 0 } else { rd::<u32>(bp + 0x218) as u64 | (rd::<u32>(bp + 0xc0) as u64) << 32 };
     wr(bda::ESP, rda);
     wr(bda::ESP + 8, rdsz);
+    // A loader may append a cpio (the PS5 Pro's GPU firmware) to the ESP image it
+    // was given: U-Boot puts that after the image's initrd.img. head.s maps
+    // only the first 4 GiB here without 1 GiB pages.
+    let (mut more, mut more_sz) = (0, 0);
+    if rdsz >= 512
+        && (gib_pages() || rda + 512 <= 1 << 32)
+        && rd::<u16>(rda + 510) == 0xaa55
+        && rd::<u8>(rda + 450) == 0xef
+    {
+        let end = (rd::<u32>(rda + 454) as u64 + rd::<u32>(rda + 458) as u64) * 512;
+        if end < rdsz {
+            (more, more_sz) = (rda + end, rdsz - end);
+        }
+    }
+    wr(bda::MORE, more);
+    wr(bda::MORE + 8, more_sz);
     wr(bda::LED, 0u64);
     let p = platform(bp);
     wr(bda::PS5, p.ps5 as u32);
