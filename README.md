@@ -166,8 +166,10 @@ plugin's build.
 `psboot.theme=` or a file `theme` there. `themes/` here has two to start
 from; what one leaves out is the built-in theme's. An entry's icon is
 `.VolumeIcon.png`, `.svg` or `.icns` at the top of its file system, else
-the theme's `<id>.svg` or `.png` for its os-release `ID` (`ID-VARIANT_ID`
-first, `ID_LIKE` last), else its os-release `LOGO`, else a letter.
+`<id>.svg` or `.png` for its os-release `ID` (`ID-VARIANT_ID` first,
+`ID_LIKE` last) in the theme's `icons/` or in an icon pack
+(`icons/<pack>/` in psboot's directory: every pack, or the ones the
+theme's `icons.packs` names), else its os-release `LOGO`, else a letter.
 
 ## Without UEFI
 
