@@ -15,10 +15,13 @@ pub struct Bluetooth {
 
 pub static BT: Bluetooth = Bluetooth { kmsg: Mutex::new(None) };
 
-/// The pairings in a ps5-bt-sync.json: `{"devices": [{"peer": .., "name": .., "type": .., "key": ..}]}`.
+/// The pairings in a connection.json: `{"devices": [{"peer": .., "name": .., "type": .., "key": ..}]}`.
 fn keys(text: &str) -> Vec<bt::Key> {
     let Some(j) = Json::parse(text) else { return vec![] };
-    let key = |d: &Json| bt::Key::parse(d.str("peer")?, d.str("key")?, d.num("type").unwrap_or(4.0) as u8);
+    let key = |d: &Json| {
+        let kind = d.num("type").unwrap_or(4.0) as u8;
+        bt::Key::parse(d.str("peer")?, d.str("key")?, kind, d.str("name").unwrap_or_default())
+    };
     j.list("devices").iter().filter_map(key).collect()
 }
 
@@ -61,10 +64,9 @@ impl Plugin for Bluetooth {
         if place != Place::Corner || self.kmsg.lock().unwrap().is_none() {
             return vec![];
         }
-        let s = bt::status();
         let (root, off) = if bt::pads() > 0 {
             ("Connected", false)
-        } else if s.starts_with("no pairings") {
+        } else if bt::paired() == 0 {
             ("No pad paired", true)
         } else if bt::failed() {
             ("Not connected", true)
@@ -102,5 +104,6 @@ mod tests {
             "networks":[{"ssid":"Home","psk":"a\"b"},{"ssid":"Cafe"}]}"#;
         let k = keys(loader);
         assert_eq!((k.len(), k[0].peer[5], k[0].val[15], k[0].kind), (1, 0xa0, 0xff, 4));
+        assert_eq!(k[0].name, "Wireless Controller");
     }
 }

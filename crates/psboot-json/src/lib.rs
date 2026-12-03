@@ -1,5 +1,5 @@
-//! Just enough JSON for what a payload hands over in memory and what psboot keeps: ps5-linux-loader's
-//! ps5-bt-sync.json, `{"devices": [{"peer": .., "key": ..}], ..}`, and the like; and what plugins say.
+//! Just enough JSON for what a payload hands over in memory and what psboot keeps: connection.json,
+//! `{"devices": [{"peer": .., "key": ..}], ..}`, and the like; and what plugins say.
 #![no_std]
 extern crate alloc;
 use alloc::collections::BTreeMap;

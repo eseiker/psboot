@@ -6,6 +6,8 @@ pub struct Key {
     pub peer: [u8; 6],
     pub kind: u8,
     pub val: [u8; 16],
+    /// What the pad calls itself, where the pairing says.
+    pub name: String,
 }
 
 fn addr(s: &str) -> Option<[u8; 6]> {
@@ -24,8 +26,8 @@ fn hex16(s: &str) -> Option<[u8; 16]> {
 
 impl Key {
     /// From an address as printed (AA:BB:..) and the key in hex.
-    pub fn parse(peer: &str, key: &str, kind: u8) -> Option<Key> {
-        Some(Key { peer: addr(peer)?, kind, val: hex16(key)? })
+    pub fn parse(peer: &str, key: &str, kind: u8, name: &str) -> Option<Key> {
+        Some(Key { peer: addr(peer)?, kind, val: hex16(key)?, name: name.into() })
     }
 }
 
@@ -45,12 +47,12 @@ mod tests {
 
     #[test]
     fn parse() {
-        let k = Key::parse("A0:5A:5E:01:02:03", "00112233445566778899AABBCCDDEEFF", 4).unwrap();
+        let k = Key::parse("A0:5A:5E:01:02:03", "00112233445566778899AABBCCDDEEFF", 4, "").unwrap();
         assert_eq!((k.peer, k.val[15]), ([3, 2, 1, 0x5e, 0x5a, 0xa0], 0xff));
         assert_eq!((show(k.peer), hex(&k)), ("A0:5A:5E:01:02:03".into(), "00112233445566778899AABBCCDDEEFF".into()));
-        assert!(Key::parse("bad", "00", 4).is_none());
+        assert!(Key::parse("bad", "00", 4, "").is_none());
         // 32 bytes, not 32 hex digits.
-        assert!(Key::parse("A0:5A:5E:01:02:03", &format!("0{}0", "é".repeat(15)), 4).is_none());
-        assert!(Key::parse("A0:5A:5E:01:02:03", &"+1".repeat(16), 4).is_none());
+        assert!(Key::parse("A0:5A:5E:01:02:03", &format!("0{}0", "é".repeat(15)), 4, "").is_none());
+        assert!(Key::parse("A0:5A:5E:01:02:03", &"+1".repeat(16), 4, "").is_none());
     }
 }

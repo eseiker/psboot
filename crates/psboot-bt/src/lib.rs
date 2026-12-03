@@ -1,9 +1,8 @@
 //! A Bluetooth game pad for the menu, without bluetoothd: the link keys go
 //! to the kernel over the management socket, the adapter takes
 //! connections, and the pad's two HID channels go to hidp, where its HID
-//! driver picks it up (hid-playstation, a DualSense). The pad connects on
-//! its own when it is woken (a DualSense's PS button), as to any host that
-//! has its keys. A pad in pairing mode pairs from the menu.
+//! driver picks it up. The pad connects on its own when it is woken, as to
+//! any host that has its keys.
 mod hid;
 mod keys;
 mod kmsg;
@@ -33,8 +32,8 @@ const PSM_CTRL: u16 = 0x11;
 const PSM_INTR: u16 = 0x13;
 
 static STATUS: Mutex<String> = Mutex::new(String::new());
-/// Pads that may connect: the ones with pairings.
-static PEERS: Mutex<Vec<[u8; 6]>> = Mutex::new(vec![]);
+/// Pads that may connect, the ones with pairings: their addresses and names.
+static PEERS: Mutex<Vec<([u8; 6], String)>> = Mutex::new(vec![]);
 /// Pads connected now.
 static PADS: Mutex<Vec<[u8; 6]>> = Mutex::new(vec![]);
 
@@ -61,9 +60,10 @@ fn fail(s: String) {
     set(s);
 }
 
-/// Lets paired pads connect, in the background, until stage-1 kexecs.
+/// Lets paired pads connect, in the background, until the kexec.
 /// `load` loads the adapter's driver; it returns the modules that failed.
 pub fn start<F: Fn() -> Vec<String> + Send + Copy + 'static>(keys: Vec<Key>, load: F) {
+    *PEERS.lock().unwrap() = keys.iter().map(|k| (k.peer, k.name.clone())).collect();
     set("loading the driver".into());
     thread::spawn(move || {
         let failed = load();
@@ -74,6 +74,11 @@ pub fn start<F: Fn() -> Vec<String> + Send + Copy + 'static>(keys: Vec<Key>, loa
             fail(format!("{e}"));
         }
     });
+}
+
+/// How many pads have pairings.
+pub fn paired() -> usize {
+    PEERS.lock().map_or(0, |p| p.len())
 }
 
 /// How many pads are connected.
@@ -187,7 +192,6 @@ fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
         p.push(0);
     }
     m.cmd(0x0012, index, &p)?; // Load Link Keys
-    *PEERS.lock().unwrap() = keys.iter().map(|k| k.peer).collect();
     // A pad pages its host; BlueZ's default page scan (11.25 ms every 1.28 s)
     // may be what makes it take seconds. A boot loader can scan all the time.
     if let Err(e) = m.cmd(0x004b, index, &page_scan()) {
@@ -199,7 +203,7 @@ fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
     let paired: Vec<String> = keys.iter().map(|k| show(k.peer)).collect();
     set(match paired.is_empty() {
         true => format!("no pairings yet (adapter {a})"),
-        false => format!("{} paired, press the PS button (adapter {a})", paired.join(", ")),
+        false => format!("{} paired, switch the pad on (adapter {a})", paired.join(", ")),
     });
     let mut waiting: Vec<(OwnedFd, [u8; 6])> = vec![];
     let mut kept = vec![];
@@ -213,7 +217,7 @@ fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
         if fds[0].revents != 0 {
             match accept(&ctrl) {
                 Err(e) => fail(format!("accepting a pad: {e}")),
-                Ok((_, peer)) if !PEERS.lock().unwrap().contains(&peer) => fail(format!("not paired: {}", show(peer))),
+                Ok((_, peer)) if name(peer).is_none() => fail(format!("not paired: {}", show(peer))),
                 Ok((c, peer)) => {
                     set(format!("{} connecting", show(peer)));
                     waiting.retain(|(_, p)| *p != peer);
@@ -229,7 +233,7 @@ fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
                         continue;
                     };
                     let (c, _) = waiting.remove(at);
-                    match add(&c, &i, peer) {
+                    match add(&c, &i, peer, &name(peer).unwrap_or_default()) {
                         Ok(()) => {
                             connected(peer);
                             // hidp holds the channels; closing them is the kexec's job.
@@ -241,6 +245,11 @@ fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
             }
         }
     }
+}
+
+/// A paired pad's name.
+fn name(peer: [u8; 6]) -> Option<String> {
+    PEERS.lock().unwrap().iter().find(|p| p.0 == peer).map(|p| p.1.clone())
 }
 
 fn connected(peer: [u8; 6]) {
@@ -272,7 +281,7 @@ fn event(m: &Mgmt, index: u16) {
                 who(0),
                 match p[7] {
                     1 => "timeout",
-                    2 => "by stage-1",
+                    2 => "by psboot",
                     3 => "by the pad",
                     4 => "authentication failed",
                     _ => "unknown",
