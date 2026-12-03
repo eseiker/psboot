@@ -2,7 +2,7 @@
 //! /usr/share/psboot/themes/<name>/theme.toml; what it leaves out is the
 //! built-in theme's. Icons for an entry's ids come from the theme's
 //! `icons/`, then the packs it names in /usr/share/psboot/icons, then the
-//! built-in ones (network, wired, wifi, bluetooth, refresh/restart, power, locked).
+//! built-in ones (network, wired, wifi, bluetooth, refresh/restart, power, locked, warning).
 use psboot_core::{SHARE, log, option};
 use std::collections::HashMap;
 use std::fs;
@@ -184,6 +184,9 @@ fn builtin(id: &str) -> Option<&'static str> {
         }
         "locked" => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8b929c"/><stop offset="1" stop-color="#4b5058"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><path d="M48 58V46a16 16 0 0 1 32 0v12" fill="none" stroke="#fff" stroke-width="7"/><rect x="38" y="56" width="52" height="40" rx="7" fill="#fff"/><circle cx="64" cy="74" r="5" fill="#4b5058"/><rect x="62" y="74" width="4" height="12" fill="#4b5058"/></svg>"##
+        }
+        "warning" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><path d="M64 16l54 94H10z" fill="#f5b400" stroke="#fff" stroke-width="12" stroke-linejoin="round"/><path d="M64 16l54 94H10z" fill="#f5b400"/><path d="M64 52v28" stroke="#1f1f1f" stroke-width="11" stroke-linecap="round"/><circle cx="64" cy="96" r="6.5" fill="#1f1f1f"/></svg>"##
         }
         "advanced" => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8b929c"/><stop offset="1" stop-color="#4b5058"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><g fill="none" stroke="#fff" stroke-width="8" stroke-linecap="round"><path d="M40 44h48M40 64h48M40 84h48"/></g><g fill="#fff"><circle cx="54" cy="44" r="8"/><circle cx="76" cy="64" r="8"/><circle cx="50" cy="84" r="8"/></g></svg>"##
