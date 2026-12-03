@@ -3,7 +3,9 @@
 // layer first, drops what upper layers replace or white out, and streams
 // each layer's tar to a stage in unkernel (pull, in pull.cpio) that unpacks
 // it onto an ext4 disk and writes a BLS entry for the image's kernel and
-// initramfs. psboot then finds that entry like any other.
+// initramfs. psboot then finds that entry like any other. What a digest
+// names (a manifest, the config, each layer) is checked against it, so a
+// proxy can only choose what a tag names.
 import { Decompress } from "fzstd";
 import { bundledBoot, createKernel, fetchRoutes } from "unkernel";
 
@@ -13,6 +15,14 @@ const ACCEPT = [
   "application/vnd.docker.distribution.manifest.list.v2+json",
   "application/vnd.docker.distribution.manifest.v2+json",
 ].join(",");
+
+const sha256 = async (data) =>
+  `sha256:${[...new Uint8Array(await crypto.subtle.digest("SHA-256", data))].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+// Not what its digest names: asking again does not help.
+class Wrong extends Error {}
+async function verify(digest, data) {
+  if ((await sha256(data)) !== digest) throw new Wrong(`${digest}: the registry sent something else`);
+}
 
 /** registry/name[:tag][@digest], Docker Hub's way: alpine is docker.io/library/alpine:latest. */
 export function parseRef(ref) {
@@ -34,9 +44,10 @@ export async function manifest(proxy, ref) {
   const get = async (what) => {
     const res = await fetch(`${base}/manifests/${what}`, { headers: { accept: ACCEPT } });
     if (!res.ok) throw new Error(`${ref}: the registry answered ${res.status}`);
-    const text = await res.text();
-    const sum = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
-    return { json: JSON.parse(text), digest: `sha256:${[...sum].map((b) => b.toString(16).padStart(2, "0")).join("")}` };
+    const data = await res.arrayBuffer();
+    // A tag's manifest is the registry's word; a digest's is checked.
+    if (what.includes(":")) await verify(what, data);
+    return { json: JSON.parse(new TextDecoder().decode(data)), digest: await sha256(data) };
   };
   let m = await get(r.ref);
   if (m.json.manifests) {
@@ -47,22 +58,22 @@ export async function manifest(proxy, ref) {
   if (!m.json.layers) throw new Error(`${ref}: not an image manifest`);
   // Without an index, only its config says what an image is for.
   const res = await fetch(`${base}/blobs/${m.json.config.digest}`);
-  const arch = res.ok && (await res.json().catch(() => ({}))).architecture;
+  const config = res.ok && (await res.arrayBuffer());
+  if (config) await verify(m.json.config.digest, config);
+  const arch = config && (await new Response(config).json().catch(() => null))?.architecture;
   if (arch && arch !== "arm64") throw new Error(`${ref} is for ${arch} only, not arm64`);
   return { base, digest: m.digest, layers: m.json.layers };
 }
 
 /**
- * Downloads `url` from now on, whether or not the returned stream is read.
- * `got(n)` sees each chunk come in, `taken(n)` the stream hand it on, and
- * `end()` the download finish.
+ * Downloads `layer` from `url` from now on, whether or not the returned
+ * stream is read. The stream has it once it is all here and is what its
+ * digest names: nothing else is unpacked. `got(n)` sees each chunk come in,
+ * `taken(n)` the stream hand the layer on, and `end()` the download finish.
  */
-function early(url, { signal, got, taken, end }) {
-  const chunks = [];
-  let over = false;
-  let error = null;
-  let wake = () => {};
-  (async () => {
+function early(url, layer, { signal, got, taken, end }) {
+  const whole = (async () => {
+    const data = new Uint8Array(layer.size);
     // A connection cut halfway is picked up where it stopped, a few times.
     for (let have = 0, tries = 0; ; tries++) {
       try {
@@ -71,30 +82,34 @@ function early(url, { signal, got, taken, end }) {
         let skip = res.status === 206 ? 0 : have;
         for (const r = res.body.getReader(); ; ) {
           const { done, value } = await r.read();
-          if (done) return;
+          if (done) {
+            if (have < data.length) throw new Error("the download stopped short");
+            break;
+          }
           const v = value.subarray(Math.min(skip, value.length));
           skip -= value.length - v.length;
-          if (!v.length) continue;
+          if (v.length > data.length - have) throw new Wrong(`${layer.digest}: more than its ${data.length} bytes`);
+          data.set(v, have);
           have += v.length;
           got(v.length);
-          chunks.push(v);
-          wake();
         }
+        await verify(layer.digest, data);
+        return data;
       } catch (e) {
-        if (signal.aborted || tries === 3) throw e;
+        if (signal.aborted || tries === 3 || e instanceof Wrong) throw e;
         await new Promise((r) => setTimeout(r, 1000 * (tries + 1)));
       }
     }
-  })()
-    .catch((e) => (error = e))
-    .finally(() => ((over = true), end(), wake()));
+  })().finally(end);
+  // Read or not, a failure is the stream's to tell.
+  whole.catch(() => {});
+  let at = 0;
   return new ReadableStream({
     async pull(c) {
-      while (!chunks.length && !over) await new Promise((r) => (wake = r));
-      if (!chunks.length) return error ? c.error(error) : c.close();
-      const b = chunks.shift();
-      taken(b.length);
-      c.enqueue(b);
+      const data = await whole;
+      if (at < data.length) return c.enqueue(data.subarray(at, (at += 1 << 16)));
+      taken(data.length);
+      c.close();
     },
   });
 }
@@ -257,7 +272,7 @@ export async function pull({ kernel, stage, disk, ref, proxy, label, title = ref
   let held = 0;
   const start = (i) => {
     running++;
-    downloads[i] = early(`${img.base}/blobs/${layers[i].digest}`, {
+    downloads[i] = early(`${img.base}/blobs/${layers[i].digest}`, layers[i], {
       signal: stop.signal,
       got(n) {
         held += n;
@@ -272,6 +287,7 @@ export async function pull({ kernel, stage, disk, ref, proxy, label, title = ref
     while (downloads.length < layers.length && running < AT_ONCE && held < ROOM) start(downloads.length);
   };
   more();
+  let failed = null;
   let done = false;
   const text = (s) => new Response(s, { headers: { "content-length": String(new TextEncoder().encode(s).length) } });
   const net = fetchRoutes(undefined, {
@@ -292,7 +308,8 @@ export async function pull({ kernel, stage, disk, ref, proxy, label, title = ref
       if (i) Promise.resolve(disk.flush?.()).catch(() => {});
       while (downloads.length <= i) start(downloads.length);
       const body = unpacked(layers[i], downloads[i]);
-      // An error here only cuts the guest's connection: say what it was.
+      // An error here cuts the guest's connection, and the pull has failed
+      // whatever the guest makes of that: say what it was.
       const out = body.pipeThrough(filter(state)).getReader();
       return new Response(new ReadableStream({
         async pull(c) {
@@ -300,6 +317,7 @@ export async function pull({ kernel, stage, disk, ref, proxy, label, title = ref
             const { done, value } = await out.read();
             done ? c.close() : c.enqueue(value);
           } catch (e) {
+            failed ??= e;
             log(`layer ${i + 1} of ${layers.length}: ${e.message ?? e}`);
             c.error(e);
           }
@@ -315,6 +333,7 @@ export async function pull({ kernel, stage, disk, ref, proxy, label, title = ref
   attach(vm);
   await vm.exited;
   stop.abort();
+  if (failed) throw new Error(`${ref} was not unpacked: ${failed.message ?? failed}`);
   if (!done) throw new Error(`${ref} was not unpacked: see the console`);
   await disk.flush?.();
   return img.digest;
