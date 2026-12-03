@@ -201,7 +201,8 @@ it; a root's own `boot/psboot/uboot-shim` goes first (to try another U-Boot).
 The shim can also start psboot itself, as a loader would start a kernel,
 with psboot as the initrd: its UKI, or its kernel (EFI stub) with its
 initrd after it. What follows the PE file is its initrd, so a loader's
-appended cpio reaches psboot too (not a UKI: systemd-stub keeps to its own
+appended cpio reaches psboot too; a UKI takes it when built on `stub/`'s
+psboot-stub (`STUB=` for psboot-build; systemd-stub keeps to its own
 initrd). psboot then
 runs on U-Boot's UEFI and boots entries with kexec, which keeps it, and
 puts the root's saved variables back through efivarfs first. So everywhere
@@ -306,6 +307,6 @@ them on every pull request
 
 [Apache-2.0](LICENSE). The menu's font is [Inter](https://rsms.me/inter/)
 by Rasmus Andersson (`crates/psboot-ui/fonts`, OFL-1.1). The images on
-ghcr.io also carry GPL-2.0-only (Fedora's kernel), GPL-2.0 (BusyBox) and
-LGPL-2.1+ (systemd-stub); their sources are Fedora's and Ubuntu's source
-packages. unkernel's SDK is MIT and its kernel GPL-2.0.
+ghcr.io also carry GPL-2.0-only (Fedora's kernel) and GPL-2.0 (BusyBox);
+their sources are Fedora's and Ubuntu's source packages. unkernel's SDK
+is MIT and its kernel GPL-2.0.

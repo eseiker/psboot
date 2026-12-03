@@ -25,6 +25,7 @@
 # by DHCP's boot file, the wired drivers from an addon on the disk.
 # HOSTAP=<build/hostap.sh's out> adds a network boot over Wi-Fi (mac80211_hwsim, hostapd, WPA3).
 # UBOOT_SHIM=<uefi/build.sh's out> adds one through U-Boot's UEFI, psboot started without any.
+# STUB=<psboot-stub.efi> builds psboot's UKIs on it; through U-Boot, one with a cpio appended, which it takes as more of its initrd.
 # On arm64 (ARCH=aarch64, default: this machine's) OVMF is AAVMF; no BIOS, Secure Boot or LUKS runs.
 # Usage: tests/qemu.sh <psboot, static> <dir with boot/vmlinuz-* or (usr/)lib/modules/*/vmlinuz, and the modules> <out>
 # KVM=1 uses /dev/kvm.
@@ -261,11 +262,11 @@ if [ -n "${CRYPT:-}" ]; then
 fi
 
 # psboot as a UKI on an ESP of its own, the firmware's default boot file;
-# with SB=1 signed with the test's key.
+# with SB=1 signed with the test's key. On STUB when given.
 uefi_disk() { # <kernel arguments>
     local sign=()
     [ -z "${SB:-}" ] || sign=(--secureboot-private-key "$W/db.key" --secureboot-certificate "$W/db.crt")
-    ukify build --efi-arch $EFI --linux "$PE" --initrd "$W/psboot.img" --cmdline "$1" "${sign[@]}" --output "$W/psboot.efi" > /dev/null
+    ukify build --efi-arch $EFI ${STUB:+--stub "$STUB"} --linux "$PE" --initrd "$W/psboot.img" --cmdline "$1" "${sign[@]}" --output "$W/psboot.efi" > /dev/null
     rm -f "$W/boot.img"
     truncate -s 160M "$W/boot.img"
     mkfs.vfat -n PSBOOT "$W/boot.img" > /dev/null
@@ -453,7 +454,8 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
     grep -aE "efi: EFI v.* by Das U-Boot" "$OUT/uboot.log" || { echo "uboot: no UEFI from U-Boot"; exit 1; }
     # U-Boot first, psboot as its EFI application, given as the shim's initrd (as a
     # loader with no UEFI would start them): psboot boots the entry itself, which
-    # keeps U-Boot's UEFI. The kernel with its initramfs after it, then a UKI.
+    # keeps U-Boot's UEFI. The kernel with its initramfs after it, then a UKI
+    # (psboot-stub: with the uefi addon after it, as a loader would append it).
     wrap() { # <name> <initrd>
         KERNEL="$UBOOT_SHIM" INITRD="$2" run "$1" "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
         [ "$(grep -acE "efi: EFI v.* by Das U-Boot" "$OUT/$1.log")" -ge 2 ] && ! grep -aq "booting through UEFI" "$OUT/$1.log" &&
@@ -461,8 +463,13 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
     }
     cat "$KERNEL" "$W/psboot-uefi.img" > "$W/wrap.rd"
     wrap wrap "$W/wrap.rd"
-    ukify build --efi-arch $EFI --linux "$PE" --initrd "$W/psboot-uefi.img" --output "$W/wrap.efi" > /dev/null
-    wrap wrap-uki "$W/wrap.efi"
+    if [ -n "${STUB:-}" ]; then
+        ukify build --efi-arch $EFI --stub "$STUB" --linux "$PE" --initrd "$W/psboot.img" --output "$W/wrap.efi" > /dev/null
+        cat "$W/wrap.efi" "$W/uefi.cpio" > "$W/wrap-uki.rd"
+    else
+        ukify build --efi-arch $EFI --linux "$PE" --initrd "$W/psboot-uefi.img" --output "$W/wrap-uki.rd" > /dev/null
+    fi
+    wrap wrap-uki "$W/wrap-uki.rd"
 fi
 if [ -n "${CRYPT:-}" ]; then
     # The root is in the LUKS volume: psboot asks for its passphrase, opens
