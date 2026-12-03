@@ -43,7 +43,9 @@ mod bda {
     pub const LED: u64 = 0x4e0;
     /// 1: U-Boot's preboot for the PS5.
     pub const PS5: u64 = 0x4e8;
-    /// What follows the ESP image, for after its initrd.img: address, size.
+    /// An EFI application at the start of the initrd: address, size.
+    pub const EFI: u64 = 0x4a0;
+    /// What follows the ESP image or the EFI application, its initrd: address, size.
     pub const MORE: u64 = 0x4b0;
     /// The ESP image: address, size.
     pub const ESP: u64 = 0x4f0;
@@ -246,6 +248,39 @@ unsafe fn cmdline(bp: u64) {
     wr(bda::ONESHOT + 8, if on > 0 { (on as u64 + 1) * 2 } else { 0 });
 }
 
+/// The end of the PE file at a: its last section or its signature, or 0.
+/// Its headers have to be in its first page.
+unsafe fn pe_end(a: u64, size: u64) -> u64 {
+    let head = size.min(0x1000);
+    let pe = rd::<u32>(a + 0x3c) as u64;
+    if rd::<u16>(a) != 0x5a4d || pe + 0x108 > head || rd::<u32>(a + pe) != 0x4550 || rd::<u16>(a + pe + 0x18) != 0x20b {
+        return 0;
+    }
+    let (n, opt) = (rd::<u16>(a + pe + 6) as u64, rd::<u16>(a + pe + 0x14) as u64);
+    // PE32+: the certificate table, a file offset, is data directory 4.
+    let mut end = match opt >= 0x98 {
+        true => rd::<u32>(a + pe + 0x18 + 0x90) as u64 + rd::<u32>(a + pe + 0x18 + 0x94) as u64,
+        false => 0,
+    };
+    let sections = a + pe + 0x18 + opt;
+    for i in 0..n {
+        let s = sections + i * 40;
+        if s + 40 - a > head {
+            return 0;
+        }
+        end = end.max(rd::<u32>(s + 20) as u64 + rd::<u32>(s + 16) as u64);
+    }
+    if end <= size { end } else { 0 }
+}
+
+/// The end of the ESP image (an MBR, partition 1 of type 0xef) at a, or 0.
+unsafe fn esp_end(a: u64) -> u64 {
+    if rd::<u16>(a + 510) != 0xaa55 || rd::<u8>(a + 450) != 0xef {
+        return 0;
+    }
+    (rd::<u32>(a + 454) as u64 + rd::<u32>(a + 458) as u64) * 512
+}
+
 /// Called by head.s with boot_params; returns the CR3 value for U-Boot.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn shim_main(bp: u64) -> u64 {
@@ -264,30 +299,29 @@ pub unsafe extern "C" fn shim_main(bp: u64) -> u64 {
     }
     let map = &(&(*sv).map)[..((*sv).n as usize).min(128)];
 
-    // An initrd is an ESP image for U-Boot's bootcmd: keep it out of U-Boot's RAM.
     let rdsz = rd::<u32>(bp + 0x21c) as u64 | (rd::<u32>(bp + 0xc4) as u64) << 32;
     let rda = if rdsz == 0 { 0 } else { rd::<u32>(bp + 0x218) as u64 | (rd::<u32>(bp + 0xc0) as u64) << 32 };
-    wr(bda::ESP, rda);
-    wr(bda::ESP + 8, rdsz);
-    // A loader may append a cpio (the PS5 Pro's GPU firmware) to the ESP image it
-    // was given: U-Boot puts that after the image's initrd.img. head.s maps
-    // only the first 4 GiB here without 1 GiB pages.
-    let (mut more, mut more_sz) = (0, 0);
-    if rdsz >= 512
-        && (gib_pages() || rda + 512 <= 1 << 32)
-        && rd::<u16>(rda + 510) == 0xaa55
-        && rd::<u8>(rda + 450) == 0xef
-    {
-        let end = (rd::<u32>(rda + 454) as u64 + rd::<u32>(rda + 458) as u64) * 512;
-        if end < rdsz {
-            (more, more_sz) = (rda + end, rdsz - end);
-        }
-    }
-    wr(bda::MORE, more);
-    wr(bda::MORE + 8, more_sz);
+    // The initrd is an EFI application (a UKI, or a kernel with its initramfs
+    // after it) or an ESP image; what follows either is the application's
+    // initrd or goes after the ESP's initrd.img (a loader's cpio: the PS5 Pro's
+    // GPU firmware). head.s maps only the first 4 GiB here without 1 GiB pages.
+    let seen = rdsz >= 512 && (gib_pages() || rda + 0x1000 <= 1 << 32);
+    let (efi, esp_end) = match seen {
+        false => (0, 0),
+        true => (pe_end(rda, rdsz), esp_end(rda)),
+    };
+    let end = if efi != 0 { efi } else { esp_end };
+    wr(bda::EFI, if efi != 0 { rda } else { 0 });
+    wr(bda::EFI + 8, efi);
+    wr(bda::ESP, if efi != 0 { 0 } else { rda });
+    wr(bda::ESP + 8, if efi != 0 { 0 } else { rdsz });
+    let more = end != 0 && end < rdsz;
+    wr(bda::MORE, if more { rda + end } else { 0 });
+    wr(bda::MORE + 8, if more { rdsz - end } else { 0 });
     wr(bda::LED, 0u64);
     let p = platform(bp);
     wr(bda::PS5, p.ps5 as u32);
+    // Out of U-Boot's RAM.
     let (esp, resv) = (((rda & !0xfff), (rda + rdsz + 0xfff) & !0xfff, 2), (RESV, RESV + RESV_SIZE, 16));
     let holes: &[_] = match rdsz {
         0 => &[resv],
