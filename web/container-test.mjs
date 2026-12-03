@@ -92,8 +92,14 @@ const amd64 = Buffer.from(JSON.stringify({ schemaVersion: 2, mediaType: "applica
 const server = createServer((req, res) => {
   const m = /^\/docker\.io\/v2\/library\/(testos|amd64os)\/(manifests|blobs)\/(.+)$/.exec(req.url);
   const body = m?.[3] === "latest" ? (m[1] === "testos" ? index : amd64) : m && blobs.get(m[3]);
+  const from = Number(/^bytes=(\d+)-$/.exec(req.headers.range ?? "")?.[1] ?? 0);
+  // The first download of the biggest layer is cut halfway.
+  if (body && m[3] === layers[1].digest && !cut++)
+    return res.writeHead(200, { "content-length": body.length }).write(body.subarray(0, body.length >> 1), () => res.destroy());
+  if (from) return res.writeHead(206).end(body.subarray(from));
   res.writeHead(body ? 200 : 404).end(body ?? "");
 });
+let cut = 0;
 await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
 const proxy = `http://127.0.0.1:${server.address().port}`;
 
@@ -116,6 +122,7 @@ const other = await pull({ kernel, stage, disk, ref: "amd64os", proxy, label: "p
 server.close();
 check(other === "amd64os is for amd64 only, not arm64", "an image for another architecture is refused before it is pulled");
 check(pulled === arm64.digest, "pull unpacks the arm64 image of an index onto the disk");
+check(cut === 2, "a download cut halfway goes on where it stopped");
 if (!pulled) (console.log(`\nFAILED: ${fails.join("; ")}`), process.exit(1));
 
 console.log("\n=== boot");

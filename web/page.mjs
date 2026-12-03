@@ -13,11 +13,13 @@ let vm = null;
 
 term.onData((d) => vm?.write(d));
 
-// Keys go to the guest's keyboard while a program has it open (psboot's menu), else to the console.
+// Keys go to the guest's keyboard while a program has it open (psboot's menu)
+// and its screen is shown, unless the console has the focus; else to the
+// console.
 for (const type of ["keydown", "keyup"]) {
   addEventListener(type, (e) => {
     const code = domCodeToLinux(e.code);
-    if (vm?.evdev?.keyboardOpen && code) {
+    if (vm?.evdev?.keyboardOpen && code && !screen.hidden && !$("term").contains(document.activeElement)) {
       vm.evdev.key(code, type === "keydown");
       e.preventDefault();
       e.stopPropagation();
@@ -183,6 +185,8 @@ $("form").addEventListener("submit", async (e) => {
         vm = v;
         term.reset();
         screen.hidden = true;
+        // The screen had the focus, and keys reach the console only through the terminal's.
+        term.focus();
         status(what === "psboot" ? "psboot: pick an entry" : `Booted with ${what}; rebooting goes back to psboot`);
         v.onOutput((b) => term.write(b));
       },
