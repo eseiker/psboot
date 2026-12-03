@@ -75,7 +75,8 @@ pub fn opts() -> Opts {
             // "--" would hand the rest to systemd.
             (None, None) if ["--", "rw", "ro", "rootwait"].contains(&k) => {}
             (None, Some(_))
-                if ["root", "rootflags", "rootfstype", "ostree", "init", "rdinit", "initrd", "BOOT_IMAGE"]
+                // nr_cpus is psboot-stub's, for psboot's own kernel on a spin-table machine.
+                if ["root", "rootflags", "rootfstype", "ostree", "init", "rdinit", "initrd", "BOOT_IMAGE", "nr_cpus"]
                     .contains(&k) => {}
             (None, _) if n < given => o.pass.push(arg.into()),
             (None, _) => {}
