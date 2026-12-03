@@ -187,6 +187,11 @@ pub trait Plugin: Sync {
         vec![]
     }
 
+    /// Roots that have come since: asked each time the menu is about to show.
+    fn late(&self) -> Vec<Root> {
+        vec![]
+    }
+
     /// Every root found; returns kernel arguments for the entry, unless the command line has them already.
     fn arguments(&self, _roots: &[Root]) -> Vec<String> {
         vec![]
@@ -487,6 +492,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
         fs::write(AGAIN, "").ok();
         let mut secs = (!again).then_some(o.menu);
         while s.up() {
+            roots.extend(self::plugins().iter().flat_map(|p| p.late()));
             match menu(&roots, &dev, secs) {
                 Pick::Entry(d, n) => {
                     (dev, want) = (d, n);
