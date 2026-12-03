@@ -1,7 +1,8 @@
 //! Network boot: a wired link up by DHCP, BLS entries from an HTTP server.
-//! `psboot.url=` (or a DHCP boot file that is an http URL) names a list
+//! `psboot.url=` (or a DHCP boot file that is a URL) names a list
 //! of entry files, one a line, relative to it; the files the entries name
-//! are relative to it too, and are fetched when one boots.
+//! are relative to it too, and are fetched when one boots. A plugin takes
+//! URLs other than http:// (https://).
 use crate::{Opts, Picked, Place, Plugin, Root, has_modules, load_modules, log, title, ui};
 use psboot_core::cpio;
 use psboot_core::disk;
@@ -79,13 +80,43 @@ fn local(f: &str) -> Result<(&str, PathBuf), String> {
 /// Brings the network up and fetches the list's entries into DIR.
 fn entries(url: Option<String>) -> Result<String, String> {
     let (_, lease) = net::up(Duration::from_secs(30)).ok_or("no network")?;
-    let url = url.or(lease.bootfile.filter(|b| b.starts_with("http://"))).ok_or("no psboot.url and no boot file")?;
-    let list = http::text(&url).map_err(|e| e.to_string())?;
+    let url = url.or(lease.bootfile.filter(|b| b.contains("://"))).ok_or("no psboot.url and no boot file")?;
+    let list = text(&url)?;
     for f in list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let (f, to) = local(f)?;
-        http::file(&http::join(&url, f), &to).map_err(|e| e.to_string())?;
+        file(&http::join(&url, f), &to)?;
     }
     Ok(url)
+}
+
+/// `url` into the file `to`, in memory: by HTTP, else by a plugin.
+fn file(url: &str, to: &Path) -> Result<u64, String> {
+    if url.starts_with("http://") {
+        return http::file(url, to).map_err(|e| format!("{url}: {e}"));
+    }
+    if let Some(d) = to.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    #[cfg(feature = "plugins")]
+    if let Some(r) = crate::plugins::get(url, to, http::room()) {
+        return r.map_err(|e| format!("{url}: {e}"));
+    }
+    Err(format!("{url}: no plugin takes it"))
+}
+
+/// A list of entries: 1 MiB at most.
+fn text(url: &str) -> Result<String, String> {
+    if url.starts_with("http://") {
+        return http::text(url).map_err(|e| format!("{url}: {e}"));
+    }
+    let to = Path::new("/run/psboot-list");
+    file(url, to)?;
+    let t = std::fs::read(to).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(to);
+    if t.len() > 1 << 20 {
+        return Err(format!("{url}: too big"));
+    }
+    String::from_utf8(t).map_err(|_| format!("{url}: not text"))
 }
 
 impl Plugin for Network {
@@ -147,7 +178,7 @@ impl Plugin for Network {
         for f in files {
             let (f, to) = local(f)?;
             log!("network: {f}");
-            http::file(&http::join(&base, f), &to).map_err(|e| format!("{f}: {e}"))?;
+            file(&http::join(&base, f), &to)?;
         }
         Ok(())
     }

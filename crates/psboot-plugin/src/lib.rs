@@ -3,7 +3,7 @@
 //! ([`Plugin`]), which psboot calls in JSON ([`Hook`], [`Answer`]); what it needs from psboot, it asks for through
 //! [`Host::call`]. psboot draws everything: once one of its items is picked, a plugin asks psboot to show lists and
 //! prompts, until it returns or asks for a boot. Hooks run on psboot's main thread, [`Plugin::thread`] on one
-//! [`spawn`] started. [`plugin!`] makes one.
+//! [`spawn`] started, [`Plugin::get`] on any. [`plugin!`] makes one.
 #![no_std]
 extern crate alloc;
 use alloc::format;
@@ -133,6 +133,11 @@ pub trait Plugin: Sync {
     fn stop(&self) {}
     /// On its own thread, from [`spawn`].
     fn thread(&self, _id: &str) {}
+    /// `url` into the file `to`, `max` bytes at most, when it takes URLs like it (an https:// one); its size. May run
+    /// on a thread of psboot's.
+    fn get(&self, _url: &str, _to: &str, _max: u64) -> Option<Result<u64, String>> {
+        None
+    }
 }
 
 /// psboot calling a hook.
@@ -149,6 +154,7 @@ pub enum Hook {
     Prepare(Boot),
     Stop,
     Thread(String),
+    Get { url: String, to: String, max: u64 },
 }
 
 /// A hook's answer.
@@ -160,6 +166,8 @@ pub enum Answer {
     Items(Vec<Item>),
     Rescan,
     Boot(Boot),
+    Size(u64),
+    Error(String),
 }
 
 /// A disk psboot found a file system on.
@@ -191,6 +199,8 @@ pub enum ToPlugin {
 pub enum FromPlugin {
     /// Runs [`Plugin::thread`] with this id on a thread of its own.
     Spawn(String),
+    /// A host's IPv4 address, once the network is up; answered by Text or Error.
+    Resolve(String),
     /// A list to pick one of; answered by Chose or Back.
     Choose {
         head: String,
@@ -339,6 +349,9 @@ impl Hook {
             Hook::Prepare(b) => fields(&[("prepare", b.json())]),
             Hook::Stop => fields(&[("stop", "true".into())]),
             Hook::Thread(id) => fields(&[("thread", q(id))]),
+            Hook::Get { url, to, max } => {
+                fields(&[("get", fields(&[("url", q(url)), ("to", q(to)), ("max", max.to_string())]))])
+            }
         }
     }
 
@@ -363,6 +376,7 @@ impl Hook {
             "prepare" => Hook::Prepare(Boot::from(v)),
             "stop" => Hook::Stop,
             "thread" => Hook::Thread(text()),
+            "get" => Hook::Get { url: str_of(v, "url"), to: str_of(v, "to"), max: v.num("max").unwrap_or(0.0) as u64 },
             _ => return None,
         })
     }
@@ -390,6 +404,13 @@ impl Hook {
             }
             Hook::Stop => p.stop(),
             Hook::Thread(id) => p.thread(&id),
+            Hook::Get { url, to, max } => {
+                return match p.get(&url, &to, max) {
+                    None => Answer::Done,
+                    Some(Ok(n)) => Answer::Size(n),
+                    Some(Err(e)) => Answer::Error(e),
+                };
+            }
         }
         Answer::Done
     }
@@ -404,6 +425,8 @@ impl Answer {
             Answer::Items(i) => fields(&[("items", list(i, Item::json))]),
             Answer::Rescan => fields(&[("rescan", "true".into())]),
             Answer::Boot(b) => fields(&[("boot", b.json())]),
+            Answer::Size(n) => fields(&[("size", n.to_string())]),
+            Answer::Error(e) => fields(&[("error", q(e))]),
         }
     }
 
@@ -419,6 +442,10 @@ impl Answer {
             Answer::Rescan
         } else if let Some(b) = j.get("boot") {
             Answer::Boot(Boot::from(b))
+        } else if let Some(n) = j.num("size") {
+            Answer::Size(n as u64)
+        } else if let Some(e) = j.str("error") {
+            Answer::Error(e.into())
         } else {
             Answer::Done
         })
@@ -474,6 +501,7 @@ impl FromPlugin {
     pub fn line(&self) -> String {
         match self {
             FromPlugin::Spawn(id) => fields(&[("spawn", q(id))]),
+            FromPlugin::Resolve(h) => fields(&[("resolve", q(h))]),
             FromPlugin::Disks => fields(&[("disks", "true".into())]),
             FromPlugin::Mount(d) => fields(&[("mount", q(d))]),
             FromPlugin::Uki(p) => fields(&[("uki", q(p))]),
@@ -524,6 +552,7 @@ impl FromPlugin {
         };
         Some(match k.as_str() {
             "spawn" => FromPlugin::Spawn(text()),
+            "resolve" => FromPlugin::Resolve(text()),
             "disks" => FromPlugin::Disks,
             "mount" => FromPlugin::Mount(text()),
             "uki" => FromPlugin::Uki(text()),
@@ -638,6 +667,11 @@ pub fn mount(dev: &str) -> Result<String, String> {
     text(FromPlugin::Mount(dev.into()))
 }
 
+/// `host`'s IPv4 address.
+pub fn resolve(host: &str) -> Result<String, String> {
+    text(FromPlugin::Resolve(host.into()))
+}
+
 /// The cmdline of the UKI `path`; an error when it is none.
 pub fn uki(path: &str) -> Result<String, String> {
     text(FromPlugin::Uki(path.into()))
@@ -736,6 +770,7 @@ mod tests {
         let item = Item { id: "a".into(), title: "Browse \"files\"".into(), ..Default::default() };
         let from = [
             FromPlugin::Spawn("scan".into()),
+            FromPlugin::Resolve("boot.lan".into()),
             FromPlugin::Disks,
             FromPlugin::Mount("/dev/vda1".into()),
             FromPlugin::Uki("/a b.efi".into()),
@@ -789,6 +824,7 @@ mod tests {
             Hook::Prepare(boot.clone()),
             Hook::Stop,
             Hook::Thread("t".into()),
+            Hook::Get { url: "https://a/b".into(), to: "/run/x".into(), max: 1 << 40 },
         ];
         for h in hooks {
             assert_eq!(Hook::parse(&h.line()), Some(h));
@@ -800,6 +836,8 @@ mod tests {
             Answer::Items(vec![item]),
             Answer::Rescan,
             Answer::Boot(boot),
+            Answer::Size(5 << 30),
+            Answer::Error("no".into()),
         ];
         for a in answers {
             assert_eq!(Answer::parse(&a.line()), Some(a));

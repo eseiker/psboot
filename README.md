@@ -35,7 +35,7 @@ x86_64 and arm64, unsigned:
 | `psboot-<arch>.efi` | a unified kernel image, for UEFI |
 | `psboot-<arch>.linux`, `.initrd` | for what starts a kernel itself (SYSLINUX, U-Boot's extlinux.conf) |
 | `psboot-<arch>-minimal.efi`, `-minimal.initrd` | disks, USB, input and file systems only |
-| `psboot-<arch>-<name>.psb` | plugins: `bt`, `net`, `wifi`, `files`, and `uefi` on x86_64 |
+| `psboot-<arch>-<name>.psb` | plugins: `bt`, `net`, `wifi`, `files`, `https`, and `uefi` on x86_64 |
 
 To try it, copy `psboot-x86_64.efi` to `EFI/BOOT/BOOTX64.EFI` (arm64:
 `BOOTAA64.EFI`) on a FAT USB drive. To install it next to the boot loader
@@ -122,10 +122,15 @@ the networks around; a passphrase typed there is for that boot only.
 
 With the `net` plugin psboot takes an address by DHCP and fetches a list of
 BLS entry files, one a line, from `psboot.url=` (or the DHCP boot file when
-it is an http URL). They show as one more root; `linux` and `initrd` are
+it is a URL). They show as one more root; `linux` and `initrd` are
 relative to the list and fetched when the entry boots. `psboot.root=net`
-boots one without the disks' menu. It is plain HTTP: under Secure Boot kexec
-still checks the kernel's signature, and nothing else.
+boots one without the disks' menu. Under Secure Boot kexec still checks the
+kernel's signature, and nothing else. The `https` plugin (`plugins/https`,
+about 1 MB, `PSBOOT_HTTPS=<libpsboot_https.so>` for `psboot-build`) takes
+https:// URLs: rustls, checking the server against Mozilla's roots and the
+PEM files in `/etc/psboot/certs/` (a plugin of your own; under Secure Boot a
+signed one). A machine whose clock is not set checks certificates as of the
+plugin's build.
 
 ### Themes
 
