@@ -9,7 +9,7 @@
 //! ARCH=x86_64|aarch64 (default: this machine's); BUSYBOX=<static busybox>; WITH=<features in the
 //! initramfs, comma-separated>; NAME=<the initrd's and UKI's name, psboot-<arch> by default>; FIRMWARE=1: the features' firmware from the tree's (usr/)lib/firmware,
 //! else psboot reads it from the disk; UKIFY_ARGS: more ukify arguments (signing); STUB=<stub/'s psboot-stub.efi> for the UKI
-//! in place of systemd-stub (it takes the initrd a loader gives too); WPA_SUPPLICANT=<static
+//! in place of systemd-stub (it takes the initrd a loader gives too), without ukify unless signing; WPA_SUPPLICANT=<static
 //! wpa_supplicant> (build/hostap.sh) for the wifi addon; UBOOT_SHIM=<uboot-shim> (uefi/build.sh) for the uefi one.
 //! psboot-build kernel <vmlinuz> <out>: arm64's plain Image, which U-Boot's booti and QEMU's -kernel take.
 use psboot_core::cpio::{self, Entry};
@@ -374,17 +374,29 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     let ukify_args = env("UKIFY_ARGS");
     // Under Secure Boot, the stub ignores load options when the UKI has a command line; a signed one needs its own.
     let cmdline = if cmdline.is_empty() && ukify_args.contains("--secureboot-") { "psboot.menu=8" } else { cmdline };
+    let osrel = format!("ID=psboot\nNAME=psboot\nPRETTY_NAME=\"psboot ({kver})\"\n");
+    let (stub, uki) = (env("STUB"), out.join(format!("{name}.efi")));
+    if !stub.is_empty() && ukify_args.is_empty() {
+        let read = |p: &Path| fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+        let (linux, initrd) = (read(&pe)?, read(&initrd)?);
+        let mut parts = vec![(".osrel", osrel.as_bytes())];
+        if !cmdline.is_empty() {
+            parts.push((".cmdline", cmdline.as_bytes()));
+        }
+        parts.extend([(".initrd", &initrd[..]), (".linux", &linux[..])]);
+        let b = psboot_core::uki::build(&read(Path::new(&stub))?, &parts).map_err(|e| format!("{stub}: {e}"))?;
+        return fs::write(&uki, b).map_err(|e| format!("{}: {e}", uki.display()));
+    }
     let mut u = Command::new("ukify");
     u.args(["build", "--efi-arch", efi, "--linux"]).arg(&pe).arg("--initrd").arg(&initrd);
-    let stub = env("STUB");
     if !stub.is_empty() {
         u.args(["--stub", &stub]);
     }
     if !cmdline.is_empty() {
         u.args(["--cmdline", cmdline]);
     }
-    u.arg("--os-release").arg(format!("ID=psboot\nNAME=psboot\nPRETTY_NAME=\"psboot ({kver})\"\n"));
-    u.args(ukify_args.split_whitespace()).arg("--output").arg(out.join(format!("{name}.efi")));
+    u.arg("--os-release").arg(osrel);
+    u.args(ukify_args.split_whitespace()).arg("--output").arg(uki);
     run(u.stdout(Stdio::null()))
 }
 
