@@ -358,6 +358,9 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
             let auto = sections(b, b".dtbauto").find(|d| machine.is_some() && dt::compatible(d) == machine);
             auto.or(section(b, b".dtb")).or(t)
         });
+        // CPUs on a spin table that Linux started cannot be taken back for kexec: psboot keeps to one, and
+        // the next kernel starts them.
+        let spin = tree.or(fw).is_some_and(dt::spin_table);
         let tree = tree.is_some_and(|d| dt::install(bs, d).is_ok());
 
         led(3);
@@ -375,7 +378,10 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
             &[]
         };
         let own = if given.is_empty() { cmdline.map_or(&[][..], text) } else { &[] };
-        let extra = || addons.iter().filter_map(|b| section(b, b".cmdline")).map(text).filter(|t| !t.is_empty());
+        let extra = || {
+            let one = spin.then_some(&b"nr_cpus=1"[..]);
+            addons.iter().filter_map(|b| section(b, b".cmdline")).map(text).filter(|t| !t.is_empty()).chain(one)
+        };
         let len = given.len() + own.len() + extra().map(|t| t.len() + 1).sum::<usize>();
         if len > 0 {
             let w = pages(bs, (len + 1) * 2)? as *mut u16;
