@@ -15,7 +15,7 @@ use uefi_raw::{Handle, Status};
 
 pub const MAX: usize = 32;
 /// A path's UCS-2 characters, its NUL included.
-const PATH: usize = 256;
+pub const PATH: usize = 256;
 
 /// The addons' images as loaded, in order.
 pub struct Addons {
@@ -29,9 +29,9 @@ impl Addons {
     }
 }
 
-struct Path {
-    c: [u16; PATH],
-    n: usize,
+pub struct Path {
+    pub c: [u16; PATH],
+    pub n: usize,
 }
 
 impl Path {
@@ -53,7 +53,7 @@ fn ascii(s: &str) -> impl Iterator<Item = u16> + '_ {
 }
 
 /// The file path nodes of `dp`, joined.
-unsafe fn file_path(mut dp: *const u8, p: &mut Path) -> bool {
+pub unsafe fn file_path(mut dp: *const u8, p: &mut Path) -> bool {
     unsafe {
         while !dp.is_null() && *dp != 0x7f {
             let len = rd::<u16>(dp.add(2)) as usize;

@@ -4,13 +4,14 @@
 //! psboot's own), where systemd-stub keeps only its own. Under Secure Boot,
 //! like systemd-stub, only its own sections and verified addons', and .linux
 //! past the firmware's check. systemd-stub's addons (addon.rs), .ucode and
-//! DeviceTrees (dt.rs) work as there.
+//! DeviceTrees (dt.rs) work as there, and its EFI variables say where this image came from (vars.rs).
 //! Build: cargo build --release --target x86_64-unknown-uefi (or aarch64-unknown-uefi).
 #![no_std]
 #![no_main]
 
 mod addon;
 mod dt;
+mod vars;
 
 use core::ffi::c_void;
 use core::iter::once;
@@ -305,6 +306,7 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
         let li = &*(li as *const LoadedImageProtocol);
         let base = li.image_base as *const u8;
         let linux = section(base, b".linux").ok_or(Status::LOAD_ERROR)?;
+        vars::export(&*(*st).runtime_services, bs, li);
 
         // Under Secure Boot only what was verified: this image's sections and the addons'.
         let sb = secure_boot(&*st);
