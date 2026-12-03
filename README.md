@@ -73,7 +73,7 @@ label.
 | `psboot.shell` | a shell on the console |
 | `psboot.theme=` | a theme's name |
 | `psboot.ui=` | `text` or `kms` |
-| `psboot.url=` | the list of entries for network boot |
+| `psboot.url=` | the list of entries for network boot (without it, PXE) |
 | `psboot.uefi=0` | boot without U-Boot's UEFI (below) |
 
 Firmware comes from an OS on the disks: psboot points the kernel at the
@@ -124,7 +124,14 @@ With the `net` plugin psboot takes an address by DHCP and fetches a list of
 BLS entry files, one a line, from `psboot.url=` (or the DHCP boot file when
 it is a URL). They show as one more root; `linux` and `initrd` are
 relative to the list and fetched when the entry boots. `psboot.root=net`
-boots one without the disks' menu. Under Secure Boot kexec still checks the
+boots one without the disks' menu. URLs are http://, tftp:// or one a
+plugin takes. Without a URL psboot boots by PXE: from the DHCP boot server
+(option 66 or next-server) by TFTP it reads PXELINUX's configuration beside
+the boot file (`pxelinux.cfg/01-<MAC>`, the address in hex, `default`), and
+its Linux entries (LABEL, KERNEL or LINUX, INITRD, APPEND, MENU LABEL,
+DEFAULT, IPAPPEND 2) are the root's entries. It asks as a PXE client of
+architecture 0 on x86 and 11 on ARM64 with user class `psboot`, so a server
+can give psboot a list instead. Under Secure Boot kexec still checks the
 kernel's signature, and nothing else. The `https` plugin (`plugins/https`,
 about 1 MB, `PSBOOT_HTTPS=<libpsboot_https.so>` for `psboot-build`) takes
 https:// URLs: rustls, checking the server against Mozilla's roots and the

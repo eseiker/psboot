@@ -429,7 +429,7 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
         boot=(-kernel "$KERNEL" -initrd "${INITRD:-$W/psboot.img}" -append "$cmdline")
     fi
     # NET=<URL>: a NIC whose DHCP server gives that as the boot file; the wifi run has no NIC.
-    [ -z "${NET:-}" ] || disks+=(-nic "user,model=virtio-net-pci,bootfile=$NET")
+    [ -z "${NET:-}" ] || disks+=(-nic "user,model=virtio-net-pci,bootfile=$NET${TFTP:+,tftp=$TFTP}")
     [[ "$args" != *psboot-test.wifi* ]] || disks+=(-nic none)
     "${QEMU[@]}" -m 2048 -smp 2 -no-reboot -display none "${gpu[@]}" -device virtio-tablet-pci "${disks[@]}" "${boot[@]}" \
         "${serial[@]}" -qmp "unix:$W/qmp,server,nowait" -pidfile "$W/pid" -daemonize
@@ -641,6 +641,17 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
     kill $!
     grep -aq "psboot: network: entries from http://10.0.2.2:8088/entries.txt" "$OUT/net.log" ||
         { echo "net: no entries from the network"; grep -a "psboot: \(plugin\|network\)" "$OUT/net.log"; exit 1; }
+    # PXE: PXELINUX's configuration beside the boot file, the default entry's files by TFTP from QEMU's server.
+    mkdir -p "$W/tftp/pxe/pxelinux.cfg"
+    cp "$VMLINUZ" "$W/tftp/pxe/vmlinuz"
+    cp "$W/final.img" "$W/tftp/final.img"
+    printf '%s\n' "DEFAULT vesamenu.c32" "LABEL other" "  KERNEL vmlinuz" "  APPEND console=$CON psboot-test=pxe-other" \
+        "LABEL linux" "  MENU LABEL PXE entry" "  MENU DEFAULT" "  KERNEL vmlinuz" \
+        "  APPEND initrd=/final.img console=$CON psboot-test=pxe-linux" "  IPAPPEND 2" > "$W/tftp/pxe/pxelinux.cfg/default"
+    TFTP="$W/tftp" NET=pxe/pxelinux.0 FW=board run pxe "PSBOOT-QEMU-FINAL.*psboot-test=pxe-linux.*BOOTIF=01-52-54-00" \
+        "psboot.root=net psboot.entry=pxe-linux psboot.dir=LABEL=pcroot:psboot"
+    grep -aq "psboot: network: entries from tftp://10.0.2.2/pxe/pxelinux.cfg/default" "$OUT/pxe.log" ||
+        { echo "pxe: no entries by PXE"; grep -a "psboot: \(plugin\|network\)" "$OUT/pxe.log"; exit 1; }
     # The same over HTTPS, by the plugin.
     if [ -e "$W/https.crt" ]; then
         (cd "$W/http" && exec timeout 600 openssl s_server -quiet -WWW -accept 8443 -cert "$W/https.crt" -key "$W/https.key") &
