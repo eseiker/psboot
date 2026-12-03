@@ -125,19 +125,24 @@ fn firmware() -> Firmware {
     if !Path::new("/sys/firmware/efi").exists() {
         return Firmware::None;
     }
-    let var = Path::new("/sys/firmware/efi/efivars").join(VAR_TO_FILE);
-    if !var.exists() {
-        unsafe {
-            libc::mount(
-                c"efivarfs".as_ptr(),
-                c"/sys/firmware/efi/efivars".as_ptr(),
-                c"efivarfs".as_ptr(),
-                0,
-                std::ptr::null(),
-            )
-        };
+    efivarfs();
+    if Path::new("/sys/firmware/efi/efivars").join(VAR_TO_FILE).exists() { Firmware::UBoot } else { Firmware::Real }
+}
+
+/// Mounts efivarfs, unless it is (it has variables).
+pub fn efivarfs() {
+    if fs::read_dir("/sys/firmware/efi/efivars").is_ok_and(|mut d| d.next().is_some()) {
+        return;
     }
-    if var.exists() { Firmware::UBoot } else { Firmware::Real }
+    unsafe {
+        libc::mount(
+            c"efivarfs".as_ptr(),
+            c"/sys/firmware/efi/efivars".as_ptr(),
+            c"efivarfs".as_ptr(),
+            0,
+            std::ptr::null(),
+        )
+    };
 }
 
 /// U-Boot keeps its variables in memory only. Started from an ESP that does

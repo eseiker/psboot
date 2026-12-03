@@ -240,6 +240,14 @@ printf '%s\n' "dir etc 755" "dir etc/psboot 755" "dir etc/psboot/features 755" \
 echo "file lib/modules/0.0-other/x.ko $W/osrel 644" | t cpio > "$W/other.psb"
 mmd -i "$W/esp.img" ::/psboot ::/psboot/addons ::/psboot/themes ::/psboot/themes/classic
 mcopy -i "$W/esp.img" "$W/test.psb" "$W/other.psb" ::/psboot/addons/
+# Under Secure Boot, one with a program loads signed with a key in db or the MOK list, and not unsigned.
+if [ -n "${OVMF_SB:-}" ]; then
+    for k in signed unsigned; do
+        printf '%s\n' "dir usr 755" "dir usr/sbin 755" "file usr/sbin/psboot-test-$k $W/osrel 755" | t cpio > "$W/$k.psb"
+    done
+    cargo run -q --locked --manifest-path "$HERE/../Cargo.toml" -p psboot-build -- sign "$W/db.key" "$W/signed.psb" > /dev/null
+    mcopy -i "$W/esp.img" "$W/signed.psb" "$W/unsigned.psb" ::/psboot/addons/
+fi
 mcopy -i "$W/esp.img" "$HERE/../themes/classic/theme.toml" ::/psboot/themes/classic/
 
 # A GPT disk, a LUKS2 volume on it, LVM in that: a root LV of two segments
@@ -443,6 +451,11 @@ addons() { # <name> <the end>
         { echo "$1: not '$2' from the addons"; grep -a "Command line:" "$OUT/$1.log"; exit 1; }
 }
 
+signed() { # <name>
+    grep -aqE "psboot: addon signed\.psb.?$" "$OUT/$1.log" && grep -aq "psboot: addon unsigned.psb left out" "$OUT/$1.log" ||
+        { echo "$1: not only the signed addon"; grep -a "psboot: addon" "$OUT/$1.log"; exit 1; }
+}
+
 # arm64 (emulated: GitHub's arm runners have no KVM) only runs what differs
 # by architecture: a UKI's zboot kernel unpacked for kexec, and the pc and
 # board runs below.
@@ -544,6 +557,7 @@ if [ -n "${OVMF_SB:-}" ] && [ -n "${OVMF:-}" ]; then
     # shim's MOK list, which this firmware does not have.)
     SB=1 FW=uefi run sb-own "PSBOOT-QEMU-FINAL.*psboot-test=own" "psboot.root=LABEL=kroot psboot.entry=0-own"
     addons sb-own psboot-test.addon=signed
+    signed sb-own
     grep -q "psboot: locked down" "$OUT/sb-own.log" || { echo "sb-own: not locked down"; exit 1; }
     # Kernel messages printed from their own thread would split psboot's line.
     SB=1 FW=uefi run sb-unsigned "kexec refused [^ ]*vmlinuz-unsigned" \
@@ -551,7 +565,7 @@ if [ -n "${OVMF_SB:-}" ] && [ -n "${OVMF:-}" ]; then
     # SHIM=<shimx64.efi signed by Microsoft>: started through it, psboot
     # boots the distribution's kernel, whose CA shim hands on.
     [ -z "${SHIM:-}" ] || { SB=shim FW=uefi run sb-shim "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot" &&
-        addons sb-shim psboot-test.addon=signed; }
+        addons sb-shim psboot-test.addon=signed && signed sb-shim; }
 fi
 if [ -n "${PSBOOT_OUT:-}" ]; then
     MINIMAL=psboot-$ARCH-minimal

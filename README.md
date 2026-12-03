@@ -120,9 +120,17 @@ menu, with the command line. Plugins build apart from the crates, in
 <arch>-unknown-linux-gnu`). `plugins/files` (`psboot-<arch>-files.psb`,
 `PSBOOT_FILES=<libpsboot_files.so>` for `psboot-build`) browses every file
 system read-only and boots a kernel, a unified kernel image or a BLS entry
-file found there. Under Secure Boot an addon with code is left out, as only
-psboot's own signed image may bring code, and what plugins hand over does
-not boot.
+file found there. What plugins hand over does not boot under Secure Boot.
+
+Under Secure Boot an addon brings programs or plugins only when signed with
+a Secure Boot key: one whose certificate is in db or shim's MOK list and not
+in dbx or MokListX (which also revoke an addon by its SHA-256). Unsigned,
+it may have only modules (the kernel checks them), firmware, features and
+themes. `psboot-build` signs its addons with the UKI's key from
+`UKIFY_ARGS`, and `psboot-build sign <key.pem> <addon.psb>...` signs others:
+an RSA PKCS#1 v1.5 SHA-256 signature of the file, appended. psboot has no
+crypto of its own: it hands the certificates to the kernel in a keyring of
+its own and has it check the signature.
 
 psboot reads no OS's pairings or Wi-Fi passwords. It takes what a payload
 that loads it from memory hands over in its initramfs,

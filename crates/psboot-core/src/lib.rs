@@ -20,6 +20,7 @@ pub mod luks;
 #[cfg_attr(not(feature = "lvm"), path = "off/lvm.rs")]
 pub mod lvm;
 pub mod modules;
+pub mod sig;
 pub mod so;
 pub mod uki;
 
