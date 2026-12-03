@@ -63,15 +63,17 @@ impl Typed {
         let (kernel, options) = self.linux.clone().ok_or("no linux yet")?;
         let initrd = match &self.initrd {
             Some(i) => i.clone(),
-            // kexec takes an empty cpio for none.
-            None => {
-                let none = PathBuf::from("/tmp/psboot-no-initrd");
-                fs::write(&none, cpio::EMPTY).map_err(|e| format!("{}: {e}", none.display()))?;
-                none
-            }
+            None => no_initrd()?,
         };
         Ok((kernel, initrd, options))
     }
+}
+
+/// An empty cpio, which kexec takes for no initramfs.
+pub(crate) fn no_initrd() -> Result<PathBuf, String> {
+    let none = PathBuf::from("/tmp/psboot-no-initrd");
+    fs::write(&none, cpio::EMPTY).map_err(|e| format!("{}: {e}", none.display()))?;
+    Ok(none)
 }
 
 /// What an entry's lines boot, as its editor has them, each one of the commands here, their files on `root`.

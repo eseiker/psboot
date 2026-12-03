@@ -7,7 +7,7 @@ use crate::so;
 use crate::{Boot, Picked, Place, Root, launch, log, title, ui};
 use psboot_blk::probe::probe;
 use psboot_blk::root::{Disks, Sysfs};
-use psboot_core::{cpio, disk, firmware, home, kexec, modules, uki};
+use psboot_core::{disk, firmware, home, kexec, modules, uki};
 use psboot_plugin::{self as abi, Answer, DIR, Disk, FromPlugin, Hook, Host, Item, ToPlugin, VERSION};
 use std::alloc::{Layout, alloc, dealloc};
 use std::cell::RefCell;
@@ -459,7 +459,7 @@ fn mount(dev: &str) -> Result<String, String> {
 /// Kexecs what a plugin handed over; returns why not.
 fn boot(title: String, kernel: &str, initrd: &str, cmdline: &str, root: &str) -> String {
     if kexec::locked_down() {
-        return "Secure Boot: only the menu's entries boot".into();
+        return crate::typed::REFUSED.into();
     }
     let given = PathBuf::from(kernel);
     if !given.is_file() {
@@ -468,9 +468,7 @@ fn boot(title: String, kernel: &str, initrd: &str, cmdline: &str, root: &str) ->
     let files = if uki::info(&given).is_ok() {
         uki::split(&given, Path::new("/tmp/psboot-plugin")).map_err(|e| format!("{kernel}: {e}"))
     } else if initrd.is_empty() {
-        // kexec takes an empty cpio for none.
-        let none = PathBuf::from("/tmp/psboot-no-initrd");
-        fs::write(&none, cpio::EMPTY).map(|_| (given.clone(), none)).map_err(|e| e.to_string())
+        crate::typed::no_initrd().map(|none| (given.clone(), none))
     } else {
         Ok((given.clone(), PathBuf::from(initrd)))
     };
