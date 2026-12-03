@@ -41,7 +41,13 @@ for (const type of ["pointerdown", "pointerup"]) {
   });
 }
 (function draw() {
-  const f = vm?.frame?.();
+  // A GL client's frames (GNOME's) are on the GPU's scanout; else the display's pixels.
+  const gpu = vm?.gl?.gpu;
+  const s = gpu?.scanout;
+  const resized = s && (screen.width !== s.width || screen.height !== s.height);
+  if (resized) [screen.width, screen.height] = [s.width, s.height];
+  if (s) screen.hidden = false;
+  const f = s && gpu.drawFrame(ctx, resized) !== null ? null : vm?.frame?.();
   if (f) {
     if (screen.width !== f.width || screen.height !== f.height) [screen.width, screen.height] = [f.width, f.height];
     ctx.putImageData(new ImageData(f.data, f.width, f.height), 0, 0);
@@ -181,6 +187,8 @@ $("form").addEventListener("submit", async (e) => {
           if (mode) screen.focus();
         },
       },
+      // A virtio-gpu drawing through the browser's WebGL2, for what psboot boots.
+      osOpts: { gl: { forwarder: false }, gpu: true },
       attach(v, what) {
         vm = v;
         term.reset();

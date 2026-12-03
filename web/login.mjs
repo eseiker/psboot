@@ -51,6 +51,7 @@ const end = await boot({
   stage1,
   cmdline: existsSync(what) ? "" : "psboot.root=LABEL=psb-login",
   opts: { memoryMiB: 2048, disks: [disk] },
+  osOpts: { gpu: true },
   attach(v, what) {
     vm = v;
     console.error(`\n[login] ${what} at ${s()} s`);
@@ -72,7 +73,7 @@ const end = await boot({
         ok = true;
         // Where the boot's time went, when root has no password (a pulled image).
         v.write("root\n");
-        setTimeout(() => v.write("systemd-analyze; systemd-analyze blame | head -n 20; systemd-analyze critical-chain; echo DONE-\"\"-BLAME\n"), 3000);
+        setTimeout(() => v.write("systemd-analyze; systemd-analyze blame | head -n 20; systemd-analyze critical-chain; ls /dev/dri; sleep 30; systemctl status gdm --no-pager -n 40; loginctl list-sessions --no-pager; echo DONE-\"\"-BLAME\n"), 3000);
         setTimeout(() => v.stop(), 120000);
       }
       if (/DONE--BLAME/.test(tail)) v.stop();

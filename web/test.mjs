@@ -32,6 +32,8 @@ writeFileSync(join(w, "test-init"), `#!/bin/busybox sh
 echo "booted: $(/bin/busybox cat /proc/cmdline)"
 h=/var/lib/dracut/hooks/cmdline/90-parse-iscsiroot.sh
 [ -f $h ] && echo "iscsi hook: $(/bin/busybox wc -c < $h) bytes"
+/bin/busybox mount -t sysfs sysfs /sys
+echo "drm: $(/bin/busybox ls /sys/class/drm 2>/dev/null | /bin/busybox tr "\n" " ")"
 case "$(/bin/busybox cat /proc/cmdline)" in *test=again*) /bin/busybox reboot -f ;; esac
 /bin/busybox poweroff -f
 `);
@@ -80,6 +82,7 @@ async function run(id, until, display, net) {
       ...(net && { net: served }),
       ...(display && { display: { width: 640, height: 400 }, onDisplay: (m) => modes.push(`${boots.at(-1)}:${!!m}`) }),
     },
+    osOpts: { gpu: true },
     attach(vm, what) {
       boots.push(what);
       vm.onOutput((b) => {
@@ -100,6 +103,7 @@ let r = await run("os");
 check(r.end.code === 0 && /booted: .*test=os/.test(r.out), "an entry is handed over and boots with its command line");
 check(/booted: .*root=\/dev\/wda /.test(r.out), "root= by its node, which udev does not name by label or UUID");
 check(r.boots.join() === "psboot,unkernel", "psboot, then the entry's kernel");
+check(/drm: card0 /.test(r.out), "the entry has a GPU");
 
 r = await run("os", null, false, true);
 check(r.boots.join() === "psboot,unkernel" && /network: entries from/.test(r.out) && /booted: .*test=os/.test(r.out),
