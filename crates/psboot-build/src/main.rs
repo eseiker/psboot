@@ -196,6 +196,38 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
         run(Command::new("depmod").arg("-b").arg(mods_root.parent().unwrap().parent().unwrap()).arg(&kver))?;
     }
     let dep = fs::read_to_string(kdir.join("modules.dep")).map_err(|e| e.to_string())?;
+    let mods = modules(&dep, &base_sets, &features);
+    let w = scratch()?;
+    let (files, sizes) = stage(&w, tree, &kdir, &kver, &mods)?;
+    let (entries, plugins) = lists(&w, &files, &with, psboot)?;
+
+    let name = Some(env("NAME")).filter(|n| !n.is_empty()).unwrap_or(format!("psboot-{arch}"));
+    let initrd = out.join(format!("{name}.initrd"));
+    pack(&entries, &initrd)?;
+    // Signed with the UKI's key, Secure Boot lets them bring programs.
+    let ukify_args = env("UKIFY_ARGS");
+    let key = ukify_args.split_whitespace().scan(false, |next, a| {
+        let k = if *next { Some(a) } else { a.strip_prefix("--secureboot-private-key=") };
+        *next = a == "--secureboot-private-key";
+        Some(k)
+    });
+    let key = key.flatten().next();
+    for (f, list) in &plugins {
+        let to = out.join(format!("psboot-{arch}-{f}.psb"));
+        pack(list, &to)?;
+        key.map_or(Ok(()), |k| sign(k, &to))?;
+    }
+    for (what, n) in sizes {
+        println!("{what}: {n} modules{}", if with.iter().any(|w| w == what) { ", in the initramfs" } else { "" });
+    }
+    let _ = fs::remove_dir_all(&w);
+
+    let pe = kernel(&arch, tree, &kdir, &kver, out)?;
+    uki(efi, &kver, &pe, &initrd, cmdline, &ukify_args, &out.join(format!("{name}.efi")))
+}
+
+/// The base's modules (None) and each feature's, with the ones modules.dep (`dep`) says they need.
+fn modules<'a>(dep: &'a str, base: &[&Set], features: &'a [Set]) -> Vec<(Option<&'a Set>, BTreeSet<&'a str>)> {
     let deps: BTreeMap<&str, Vec<&str>> =
         dep.lines().filter_map(|l| l.split_once(':')).map(|(m, d)| (m, d.split_whitespace().collect())).collect();
     let closure = |want: &dyn Fn(&str) -> bool| -> BTreeSet<&str> {
@@ -209,12 +241,31 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
         set
     };
     // A plugin's own are not the base's, though in one of its directories.
-    let base = closure(&|m| base_sets.iter().any(|s| s.has(m)) && !features.iter().any(|s| s.has(m)));
+    let base = closure(&|m| base.iter().any(|s| s.has(m)) && !features.iter().any(|s| s.has(m)));
+    let mut all = vec![];
+    for s in features {
+        let mut c = closure(&|m| s.has(m));
+        c.retain(|m| !base.contains(m));
+        all.push((Some(s), c));
+    }
+    all.insert(0, (None, base));
+    all
+}
 
-    let w = scratch()?;
-    let m = w.join("lib/modules").join(&kver);
-    // Each file of the image: in the base, or in a plugin.
-    let mut files: BTreeMap<PathBuf, Option<&str>> = BTreeMap::new();
+/// Each file of the image, and whether it is the base's (None) or a feature's.
+type Staged<'a> = BTreeMap<PathBuf, Option<&'a str>>;
+
+/// The image's files under `w`: each set's modules unpacked (with FIRMWARE=1 a feature's firmware from the tree),
+/// its programs and files, and the modules' indexes. With them, how many modules each set has.
+fn stage<'a>(
+    w: &Path,
+    tree: &Path,
+    kdir: &Path,
+    kver: &str,
+    mods: &[(Option<&'a Set>, BTreeSet<&str>)],
+) -> Result<(Staged<'a>, Vec<(&'a str, usize)>)> {
+    let m = w.join("lib/modules").join(kver);
+    let mut files: Staged = BTreeMap::new();
     let mut add = |rel: &str, what, b: &[u8]| -> Result {
         let p = w.join(rel);
         fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -225,17 +276,10 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     let firmware = env("FIRMWARE") == "1";
     let fw_dir = ["usr/lib/firmware", "lib/firmware"].iter().map(|d| tree.join(d)).find(|d| d.is_dir());
     let mut sizes = vec![];
-    for set in [None].into_iter().chain(features.iter().map(Some)) {
-        let (mods, what) = match set {
-            None => (base.clone(), None),
-            Some(s) => {
-                let mut c = closure(&|m| s.has(m));
-                c.retain(|m| !base.contains(m));
-                (c, Some(s.name.as_str()))
-            }
-        };
+    for (set, mods) in mods {
+        let what = set.map(|s| s.name.as_str());
         let mut wanted_fw = BTreeSet::new();
-        for rel in &mods {
+        for rel in mods {
             let ko = unpack(&kdir.join(rel))?;
             let name = rel.trim_end_matches(".zst").trim_end_matches(".xz").trim_end_matches(".gz");
             add(&format!("lib/modules/{kver}/{name}"), what, &ko)?;
@@ -280,14 +324,18 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
             add(&format!("lib/modules/{kver}/{f}"), None, &b)?;
         }
     }
-    run(Command::new("depmod").arg("-b").arg(&w).arg(&kver))?;
+    run(Command::new("depmod").arg("-b").arg(w).arg(kver))?;
     for e in fs::read_dir(&m).map_err(|e| e.to_string())?.flatten() {
         if e.file_name().to_string_lossy().starts_with("modules.") {
             files.insert(e.path(), None);
         }
     }
+    Ok((files, sizes))
+}
 
-    // The base: busybox, psboot, init, the base's modules and every module's index.
+/// The initramfs' list (busybox, psboot, init, the base's files and those of the features in `with`: every
+/// module's index is the base's), and each other feature's, its plugin.
+fn lists<'a>(w: &Path, files: &Staged<'a>, with: &[String], psboot: &str) -> Result<(Files, BTreeMap<&'a str, Files>)> {
     let busybox = Some(env("BUSYBOX")).filter(|b| !b.is_empty()).or_else(|| {
         std::env::split_paths(&env("PATH"))
             .map(|d| d.join("busybox"))
@@ -306,8 +354,8 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     entries.push(("bin/psboot".into(), cpio::FILE | 0o755, ps));
     entries.push(("init".into(), cpio::FILE | 0o755, INIT.as_bytes().to_vec()));
     let mut plugins: BTreeMap<&str, Files> = BTreeMap::new();
-    for (p, what) in &files {
-        let rel = p.strip_prefix(&w).unwrap().to_string_lossy().into_owned();
+    for (p, what) in files {
+        let rel = p.strip_prefix(w).unwrap().to_string_lossy().into_owned();
         let b = fs::read(p).map_err(|e| e.to_string())?;
         let mut dirs = vec![];
         let mut d = Path::new(&rel).parent();
@@ -327,40 +375,26 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
         let mode = if rel.starts_with("usr/sbin/") { 0o755 } else { 0o644 };
         list.push((rel, cpio::FILE | mode, b));
     }
-    let pack = |list: &Files, to: &Path| -> Result {
-        let c = cpio::write(list.iter().map(|(n, m, b)| Entry::new(n, *m, b)));
-        let mut z = Command::new("zstd")
-            .args(["-q", "-19", "-T0", "-c"])
-            .stdin(Stdio::piped())
-            .stdout(fs::File::create(to).map_err(|e| e.to_string())?)
-            .spawn()
-            .map_err(|e| format!("zstd: {e}"))?;
-        z.stdin.take().unwrap().write_all(&c).map_err(|e| e.to_string())?;
-        run_wait(z)?;
-        println!("{}: {} KiB", to.display(), fs::metadata(to).map_or(0, |m| m.len() / 1024));
-        Ok(())
-    };
-    let name = Some(env("NAME")).filter(|n| !n.is_empty()).unwrap_or(format!("psboot-{arch}"));
-    let initrd = out.join(format!("{name}.initrd"));
-    pack(&entries, &initrd)?;
-    // Signed with the UKI's key, Secure Boot lets them bring programs.
-    let ukify_args = env("UKIFY_ARGS");
-    let key = ukify_args.split_whitespace().scan(false, |next, a| {
-        let k = if *next { Some(a) } else { a.strip_prefix("--secureboot-private-key=") };
-        *next = a == "--secureboot-private-key";
-        Some(k)
-    });
-    let key = key.flatten().next();
-    for (f, list) in &plugins {
-        let to = out.join(format!("psboot-{arch}-{f}.psb"));
-        pack(list, &to)?;
-        key.map_or(Ok(()), |k| sign(k, &to))?;
-    }
-    for (what, n) in sizes {
-        println!("{what}: {n} modules{}", if with.iter().any(|w| w == what) { ", in the initramfs" } else { "" });
-    }
-    let _ = fs::remove_dir_all(&w);
+    Ok((entries, plugins))
+}
 
+/// `list` as a cpio archive, zstd, at `to`.
+fn pack(list: &Files, to: &Path) -> Result {
+    let c = cpio::write(list.iter().map(|(n, m, b)| Entry::new(n, *m, b)));
+    let mut z = Command::new("zstd")
+        .args(["-q", "-19", "-T0", "-c"])
+        .stdin(Stdio::piped())
+        .stdout(fs::File::create(to).map_err(|e| e.to_string())?)
+        .spawn()
+        .map_err(|e| format!("zstd: {e}"))?;
+    z.stdin.take().unwrap().write_all(&c).map_err(|e| e.to_string())?;
+    run_wait(z)?;
+    println!("{}: {} KiB", to.display(), fs::metadata(to).map_or(0, |m| m.len() / 1024));
+    Ok(())
+}
+
+/// The tree's kernel as `psboot-<arch>.linux` in `out`; returns the one a UKI is made of.
+fn kernel(arch: &str, tree: &Path, kdir: &Path, kver: &str, out: &Path) -> Result<PathBuf> {
     let vmlinuz = [kdir.join("vmlinuz"), tree.join(format!("boot/vmlinuz-{kver}"))]
         .into_iter()
         .find(|p| p.exists())
@@ -371,7 +405,11 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     // systemd-stub takes an EFI zboot image as it is.
     let mut head = [0u8; 8];
     fs::File::open(&vmlinuz).and_then(|mut f| f.read_exact(&mut head)).map_err(|e| e.to_string())?;
-    let pe = if &head[4..8] == b"zimg" { vmlinuz } else { linux };
+    Ok(if &head[4..8] == b"zimg" { vmlinuz } else { linux })
+}
+
+/// The UKI at `to`, of the kernel `pe` and `initrd`: on STUB without ukify, unless UKIFY_ARGS (signing) are given.
+fn uki(efi: &str, kver: &str, pe: &Path, initrd: &Path, cmdline: &str, ukify_args: &str, to: &Path) -> Result {
     // Under Secure Boot, the stub ignores load options when the UKI has a command line; a signed one needs its own,
     // locked down: psboot's kernel has no distribution's patch that does it under Secure Boot.
     let cmdline = match (ukify_args.contains("--secureboot-"), cmdline) {
@@ -381,20 +419,20 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     };
     let cmdline = cmdline.as_str();
     let osrel = format!("ID=psboot\nNAME=psboot\nPRETTY_NAME=\"psboot ({kver})\"\n");
-    let (stub, uki) = (env("STUB"), out.join(format!("{name}.efi")));
+    let stub = env("STUB");
     if !stub.is_empty() && ukify_args.is_empty() {
         let read = |p: &Path| fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
-        let (linux, initrd) = (read(&pe)?, read(&initrd)?);
+        let (linux, initrd) = (read(pe)?, read(initrd)?);
         let mut parts = vec![(".osrel", osrel.as_bytes())];
         if !cmdline.is_empty() {
             parts.push((".cmdline", cmdline.as_bytes()));
         }
         parts.extend([(".initrd", &initrd[..]), (".linux", &linux[..])]);
         let b = psboot_core::uki::build(&read(Path::new(&stub))?, &parts).map_err(|e| format!("{stub}: {e}"))?;
-        return fs::write(&uki, b).map_err(|e| format!("{}: {e}", uki.display()));
+        return fs::write(to, b).map_err(|e| format!("{}: {e}", to.display()));
     }
     let mut u = Command::new("ukify");
-    u.args(["build", "--efi-arch", efi, "--linux"]).arg(&pe).arg("--initrd").arg(&initrd);
+    u.args(["build", "--efi-arch", efi, "--linux"]).arg(pe).arg("--initrd").arg(initrd);
     if !stub.is_empty() {
         u.args(["--stub", &stub]);
     }
@@ -403,7 +441,7 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     }
     // A kernel signed on its own would start without the UKI's command line, not locked down.
     u.arg("--os-release").arg(osrel).arg("--no-sign-kernel");
-    u.args(ukify_args.split_whitespace()).arg("--output").arg(uki);
+    u.args(ukify_args.split_whitespace()).arg("--output").arg(to);
     run(u.stdout(Stdio::null()))
 }
 
