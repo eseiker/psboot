@@ -231,7 +231,7 @@ impl Volume {
         let Some(t) = self.unlock(pass)? else { return Ok(false) };
         let dev = dm::create(&self.name(), &[t])?;
         psboot_core::log!("{} is open as {}", self.dev.display(), dev.display());
-        KEYS.lock().unwrap().push((self.name(), self.dev.clone(), pass.to_vec()));
+        KEYS.lock().unwrap().push(Key { name: self.name(), dev: self.dev.clone(), pass: pass.to_vec() });
         Ok(true)
     }
 }
@@ -344,8 +344,14 @@ pub fn locked() -> Vec<Volume> {
     all.into_iter().filter(|v| !twice.contains(&v.uuid)).collect()
 }
 
-/// Passphrases that opened volumes: the volume's name, its device, the passphrase.
-static KEYS: Mutex<Vec<(String, PathBuf, Vec<u8>)>> = Mutex::new(vec![]);
+/// A passphrase that opened a volume, with the volume's name and its device.
+struct Key {
+    name: String,
+    dev: PathBuf,
+    pass: Vec<u8>,
+}
+
+static KEYS: Mutex<Vec<Key>> = Mutex::new(vec![]);
 
 /// The whole disks `dev` is on: a partition's, those under a mapped device.
 fn disks(dev: &Path, sys: &Path) -> Vec<String> {
@@ -374,18 +380,17 @@ pub fn with_keys(initrd: &Path, dev: &Path) -> io::Result<PathBuf> {
     let sys = Path::new("/sys/class/block");
     let on = disks(dev, sys);
     let keys = KEYS.lock().unwrap();
-    let keys: Vec<_> = keys.iter().filter(|(_, d, _)| disks(d, sys).iter().any(|x| on.contains(x))).collect();
+    let keys: Vec<_> = keys.iter().filter(|k| disks(&k.dev, sys).iter().any(|x| on.contains(x))).collect();
     if keys.is_empty() {
         return Ok(initrd.into());
     }
-    let names: Vec<String> = keys.iter().map(|(n, ..)| format!("etc/cryptsetup-keys.d/{n}.key")).collect();
+    let names: Vec<String> = keys.iter().map(|k| format!("etc/cryptsetup-keys.d/{}.key", k.name)).collect();
     let dirs = [Entry::new("etc", cpio::DIR | 0o755, &[]), Entry::new("etc/cryptsetup-keys.d", cpio::DIR | 0o700, &[])];
     // An archive starts at a multiple of 4.
     let len = fs::metadata(initrd)?.len();
     let mut more = vec![0; (len.next_multiple_of(4) - len) as usize];
-    more.extend(cpio::write(
-        dirs.into_iter().chain(names.iter().zip(keys.iter()).map(|(n, (.., k))| Entry::new(n, cpio::FILE | 0o400, k))),
-    ));
+    let files = names.iter().zip(&keys).map(|(n, k)| Entry::new(n, cpio::FILE | 0o400, &k.pass));
+    more.extend(cpio::write(dirs.into_iter().chain(files)));
     let out = PathBuf::from("/tmp/psboot-initrd");
     fs::create_dir_all("/tmp")?;
     cpio::append_to(initrd, &more, &out)?;
