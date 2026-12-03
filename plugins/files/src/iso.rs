@@ -1,6 +1,6 @@
 //! ISO images: a distribution's live or install image booted from the file, by its GRUB loopback.cfg, else by its
 //! GRUB or ISOLINUX menu with the argument that tells its initrd where the image is. The image has to stay on a
-//! file system that initrd reads.
+//! file system that initrd reads. A disk an ISO image was written to (dd) boots by its own menus.
 use super::*;
 use psboot_bootcfg::{grub, syslinux};
 use psboot_plugin::Disk;
@@ -16,12 +16,27 @@ pub fn is_iso(p: &str) -> bool {
     name(p).to_lowercase().ends_with(".iso") && head(p, 0x8006).get(0x8001..0x8006) == Some(b"CD001")
 }
 
-/// Every .iso on the disks, three folders deep at most, to boot one.
+/// Every .iso on the disks, three folders deep at most, and the disks ISO images were written to, to boot one.
 pub fn images() {
     host::busy("Looking for ISO images");
+    // The image's path, empty for a disk.
     let mut found: Vec<(Disk, String, String)> = vec![];
-    for d in host::disks().into_iter().filter(|d| d.kind != "iso9660") {
+    let mut uuids = vec![];
+    // Loop devices are psboot's own, the images mounted.
+    for d in host::disks().into_iter().filter(|d| !d.dev.starts_with("/dev/loop")) {
+        let iso = d.kind == "iso9660";
+        // A hybrid image's first partition is the whole disk again.
+        if iso && !d.uuid.is_empty() {
+            if uuids.contains(&d.uuid) {
+                continue;
+            }
+            uuids.push(d.uuid.clone());
+        }
         let Ok(top) = host::mount(&d.dev) else { continue };
+        if iso {
+            found.push((d, top, String::new()));
+            continue;
+        }
         let mut at = vec![];
         find(&top, 0, &mut at);
         found.extend(at.into_iter().map(|p| (d.clone(), top.clone(), p)));
@@ -36,6 +51,10 @@ pub fn images() {
             .iter()
             .map(|(d, top, p)| {
                 let on = if d.label.is_empty() { name(&d.dev) } else { &d.label };
+                if p.is_empty() {
+                    let sub = format!("ISO image written to {}", d.dev);
+                    return Item { title: on.into(), sub, icon: "disk".into(), ..Default::default() };
+                }
                 let at = parent(p.strip_prefix(top.as_str()).unwrap_or(p));
                 let sub = format!("{on}:{}/, {}", at, size(size_of(p)));
                 Item { title: name(p).into(), sub, icon: "disk".into(), ..Default::default() }
@@ -45,7 +64,7 @@ pub fn images() {
         last = n;
         let (d, top, p) = &found[n];
         if let Some(e) = boot(d, top, p) {
-            host::tell(&format!("Cannot boot {}", name(p)), &e);
+            host::tell(&format!("Cannot boot {}", if p.is_empty() { &d.dev } else { name(p) }), &e);
         }
     }
 }
@@ -64,17 +83,21 @@ fn find(dir: &str, depth: u32, out: &mut Vec<String>) {
     out.sort();
 }
 
-/// The image `iso` on `d`, mounted on `top`: its menu, then the arguments of the entry picked; the error, or None
-/// for Esc. Without a menu psboot knows, its files to pick a kernel from.
+/// The image `iso` on `d`, mounted on `top` (`d` itself for an empty `iso`): its menu, then the arguments of the
+/// entry picked; the error, or None for Esc. Without a menu psboot knows, its files to pick a kernel from.
 pub fn boot(d: &Disk, top: &str, iso: &str) -> Option<String> {
-    let rel = format!("/{}", iso.strip_prefix(top).unwrap_or(iso).trim_start_matches('/'));
-    let mnt = match host::mount(iso) {
-        Ok(m) => m,
-        Err(e) => return Some(e),
+    let (title, rel, mnt) = if iso.is_empty() {
+        (if d.label.is_empty() { name(&d.dev) } else { &d.label }, String::new(), top.to_string())
+    } else {
+        let rel = format!("/{}", iso.strip_prefix(top).unwrap_or(iso).trim_start_matches('/'));
+        match host::mount(iso) {
+            Ok(m) => (name(iso), rel, m),
+            Err(e) => return Some(e),
+        }
     };
     let list = entries(&mnt, &rel, &d.uuid);
     if list.is_empty() {
-        folder(name(iso), d, &mnt, &mnt);
+        folder(title, d, &mnt, &mnt);
         return None;
     }
     let file = |p: &str| join(&mnt, p.trim_start_matches('/'));
@@ -89,7 +112,7 @@ pub fn boot(d: &Disk, top: &str, iso: &str) -> Option<String> {
                 ..Default::default()
             })
             .collect();
-        let n = host::choose(name(iso), items, last)?;
+        let n = host::choose(title, items, last)?;
         last = n;
         let e = &list[n];
         let missing = core::iter::once(&e.kernel).chain(&e.initrd).find(|f| !is_file(&file(f)));
@@ -106,12 +129,12 @@ pub fn boot(d: &Disk, top: &str, iso: &str) -> Option<String> {
     }
 }
 
-/// The image's Linux entries, from the first of its menus that has some.
+/// The image's Linux entries, from the first of its menus that has some; `iso` is empty for a disk it was written to.
 pub fn entries(mnt: &str, iso: &str, uuid: &str) -> Vec<Entry> {
     let vars = [("iso_path", iso)];
     let read = |c: &str| text(&join(mnt, c.trim_start_matches('/')));
     let from = |e: grub::Entry| Entry { title: e.title, kernel: e.kernel, initrd: e.initrd, options: e.options };
-    if let Some(t) = read("boot/grub/loopback.cfg") {
+    if let Some(t) = read("boot/grub/loopback.cfg").filter(|_| !iso.is_empty()) {
         let l = grub::entries(&t, &vars, uuid);
         if !l.is_empty() {
             return l.into_iter().map(from).collect();
@@ -151,7 +174,9 @@ fn at(dir: &str, p: &str) -> String {
 /// live-boot's (Debian's) and archiso's; before casper's `---`.
 pub fn with_iso(options: &str, iso: &str, uuid: &str) -> String {
     let has = |k: &str| options.split_whitespace().any(|a| a.starts_with(k));
-    let add = if has("root=live:") || has("boot=casper") {
+    let add = if iso.is_empty() {
+        return options.into();
+    } else if has("root=live:") || has("boot=casper") {
         format!("iso-scan/filename={iso}")
     } else if has("boot=live") {
         format!("findiso={iso}")
@@ -213,6 +238,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(entries(d, "/isos/d.iso", "u")[0].options, "iso-scan/filename=/isos/d.iso");
+        // Written to a disk: no loopback.cfg, nothing added.
+        assert_eq!(entries(d, "", "u")[0].options, "boot=live");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

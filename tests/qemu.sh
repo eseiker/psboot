@@ -214,6 +214,11 @@ if [ -n "${PSBOOT_FILES:-}" ]; then
         "    linux /casper/vmlinuz console=$CON psboot-test=iso iso-scan/filename=\${iso_path} --- quiet" \
         '    initrd /casper/initrd /casper/extra' '}' > "$W/iso/boot/grub/loopback.cfg"
     xorriso -as mkisofs -quiet -R -V PSBOOT_TEST -o "$W/root/isos/test.iso" "$W/iso"
+    # One written to a disk (dd): its grub.cfg, nothing about where an image is.
+    rm "$W/iso/boot/grub/loopback.cfg" "$W/iso/casper/extra"
+    printf '%s\n' 'menuentry "Live from disk" {' "    linux /casper/vmlinuz console=$CON psboot-test=written boot=casper" \
+        '    initrd /casper/initrd' '}' > "$W/iso/boot/grub/grub.cfg"
+    xorriso -as mkisofs -quiet -R -V PSBOOT_DD -o "$W/written.iso" "$W/iso"
 fi
 truncate -s 128M "$W/root.img"
 mkfs.ext4 -q -L kroot -d "$W/root" "$W/root.img"
@@ -403,7 +408,8 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
     local cmdline="console=$CON panic=-1 psboot.menu=6 $args"
     local disks=(-drive "file=$W/root.img,format=raw,if=virtio" -drive "file=$W/esp.img,format=raw,if=virtio"
         ${BOOTC_DISK:+-drive "file=$BOOTC_DISK,format=raw,if=virtio,snapshot=on"}
-        ${CRYPT:+-drive "file=$W/crypt.img,format=raw,if=virtio,snapshot=on"})
+        ${CRYPT:+-drive "file=$W/crypt.img,format=raw,if=virtio,snapshot=on"}
+        ${WRITTEN:+-drive "file=$WRITTEN,format=raw,if=virtio,readonly=on"})
     [[ "$args" == *psboot.ui=kms* ]] && ui=kms
     rm -f "$W/serial" "$W/qmp" "$W/console"
     if [[ "${FW:-}" = pc || "${FW:-}" = board ]]; then
@@ -521,6 +527,9 @@ if [ "$ARCH" != aarch64 ]; then
         KEYS=end,left,ret STEPS="psboot: Advanced:down,ret;psboot: ISO images:ret;psboot: test.iso:ret;psboot: Kernel arguments for Try psboot test?:ret" \
             run iso "PSBOOT-QEMU-FINAL console=$CON psboot-test=iso iso-scan/filename=/isos/test.iso --- quiet" "psboot.root=LABEL=kroot"
         grep -aq PSBOOT-QEMU-EXTRA "$OUT/iso.log" || { echo "iso: not both initrds"; exit 1; }
+        # The disk an image was written to, after the image file.
+        WRITTEN="$W/written.iso" KEYS=end,left,ret STEPS="psboot: Advanced:down,ret;psboot: ISO images:down,ret;psboot: PSBOOT_DD:ret;psboot: Kernel arguments for Live from disk?:ret" \
+            run written "PSBOOT-QEMU-FINAL console=$CON psboot-test=written boot=casper" "psboot.root=LABEL=kroot"
     fi
 fi
 if [ -n "${HOSTAP:-}" ]; then
