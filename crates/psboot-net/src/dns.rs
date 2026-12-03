@@ -1,5 +1,6 @@
 //! A name's IPv4 address from the DHCP server's DNS servers.
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
 use std::net::{Ipv4Addr, UdpSocket};
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ pub fn query(id: u16, name: &str) -> Vec<u8> {
 
 /// The first A record of an answer to `id`.
 pub fn answer(b: &[u8], id: u16) -> Option<Ipv4Addr> {
-    if b.get(..2)? != id.to_be_bytes() || b[3] & 0xf != 0 {
+    if b.len() < 12 || b[..2] != id.to_be_bytes() || b[3] & 0xf != 0 {
         return None;
     }
     let skip = |mut at: usize| -> Option<usize> {
@@ -49,6 +50,19 @@ pub fn answer(b: &[u8], id: u16) -> Option<Ipv4Addr> {
     None
 }
 
+/// What the server `ns` answers. The socket takes that server's answers only, and the id is not to be guessed.
+fn ask(ns: Ipv4Addr, host: &str) -> io::Result<Option<Ipv4Addr>> {
+    let mut id = [0u8; 2];
+    File::open("/dev/urandom")?.read_exact(&mut id)?;
+    let id = u16::from_ne_bytes(id);
+    let s = UdpSocket::bind("0.0.0.0:0")?;
+    s.connect((ns, 53))?;
+    s.set_read_timeout(Some(Duration::from_secs(2)))?;
+    s.send(&query(id, host))?;
+    let mut b = [0u8; 1500];
+    Ok(s.recv(&mut b).ok().and_then(|n| answer(&b[..n], id)))
+}
+
 pub fn resolve(host: &str) -> io::Result<Ipv4Addr> {
     if let Ok(a) = host.parse() {
         return Ok(a);
@@ -58,15 +72,8 @@ pub fn resolve(host: &str) -> io::Result<Ipv4Addr> {
         .lines()
         .filter_map(|l| l.strip_prefix("nameserver")?.trim().parse().ok())
         .collect();
-    let s = UdpSocket::bind("0.0.0.0:0")?;
-    s.set_read_timeout(Some(Duration::from_secs(2)))?;
-    let id = std::process::id() as u16;
     for ns in servers.iter().cycle().take(servers.len() * 2) {
-        s.send_to(&query(id, host), (*ns, 53))?;
-        let mut b = [0u8; 1500];
-        if let Ok(n) = s.recv(&mut b)
-            && let Some(a) = answer(&b[..n], id)
-        {
+        if let Some(a) = ask(*ns, host)? {
             return Ok(a);
         }
     }
@@ -86,5 +93,9 @@ mod tests {
         a.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 168, 7, 2]);
         assert_eq!(answer(&a, 9), Some(Ipv4Addr::new(192, 168, 7, 2)));
         assert_eq!(answer(&a, 10), None);
+        // Cut short anywhere, it is no answer.
+        for n in 0..a.len() {
+            assert_eq!(answer(&a[..n], 9), None);
+        }
     }
 }

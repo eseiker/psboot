@@ -1,9 +1,44 @@
 //! HTTP/1.0 GET. Servers should answer it without chunks; some chunk anyway.
-use std::fs::File;
+//! A server is not trusted with psboot's memory or time: lines, headers, bodies and the whole answer have bounds.
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const LINE: u64 = 8192;
+const HEADERS: usize = 100;
+
+/// The connection until `.1`: no read waits past it, or longer than 30 s.
+struct Timed(TcpStream, Instant);
+
+impl Read for Timed {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        let left = self.1.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.0.set_read_timeout(Some(left.min(Duration::from_secs(30))))?;
+        self.0.read(b)
+    }
+}
+
+/// The next line, of LINE bytes at most.
+fn line(r: &mut impl BufRead, to: &mut String) -> io::Result<usize> {
+    to.clear();
+    let n = r.take(LINE).read_line(to)?;
+    if n as u64 == LINE && !to.ends_with('\n') { Err(io::Error::other("a line too long")) } else { Ok(n) }
+}
+
+fn too_big() -> io::Error {
+    io::Error::other("too big")
+}
+
+/// `MemAvailable` of /proc/meminfo, in bytes.
+fn available(meminfo: &str) -> Option<u64> {
+    let kb = meminfo.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.trim().strip_suffix("kB")?;
+    Some(kb.trim().parse::<u64>().ok()? * 1024)
+}
 
 /// `http://host[:port]/path` split up.
 pub fn parse(url: &str) -> io::Result<(String, u16, String)> {
@@ -31,35 +66,52 @@ pub fn join(base: &str, rel: &str) -> String {
     format!("{dir}{rel}")
 }
 
-/// The body of `url`, written to `out`; follows up to three redirects.
-pub fn get(url: &str, out: &mut dyn Write) -> io::Result<u64> {
+/// The body of `url`, of `max` bytes at most, written to `out` within `wait`; follows up to three redirects.
+pub fn get(url: &str, out: &mut dyn Write, max: u64, wait: Duration) -> io::Result<u64> {
     let mut url = url.to_string();
+    let end = Instant::now() + wait;
     for _ in 0..4 {
         let (host, port, path) = parse(&url)?;
         let ip = crate::dns::resolve(&host)?;
-        let mut s = TcpStream::connect_timeout(&(ip, port).into(), Duration::from_secs(10))?;
-        s.set_read_timeout(Some(Duration::from_secs(30)))?;
+        let left = end.saturating_duration_since(Instant::now());
+        let connect = left.clamp(Duration::from_millis(1), Duration::from_secs(10));
+        let mut s = TcpStream::connect_timeout(&(ip, port).into(), connect)?;
         s.write_all(format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: psboot\r\n\r\n").as_bytes())?;
-        let mut r = BufReader::new(s);
-        let mut line = String::new();
-        r.read_line(&mut line)?;
-        let code: u16 = line.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
-        let (mut location, mut chunked) = (None, false);
-        loop {
-            line.clear();
-            if r.read_line(&mut line)? == 0 || line.trim().is_empty() {
+        let mut r = BufReader::new(Timed(s, end));
+        let mut l = String::new();
+        line(&mut r, &mut l)?;
+        let code: u16 = l.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let (mut location, mut chunked, mut length) = (None, false, None);
+        for n in 0.. {
+            if line(&mut r, &mut l)? == 0 || l.trim().is_empty() {
                 break;
             }
-            let Some((k, v)) = line.split_once(':') else { continue };
+            if n == HEADERS {
+                return Err(io::Error::other(format!("{url}: too many headers")));
+            }
+            let Some((k, v)) = l.split_once(':') else { continue };
             if k.eq_ignore_ascii_case("location") {
                 location = Some(join(&url, v.trim()));
             } else if k.eq_ignore_ascii_case("transfer-encoding") {
                 chunked = v.trim().eq_ignore_ascii_case("chunked");
+            } else if k.eq_ignore_ascii_case("content-length") {
+                length = v.trim().parse::<u64>().ok();
             }
         }
         match (code, location) {
-            (200, _) if chunked => return unchunk(&mut r, out),
-            (200, _) => return io::copy(&mut r, out),
+            (200, _) if chunked => return unchunk(&mut r, out, max),
+            (200, _) => {
+                if length.is_some_and(|l| l > max) {
+                    return Err(too_big());
+                }
+                // Without a length, one byte more than `max` shows that there is more.
+                let n = io::copy(&mut r.take(length.unwrap_or(max.saturating_add(1))), out)?;
+                return match length {
+                    Some(l) if n < l => Err(io::ErrorKind::UnexpectedEof.into()),
+                    None if n > max => Err(too_big()),
+                    _ => Ok(n),
+                };
+            }
             (301 | 302 | 303 | 307 | 308, Some(l)) => url = l,
             _ => return Err(io::Error::other(format!("{url}: HTTP {code}"))),
         }
@@ -67,40 +119,48 @@ pub fn get(url: &str, out: &mut dyn Write) -> io::Result<u64> {
     Err(io::Error::other(format!("{url}: too many redirects")))
 }
 
-/// A chunked body: hex sizes, each chunk, a zero size.
-fn unchunk(r: &mut impl BufRead, out: &mut dyn Write) -> io::Result<u64> {
+/// A chunked body of `max` bytes at most: hex sizes, each chunk, a zero size.
+fn unchunk(r: &mut impl BufRead, out: &mut dyn Write, max: u64) -> io::Result<u64> {
     let mut total = 0;
-    let mut line = String::new();
+    let mut l = String::new();
     loop {
-        line.clear();
-        r.read_line(&mut line)?;
-        let hex = line.split(';').next().unwrap_or("").trim();
+        line(r, &mut l)?;
+        let hex = l.split(';').next().unwrap_or("").trim();
         let n = u64::from_str_radix(hex, 16).map_err(|_| io::Error::other(format!("chunk size {hex:?}")))?;
         if n == 0 {
             return Ok(total);
+        }
+        if n > max - total {
+            return Err(too_big());
         }
         let got = io::copy(&mut r.take(n), out)?;
         if got < n {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         total += n;
-        r.read_line(&mut line)?;
+        line(r, &mut l)?;
     }
 }
 
+/// A list of entries or the like: 1 MiB at most, within 30 s.
 pub fn text(url: &str) -> io::Result<String> {
     let mut b = vec![];
-    get(url, &mut b)?;
+    get(url, &mut b, 1 << 20, Duration::from_secs(30))?;
     let mut s = String::new();
     (&b[..]).read_to_string(&mut s)?;
     Ok(s)
 }
 
+/// `url` to the file `to`, which is in memory: half of what is free past 64 MiB at most, within half an hour.
 pub fn file(url: &str, to: &Path) -> io::Result<u64> {
     if let Some(d) = to.parent() {
-        std::fs::create_dir_all(d)?;
+        fs::create_dir_all(d)?;
     }
-    get(url, &mut File::create(to)?)
+    let free = fs::read_to_string("/proc/meminfo").ok().and_then(|m| available(&m));
+    let max = free.map_or(1 << 30, |f| f.saturating_sub(64 << 20) / 2);
+    get(url, &mut File::create(to)?, max, Duration::from_secs(1800)).inspect_err(|_| {
+        let _ = fs::remove_file(to);
+    })
 }
 
 #[cfg(test)]
@@ -119,12 +179,12 @@ mod tests {
         assert_eq!(join("http://h/p/", "http://o/y"), "http://o/y");
     }
 
-    #[test]
-    fn redirect_then_chunked_body() {
+    /// The URL of a server that answers its connections with `answers`, in order.
+    fn serve(answers: Vec<String>) -> String {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
+        let url = format!("http://{}/a", l.local_addr().unwrap());
         std::thread::spawn(move || {
-            for (i, s) in l.incoming().take(2).enumerate() {
+            for (s, a) in l.incoming().zip(answers) {
                 let mut s = s.unwrap();
                 let mut req = vec![];
                 let mut b = [0u8; 512];
@@ -132,14 +192,57 @@ mod tests {
                     let n = s.read(&mut b).unwrap();
                     req.extend(&b[..n]);
                 }
-                let r = if i == 0 {
-                    "HTTP/1.0 302 Found\r\nLocation: /b\r\n\r\n"
-                } else {
-                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nbo\r\n2;x=y\r\ndy\r\n0\r\n\r\n"
-                };
-                s.write_all(r.as_bytes()).unwrap();
+                let _ = s.write_all(a.as_bytes());
             }
         });
-        assert_eq!(text(&format!("http://127.0.0.1:{port}/a")).unwrap(), "body");
+        url
+    }
+
+    #[test]
+    fn redirect_then_chunked_body() {
+        let url = serve(vec![
+            "HTTP/1.0 302 Found\r\nLocation: /b\r\n\r\n".into(),
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nbo\r\n2;x=y\r\ndy\r\n0\r\n\r\n".into(),
+        ]);
+        assert_eq!(text(&url).unwrap(), "body");
+    }
+
+    #[test]
+    fn bounds() {
+        let ok = "HTTP/1.0 200 OK\r\n";
+        let url = serve(vec![
+            format!("{ok}\r\nbody"),
+            format!("{ok}\r\nbody"),
+            format!("{ok}Content-Length: 2\r\n\r\nbody"),
+            format!("{ok}Content-Length: 9\r\n\r\nbody"),
+            format!("{ok}Content-Length: 5\r\n\r\nbody"),
+            format!("{ok}Transfer-Encoding: chunked\r\n\r\n2\r\nbo\r\n2\r\ndy\r\n0\r\n\r\n"),
+            format!("{ok}X: {}\r\n\r\nbody", "x".repeat(LINE as usize)),
+            format!("{ok}{}\r\nbody", "X: y\r\n".repeat(HEADERS + 1)),
+        ]);
+        let get = |max| {
+            let mut b = vec![];
+            get(&url, &mut b, max, Duration::from_secs(5))
+                .map(|_| String::from_utf8(b).unwrap())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(get(4).unwrap(), "body");
+        assert_eq!(get(3).unwrap_err(), "too big");
+        assert_eq!(get(4).unwrap(), "bo", "no more than Content-Length");
+        assert!(get(9).is_err(), "less than Content-Length");
+        assert_eq!(get(4).unwrap_err(), "too big", "Content-Length");
+        assert_eq!(get(3).unwrap_err(), "too big", "chunks");
+        assert_eq!(get(4).unwrap_err(), "a line too long");
+        assert!(get(4).unwrap_err().ends_with("too many headers"));
+        // A server that says nothing.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        assert!(super::get(&url, &mut vec![], 4, Duration::from_millis(50)).is_err());
+    }
+
+    #[test]
+    fn memory() {
+        assert_eq!(available("MemTotal: 9 kB\nMemAvailable:    2048 kB\n"), Some(2 << 20));
+        assert_eq!(available("MemTotal: 9 kB\n"), None);
     }
 }

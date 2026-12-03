@@ -175,7 +175,10 @@ pub fn lease(index: i32, mac: [u8; 6], wait: Duration) -> io::Result<Lease> {
         let ask = want.as_ref().map(|l| (l.ip, l.server.unwrap_or(Ipv4Addr::UNSPECIFIED)));
         s.send(&packet(&request(xid, mac, kind, ask)))?;
         let resend = Instant::now() + Duration::from_secs(2);
-        while let Some(p) = s.recv(resend.saturating_duration_since(Instant::now())) {
+        // Other packets, however many, do not put off the resend or the end.
+        while Instant::now() < resend
+            && let Some(p) = s.recv(resend.saturating_duration_since(Instant::now()))
+        {
             match payload(&p).and_then(|b| reply(b, xid)) {
                 Some((2, l)) if want.is_none() => {
                     want = Some(l);
