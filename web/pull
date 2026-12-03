@@ -9,8 +9,9 @@ mount -t sysfs sysfs /sys
 fail() { echo "pull: $*"; poweroff -f; }
 get() { wget -qO- "http://psboot.web/$1"; }
 mkdir -p /c
-# No flush until the end: each is a commit to the browser's storage, and a
-# pull that stops halfway starts again on a reset disk.
+# No flushes: each is a commit to the browser's storage. The host saves the
+# disk between layers and at the end; a pull that stops halfway starts again
+# on a reset disk.
 mount -t ext4 -o noatime,nobarrier,commit=600 /dev/wda /c || fail "cannot mount /dev/wda"
 kwbox growfs /dev/wda /c
 ip link set eth0 up

@@ -112,9 +112,20 @@ console.log("\n=== pull");
 await createImageFromKwsparse(join(w, "disk.img"), bundledBoot(kernel).datadisk);
 const disk = await openDisk(join(w, "disk.img"));
 await relabel(disk, "psb-test");
+// The browser's disk stores only what a flush saves: count the writes after it.
+let flushes = 0;
+let unsaved = 0;
+const watched = new Proxy(disk, {
+  get(d, k) {
+    if (["write", "discard", "writeZeroes"].includes(k) && d[k]) return (...a) => (unsaved++, d[k](...a));
+    if (k === "flush") return () => ((flushes++, (unsaved = 0)), d.flush?.());
+    const v = d[k];
+    return typeof v === "function" ? v.bind(d) : v;
+  },
+});
 let pulled = null;
 try {
-  pulled = await pull({ kernel, stage, disk, ref: "testos", proxy, label: "psb-test", title: "Test OS", attach: show, log: console.log });
+  pulled = await pull({ kernel, stage, disk: watched, ref: "testos", proxy, label: "psb-test", title: "Test OS", attach: show, log: console.log });
 } catch (e) {
   console.log(e.message);
 }
@@ -123,6 +134,7 @@ server.close();
 check(other === "amd64os is for amd64 only, not arm64", "an image for another architecture is refused before it is pulled");
 check(pulled === arm64.digest, "pull unpacks the arm64 image of an index onto the disk");
 check(cut === 2, "a download cut halfway goes on where it stopped");
+check(flushes > 1 && !unsaved, "the disk is saved between layers and after the last write");
 if (!pulled) (console.log(`\nFAILED: ${fails.join("; ")}`), process.exit(1));
 
 console.log("\n=== boot");
