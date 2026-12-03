@@ -1,4 +1,4 @@
-//! Makes psboot's images from a distribution's kernel and modules:
+//! Makes psboot's images from a kernel and its modules (build/kernel.sh's, or a distribution's):
 //! `psboot-<arch>.initrd` (psboot, busybox, the base drivers), an addon
 //! `psboot-<arch>-<feature>.psb` (a cpio archive, zstd) for each feature
 //! that is not in it, `psboot-<arch>.linux` and the UKI `psboot-<arch>.efi`. The base
@@ -372,8 +372,14 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     fs::File::open(&vmlinuz).and_then(|mut f| f.read_exact(&mut head)).map_err(|e| e.to_string())?;
     let pe = if &head[4..8] == b"zimg" { vmlinuz } else { linux };
     let ukify_args = env("UKIFY_ARGS");
-    // Under Secure Boot, the stub ignores load options when the UKI has a command line; a signed one needs its own.
-    let cmdline = if cmdline.is_empty() && ukify_args.contains("--secureboot-") { "psboot.menu=8" } else { cmdline };
+    // Under Secure Boot, the stub ignores load options when the UKI has a command line; a signed one needs its own,
+    // locked down: psboot's kernel has no distribution's patch that does it under Secure Boot.
+    let cmdline = match (ukify_args.contains("--secureboot-"), cmdline) {
+        (false, c) => c.to_string(),
+        (true, "") => "psboot.menu=8 lockdown=integrity".into(),
+        (true, c) => format!("{c} lockdown=integrity"),
+    };
+    let cmdline = cmdline.as_str();
     let osrel = format!("ID=psboot\nNAME=psboot\nPRETTY_NAME=\"psboot ({kver})\"\n");
     let (stub, uki) = (env("STUB"), out.join(format!("{name}.efi")));
     if !stub.is_empty() && ukify_args.is_empty() {
