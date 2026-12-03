@@ -1,0 +1,2 @@
+# The file browser in the Advanced menu (plugins/files).
+bin PSBOOT_FILES usr/lib/psboot/plugins/files.so

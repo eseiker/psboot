@@ -1,0 +1,4 @@
+dir arch/x86/crypto
+# Laptop touchpads: PS/2, and I2C HID behind the SoC's I2C.
+dir drivers/i2c/busses
+dir drivers/input/mouse

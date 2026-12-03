@@ -1,0 +1,5 @@
+# Game pads: their drivers, which load when the kernel finds one; files/ has the profiles that name their buttons.
+dir drivers/hid/hid-nintendo
+dir drivers/hid/hid-playstation
+dir drivers/hid/hid-sony
+dir drivers/input/joystick

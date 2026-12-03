@@ -540,7 +540,7 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
     # UEFI, and its initrd the unit that would keep its variables.
     printf '%s\n' "dir /usr 755" "dir /usr/lib 755" "dir /usr/lib/psboot 755" \
         "file /usr/lib/psboot/uboot-shim $UBOOT_SHIM 644" \
-        "file /usr/lib/psboot/efivars $HERE/../crates/psboot-build/src/efivars.sh 644" | t cpio > "$W/uefi.cpio"
+        "file /usr/lib/psboot/efivars $HERE/../crates/psboot-build/sets/uefi/files/usr/lib/psboot/efivars 644" | t cpio > "$W/uefi.cpio"
     cat "$W/psboot.img" "$W/uefi.cpio" > "$W/psboot-uefi.img"
     INITRD="$W/psboot-uefi.img" run uboot "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
     grep -aq "PSBOOT-QEMU-EFIVARS ExecStart=/bin/sh /usr/lib/psboot/efivars setup /boot/psboot" "$OUT/uboot.log" &&

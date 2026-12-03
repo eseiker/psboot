@@ -107,7 +107,7 @@ not boot then.
 
 The `pad` plugin has the pads' drivers, which the kernel loads when it
 finds one, and a profile for each kind in `usr/share/psboot/pads/`
-(`crates/psboot-build/src/pads` here). A pad without a profile does nothing
+(`crates/psboot-build/sets/pad` here). A pad without a profile does nothing
 in the menu. A profile is a file like this one, and `pads/<name>` in
 psboot's directory adds one:
 
@@ -186,7 +186,7 @@ psboot started without UEFI and with the `uefi` plugin wraps the entry it
 boots the same way. The variables the OS sets are kept in the root's
 `boot/psboot/ubootefi.var`: psboot adds a unit to the entry's initrd that
 saves them at shutdown, and writes nothing to the root itself. An initrd
-without systemd needs `crates/psboot-build/src/efivars.sh` as the root's
+without systemd needs the `uefi` plugin's `usr/lib/psboot/efivars` as the root's
 `boot/psboot/init`.
 
 A UKI built on `stub/`'s psboot-stub (`STUB=` for psboot-build) takes the
@@ -215,6 +215,22 @@ newest stable release: the newest of its series, a new series from its .3 on
 or once its own series is end of life), and `psboot-build`
 (`crates/psboot-build`, whose first lines list its arguments) makes the
 images above from it or from a distribution's kernel.
+
+What the initramfs and each plugin hold is a set, a directory in
+`crates/psboot-build/sets`: `<name>/set` lists its modules and programs,
+and what is under `<name>/files/` goes in as it is. `SETS=<directory>`
+adds sets, or replaces the ones of the same name: a `.psb` with a
+machine's drivers, themes or pad profiles needs no change to psboot.
+
+```
+dir drivers/gpu/drm/amd    # modules: a directory under kernel/ and all below it
+files drivers/scsi         # the ones right in a directory
+module simpledrm           # one by name, wherever it is
+always hidp                # loaded whatever the devices
+bin WPA_SUPPLICANT usr/sbin/wpa_supplicant   # a program: the variable that names the file, where it goes
+```
+
+`base` and `base-<arch>` are the initramfs' own.
 
 `crates/psboot` is the binary and a library. Everything past finding roots,
 listing entries and kexec (`psboot-core`) is a `psboot::Plugin`: the cargo

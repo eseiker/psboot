@@ -18,7 +18,7 @@ use psboot_core::cpio::{self, Entry};
 pub use psboot_core::config::DIR;
 /// The uefi plugin's shim, for kernels that no UEFI (or only U-Boot's) started.
 pub const BUILTIN: &str = "/usr/lib/psboot/uboot-shim";
-/// The uefi plugin's script that saves the variables (psboot-build's efivars.sh).
+/// The uefi plugin's script that saves the variables (psboot-build's sets/uefi).
 pub const EFIVARS: &str = "/usr/lib/psboot/efivars";
 /// U-Boot's variable holding all the others.
 const VAR_TO_FILE: &str = "VarToFile-b2ac5fc9-92b7-4acd-aeac-11e818c3130c";

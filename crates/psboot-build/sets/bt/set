@@ -1,0 +1,3 @@
+dir drivers/bluetooth
+dir net/bluetooth
+always hidp
