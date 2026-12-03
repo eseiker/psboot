@@ -8,6 +8,9 @@ pub struct Sprite {
     pub px: Vec<u32>,
 }
 
+/// The most a picture is across.
+const SIDE: u32 = 4096;
+
 pub fn decode(b: &[u8], size: usize) -> Option<Sprite> {
     if b.starts_with(b"\x89PNG") {
         png(b, size)
@@ -22,6 +25,11 @@ fn png(b: &[u8], size: usize) -> Option<Sprite> {
     let mut d = png::Decoder::new(Cursor::new(b));
     d.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut r = d.read_info().ok()?;
+    // A header may claim any size.
+    let (w, h) = r.info().size();
+    if w == 0 || h == 0 || w > SIDE || h > SIDE {
+        return None;
+    }
     let mut buf = vec![0; r.output_buffer_size()?];
     let info = r.next_frame(&mut buf).ok()?;
     let ch = info.color_type.samples();
@@ -63,7 +71,11 @@ fn icns(b: &[u8], size: usize) -> Option<Sprite> {
 #[cfg(feature = "svg")]
 fn svg(b: &[u8], size: usize) -> Option<Sprite> {
     use resvg::{tiny_skia, usvg};
-    let tree = usvg::Tree::from_data(b, &usvg::Options::default()).ok()?;
+    // No files of psboot's own through an <image href>; from_str, as from_data would unpack an svgz.
+    let mut opt = usvg::Options::default();
+    opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    let text = std::str::from_utf8(b).ok().filter(|_| b.len() <= 4 << 20)?;
+    let tree = usvg::Tree::from_str(text, &opt).ok()?;
     let s = tree.size();
     let k = size as f32 / s.width().max(s.height());
     let (w, h) = (((s.width() * k).round() as u32).max(1), ((s.height() * k).round() as u32).max(1));
@@ -82,7 +94,12 @@ fn svg(_: &[u8], _: usize) -> Option<Sprite> {
 pub fn cover(b: &[u8], w: usize, h: usize) -> Option<Sprite> {
     let s = decode(b, w.max(h))?;
     let k = (w as f32 / s.w as f32).max(h as f32 / s.h as f32);
-    let s = if k > 1.0 { fit(&s, (s.w.max(s.h) as f32 * k).ceil() as usize) } else { s };
+    // A picture far from the screen's shape would be huge once it covers it.
+    let size = (s.w.max(s.h) as f32 * k).ceil() as usize;
+    if size > 4 * w.max(h) {
+        return None;
+    }
+    let s = if k > 1.0 { fit(&s, size) } else { s };
     let (x0, y0) = (s.w.saturating_sub(w) / 2, s.h.saturating_sub(h) / 2);
     let px = (0..h)
         .flat_map(|y| (0..w).map(move |x| (x, y)))
@@ -93,6 +110,7 @@ pub fn cover(b: &[u8], w: usize, h: usize) -> Option<Sprite> {
 
 /// Scaled to fit a `size` square: averaged boxes down, then bilinear.
 fn fit(s: &Sprite, size: usize) -> Sprite {
+    let size = size.max(1);
     let k = (s.w.max(s.h) / size).max(1);
     let small = if k == 1 { None } else { Some(shrink(s, k)) };
     let s = small.as_ref().unwrap_or(s);
@@ -118,20 +136,22 @@ fn fit(s: &Sprite, size: usize) -> Sprite {
     Sprite { w, h, px }
 }
 
+/// Boxes of `k`×`k` averaged, or of what there is of a side shorter than `k`.
 fn shrink(s: &Sprite, k: usize) -> Sprite {
-    let (w, h) = (s.w / k, s.h / k);
+    let (kx, ky) = (k.min(s.w), k.min(s.h));
+    let (w, h) = ((s.w / k).max(1), (s.h / k).max(1));
     let mut px = Vec::with_capacity(w * h);
     for y in 0..h {
         for x in 0..w {
             let mut sum = [0u32; 4];
-            for dy in 0..k {
-                for &p in &s.px[(y * k + dy) * s.w + x * k..][..k] {
+            for dy in 0..ky {
+                for &p in &s.px[(y * k + dy) * s.w + x * k..][..kx] {
                     for (i, v) in sum.iter_mut().enumerate() {
                         *v += (p >> (24 - 8 * i)) & 0xff;
                     }
                 }
             }
-            let n = (k * k) as u32;
+            let n = (kx * ky) as u32;
             px.push(sum.iter().enumerate().fold(0, |a, (i, v)| a | ((v + n / 2) / n) << (24 - 8 * i)));
         }
     }
@@ -174,6 +194,21 @@ pub mod tests {
     }
 
     #[test]
+    fn odd_sizes() {
+        let s = decode(&png_file(1, 400, [255, 0, 0]), 100).unwrap();
+        assert_eq!((s.w, s.h), (1, 100));
+        assert_eq!(decode(&png_file(8, 8, [0; 3]), 0).map(|s| (s.w, s.h)), Some((1, 1)));
+        assert!(cover(&png_file(1, 400, [0; 3]), 200, 100).is_none());
+        // A header that claims 200000×200000.
+        let mut b = png_file(1, 1, [0; 3]);
+        b[16..24].copy_from_slice(&[0, 3, 0x0d, 0x40, 0, 3, 0x0d, 0x40]);
+        let bit = |c: u32, _| if c & 1 != 0 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 };
+        let crc = !b[12..29].iter().fold(!0u32, |c, &x| (0..8).fold(c ^ x as u32, bit));
+        b[29..33].copy_from_slice(&crc.to_be_bytes());
+        assert!(decode(&b, 100).is_none());
+    }
+
+    #[test]
     fn icns_png() {
         let p = png_file(32, 32, [0, 255, 0]);
         let mut b = b"icns".to_vec();
@@ -193,5 +228,14 @@ pub mod tests {
         assert_eq!((s.w, s.h), (20, 40));
         assert_eq!(s.px[20 * 20 + 10], 0xff0000ff);
         assert!(decode(b"not an icon", 40).is_none());
+        // Another file is not read: this one would be drawn.
+        let f = std::env::temp_dir().join(format!("psboot-svg-{}.svg", std::process::id()));
+        std::fs::write(&f, svg).unwrap();
+        let href = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><image href="{}" width="10" height="10"/></svg>"#,
+            f.display()
+        );
+        assert_eq!(decode(href.as_bytes(), 40).unwrap().px[20 * 40 + 20], 0);
+        std::fs::remove_file(f).unwrap();
     }
 }
