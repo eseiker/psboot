@@ -476,7 +476,7 @@ fn unpack(p: &Path) -> Result<Vec<u8>> {
     let read = || fs::read(p).map_err(at);
     match p.extension().and_then(|e| e.to_str()).unwrap_or_default() {
         "ko" => read(),
-        "zst" => unzstd(&read()?).map_err(at),
+        "zst" => psboot_core::unzstd(&read()?, u64::MAX).map_err(at),
         "gz" => {
             let mut ko = vec![];
             flate2::read::MultiGzDecoder::new(&read()?[..]).read_to_end(&mut ko).map_err(at)?;
@@ -492,22 +492,6 @@ fn unpack(p: &Path) -> Result<Vec<u8>> {
         }
         _ => Err(format!("{}: unknown compression", p.display())),
     }
-}
-
-/// Every frame of a zstd file, as zstd -d gives them; a frame's checksum is not checked.
-fn unzstd(mut b: &[u8]) -> io::Result<Vec<u8>> {
-    use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
-    let mut out = vec![];
-    while !b.is_empty() {
-        match ruzstd::decoding::StreamingDecoder::new(&mut b) {
-            Ok(mut frame) => frame.read_to_end(&mut out).map(|_| ())?,
-            Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame { length, .. })) => {
-                b = b.get(length as usize..).ok_or(io::ErrorKind::UnexpectedEof)?
-            }
-            Err(e) => return Err(io::Error::other(e)),
-        }
-    }
-    Ok(out)
 }
 
 /// `firmware=` of a module's .modinfo.

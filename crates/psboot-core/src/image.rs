@@ -73,6 +73,8 @@ mod tests {
         fs::write(dir.join("zboot"), &z).unwrap();
         assert_eq!(fs::read(plain(&dir.join("zboot"), &dir.join("d")).unwrap()).unwrap(), b"ARM64 IMAGE");
         assert!(crate::unzstd(&zstd, 10).is_err() && crate::unzstd(&z[64..], 11).is_err());
+        let skipped = [&[0x50, 0x2a, 0x4d, 0x18, 3, 0, 0, 0][..], b"abc", &zstd].concat();
+        assert_eq!(crate::unzstd(&skipped, 11).unwrap(), b"ARM64 IMAGE");
         fs::write(dir.join("bzImage"), b"MZ\0\0HdrS").unwrap();
         assert_eq!(plain(&dir.join("bzImage"), &dir.join("c")).unwrap(), dir.join("bzImage"));
         fs::remove_dir_all(dir).unwrap();

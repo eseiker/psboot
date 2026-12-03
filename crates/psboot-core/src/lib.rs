@@ -95,12 +95,18 @@ pub fn read_all(r: impl Read, cap: u64) -> io::Result<Vec<u8>> {
     Ok(b)
 }
 
-/// Every zstd frame of `b`, as zstd -T0 may write more than one; an error past `cap` bytes.
+/// Every zstd frame of `b`, as zstd -d gives them; an error past `cap` bytes. A frame's checksum is not checked.
 pub fn unzstd(mut b: &[u8], cap: u64) -> io::Result<Vec<u8>> {
+    use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
     let mut out = vec![];
     while !b.is_empty() {
-        let d = ruzstd::decoding::StreamingDecoder::new(&mut b).map_err(io::Error::other)?;
-        out.extend(read_all(d, cap - out.len() as u64)?);
+        match ruzstd::decoding::StreamingDecoder::new(&mut b) {
+            Ok(frame) => out.extend(read_all(frame, cap - out.len() as u64)?),
+            Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame { length, .. })) => {
+                b = b.get(length as usize..).ok_or(io::ErrorKind::UnexpectedEof)?
+            }
+            Err(e) => return Err(io::Error::other(e)),
+        }
     }
     Ok(out)
 }

@@ -596,7 +596,6 @@ dependencies = [
  "psboot-efi",
  "psboot-sig",
  "psboot-ui",
- "ruzstd",
 ]
 
 [[package]]
