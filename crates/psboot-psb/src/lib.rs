@@ -9,6 +9,7 @@
 
 use psboot_core::{SHARE, cpio, kexec, log};
 use psboot_sig as sig;
+use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -107,7 +108,8 @@ fn unpack(f: &Path, root: &Path, kver: &str) -> io::Result<()> {
     if let (true, Some(s)) = (locked, s) {
         sig::verify(b, s).map_err(|e| io::Error::other(format!("its signature: {e}")))?;
     }
-    let b = if b.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) { unzstd(b)? } else { b.to_vec() };
+    let zstd = b.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]);
+    let b = if zstd { Cow::Owned(psboot_core::unzstd(b, psboot_core::room())?) } else { Cow::Borrowed(b) };
     if !b.starts_with(b"070701") {
         return Err(io::Error::other("not a cpio archive"));
     }
@@ -145,16 +147,6 @@ fn copy(from: &Path, to: &Path, room: &mut u64) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-/// Every frame, as zstd -T0 may write more than one.
-fn unzstd(mut b: &[u8]) -> io::Result<Vec<u8>> {
-    let (mut out, room) = (vec![], psboot_core::room());
-    while !b.is_empty() {
-        let d = ruzstd::decoding::StreamingDecoder::new(&mut b).map_err(io::Error::other)?;
-        out.extend(psboot_core::read_all(d, room - out.len() as u64)?);
-    }
-    Ok(out)
 }
 
 /// Whether the initramfs or a plugin has the feature.

@@ -95,6 +95,16 @@ pub fn read_all(r: impl Read, cap: u64) -> io::Result<Vec<u8>> {
     Ok(b)
 }
 
+/// Every zstd frame of `b`, as zstd -T0 may write more than one; an error past `cap` bytes.
+pub fn unzstd(mut b: &[u8], cap: u64) -> io::Result<Vec<u8>> {
+    let mut out = vec![];
+    while !b.is_empty() {
+        let d = ruzstd::decoding::StreamingDecoder::new(&mut b).map_err(io::Error::other)?;
+        out.extend(read_all(d, cap - out.len() as u64)?);
+    }
+    Ok(out)
+}
+
 /// A small file of a disk that is not trusted: a regular file, not a link, of at most `cap` bytes.
 pub fn read_file(path: impl AsRef<Path>, cap: u64) -> io::Result<Vec<u8>> {
     read_all(open_file(path.as_ref(), libc::O_NOFOLLOW)?, cap)

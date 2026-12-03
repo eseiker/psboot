@@ -149,13 +149,15 @@ fn files(dir: &Path, ext: &str) -> Vec<PathBuf> {
 /// systemd-boot's order: entries with a sort-key first, by it, then by
 /// machine-id; then the newest version; then the file name, descending.
 fn order(a: &(PathBuf, Entry), b: &(PathBuf, Entry)) -> Ordering {
+    fn ver(e: &Entry) -> &str {
+        e.version.as_deref().unwrap_or("0")
+    }
     let (ka, kb) = (&a.1.sort_key, &b.1.sort_key);
-    let ver = |e: &'_ Entry| e.version.as_deref().unwrap_or("0").to_string();
     ka.is_none()
         .cmp(&kb.is_none())
         .then_with(|| ka.cmp(kb))
         .then_with(|| a.1.machine_id.cmp(&b.1.machine_id))
-        .then_with(|| vercmp(&ver(&b.1), &ver(&a.1)))
+        .then_with(|| vercmp(ver(&b.1), ver(&a.1)))
         .then_with(|| vercmp(&b.0.to_string_lossy(), &a.0.to_string_lossy()))
 }
 
@@ -216,14 +218,18 @@ pub fn uki_file(e: &Entry) -> Option<PathBuf> {
     resolve(e.efi.as_ref().filter(|_| e.linux.is_empty())?)
 }
 
+/// The words of its options.
+fn words(e: &Entry) -> impl Iterator<Item = &str> {
+    e.options.iter().flat_map(|v| v.split_whitespace())
+}
+
 pub fn options(e: &Entry) -> Vec<String> {
-    e.options.iter().flat_map(|v| v.split_whitespace().map(String::from)).collect()
+    words(e).map(String::from).collect()
 }
 
 /// The same entry after updates: ostree's deployment on `root`, composefs' image, else the file name.
 pub fn entry_id_in(root: &Path, conf: &Path, e: &Entry) -> String {
-    let opts = options(e);
-    let arg = |k: &str| opts.iter().find_map(|a| a.strip_prefix(k));
+    let arg = |k: &str| words(e).find_map(|a| a.strip_prefix(k));
     let deployment = arg("ostree=")
         .and_then(|p| fs::read_link(root.join(p.trim_start_matches('/'))).ok())
         .and_then(|l| Some(l.file_name()?.to_string_lossy().into_owned()));

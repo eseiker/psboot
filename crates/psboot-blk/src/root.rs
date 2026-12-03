@@ -111,7 +111,7 @@ fn sys() -> PathBuf {
 }
 
 fn ordered(mut v: Vec<String>) -> Vec<String> {
-    v.sort_by_key(|d| (d.starts_with("nvme"), d.clone()));
+    v.sort_by(|a, b| (a.starts_with("nvme"), a).cmp(&(b.starts_with("nvme"), b)));
     v
 }
 
@@ -132,11 +132,11 @@ impl Disks for Sysfs {
     }
 
     fn partition(&self, disk: &Path, n: u32) -> Option<PathBuf> {
-        let dir = sys().join(disk.file_name()?);
+        let (dir, n) = (sys().join(disk.file_name()?), n.to_string());
         fs::read_dir(dir)
             .ok()?
             .flatten()
-            .find(|c| fs::read_to_string(c.path().join("partition")).is_ok_and(|p| p.trim() == n.to_string()))
+            .find(|c| fs::read_to_string(c.path().join("partition")).is_ok_and(|p| p.trim() == n))
             .map(|c| Path::new("/dev").join(c.file_name()))
     }
 
@@ -165,6 +165,12 @@ mod tests {
         fn devices(&self) -> Vec<PathBuf> {
             vec![]
         }
+    }
+
+    #[test]
+    fn nvme_last() {
+        let v = ordered(["nvme0n1", "sda", "loop1", "nvme0n1p1", "mmcblk0"].map(String::from).to_vec());
+        assert_eq!(v, ["loop1", "mmcblk0", "sda", "nvme0n1", "nvme0n1p1"]);
     }
 
     #[test]

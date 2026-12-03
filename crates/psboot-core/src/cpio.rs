@@ -1,6 +1,6 @@
 //! newc cpio, as the kernel unpacks it: written for initrds, read for plugins.
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 
@@ -39,7 +39,9 @@ pub fn write<'a>(entries: impl IntoIterator<Item = Entry<'a>>) -> Vec<u8> {
         let name = e.name.trim_start_matches('/');
         let f = [ino, e.mode, 0, 0, 1, 0, e.data.len() as u32, 0, 0, e.rdev.0, e.rdev.1, name.len() as u32 + 1, 0];
         b.extend(b"070701");
-        f.iter().for_each(|x| b.extend(format!("{x:08x}").bytes()));
+        for x in f {
+            let _ = write!(b, "{x:08x}");
+        }
         b.extend(name.bytes());
         b.push(0);
         pad(&mut b);
