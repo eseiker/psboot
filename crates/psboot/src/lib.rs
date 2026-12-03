@@ -14,7 +14,6 @@ mod network;
 mod plugins;
 #[cfg(feature = "plugins")]
 mod so;
-#[cfg(feature = "commands")]
 mod typed;
 #[cfg(feature = "uefi")]
 mod uefi;
@@ -344,7 +343,7 @@ fn scan() -> Vec<Root> {
 
 enum Pick {
     Entry(PathBuf, String),
-    /// The same, its kernel arguments to change first.
+    /// The same, to change first.
     Edit(PathBuf, String),
     Item(&'static dyn Plugin, Place, usize),
     Again,
@@ -481,22 +480,20 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
                         break;
                     }
                 }
-                Pick::Item(p, place, n) => {
-                    match p.picked(place, n) {
-                        Picked::Roots(r) => roots.extend(r),
-                        Picked::Rescan => {
-                            let others: Vec<_> = roots.into_iter().filter(|r| r.dev.is_dir()).collect();
-                            roots = scan();
-                            roots.extend(others);
-                        }
-                        Picked::Nothing => {}
+                Pick::Item(p, place, n) => match p.picked(place, n) {
+                    Picked::Roots(r) => roots.extend(r),
+                    Picked::Rescan => {
+                        let others: Vec<_> = roots.into_iter().filter(|r| r.dev.is_dir()).collect();
+                        roots = scan();
+                        roots.extend(others);
                     }
-                    // What the command line's `set` changed.
-                    o = opts();
-                    want = o.entry.clone().unwrap_or_else(|| "1".into());
-                }
+                    Picked::Nothing => {}
+                },
                 Pick::Again => {}
             }
+            // What the command line's `set` changed.
+            o = opts();
+            want = o.entry.clone().unwrap_or_else(|| "1".into());
             secs = None;
         }
     }
@@ -508,20 +505,20 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
 
     let list = bls::entries();
     let (conf, e) = bls::pick(&list, &want).unwrap_or_else(|e| fail(format!("{e} on {}", dev.display())));
-    for p in self::plugins() {
-        p.fetch(&dev, &bls::entry_files(e)).unwrap_or_else(|e| fail(e));
-    }
-    let (kernel, initrd, own) = match bls::uki_file(e).filter(|_| kexec::locked_down()) {
-        Some(u) => signed(&u).map(|(k, i, own)| (k, i, own.unwrap_or_else(|| bls::options(e)))),
-        None => bls::boot_files(conf, e).map(|(k, i)| (k, i, bls::options(e))),
-    }
-    .unwrap_or_else(|e| fail(e));
-    let (options, extra) = match edited {
-        Some(a) => {
-            log!("kernel arguments as edited: {}", a.join(" "));
-            (a, vec![])
+    let (kernel, initrd, options, extra) = match edited {
+        Some((kernel, initrd, options)) => (kernel, initrd, options, vec![]),
+        None => {
+            for p in self::plugins() {
+                p.fetch(&dev, &bls::entry_files(e)).unwrap_or_else(|e| fail(e));
+            }
+            let (kernel, initrd, own) = match bls::uki_file(e).filter(|_| kexec::locked_down()) {
+                Some(u) => signed(&u).map(|(k, i, own)| (k, i, own.unwrap_or_else(|| bls::options(e)))),
+                None => bls::boot_files(conf, e).map(|(k, i)| (k, i, bls::options(e))),
+            }
+            .unwrap_or_else(|e| fail(e));
+            let (options, extra) = arguments(&o, &args, &dev, own);
+            (kernel, initrd, options, extra)
         }
-        None => arguments(&o, &args, &dev, own),
     };
     let spec = roots.iter().find(|r| r.dev == dev).map_or_else(|| dev.display().to_string(), |r| r.spec.clone());
     let (id, title) = (bls::entry_id(conf, e), bls::title(conf, e));
@@ -595,22 +592,75 @@ fn arguments(o: &Opts, args: &[String], dev: &Path, mut options: Vec<String>) ->
     (options, extra)
 }
 
-/// The kernel arguments entry `want` on `dev` would boot with, as changed on the screen; None to go back.
-fn edit(o: &Opts, args: &[String], dev: &Path, want: &str) -> Option<Vec<String>> {
+/// An entry as GRUB's editor shows one, a command a line: `word` (linux, or uki for a unified kernel image)
+/// with the first of `files` and the arguments it would boot with (`now`), and initrd with the next. The files
+/// are the entry's (`bls::entry_files`), shown where they are on the root on /mnt; as the entry names them
+/// when they are yet to be fetched.
+fn entry_lines(word: &str, files: &[String], now: &str) -> Vec<String> {
+    let path = |p: &String| match bls::resolve(p) {
+        Some(f) => format!("/{}", f.strip_prefix(MNT).unwrap_or(&f).display()),
+        None => format!("/{}", p.trim_start_matches('/')),
+    };
+    let mut lines: Vec<String> = files.first().map(|f| format!("{word} {} {now}", path(f))).into_iter().collect();
+    lines.extend(files.iter().skip(1).map(|f| format!("initrd {}", path(f))));
+    lines
+}
+
+/// Entry `want` on `dev` as changed in its editor, for this boot: the kernel, its initramfs and its arguments;
+/// None to go back to the menu. Under Secure Boot there is nothing to change.
+fn edit(o: &Opts, args: &[String], dev: &Path, want: &str) -> Option<(PathBuf, PathBuf, Vec<String>)> {
+    if kexec::locked_down() {
+        log!("{}", typed::REFUSED);
+        return None;
+    }
     if let Err(e) = mount(dev) {
         log!("cannot mount {}: {e}", dev.display());
         return None;
     }
     let list = bls::entries();
-    let now = bls::pick(&list, want)
-        .ok()
-        .map(|(c, e)| (bls::title(c, e), arguments(o, args, dev, bls::options(e)).0.join(" ")));
+    let found = bls::pick(&list, want).ok().map(|(c, e)| {
+        let word = if bls::value(&e.linux).is_empty() { "uki" } else { "linux" };
+        let now = arguments(o, args, dev, bls::options(e)).0.join(" ");
+        (bls::title(c, e), entry_lines(word, &bls::entry_files(e), &now))
+    });
+    let Some((title, mut lines)) = found else {
+        disk::umount(c"/mnt");
+        return None;
+    };
+    log!("editing {title}");
+    let commands = plugins().iter().find(|p| p.name() == "commands");
+    let mut note = "For this boot only".to_string();
+    let files = loop {
+        let complete = |before: &str| typed::complete(before, Path::new(MNT));
+        match ui::edit_entry(self::title(), &title, &note, &lines, commands.is_some(), &complete) {
+            ui::Edited::Boot(l) => {
+                lines = l;
+                let fetched = plugins().iter().try_for_each(|p| p.fetch(dev, &typed::named(&lines)));
+                match fetched.and_then(|()| typed::lines(Some(dev.into()), &lines, kexec::locked_down())) {
+                    Ok(files) => break Some(files),
+                    Err(e) => note = e,
+                }
+            }
+            // The command line has /mnt for its own root.
+            ui::Edited::Shell(l) => {
+                lines = l;
+                disk::umount(c"/mnt");
+                if let Some(p) = commands {
+                    p.picked(Place::Advanced, 0);
+                }
+                if let Err(e) = mount(dev) {
+                    log!("cannot mount {}: {e}", dev.display());
+                    return None;
+                }
+            }
+            ui::Edited::Back => break None,
+        }
+    };
     disk::umount(c"/mnt");
-    let (title, now) = now?;
-    log!("editing the kernel arguments of {title}");
-    let label = format!("Kernel arguments for {title}");
-    let typed = ui::edit(self::title(), &label, "For this boot only", &now)?;
-    Some(typed.split_whitespace().map(String::from).collect())
+    if files.is_some() {
+        log!("{title} as edited: {}", lines.join("; "));
+    }
+    files
 }
 
 /// The root's psboot/once ([`psboot_core::config::take_once`]): all its words join the command line for this

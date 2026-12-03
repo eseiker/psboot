@@ -391,6 +391,19 @@ pub const CONSOLE: &[Hint] = &[
     ("east", "Esc", "menu"),
 ];
 
+/// An entry's lines to change; with `shell`, the command line is a key away.
+pub fn entry_keys(shell: bool) -> Vec<Hint<'static>> {
+    let mut keys = vec![
+        ("south", "", "type"),
+        ("l1 r1", "← →", "move"),
+        ("select", "↑ ↓", "line"),
+        ("r2|start", "Ctrl-X", "boot"),
+    ];
+    keys.extend(shell.then_some(("", "Ctrl-C", "commands")));
+    keys.push(("east", "Esc", "discard"));
+    keys
+}
+
 /// `text` in rows of `max` wide.
 fn wrap(f: &mut Fonts, size: f32, text: &str, max: f32) -> Vec<String> {
     let mut rows = vec![];
@@ -537,6 +550,52 @@ pub fn console(
         field(c, f, t, x, y, bw, h, prompt, text, at);
     }
     (per, osk.map(|o| keyboard(c, f, cache, t, o, keys_top, unit)).unwrap_or_default())
+}
+
+/// An entry's `lines` to change, as GRUB's editor shows one: the line the caret is in (`at.0`, at char
+/// `at.1`) in a field, as many of the others as fit round it; `note` under them, and the keyboard on the
+/// screen with `osk`. Returns the keyboard's keys' boxes.
+pub fn entry(
+    c: &mut Canvas,
+    f: &mut Fonts,
+    cache: &mut Cache,
+    t: &Theme,
+    title: &str,
+    head: &str,
+    lines: &[String],
+    at: (usize, usize),
+    note: &str,
+    osk: Option<&Osk>,
+    keys: &[Hint],
+) -> Vec<(f32, f32, f32, f32)> {
+    let s = c.h as f32 / 1080.0;
+    let mid = c.w as f32 / 2.0;
+    let bw = (1500.0 * s).min(c.w as f32 * 0.9);
+    let x = mid - bw / 2.0;
+    cache.background(c, t);
+    centre(c, f, true, 34.0 * s, mid, 80.0 * s, t.text, title, bw);
+    centre(c, f, false, 26.0 * s, mid, 128.0 * s, t.dim, head, bw);
+    let foot = c.h as f32 - 48.0 * s;
+    hints(c, f, t, cache.pad.as_ref(), mid, foot, s, keys);
+    // From the bottom: the keyboard, the note over it, the lines in what is left.
+    let unit = (bw / osk::WIDTH).min(64.0 * s);
+    let keys_top = foot - 56.0 * s - if osk.is_some() { osk::HEIGHT as f32 * unit } else { 0.0 };
+    centre(c, f, false, 24.0 * s, mid, keys_top - 28.0 * s, t.dim, note, bw);
+    let (h, step, top) = (56.0 * s, 66.0 * s, 170.0 * s);
+    let room = (((keys_top - 70.0 * s - top) / step) as usize).max(1);
+    let first = at.0.saturating_sub(room - 1).min(lines.len().saturating_sub(room));
+    // As the field has its text.
+    let (u, size) = (h / 72.0, 34.0 * h / 72.0);
+    for (i, l) in lines.iter().enumerate().skip(first).take(room) {
+        let y = top + step * (i - first) as f32;
+        if i == at.0 {
+            field(c, f, t, x, y, bw, h, "", l, at.1);
+        } else {
+            let l = f.fit(false, size, l, bw - 60.0 * u);
+            f.text(c, false, size, x + 32.0 * u, y + h / 2.0 + 12.0 * u, t.dim, &l);
+        }
+    }
+    osk.map(|o| keyboard(c, f, cache, t, o, keys_top, unit)).unwrap_or_default()
 }
 
 /// What is being typed (a passphrase as dots), and a keyboard on the screen
@@ -695,6 +754,50 @@ mod tests {
         keep(&c, ".console");
         // More rows back than there are.
         console(&mut c, &mut f, &mut cache, &t, "psboot", &said[..2], 9, None, None, CONSOLE);
+    }
+
+    #[test]
+    fn entry_picture() {
+        let (mut c, mut f, mut cache, t) = (Canvas::new(1920, 1080), Fonts::new(), Cache::default(), theme());
+        let mut lines = vec![
+            format!("linux /boot/vmlinuz-6.17.9 root=UUID=1234 rw quiet {}", "console=tty0 ".repeat(12)),
+            "initrd /boot/initramfs-6.17.9.img".to_string(),
+        ];
+        let (osk, keys) = (Osk::default(), entry_keys(true));
+        assert_eq!((keys.len(), entry_keys(false).len()), (6, 5));
+        let none = entry(&mut c, &mut f, &mut cache, &t, "psboot", "Fedora Linux 43", &lines, (1, 6), "", None, &keys);
+        assert!(none.is_empty());
+        // More lines than fit over the keyboard, the caret in the last one.
+        lines.extend((0..20).map(|i| format!("line {i}")));
+        let note = "For this boot only";
+        let boxes = entry(
+            &mut c,
+            &mut f,
+            &mut cache,
+            &t,
+            "psboot",
+            "Fedora Linux 43",
+            &lines,
+            (21, 3),
+            note,
+            Some(&osk),
+            &keys,
+        );
+        assert_eq!(boxes.len(), osk.caps().len());
+        entry(
+            &mut c,
+            &mut f,
+            &mut cache,
+            &t,
+            "psboot",
+            "Fedora Linux 43",
+            &lines[..2],
+            (0, 40),
+            note,
+            Some(&osk),
+            &keys,
+        );
+        keep(&c, ".entry");
     }
 
     #[test]

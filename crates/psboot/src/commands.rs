@@ -59,8 +59,11 @@ const KEYS: &str = "The line is edited with GRUB's keys: Ctrl-a and Ctrl-e to it
 it, Ctrl-d and Ctrl-h delete, Ctrl-k, Ctrl-u and Ctrl-w cut and Ctrl-y puts back; Ctrl-p and Ctrl-n are Up and \
 Down, PageUp and PageDown scroll.
 
+In the menu, e edits an entry as these commands: its linux and initrd lines, or its uki line; there Ctrl-x or F10 \
+boots it, Ctrl-c or F2 comes here, and Esc leaves it.
+
 Under Secure Boot linux, initrd, uki, boot and insmod are refused, and set takes psboot's options only: only \
-the menu's entries boot, as they are.";
+the menu's entries boot, as they are, and there is no editor.";
 
 /// psboot's options, which `set` gives `psboot.`.
 const OPTIONS: &[&str] = &["root", "entry", "menu", "wait", "shell", "url", "uefi", "handoff", "theme", "ui"];

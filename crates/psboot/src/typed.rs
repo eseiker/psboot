@@ -1,5 +1,5 @@
-//! What is typed to boot: GRUB's `linux` and `initrd`, and `uki` for a unified kernel image, their files on
-//! the root mounted on /mnt. Under Secure Boot none of it is taken.
+//! What is typed to boot, at the command line or in an entry's editor: GRUB's `linux` and `initrd`, and `uki`
+//! for a unified kernel image, their files on the root mounted on /mnt. Under Secure Boot none of it is taken.
 use psboot_core::{MNT, cpio, uki};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -74,6 +74,25 @@ impl Typed {
     }
 }
 
+/// What an entry's lines boot, as its editor has them, each one of the commands here, their files on `root`.
+pub(crate) fn lines(
+    root: Option<PathBuf>,
+    lines: &[String],
+    locked: bool,
+) -> Result<(PathBuf, PathBuf, Vec<String>), String> {
+    let mut t = Typed { root, ..Default::default() };
+    for l in lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+        let (word, rest) = l.split_once(char::is_whitespace).map_or((l, ""), |(w, r)| (w, r.trim()));
+        t.command(word, rest, locked).ok_or_else(|| format!("{word}: only linux, initrd and uki here"))??;
+    }
+    t.files(locked)
+}
+
+/// The files an entry's lines name, as a plugin's `fetch` takes them.
+pub(crate) fn named(lines: &[String]) -> Vec<String> {
+    lines.iter().filter_map(|l| l.split_whitespace().nth(1)).map(String::from).collect()
+}
+
 /// Tab in a line of one of the commands here: the commands, then the file after one, on `root`.
 pub(crate) fn complete(before: &str, root: &Path) -> Vec<String> {
     match before.split_once(char::is_whitespace) {
@@ -145,6 +164,27 @@ mod tests {
         assert_eq!(t.command("linux", &k, false), Some(Ok(())));
         assert_eq!(t.command("initrd", &k, false), Some(Ok(())));
         assert_eq!(t.files(true), Err(REFUSED.into()));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn edited_lines() {
+        let d = dir("lines");
+        let (k, i) = (d.join("boot/vmlinuz-2"), d.join("boot/initrd.img"));
+        let entry = [format!(" linux {}  quiet rw", k.display()), String::new(), format!("initrd {}", i.display())];
+        assert_eq!(named(&entry), [k.display().to_string(), i.display().to_string()]);
+        assert_eq!(lines(None, &entry, false), Ok((k, i, vec!["quiet".to_string(), "rw".into()])));
+        for (bad, why) in [
+            ("insmod evil", "insmod: only linux, initrd and uki here"),
+            ("linux /no/kernel", "/no/kernel: no such file"),
+            ("initrd", "initrd <file>"),
+        ] {
+            assert_eq!(lines(None, &[entry[0].clone(), bad.into()], false), Err(why.into()));
+        }
+        assert_eq!(lines(None, &[], false), Err("no linux yet".into()));
+        // Under Secure Boot an edited entry does not boot, whatever its lines.
+        assert_eq!(lines(None, &entry, true), Err(REFUSED.into()));
+        assert_eq!(lines(None, &[], true), Err(REFUSED.into()));
         fs::remove_dir_all(d).unwrap();
     }
 

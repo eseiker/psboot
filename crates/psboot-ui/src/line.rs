@@ -301,6 +301,81 @@ impl Line {
     }
 }
 
+/// Lines edited as one text, as GRUB's editor of a menu entry has them: the caret goes from one to another,
+/// Enter cuts a line in two, and deleting at an end of one joins two.
+#[derive(Clone, Debug)]
+pub struct Lines {
+    lines: Vec<String>,
+    /// The line the caret is in, and that line as it is typed.
+    cur: usize,
+    line: Line,
+}
+
+impl Lines {
+    /// The caret after the first line.
+    pub fn new(lines: &[String]) -> Lines {
+        let lines = if lines.is_empty() { vec![String::new()] } else { lines.to_vec() };
+        Lines { line: Line::new(&lines[0]), lines, cur: 0 }
+    }
+
+    /// Every line as it is now.
+    pub fn text(&self) -> Vec<String> {
+        let mut lines = self.lines.clone();
+        lines[self.cur] = self.line.text();
+        lines
+    }
+
+    /// The line the caret is in, and the char it is at.
+    pub fn at(&self) -> (usize, usize) {
+        (self.cur, self.line.at())
+    }
+
+    /// The line the caret is in, for Tab.
+    pub fn line(&mut self) -> &mut Line {
+        &mut self.line
+    }
+
+    /// The caret to line `to`, at char `at` or after its last.
+    fn go(&mut self, to: usize, at: usize) {
+        self.lines[self.cur] = self.line.text();
+        self.cur = to;
+        self.line.set(&self.lines[to], at);
+    }
+
+    /// Does what `k` does to the text; false for a key that is not its own. PageUp and PageDown are the line
+    /// before and after, round: a pad has one button for it.
+    pub fn key(&mut self, k: Key) -> bool {
+        let (n, cur, at) = (self.lines.len(), self.cur, self.line.at());
+        let (first, last) = (cur == 0, cur + 1 == n);
+        match k {
+            Key::Up if !first => self.go(cur - 1, at),
+            Key::Down if !last => self.go(cur + 1, at),
+            Key::Up | Key::Down => {}
+            Key::PageUp => self.go((cur + n - 1) % n, usize::MAX),
+            Key::PageDown => self.go((cur + 1) % n, usize::MAX),
+            Key::Left if at == 0 && !first => self.go(cur - 1, usize::MAX),
+            Key::Right if self.line.at_end() && !last => self.go(cur + 1, 0),
+            Key::Enter => {
+                let rest = self.line.split();
+                self.lines.insert(cur + 1, rest);
+                self.go(cur + 1, 0);
+            }
+            Key::Backspace if at == 0 && !first => {
+                self.lines.remove(cur);
+                self.cur -= 1;
+                let before = &self.lines[self.cur];
+                self.line.set(&format!("{before}{}", self.line.text()), before.chars().count());
+            }
+            Key::Delete | Key::KillEnd if self.line.at_end() && !last => {
+                let next = self.lines.remove(cur + 1);
+                self.line.set(&format!("{}{next}", self.line.text()), at);
+            }
+            k => return self.line.key(k),
+        }
+        true
+    }
+}
+
 /// What Tab found, to show: each without the directories before its name.
 pub fn names(found: &[String]) -> String {
     let name = |f: &String| f[f.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1)..].to_string();
@@ -590,6 +665,61 @@ mod tests {
         l.complete(&found(&["/boot/"]));
         assert_eq!(l.text(), "cd /boot/");
         assert_eq!(names(&found(&["/boot/efi/", "/boot/loader/", "/", "help"])), "efi/  loader/  /  help");
+    }
+
+    #[test]
+    fn lines() {
+        let entry = ["linux /vmlinuz rw".to_string(), "initrd /initrd.img".into()];
+        let mut l = Lines::new(&entry);
+        assert_eq!((l.at(), l.text()), ((0, 17), entry.to_vec()));
+        // Up and Down keep the column where the line is long enough, and stop at the first and last line.
+        for (k, at) in [
+            (Key::Up, (0, 17)),
+            (Key::Down, (1, 17)),
+            (Key::End, (1, 18)),
+            (Key::Down, (1, 18)),
+            (Key::Up, (0, 17)),
+            (Key::Right, (1, 0)),
+            (Key::Left, (0, 17)),
+            (Key::PageUp, (1, 18)),
+            (Key::PageDown, (0, 17)),
+            (Key::PageDown, (1, 18)),
+        ] {
+            assert!(l.key(k));
+            assert_eq!(l.at(), at, "{k:?}");
+        }
+        // Enter cuts the line at the caret; Backspace at the start of one and Delete at the end join two.
+        l.key(Key::WordLeft);
+        l.key(Key::Enter);
+        assert_eq!((l.at(), l.text()), ((2, 0), vec![entry[0].clone(), "initrd ".into(), "/initrd.img".into()]));
+        l.key(Key::Backspace);
+        assert_eq!((l.at(), l.text()), ((1, 7), entry.to_vec()));
+        l.key(Key::Home);
+        l.key(Key::Backspace);
+        assert_eq!((l.at(), l.text()), ((0, 17), vec!["linux /vmlinuz rwinitrd /initrd.img".to_string()]));
+        l.key(Key::Enter);
+        l.key(Key::Up);
+        l.key(Key::End);
+        for k in [Key::Delete, Key::Enter, Key::Left, Key::KillEnd] {
+            l.key(k);
+            assert_eq!(l.text().concat(), "linux /vmlinuz rwinitrd /initrd.img", "{k:?}");
+        }
+        assert_eq!(l.at(), (0, 17));
+        // The line's own keys, what was cut going from one line to another; the others are not its own.
+        l.key(Key::KillWord);
+        typed(l.line(), "quiet");
+        l.key(Key::Enter);
+        l.key(Key::Yank);
+        assert_eq!(l.text(), ["linux /vmlinuz quiet", "rwinitrd /initrd.img"]);
+        for k in [Key::Tab, Key::Esc, Key::Boot, Key::Shell] {
+            assert!(!l.key(k), "{k:?}");
+        }
+        // Nothing to edit is one empty line; at the ends, the keys that join do nothing.
+        let mut none = Lines::new(&[]);
+        for k in [Key::Backspace, Key::Delete, Key::KillEnd, Key::Left, Key::Right, Key::Up, Key::PageDown] {
+            assert!(none.key(k));
+        }
+        assert_eq!((none.at(), none.text()), ((0, 0), vec![String::new()]));
     }
 
     #[test]

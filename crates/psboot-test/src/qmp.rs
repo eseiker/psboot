@@ -39,7 +39,9 @@ impl Qmp {
         }
     }
 
-    pub fn key(&mut self, qcode: &str) -> Result {
-        self.cmd("send-key", json!({"keys": [{"type": "qcode", "data": qcode}]})).map(drop)
+    /// A key by QEMU's name for it, or several held together: ctrl-x.
+    pub fn key(&mut self, qcodes: &str) -> Result {
+        let keys: Vec<Value> = qcodes.split('-').map(|k| json!({"type": "qcode", "data": k})).collect();
+        self.cmd("send-key", json!({"keys": keys})).map(drop)
     }
 }

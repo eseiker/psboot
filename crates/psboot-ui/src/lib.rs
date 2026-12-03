@@ -27,7 +27,7 @@ mod pointer;
 pub mod theme;
 mod typing;
 
-pub use typing::{Console, ask, ask_text, edit};
+pub use typing::{Console, Edited, ask, ask_text, edit, edit_entry};
 
 const TTY: &str = "/dev/tty0";
 const KDFONTOP: libc::Ioctl = 0x4b72;
@@ -363,6 +363,14 @@ impl Inputs {
     }
 }
 
+/// A key, and the pad's button at `place` when it has one.
+fn or(pad: Option<&pad::Profile>, key: &str, place: &str) -> String {
+    match pad.map(|p| p.name(place)).filter(|n| !n.is_empty()) {
+        Some(n) => format!("{key} or {n}"),
+        None => key.to_string(),
+    }
+}
+
 fn draw(
     tty: &mut File,
     pad: Option<&pad::Profile>,
@@ -386,10 +394,7 @@ fn draw(
         s += &format!("  {mark}{line}\x1b[0m\x1b[K\n");
     }
     s += "\x1b[K\n";
-    let or = |key: &str, place: &str| match pad.map(|p| p.name(place)).filter(|n| !n.is_empty()) {
-        Some(n) => format!("{key} or {n}"),
-        None => key.to_string(),
-    };
+    let or = |key: &str, place: &str| or(pad, key, place);
     let keys = if back {
         format!("Arrows: choose   {}: pick   {}: back", or("Enter", "south"), or("Esc", "east"))
     } else {
@@ -587,6 +592,44 @@ impl Out {
                 let (t, at) = typed.unwrap_or_default();
                 let typed = caret(t, at, size(&self.tty).1.saturating_sub(4));
                 let s = format!("\x1b[H\x1b[J\n  {title}\n\n  {label}\n\n  {typed}\n\n  {note}\n").replace('•', "*");
+                let _ = self.tty.write_all(s.as_bytes());
+            }
+        }
+    }
+
+    /// An entry's `lines` to change, the caret in line `at.0` at char `at.1`; `shell`: the command line is
+    /// a key away.
+    fn entry(
+        &mut self,
+        title: &str,
+        head: &str,
+        lines: &[String],
+        at: (usize, usize),
+        note: &str,
+        osk: Option<&Osk>,
+        cur: &Cursor,
+        shell: bool,
+    ) {
+        match &mut self.pic {
+            Some(p) => {
+                let (c, f, cache, t) = (&mut p.base, &mut p.f, &mut p.cache, &p.theme);
+                p.keys = look::entry(c, f, cache, t, title, head, lines, at, note, osk, &look::entry_keys(shell));
+                self.point(cur);
+            }
+            None => {
+                let (rows, cols) = size(&self.tty);
+                let (w, room) = (cols.saturating_sub(4), rows.saturating_sub(10).max(1));
+                let first = at.0.saturating_sub(room - 1).min(lines.len().saturating_sub(room));
+                let mut s = format!("\x1b[H\x1b[?25l\n  {title}: {head}\x1b[K\n\x1b[K\n");
+                for (i, l) in lines.iter().enumerate().skip(first).take(room) {
+                    let l = if i == at.0 { caret(l, at.1, w) } else { line::window(l, 0, w).0 };
+                    s += &format!("  {l}\x1b[K\n");
+                }
+                let (boot, back) = (or(self.pad.as_ref(), "Ctrl-x", "r2|start"), or(self.pad.as_ref(), "Esc", "east"));
+                let commands = if shell { "   Ctrl-c: commands" } else { "" };
+                let keys = format!("Up, Down: line   {boot}: boot{commands}   {back}: discard");
+                let fit = |s: &str| s.chars().take(w).collect::<String>();
+                s += &format!("\x1b[K\n  {}\x1b[K\n\x1b[K\n  {}\x1b[K\n\x1b[J", fit(&keys), fit(note));
                 let _ = self.tty.write_all(s.as_bytes());
             }
         }

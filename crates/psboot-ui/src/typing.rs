@@ -1,9 +1,9 @@
 //! Text typed in the menu, through one line editor ([`crate::line`]): on the screen from a keyboard, a pad's
 //! buttons and the keyboard on the screen; on the serial console from a terminal's keys.
-use crate::line::{self, Decoder, History, Key, Line};
+use crate::line::{self, Decoder, History, Key, Line, Lines};
 use crate::osk::{Osk, Press};
 use crate::pointer::{Act, Cursor};
-use crate::{Inputs, Out, QUIET, Raw, TTY, connected, look, pad, quiet, size};
+use crate::{Inputs, Out, QUIET, Raw, TTY, Term, connected, look, pad, quiet, serial, size};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -34,9 +34,10 @@ struct Keys {
 }
 
 impl Keys {
-    fn new(out: &Out) -> Keys {
+    /// `term`: the serial console's keys too.
+    fn new(out: &Out, term: Option<Term>) -> Keys {
         Keys {
-            inputs: Inputs::new(None),
+            inputs: Inputs::new(term),
             cur: out.cursor(),
             osk: Osk::default(),
             shift: false,
@@ -104,6 +105,9 @@ impl Keys {
                 }
             }
         }
+        let typed = self.inputs.term();
+        self.shown &= typed.is_empty();
+        keys.extend(typed);
         if press {
             dirty = true;
             match self.osk.press() {
@@ -152,7 +156,7 @@ fn screen() -> Option<File> {
 fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool, text: &str) -> Option<String> {
     const PAD: Pad = Pad { l1: Key::Left, r1: Key::Right, select: None, done: Key::Enter };
     let mut out = Out::open(tty);
-    let mut keys = Keys::new(&out);
+    let mut keys = Keys::new(&out, None);
     let (mut line, mut dirty) = (Line::new(text), true);
     let done = 'ask: loop {
         if dirty {
@@ -174,6 +178,68 @@ fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool, text
         }
     };
     out.done();
+    done
+}
+
+/// How an entry's editor was left.
+pub enum Edited {
+    /// These lines are to boot.
+    Boot(Vec<String>),
+    /// The command line was asked for; the lines as they were left.
+    Shell(Vec<String>),
+    Back,
+}
+
+/// An entry to change as GRUB's editor shows one, a command a line, starting as `lines`: on the screen when
+/// there is one, else on the serial console. Up and Down go from line to line, Tab completes the word before
+/// the caret to what `complete` finds for the line up to there, Ctrl-x or F10 boots, Ctrl-c or F2 asks for the
+/// command line when there is one (`shell`), Esc leaves it all. `note` is under the lines until Tab has more
+/// than one word to show there.
+pub fn edit_entry(
+    title: &str,
+    head: &str,
+    note: &str,
+    lines: &[String],
+    shell: bool,
+    complete: &dyn Fn(&str) -> Vec<String>,
+) -> Edited {
+    const PAD: Pad = Pad { l1: Key::Left, r1: Key::Right, select: Some(Key::PageDown), done: Key::Boot };
+    let on_screen = connected();
+    let open = |p| OpenOptions::new().write(true).open(p);
+    let Ok(tty) = (if on_screen { open(TTY).or_else(|_| open("/dev/console")) } else { open("/dev/console") }) else {
+        return Edited::Back;
+    };
+    let was = QUIET.load(Ordering::Relaxed);
+    quiet(true);
+    let mut out = if on_screen { Out::open(tty) } else { Out::text(tty) };
+    let mut keys = Keys::new(&out, serial().then(Term::open).flatten());
+    let mut lines = Lines::new(lines);
+    let (mut note, mut dirty) = (note.to_string(), true);
+    let done = 'edit: loop {
+        if dirty {
+            let osk = keys.shown.then_some(&keys.osk);
+            out.entry(title, head, &lines.text(), lines.at(), &note, osk, &keys.cur, shell);
+        }
+        let (typed, moved) = keys.read(&mut out, &PAD);
+        dirty = moved || !typed.is_empty();
+        for k in typed {
+            match k {
+                Key::Boot => break 'edit Edited::Boot(lines.text()),
+                Key::Shell if shell => break 'edit Edited::Shell(lines.text()),
+                Key::Esc => break 'edit Edited::Back,
+                Key::Tab => {
+                    let line = lines.line();
+                    let found = line.complete(&complete(&line.before()));
+                    if !found.is_empty() {
+                        note = line::names(&found);
+                    }
+                }
+                k => drop(lines.key(k)),
+            }
+        }
+    };
+    out.done();
+    quiet(was);
     done
 }
 
@@ -321,7 +387,7 @@ impl Console {
             let was = QUIET.load(Ordering::Relaxed);
             quiet(true);
             let out = Out::open(tty);
-            let keys = Keys::new(&out);
+            let keys = Keys::new(&out, None);
             (out, keys, was)
         });
         let prompt = format!("{}> ", psboot_core::name());

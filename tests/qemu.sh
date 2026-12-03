@@ -490,8 +490,9 @@ if [ "$ARCH" != aarch64 ]; then
         run fb "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
     said fb | grep -aqE 'psboot: \$ lsmod.?$' && [ "$(said fb | grep -acE 'psboot: \$ uname.?$')" = 2 ] ||
         { echo "fb: no commands, completed and brought back"; grep -a 'psboot: \$' "$OUT/fb.log"; exit 1; }
-    # E edits the entry's kernel arguments: some at the start, some at the end.
-    KEYS=e STEPS="psboot: editing the kernel arguments:home,=psboot-test.first=1 ,end,= psboot-test.edited=1,ret" \
+    # E edits the entry as GRUB shows one, the caret after its linux line: an argument after the kernel's path, to the
+    # initrd line and back, another at the end, and Ctrl-x boots it.
+    KEYS=e STEPS="psboot: editing :home,ctrl-right,ctrl-right,= psboot-test.first=1,down,up,end,= psboot-test.edited=1,ctrl-x" \
         run kms "PSBOOT-QEMU-FINAL psboot-test.first=1 .*psboot-test=final.* psboot-test.edited=1" \
         "psboot.root=LABEL=kroot psboot.ui=kms"
     # Any entry but the highlighted one; the theme from the ESP, whose tile it looks for.
@@ -613,12 +614,14 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
         grep -aq "Booting /\\\\EFI\\\\BOOT\\\\$BOOTEFI" "$OUT/bios-pc.log" &&
             [ "$(grep -acE "efi: EFI v.* by Das U-Boot" "$OUT/bios-pc.log")" -ge 2 ] || { echo "bios-pc: not booted through U-Boot from the ESP"; exit 1; }
     fi
-    # C takes commands and shows their output; sh opens the shell, and leaving it goes back to the menu,
+    # E edits the entry on the serial console too: Ctrl-c is the command line, whose exit comes back to the editor,
+    # and Esc leaves it for the menu. C takes commands and shows their output; sh opens the shell, and leaving it goes back to the menu,
     # without a countdown now; there set and save (completed by Tab) write psboot/config (the net run below boots
     # with it), and GRUB's commands boot the kernel typed: after root, Up brings its line back, Ctrl-a and Ctrl-k
     # empty it, and ls shows the root among the disks. SERIAL_KEYS: keys, then the text to wait for and the keys,
     # and so on.
-    SERIAL_KEYS="c|Command|echo psboot \$((6 * 7))\\n|psboot 42|sh\\n|dropping|exit\\n|Arrows:|c|Command|"
+    SERIAL_KEYS="e|psboot: editing |\\x03|Command|exit\\n|: discard|\\x1b|Arrows:|"
+    SERIAL_KEYS+="c|Command|echo psboot \$((6 * 7))\\n|psboot 42|sh\\n|dropping|exit\\n|Arrows:|c|Command|"
     SERIAL_KEYS+="set wait=1 psboot-test.config=1\\n|psboot: \$ set|sav\\x09\\n|psboot: \$ save|"
     SERIAL_KEYS+="root LABEL=pcroot\\n|psboot: \$ root|\\x1b[A\\x01\\x0bls\\n|the root, on /mnt|"
     SERIAL_KEYS+="linux /boot/vmlinuz console=$CON psboot-test=typed\\n|"
