@@ -113,12 +113,12 @@ pub fn get(url: &str, out: &mut dyn Write, max: u64) -> io::Result<u64> {
     }
 }
 
-/// `url` into the file `to`; a partial one is removed.
-pub fn file(url: &str, to: &Path) -> io::Result<u64> {
+/// `url` into the file `to`, `max` bytes at most; a partial one is removed.
+pub fn file(url: &str, to: &Path, max: u64) -> io::Result<u64> {
     if let Some(d) = to.parent() {
         fs::create_dir_all(d)?;
     }
-    let r = get(url, &mut io::BufWriter::new(File::create(to)?), crate::http::room());
+    let r = get(url, &mut io::BufWriter::new(File::create(to)?), max);
     if r.is_err() {
         let _ = fs::remove_file(to);
     }

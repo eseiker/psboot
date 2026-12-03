@@ -173,19 +173,24 @@ fn pxe(i: &str, l: &net::Lease) -> Result<(String, String), String> {
     Ok((url, root))
 }
 
+/// How big a file in memory may be: half of what is free past 64 MiB.
+fn room() -> u64 {
+    psboot_core::meminfo("MemAvailable").map_or(1 << 30, |f| f.saturating_sub(64 << 20) / 2)
+}
+
 /// `url` into the file `to`, in memory: by HTTP, else by a plugin.
 fn file(url: &str, to: &Path) -> Result<u64, String> {
     if url.starts_with("http://") {
-        return http::file(url, to).map_err(|e| format!("{url}: {e}"));
+        return http::file(url, to, room()).map_err(|e| format!("{url}: {e}"));
     }
     if url.starts_with("tftp://") {
-        return tftp::file(url, to).map_err(|e| format!("{url}: {e}"));
+        return tftp::file(url, to, room()).map_err(|e| format!("{url}: {e}"));
     }
     if let Some(d) = to.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
     #[cfg(feature = "plugins")]
-    if let Some(r) = crate::plugins::get(url, to, http::room()) {
+    if let Some(r) = crate::plugins::get(url, to, room()) {
         return r.map_err(|e| format!("{url}: {e}"));
     }
     Err(format!("{url}: no plugin takes it"))

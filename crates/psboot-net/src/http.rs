@@ -34,12 +34,6 @@ fn too_big() -> io::Error {
     io::Error::other("too big")
 }
 
-/// `MemAvailable` of /proc/meminfo, in bytes.
-fn available(meminfo: &str) -> Option<u64> {
-    let kb = meminfo.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.trim().strip_suffix("kB")?;
-    Some(kb.trim().parse::<u64>().ok()? * 1024)
-}
-
 /// `http://host[:port]/path` split up.
 pub fn parse(url: &str) -> io::Result<(String, u16, String)> {
     let rest = url.strip_prefix("http://").ok_or_else(|| io::Error::other(format!("{url}: only http://")))?;
@@ -146,23 +140,15 @@ fn unchunk(r: &mut impl BufRead, out: &mut dyn Write, max: u64) -> io::Result<u6
 pub fn text(url: &str) -> io::Result<String> {
     let mut b = vec![];
     get(url, &mut b, 1 << 20, Duration::from_secs(30))?;
-    let mut s = String::new();
-    (&b[..]).read_to_string(&mut s)?;
-    Ok(s)
+    String::from_utf8(b).map_err(io::Error::other)
 }
 
-/// How big a file in memory may be: half of what is free past 64 MiB.
-pub fn room() -> u64 {
-    let free = fs::read_to_string("/proc/meminfo").ok().and_then(|m| available(&m));
-    free.map_or(1 << 30, |f| f.saturating_sub(64 << 20) / 2)
-}
-
-/// `url` to the file `to`, which is in memory: [`room`] at most, within half an hour.
-pub fn file(url: &str, to: &Path) -> io::Result<u64> {
+/// `url` to the file `to`, which is in memory: `max` bytes at most, within half an hour.
+pub fn file(url: &str, to: &Path, max: u64) -> io::Result<u64> {
     if let Some(d) = to.parent() {
         fs::create_dir_all(d)?;
     }
-    get(url, &mut File::create(to)?, room(), Duration::from_secs(1800)).inspect_err(|_| {
+    get(url, &mut File::create(to)?, max, Duration::from_secs(1800)).inspect_err(|_| {
         let _ = fs::remove_file(to);
     })
 }
@@ -242,11 +228,5 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", l.local_addr().unwrap());
         assert!(super::get(&url, &mut vec![], 4, Duration::from_millis(50)).is_err());
-    }
-
-    #[test]
-    fn memory() {
-        assert_eq!(available("MemTotal: 9 kB\nMemAvailable:    2048 kB\n"), Some(2 << 20));
-        assert_eq!(available("MemTotal: 9 kB\n"), None);
     }
 }

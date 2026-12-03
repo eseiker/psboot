@@ -92,20 +92,6 @@ fn conf(known: &[Known]) -> String {
     s
 }
 
-/// Wireless interfaces nothing else has an address on.
-fn wireless() -> Vec<String> {
-    let mut v: Vec<String> = fs::read_dir("/sys/class/net")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().join("wireless").exists())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|i| !psboot_net::addressed(i))
-        .collect();
-    v.sort();
-    v
-}
-
 /// wpa_supplicant's control socket for an interface.
 struct Ctrl(UnixDatagram, PathBuf);
 
@@ -304,10 +290,10 @@ impl Wifi {
         }
         // Drivers load as the disks are scanned, and take a moment for their firmware.
         let end = Instant::now() + Duration::from_secs(3);
-        let mut links = wireless();
+        let mut links = psboot_net::wireless();
         while links.is_empty() && Instant::now() < end {
             sleep(Duration::from_millis(100));
-            links = wireless();
+            links = psboot_net::wireless();
         }
         fs::create_dir_all("/run").ok();
         let written = fs::OpenOptions::new()
