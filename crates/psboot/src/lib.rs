@@ -368,9 +368,20 @@ enum Pick {
     Again,
 }
 
-/// The plugins' items for `place`, each with its plugin and number.
-fn items(place: Place) -> Vec<(&'static dyn Plugin, usize, ui::Item)> {
-    plugins().iter().flat_map(|p| p.items(place).into_iter().enumerate().map(|(n, i)| (*p, n, i))).collect()
+/// A plugin's item in a part of the menu, and its number there.
+struct Found {
+    plugin: &'static dyn Plugin,
+    n: usize,
+    item: ui::Item,
+}
+
+/// The plugins' items for `place`.
+fn items(place: Place) -> Vec<Found> {
+    let of = |p: &&'static dyn Plugin| {
+        let plugin = *p;
+        p.items(place).into_iter().enumerate().map(move |(n, item)| Found { plugin, n, item })
+    };
+    plugins().iter().flat_map(of).collect()
 }
 
 /// A menu of the plugins' items for `place`.
@@ -379,9 +390,9 @@ fn submenu(place: Place) -> Pick {
     if found.is_empty() {
         return Pick::Again;
     }
-    let shown: Vec<ui::Item> = found.iter().map(|f| f.2.clone()).collect();
+    let shown: Vec<ui::Item> = found.iter().map(|f| f.item.clone()).collect();
     match ui::choose(ui::Menu { title: title(), entries: &shown, back: true, ..Default::default() }) {
-        ui::Choice::Boot(i) => Pick::Item(found[i].0, place, found[i].1),
+        ui::Choice::Boot(i) => Pick::Item(found[i].plugin, place, found[i].n),
         ui::Choice::Shell => shell(),
         _ => Pick::Again,
     }
@@ -412,7 +423,7 @@ fn menu(roots: &[Root], dev: &Path, secs: Option<u64>, picked: Option<usize>) ->
     }
     let entries = shown.len();
     let more = items(Place::Entries);
-    shown.extend(more.iter().map(|m| m.2.clone()));
+    shown.extend(more.iter().map(|m| m.item.clone()));
     if !items(Place::Advanced).is_empty() {
         let look = ui::Look::system("advanced", "Advanced", GRAY);
         shown.push(ui::Item {
@@ -426,7 +437,7 @@ fn menu(roots: &[Root], dev: &Path, secs: Option<u64>, picked: Option<usize>) ->
         let look = ui::Look::system("power", "Power", GRAY);
         let power = ui::Item { title: "Restart or shut down".into(), look, ..Default::default() };
         let off = (!items(Place::Power).is_empty()).then_some(power);
-        items(Place::Corner).into_iter().map(|c| c.2).chain(off).collect()
+        items(Place::Corner).into_iter().map(|c| c.item).chain(off).collect()
     };
     let default = roots.iter().take_while(|r| r.dev != dev).map(|r| r.entries.len()).sum::<usize>();
     let default = picked.unwrap_or(default);
@@ -452,12 +463,12 @@ fn menu(roots: &[Root], dev: &Path, secs: Option<u64>, picked: Option<usize>) ->
         ui::Choice::News(i, left) => Pick::More(late.into_inner(), (i < entries).then_some(i), left),
         // The icons of a second ago.
         ui::Choice::Tool(k) => match items(Place::Corner).get(k) {
-            Some(c) => Pick::Item(c.0, Place::Corner, c.1),
+            Some(c) => Pick::Item(c.plugin, Place::Corner, c.n),
             None => submenu(Place::Power),
         },
         ui::Choice::Boot(i) if i < entries => Pick::Entry(at[i].0.clone(), at[i].1.clone()),
         ui::Choice::Boot(i) => match more.get(i - entries) {
-            Some(m) => Pick::Item(m.0, Place::Entries, m.1),
+            Some(m) => Pick::Item(m.plugin, Place::Entries, m.n),
             None => {
                 log!("Advanced");
                 submenu(Place::Advanced)
