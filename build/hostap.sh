@@ -1,5 +1,5 @@
 #!/bin/bash
-# Static wpa_supplicant (the Wi-Fi addon's) and hostapd (its test's access
+# Static wpa_supplicant (the Wi-Fi plugin's) and hostapd (its test's access
 # point) from hostap's releases: nl80211 through libnl, OpenSSL for WPA2 and
 # WPA3 (SAE). Needs a compiler, pkg-config, and static libnl and OpenSSL
 # (Debian and Ubuntu: libnl-3-dev libnl-genl-3-dev libssl-dev, and libzstd-dev

@@ -1,7 +1,9 @@
-//! Signed addons: a `.psb` may end with an RSA (PKCS#1 v1.5, SHA-256) signature of the bytes before it, made with a
+//! Signed plugins: a `.psb` may end with an RSA (PKCS#1 v1.5, SHA-256) signature of the bytes before it, made with a
 //! Secure Boot key (`psboot-build sign`). Under lockdown psboot trusts the certificates in db and the MOK list, minus
-//! those in dbx and MokListX, which also revoke an addon by its SHA-256. The kernel checks the signature: psboot
+//! those in dbx and MokListX, which also revoke a plugin by its SHA-256. The kernel checks the signature: psboot
 //! puts the certificates in a keyring of its own, as the kernel's .platform one is not for userspace.
+pub mod pe;
+
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::ffi::CString;
 use std::fs;

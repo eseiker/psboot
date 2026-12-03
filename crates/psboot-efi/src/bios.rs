@@ -1,4 +1,4 @@
-//! A BIOS PC: the uefi addon's shim on the disk, started by boot code in its
+//! A BIOS PC: the uefi plugin's shim on the disk, started by boot code in its
 //! MBR (the shim's first 0x1b8 bytes, uefi/setup.S). U-Boot then boots the
 //! ESP's EFI/BOOT/BOOTX64.EFI.
 use psboot_blk::gpt;

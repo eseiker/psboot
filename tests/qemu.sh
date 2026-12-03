@@ -199,8 +199,8 @@ if [ -n "${OVMF_SB:-}" ]; then
     done
 fi
 # psboot/ on a file system that is not psboot's own: none of it is read.
-mkdir -p "$W/root/psboot/addons" "$W/root/psboot/themes/old"
-echo "file etc/psboot-test-old $W/final 644" | t cpio > "$W/root/psboot/addons/old.psb"
+mkdir -p "$W/root/psboot/plugins" "$W/root/psboot/themes/old"
+echo "file etc/psboot-test-old $W/final 644" | t cpio > "$W/root/psboot/plugins/old.psb"
 cp "$HERE/../themes/classic/theme.toml" "$W/root/psboot/themes/old/"
 echo psboot-test.old=1 > "$W/root/psboot/config"
 truncate -s 96M "$W/root.img"
@@ -231,8 +231,8 @@ mcopy -i "$W/esp.img" "$W/bootc.conf" ::/loader/entries/bootc_psboottest-1-0.con
 printf '%s\n' "dir etc 755" "dir etc/psboot 755" "dir etc/psboot/features 755" \
     "file etc/psboot/features/qemu $W/osrel 644" | t cpio | zstd -q > "$W/test.psb"
 echo "file lib/modules/0.0-other/x.ko $W/osrel 644" | t cpio > "$W/other.psb"
-mmd -i "$W/esp.img" ::/psboot ::/psboot/addons ::/psboot/themes ::/psboot/themes/classic
-mcopy -i "$W/esp.img" "$W/test.psb" "$W/other.psb" ::/psboot/addons/
+mmd -i "$W/esp.img" ::/psboot ::/psboot/plugins ::/psboot/themes ::/psboot/themes/classic
+mcopy -i "$W/esp.img" "$W/test.psb" "$W/other.psb" ::/psboot/plugins/
 # Under Secure Boot, one with a program loads signed with a key in db or the MOK list, and not unsigned.
 if [ -n "${OVMF_SB:-}" ]; then
     for k in signed unsigned; do
@@ -282,7 +282,7 @@ if [ -n "${CRYPT:-}" ]; then
 fi
 
 # psboot as a UKI on an ESP of its own (a GPT partition: the stub names it by its GUID), the firmware's
-# default boot file, an addon next to it and with SB=1 the two in psboot/addons; with SB=1 signed with the
+# default boot file, a plugin next to it and with SB=1 the two in psboot/plugins; with SB=1 signed with the
 # test's key. On STUB when given, with two of systemd-stub's addons, one signed (with SB) and one not.
 uefi_disk() { # <kernel arguments>
     local sign=() esp="$W/boot.img@@1M"
@@ -292,9 +292,9 @@ uefi_disk() { # <kernel arguments>
     truncate -s 162M "$W/boot.img"
     printf 'label: gpt\nstart=2048, size=327680, type=uefi\n' | sfdisk -q "$W/boot.img"
     mformat -i "$esp" -T 327680 -v PSBOOT ::
-    mmd -i "$esp" ::/EFI ::/EFI/BOOT ::/psboot ::/psboot/addons
+    mmd -i "$esp" ::/EFI ::/EFI/BOOT ::/psboot ::/psboot/plugins
     mcopy -i "$esp" "$W/test.psb" ::/EFI/BOOT/boot.psb
-    [ -z "${SB:-}" ] || mcopy -i "$esp" "$W/signed.psb" "$W/unsigned.psb" ::/psboot/addons/
+    [ -z "${SB:-}" ] || mcopy -i "$esp" "$W/signed.psb" "$W/unsigned.psb" ::/psboot/plugins/
     if [ -n "${STUB:-}" ]; then
         local a=/usr/lib/systemd/boot/efi/addon$EFI.efi.stub
         ukify build --stub $a --cmdline psboot-test.addon=signed "${sign[@]}" --output "$W/a.addon.efi" > /dev/null
@@ -343,10 +343,10 @@ bios_disk() { # <kernel arguments>
     dd if="$SYSLINUX/mbr/mbr.bin" of="$W/boot.img" bs=440 count=1 conv=notrunc status=none
 }
 
-# A PC's disk: GPT, a btrfs root partition with two entries and an addon.
+# A PC's disk: GPT, a btrfs root partition with two entries and a plugin.
 pc_disk() {
-    mkdir -p "$W/pc/boot/loader/entries" "$W/pc/psboot/addons"
-    cp "$PSBOOT_OUT/psboot-$ARCH-bt.psb" "$PSBOOT_OUT/psboot-$ARCH-net.psb" "$W/pc/psboot/addons/"
+    mkdir -p "$W/pc/boot/loader/entries" "$W/pc/psboot/plugins"
+    cp "$PSBOOT_OUT/psboot-$ARCH-bt.psb" "$PSBOOT_OUT/psboot-$ARCH-net.psb" "$W/pc/psboot/plugins/"
     cp "$VMLINUZ" "$W/pc/boot/vmlinuz"
     cp "$W/final.img" "$W/pc/boot/final.img"
     for v in 1 2; do
@@ -360,7 +360,7 @@ pc_disk() {
     dd if="$W/pcroot.img" of="$W/pc.img" bs=512 seek=2048 conv=notrunc status=none
 }
 
-# A BIOS PC's disk: the uefi addon's shim in a BIOS boot partition, which the
+# A BIOS PC's disk: the uefi plugin's shim in a BIOS boot partition, which the
 # MBR starts; U-Boot boots the ESP's psboot.efi, with the arguments from the MBR.
 bios_pc_disk() { # <kernel arguments>
     rm -f "$W/pcesp.img" "$W/biospc.img"
@@ -449,29 +449,29 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
     echo "$name: $(grep -oE "$want" "$W/serial" | tail -1)"
 }
 
-# With STUB, psboot's command line ends with what its addons add.
+# With STUB, psboot's command line ends with what the stub's addons add.
 addons() { # <name> <the end>
     [ -z "${STUB:-}" ] || grep -aqE "Command line: .*$2[[:space:]]*\$" "$OUT/$1.log" ||
         { echo "$1: not '$2' from the addons"; grep -a "Command line:" "$OUT/$1.log"; exit 1; }
 }
 
-# Nothing from the root's psboot/: an addon, a theme, config.
+# Nothing from the root's psboot/: a plugin, a theme, config.
 other() { # <name>
-    ! grep -aqE "psboot: addon old\.psb|psboot: themes: old|psboot-test\.old" "$OUT/$1.log" ||
-        { echo "$1: read what is not psboot's own"; grep -aE "psboot: (addon|themes)|psboot-test\.old" "$OUT/$1.log"; exit 1; }
+    ! grep -aqE "psboot: plugin old\.psb|psboot: themes: old|psboot-test\.old" "$OUT/$1.log" ||
+        { echo "$1: read what is not psboot's own"; grep -aE "psboot: (plugin|themes)|psboot-test\.old" "$OUT/$1.log"; exit 1; }
 }
 
 signed() { # <name>
-    grep -aqE "psboot: addon signed\.psb.?$" "$OUT/$1.log" && grep -aq "psboot: addon unsigned.psb left out" "$OUT/$1.log" ||
-        { echo "$1: not only the signed addon"; grep -a "psboot: addon" "$OUT/$1.log"; exit 1; }
+    grep -aqE "psboot: plugin signed\.psb.?$" "$OUT/$1.log" && grep -aq "psboot: plugin unsigned.psb left out" "$OUT/$1.log" ||
+        { echo "$1: not only the signed plugin"; grep -a "psboot: plugin" "$OUT/$1.log"; exit 1; }
 }
 
 # arm64 (emulated: GitHub's arm runners have no KVM) only runs what differs
 # by architecture: a UKI's zboot kernel unpacked for kexec, and the pc and
 # board runs below.
 run uki "PSBOOT-QEMU-FINAL.*psboot-test=uki-entry" "psboot.root=LABEL=KESP psboot.dir=LABEL=KESP"
-grep -aq "psboot: addon test.psb" "$OUT/uki.log" && grep -aq "psboot: addon other.psb left out: its modules are for 0.0-other" "$OUT/uki.log" ||
-    { echo "uki: addons"; grep -a "psboot: addon" "$OUT/uki.log"; exit 1; }
+grep -aq "psboot: plugin test.psb" "$OUT/uki.log" && grep -aq "psboot: plugin other.psb left out: its modules are for 0.0-other" "$OUT/uki.log" ||
+    { echo "uki: plugins"; grep -a "psboot: plugin" "$OUT/uki.log"; exit 1; }
 other uki
 if [ "$ARCH" != aarch64 ]; then
     # C takes a command and shows its output; Esc goes back to the menu, which has no countdown then.
@@ -513,8 +513,8 @@ if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ]; then
     FW=uefi run uefi "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
     addons uefi "psboot-test.addon=signed psboot-test.addon=unsigned"
     # Its own is where the firmware started it from: not the ESP's psboot/, another disk's here.
-    grep -aq "psboot: addon boot.psb" "$OUT/uefi.log" && ! grep -aqE "psboot: (addon test\.psb|themes: classic)" "$OUT/uefi.log" ||
-        { echo "uefi: not the addon next to psboot.efi"; grep -aE "psboot: (addon|themes|its directory|no )" "$OUT/uefi.log"; exit 1; }
+    grep -aq "psboot: plugin boot.psb" "$OUT/uefi.log" && ! grep -aqE "psboot: (plugin test\.psb|themes: classic)" "$OUT/uefi.log" ||
+        { echo "uefi: not the plugin next to psboot.efi"; grep -aE "psboot: (plugin|themes|its directory|no )" "$OUT/uefi.log"; exit 1; }
     other uefi
     FW=uefi run uefi-kms "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.ui=kms"
     # The entry's kernel still has EFI runtime services after the kexec.
@@ -523,7 +523,7 @@ if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ]; then
 fi
 [ -n "${SYSLINUX:-}" ] && FW=bios run bios "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
 if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
-    # Started without UEFI, with the uefi addon's shim: U-Boot gives the entry
+    # Started without UEFI, with the uefi plugin's shim: U-Boot gives the entry
     # UEFI, and its initrd the unit that would keep its variables.
     printf '%s\n' "dir /usr 755" "dir /usr/lib 755" "dir /usr/lib/psboot 755" \
         "file /usr/lib/psboot/uboot-shim $UBOOT_SHIM 644" \
@@ -536,7 +536,7 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
     # U-Boot first, psboot as its EFI application, given as the shim's initrd (as a
     # loader with no UEFI would start them): psboot boots the entry itself, which
     # keeps U-Boot's UEFI. The kernel with its initramfs after it, then a UKI
-    # (psboot-stub: with the uefi addon in front, as a loader that appends its cpio does).
+    # (psboot-stub: with the uefi plugin in front, as a loader that appends its cpio does).
     wrap() { # <name> <initrd>
         KERNEL="$UBOOT_SHIM" INITRD="$2" run "$1" "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
         [ "$(grep -acE "efi: EFI v.* by Das U-Boot" "$OUT/$1.log")" -ge 2 ] && ! grep -aq "booting through UEFI" "$OUT/$1.log" &&
@@ -610,9 +610,9 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
     grep -aq "psboot: dropping to a shell" "$OUT/board.log" || { echo "board: no shell"; exit 1; }
     said board | grep -aq "psboot/config on .*: psboot.wait=1 psboot-test.config=1" ||
         { echo "board: not saved"; grep -a "psboot/config\|psboot: \\$ save" "$OUT/board.log"; exit 1; }
-    grep -aq "psboot: addon psboot-$ARCH-bt.psb" "$OUT/board.log" ||
-        { echo "board: no Bluetooth addon"; grep -a "psboot: addon" "$OUT/board.log"; exit 1; }
-    # Network boot: the wired drivers from the addon on the disk, the
+    grep -aq "psboot: plugin psboot-$ARCH-bt.psb" "$OUT/board.log" ||
+        { echo "board: no Bluetooth plugin"; grep -a "psboot: plugin" "$OUT/board.log"; exit 1; }
+    # Network boot: the wired drivers from the plugin on the disk, the
     # entries and then the second one's kernel and initrd over HTTP.
     mkdir -p "$W/http/loader/entries"
     cp "$VMLINUZ" "$W/http/vmlinuz"
@@ -627,7 +627,7 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
         "psboot.root=net psboot.entry=net-2 psboot.dir=LABEL=pcroot:psboot"
     kill $!
     grep -aq "psboot: network: entries from http://10.0.2.2:8088/entries.txt" "$OUT/net.log" ||
-        { echo "net: no entries from the network"; grep -a "psboot: \(addon\|network\)" "$OUT/net.log"; exit 1; }
+        { echo "net: no entries from the network"; grep -a "psboot: \(plugin\|network\)" "$OUT/net.log"; exit 1; }
 fi
 [ -z "${BOOTC_DISK:-}" ] && exit
 # psboot passes arguments it does not know on to the entry; the entry has

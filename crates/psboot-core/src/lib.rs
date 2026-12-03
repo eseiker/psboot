@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 /// Where a root is mounted while it is looked at.
 pub const MNT: &str = "/mnt";
 
-/// Where themes and icon packs are, from the initramfs, addons or psboot's directory ([`home`]).
+/// Where themes and icon packs are, from the initramfs, plugins or psboot's directory ([`home`]).
 pub const SHARE: &str = "usr/share/psboot";
 
 static NAME: OnceLock<&'static str> = OnceLock::new();
@@ -97,7 +97,7 @@ pub fn meminfo(key: &str) -> Option<u64> {
     Some(kb? << 10)
 }
 
-/// What unpacking (an addon, a kernel) may come to: half the memory that is free.
+/// What unpacking (a plugin, a kernel) may come to: half the memory that is free.
 pub fn room() -> u64 {
     meminfo("MemAvailable").map_or(512 << 20, |m| m / 2)
 }

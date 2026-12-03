@@ -1,4 +1,4 @@
-//! newc cpio, as the kernel unpacks it: written for initrds, read for addons.
+//! newc cpio, as the kernel unpacks it: written for initrds, read for plugins.
 use std::fs;
 use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};

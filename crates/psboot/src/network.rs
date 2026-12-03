@@ -112,7 +112,7 @@ impl Plugin for Network {
     fn roots(&self) -> Vec<Root> {
         let (rx, wait) = {
             let mut s = self.0.lock().unwrap();
-            // An addon on a disk may have brought the drivers.
+            // A plugin on a disk may have brought the drivers.
             if has_modules("net") {
                 start(&mut s);
             }

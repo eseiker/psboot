@@ -12,7 +12,8 @@ publish = false
 [workspace.dependencies]
 psboot-blk = { path = "crates/psboot-blk" }
 psboot-bt = { path = "crates/psboot-bt" }
-psboot-addon = { path = "crates/psboot-addon" }
+psboot-psb = { path = "crates/psboot-psb" }
+psboot-sig = { path = "crates/psboot-sig" }
 psboot-core = { path = "crates/psboot-core" }
 psboot-dm = { path = "crates/psboot-dm", default-features = false }
 psboot-efi = { path = "crates/psboot-efi" }

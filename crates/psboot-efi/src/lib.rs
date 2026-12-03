@@ -3,7 +3,7 @@
 //! U-Boot bzImage shim gets as its initrd. U-Boot keeps its variables in
 //! ubootefi.var on that ESP and starts /vmlinuz with /initrd.img and the
 //! command line the shim was given. The booted system writes its VarToFile
-//! variable back to DIR/ubootefi.var at shutdown: the uefi addon's EFIVARS,
+//! variable back to DIR/ubootefi.var at shutdown: the uefi plugin's EFIVARS,
 //! added to the initrd, has systemd do that. A root's own DIR/init is used
 //! instead, as init=, when it has one (an initrd without systemd).
 use std::fs::{self, File};
@@ -16,9 +16,9 @@ use psboot_core::cpio::{self, Entry};
 
 /// Where a root keeps ubootefi.var, init and maybe its own uboot-shim.
 pub use psboot_core::config::DIR;
-/// The uefi addon's shim, for kernels that no UEFI (or only U-Boot's) started.
+/// The uefi plugin's shim, for kernels that no UEFI (or only U-Boot's) started.
 pub const BUILTIN: &str = "/usr/lib/psboot/uboot-shim";
-/// The uefi addon's script that saves the variables (psboot-build's efivars.sh).
+/// The uefi plugin's script that saves the variables (psboot-build's efivars.sh).
 pub const EFIVARS: &str = "/usr/lib/psboot/efivars";
 /// U-Boot's variable holding all the others.
 const VAR_TO_FILE: &str = "VarToFile-b2ac5fc9-92b7-4acd-aeac-11e818c3130c";

@@ -33,7 +33,7 @@ pub fn autoload() {
     });
 }
 
-/// Loads the drivers of the devices there are, as after an addon brought more.
+/// Loads the drivers of the devices there are, as after a plugin brought more.
 pub fn coldplug() {
     let mut aliases = vec![];
     walk(Path::new("/sys/devices"), &mut aliases);

@@ -1,5 +1,5 @@
 //! psboot's own directories, the only ones on the disks it reads for itself: its config here, and what
-//! psboot_addon takes. They are the directory its image was started from, named by the boot loader
+//! psboot_psb takes. They are the directory its image was started from, named by the boot loader
 //! interface's EFI variables (the stub's, else the loader's), and `psboot` at the top of that file system.
 //! `psboot.dir=<spec>[:<dir>]` names the first instead, and where there are no variables (no UEFI, an image
 //! from memory); it counts on the kernel's own command line only, as a disk would name itself. A machine

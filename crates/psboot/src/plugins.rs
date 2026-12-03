@@ -1,10 +1,12 @@
-//! Loaded plugins ([`psboot_plugin`]): shared objects loaded into psboot as the menu comes up, their items in the
-//! Advanced menu; psboot shows what they ask for once one is picked, and boots what they hand it.
+//! Plugins in `.psb` files ([`psboot_psb`]): unpacked from psboot's own directories ([`home`]) when the scan of the
+//! disks comes to them; the drivers of a feature are there when the initramfs or one of them names it. Their shared
+//! objects ([`psboot_plugin`]) are loaded into psboot as the menu comes up, their items in the Advanced menu; psboot
+//! shows what they ask for once one is picked, and boots what they hand it.
 use crate::so;
-use crate::{Boot, Picked, Place, launch, log, title, ui};
+use crate::{Boot, Picked, Place, Root, launch, log, title, ui};
 use psboot_blk::probe::probe;
 use psboot_blk::root::{Disks, Sysfs};
-use psboot_core::{cpio, disk, kexec, uki};
+use psboot_core::{cpio, disk, firmware, home, kexec, modules, uki};
 use psboot_plugin::{DIR, Disk, FromPlugin, Host, Item, ToPlugin, VERSION};
 use std::alloc::{Layout, alloc, dealloc};
 use std::cell::RefCell;
@@ -12,6 +14,7 @@ use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const COLOR: u32 = 0x2463b5;
 /// Where plugins mount disks.
@@ -85,11 +88,40 @@ fn export(name: &str) -> Option<usize> {
     })
 }
 
-pub struct Loaded;
+pub struct Files {
+    new: AtomicBool,
+}
 
-impl crate::Plugin for Loaded {
+pub static FILES: Files = Files { new: AtomicBool::new(false) };
+
+impl crate::Plugin for Files {
     fn name(&self) -> &'static str {
         "plugins"
+    }
+
+    fn has_modules(&self, group: &str) -> bool {
+        psboot_psb::has(group)
+    }
+
+    /// The ones no device asks for, such as Bluetooth HID.
+    fn load_modules(&self, group: &str) -> Vec<String> {
+        modules::modprobe(&psboot_psb::modules(group));
+        vec![]
+    }
+
+    fn scanning(&self, dev: &Path, root: &Path) {
+        let dirs: Vec<PathBuf> = home::on(dev, root).iter().map(|d| root.join(d)).collect();
+        if !psboot_psb::load(&dirs).is_empty() {
+            self.new.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn scanned(&self, roots: &[Root]) {
+        if self.new.swap(false, Ordering::Relaxed) {
+            // Drivers from a .psb (Wi-Fi's) ask for their firmware as they load.
+            firmware::from(&roots.iter().map(|r| r.dev.clone()).collect::<Vec<_>>());
+            modules::coldplug();
+        }
     }
 
     fn start(&self) {
@@ -121,7 +153,7 @@ impl crate::Plugin for Loaded {
     }
 }
 
-/// Loads the plugins in DIR that are not loaded yet.
+/// Loads the shared objects in DIR that are not loaded yet.
 fn start() {
     let mut files: Vec<PathBuf> =
         fs::read_dir(Path::new("/").join(DIR)).into_iter().flatten().flatten().map(|e| e.path()).collect();
@@ -138,11 +170,11 @@ fn start() {
                 (std::mem::transmute::<usize, Start>(s), std::mem::transmute::<usize, Pick>(p))
             },
             Ok(_) => {
-                log!("plugin {name}: not a psboot plugin");
+                log!("plugin {name}.so: not a psboot plugin");
                 continue;
             }
             Err(e) => {
-                log!("plugin {name}: {e}");
+                log!("plugin {name}.so: {e}");
                 continue;
             }
         };
@@ -153,11 +185,11 @@ fn start() {
         };
         let v = inside(k, false, || unsafe { start(&HOST) });
         if v != VERSION {
-            log!("plugin {name}: made for psboot's plugin version {v}, not {VERSION}");
+            log!("plugin {name}.so: made for psboot's plugin version {v}, not {VERSION}");
             PLUGINS.lock().unwrap()[k].items.clear();
             continue;
         }
-        log!("plugin {name}");
+        log!("plugin {name}.so");
     }
 }
 

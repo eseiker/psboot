@@ -6,16 +6,14 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-# Its built-in plugins (README); a feature with drivers also needs them in the initramfs or an addon.
+# Its built-in plugins (README); a feature with drivers also needs them in the initramfs or a .psb.
 [features]
-default = ["addons", "bt", "commands", "handoff", "luks", "lvm", "net", "plugins", "svg", "uefi", "wifi"]
-# .psb addons from the disks, and features turned on by etc/psboot/features.
-addons = []
+default = ["bt", "commands", "handoff", "luks", "lvm", "net", "plugins", "svg", "uefi", "wifi"]
 # A Bluetooth game pad in the menu.
 bt = ["dep:psboot-bt", "dep:psboot-json"]
 # Wired networking: entries from an HTTP server (<prefix>.url=).
 net = ["dep:psboot-net"]
-# Wi-Fi for that, through wpa_supplicant (build/hostap.sh) in the wifi addon.
+# Wi-Fi for that, through wpa_supplicant (build/hostap.sh) in wifi.psb.
 wifi = ["net", "dep:psboot-json"]
 # Roots in LUKS volumes and on LVM.
 luks = ["dep:psboot-dm", "psboot-dm/luks"]
@@ -26,13 +24,13 @@ svg = ["psboot-ui/svg"]
 commands = []
 # psboot.handoff=: a host boots the entry (psboot in a browser).
 handoff = []
-# Plugins loaded from .so files (psboot-plugin).
-plugins = ["dep:psboot-plugin"]
+# .psb files from psboot's directory: drivers and firmware, features turned on by etc/psboot/features, and code
+# psboot loads into itself (psboot-plugin).
+plugins = ["dep:psboot-psb", "dep:psboot-plugin"]
 # Entries booted with UEFI, through U-Boot behind a shim.
 uefi = ["dep:psboot-efi"]
 
 [dependencies]
-psboot-addon.workspace = true
 psboot-bt = { workspace = true, optional = true }
 psboot-dm = { workspace = true, optional = true }
 psboot-efi = { workspace = true, optional = true }
@@ -42,4 +40,6 @@ psboot-core.workspace = true
 psboot-ui.workspace = true
 psboot-blk.workspace = true
 psboot-plugin = { workspace = true, optional = true }
+psboot-psb = { workspace = true, optional = true }
+psboot-sig.workspace = true
 libc.workspace = true
