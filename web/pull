@@ -9,7 +9,9 @@ mount -t sysfs sysfs /sys
 fail() { echo "pull: $*"; poweroff -f; }
 get() { wget -qO- "http://psboot.web/$1"; }
 mkdir -p /c
-mount -t ext4 /dev/wda /c || fail "cannot mount /dev/wda"
+# No flush until the end: each is a commit to the browser's storage, and a
+# pull that stops halfway starts again on a reset disk.
+mount -t ext4 -o noatime,nobarrier,commit=600 /dev/wda /c || fail "cannot mount /dev/wda"
 kwbox growfs /dev/wda /c
 ip link set eth0 up
 udhcpc -i eth0 -q -n -s /pull-dhcp >/dev/null || fail "no address"

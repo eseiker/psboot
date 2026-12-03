@@ -45,14 +45,46 @@ export async function manifest(proxy, ref) {
     m = await get(p.digest);
   }
   if (!m.json.layers) throw new Error(`${ref}: not an image manifest`);
+  // Without an index, only its config says what an image is for.
+  const res = await fetch(`${base}/blobs/${m.json.config.digest}`);
+  const arch = res.ok && (await res.json().catch(() => ({}))).architecture;
+  if (arch && arch !== "arm64") throw new Error(`${ref} is for ${arch} only, not arm64`);
   return { base, digest: m.digest, layers: m.json.layers };
 }
 
-/** A layer's tar, decompressed. */
-async function blob(base, layer, count) {
-  const res = await fetch(`${base}/blobs/${layer.digest}`);
-  if (!res.ok) throw new Error(`${layer.digest}: the registry answered ${res.status}`);
-  const body = res.body.pipeThrough(new TransformStream({ transform: (c, out) => (count(c.length), out.enqueue(c)) }));
+/**
+ * Downloads `url` from now on, whether or not the returned stream is read:
+ * the next layers come in while the guest unpacks this one.
+ */
+function early(url, signal, count) {
+  const chunks = [];
+  let end = false;
+  let error = null;
+  let wake = () => {};
+  (async () => {
+    const res = await fetch(url, { signal });
+    if (!res.ok) throw new Error(`the registry answered ${res.status}`);
+    for (const r = res.body.getReader(); ; ) {
+      const { done, value } = await r.read();
+      if (done) break;
+      count(value.length);
+      chunks.push(value);
+      wake();
+    }
+  })()
+    .catch((e) => (error = e))
+    .finally(() => ((end = true), wake()));
+  return new ReadableStream({
+    async pull(c) {
+      while (!chunks.length && !end) await new Promise((r) => (wake = r));
+      if (chunks.length) c.enqueue(chunks.shift());
+      else error ? c.error(error) : c.close();
+    },
+  });
+}
+
+/** A layer's tar, decompressed, from its download. */
+function unpacked(layer, body) {
   if (/gzip$/.test(layer.mediaType)) return body.pipeThrough(new DecompressionStream("gzip"));
   if (/zstd$/.test(layer.mediaType)) {
     let d;
@@ -186,6 +218,9 @@ export async function relabel(disk, label) {
   await disk.flush?.();
 }
 
+// Layers downloaded ahead of the one the guest unpacks.
+const AHEAD = 3;
+
 /**
  * Unpacks `ref` onto `disk` (an empty ext4, labelled `label`) and writes its
  * entry, titled `title`, in unkernel with `stage` (pull.cpio) over its base.
@@ -196,7 +231,17 @@ export async function pull({ kernel, stage, disk, ref, proxy, label, title = ref
   const img = await manifest(proxy, ref);
   const layers = [...img.layers].reverse();
   const state = newState();
+  const total = Math.round(layers.reduce((a, l) => a + l.size, 0) / 2 ** 20);
   let got = 0;
+  const downloads = [];
+  const stop = new AbortController();
+  const download = (i) =>
+    layers[i] &&
+    (downloads[i] ??= early(`${img.base}/blobs/${layers[i].digest}`, stop.signal, (n) => {
+      const mib = Math.floor((got += n) / 2 ** 20);
+      if (mib > Math.floor((got - n) / 2 ** 20)) log(`${mib} of ${total} MiB downloaded`);
+    }));
+  for (let j = 0; j <= AHEAD; j++) download(j);
   let done = false;
   const text = (s) => new Response(s, { headers: { "content-length": String(new TextEncoder().encode(s).length) } });
   const net = fetchRoutes(undefined, {
@@ -210,10 +255,8 @@ export async function pull({ kernel, stage, disk, ref, proxy, label, title = ref
       if (!m || !layers[+m[1]]) return new Response("", { status: 404 });
       const i = +m[1];
       log(`layer ${i + 1} of ${layers.length}: ${layers[i].mediaType}, ${layers[i].size} bytes`);
-      const body = await blob(img.base, layers[i], (n) => {
-        const mib = Math.floor((got += n) / 2 ** 20);
-        if (mib > Math.floor((got - n) / 2 ** 20)) log(`layer ${i + 1} of ${layers.length}: ${mib} MiB downloaded`);
-      });
+      for (let j = i; j <= i + AHEAD; j++) download(j);
+      const body = unpacked(layers[i], downloads[i]);
       // An error here only cuts the guest's connection: say what it was.
       const out = body.pipeThrough(filter(state)).getReader();
       return new Response(new ReadableStream({
@@ -236,6 +279,7 @@ export async function pull({ kernel, stage, disk, ref, proxy, label, title = ref
   const vm = await createKernel({ kernel, initrd, cmdline: "console=hvc0 quiet rdinit=/pull", memoryMiB: 512, disks: [disk], net });
   attach(vm);
   await vm.exited;
+  stop.abort();
   if (!done) throw new Error(`${ref} was not unpacked: see the console`);
   return img.digest;
 }
