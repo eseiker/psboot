@@ -39,6 +39,7 @@ pub fn add(ctrl: &OwnedFd, intr: &OwnedFd, peer: [u8; 6], called: &str) -> io::R
         _ => None,
     }
     .ok_or_else(|| io::Error::other("no HID report descriptor"))?;
+    let rd_size = u16::try_from(rd.len()).map_err(|_| io::Error::other("the HID report descriptor is too long"))?;
     let called = if called.is_empty() { "Bluetooth pad" } else { called }.as_bytes();
     let mut name = [0u8; 128];
     let n = called.len().min(name.len() - 1);
@@ -47,7 +48,7 @@ pub fn add(ctrl: &OwnedFd, intr: &OwnedFd, peer: [u8; 6], called: &str) -> io::R
         ctrl: ctrl.as_raw_fd(),
         intr: intr.as_raw_fd(),
         parser: uint(attr(&hid, 0x0201)) as u16,
-        rd_size: rd.len() as u16,
+        rd_size,
         rd: rd.as_ptr(),
         country: uint(attr(&hid, 0x0203)) as u8,
         subclass: uint(attr(&hid, 0x0202)) as u8,

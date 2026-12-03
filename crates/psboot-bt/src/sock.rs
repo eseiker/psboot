@@ -3,17 +3,15 @@ use std::io;
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-pub const AF_BT: libc::c_int = 31;
 pub const BTPROTO_L2CAP: libc::c_int = 0;
 const BTPROTO_HCI: libc::c_int = 1;
 pub const HCI_CHANNEL_MONITOR: u16 = 2;
 const HCI_CHANNEL_CONTROL: u16 = 3;
-const SOL_BLUETOOTH: libc::c_int = 274;
 const BT_SECURITY: libc::c_int = 4;
 pub const BT_SECURITY_MEDIUM: u8 = 2;
 
 pub fn sock(kind: libc::c_int, proto: libc::c_int) -> io::Result<OwnedFd> {
-    let fd = unsafe { libc::socket(AF_BT, kind | libc::SOCK_CLOEXEC, proto) };
+    let fd = unsafe { libc::socket(libc::AF_BLUETOOTH, kind | libc::SOCK_CLOEXEC, proto) };
     if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(unsafe { OwnedFd::from_raw_fd(fd) }) }
 }
 
@@ -46,7 +44,7 @@ pub fn hci(channel: u16) -> io::Result<OwnedFd> {
         dev: u16,
         channel: u16,
     }
-    let sa = Sa { family: AF_BT as u16, dev: 0xffff, channel };
+    let sa = Sa { family: libc::AF_BLUETOOTH as u16, dev: 0xffff, channel };
     check(unsafe { libc::bind(fd.as_raw_fd(), (&sa as *const Sa).cast(), size_of::<Sa>() as _) })?;
     Ok(fd)
 }
@@ -97,7 +95,7 @@ impl Mgmt {
 
 pub fn l2cap_addr(psm: u16, peer: [u8; 6]) -> [u8; 14] {
     let mut a = [0u8; 14];
-    a[..2].copy_from_slice(&(AF_BT as u16).to_ne_bytes());
+    a[..2].copy_from_slice(&(libc::AF_BLUETOOTH as u16).to_ne_bytes());
     a[2..4].copy_from_slice(&psm.to_le_bytes());
     a[4..10].copy_from_slice(&peer);
     a
@@ -111,7 +109,7 @@ pub fn listen(psm: u16, level: Option<u8>) -> io::Result<OwnedFd> {
     check(unsafe { libc::bind(fd.as_raw_fd(), a.as_ptr().cast(), a.len() as _) })?;
     if let Some(level) = level {
         let sec = [level, 0]; // struct bt_security: level, key_size
-        check(unsafe { libc::setsockopt(fd.as_raw_fd(), SOL_BLUETOOTH, BT_SECURITY, sec.as_ptr().cast(), 2) })?;
+        check(unsafe { libc::setsockopt(fd.as_raw_fd(), libc::SOL_BLUETOOTH, BT_SECURITY, sec.as_ptr().cast(), 2) })?;
     }
     check(unsafe { libc::listen(fd.as_raw_fd(), 4) })?;
     Ok(fd)

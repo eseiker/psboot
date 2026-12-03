@@ -201,9 +201,10 @@ fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
     m.cmd(0x0005, index, &[1])?; // Powered
     let a = address(&m, index).map_or("?".into(), show);
     let paired: Vec<String> = keys.iter().map(|k| show(k.peer)).collect();
-    set(match paired.is_empty() {
-        true => format!("no pairings yet (adapter {a})"),
-        false => format!("{} paired, switch the pad on (adapter {a})", paired.join(", ")),
+    set(if paired.is_empty() {
+        format!("no pairings yet (adapter {a})")
+    } else {
+        format!("{} paired, switch the pad on (adapter {a})", paired.join(", "))
     });
     let mut waiting: Vec<(OwnedFd, [u8; 6])> = vec![];
     let mut kept = vec![];
