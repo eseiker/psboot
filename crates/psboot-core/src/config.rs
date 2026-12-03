@@ -20,7 +20,7 @@ fn key(w: &str) -> &str {
 pub fn found(dev: &Path, root: &Path) {
     let mut c = CONFIG.lock().unwrap();
     if c.is_none() && root.join("psboot").is_dir() {
-        let text = fs::read_to_string(root.join("psboot/config")).unwrap_or_default();
+        let text = crate::read_text(root.join("psboot/config"), 64 << 10).unwrap_or_default();
         *c = Some((dev.into(), text.split_whitespace().map(String::from).collect()));
     }
 }
