@@ -219,7 +219,7 @@ jobs:
           sudo podman artifact add "$image" psboot/*
           sudo podman artifact push "$image"
 
-  # The nightly release, replaced on each push to main: the same files.
+  # The nightly release, its files and tag updated on each push to main (a new release each time would fill feeds).
   nightly:
     needs: [crates, qemu, qemu-arm]
     if: github.event_name == 'push'
@@ -247,8 +247,16 @@ jobs:
           - \`psboot-<arch>-minimal.efi\`, \`psboot-<arch>-minimal.initrd\` (with the same \`.linux\`): disks, USB, input and file systems only.
           - \`psboot-<arch>-<feature>.psb\`: addons, in \`psboot/addons/\` next to either (\`uefi\`, U-Boot's UEFI: x86_64 only).
           EOF
-          gh release delete nightly --cleanup-tag --yes 2>/dev/null || true
-          gh release create nightly psboot/* --prerelease --target "$GITHUB_SHA" --title "psboot nightly" --notes-file notes.md
+          if gh release view nightly > /dev/null 2>&1; then
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true > /dev/null
+            gh release view nightly --json assets --jq '.assets[].name' | while read -r a; do
+              [ -e "psboot/$a" ] || gh release delete-asset nightly "$a" --yes
+            done
+            gh release upload nightly psboot/* --clobber
+            gh release edit nightly --notes-file notes.md
+          else
+            gh release create nightly psboot/* --prerelease --target "$GITHUB_SHA" --title "psboot nightly" --notes-file notes.md
+          fi
 
   # bootc's composefs backend installs systemd-boot this way; psboot machines have no EFI.
   bootctl-no-efi:
