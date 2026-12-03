@@ -3,7 +3,7 @@
 # kernel/<arch>.config (make savedefconfig's output). Little is built in
 # (EFI stub, kexec_file, the firmware's framebuffer, serial console, evdev);
 # disks, USB, input and file systems are modules for the base initramfs,
-# Bluetooth, wired network and Wi-Fi modules for the addons. <out> becomes a
+# Bluetooth, wired network and Wi-Fi modules for the plugins. <out> becomes a
 # tree for psboot-build: lib/modules/<kver>/ with the kernel as vmlinuz.
 # Usage: build/kernel.sh <out>
 #        build/kernel.sh update [<version>]: kernel/<arch>.config through

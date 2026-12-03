@@ -1,7 +1,5 @@
 //! A kexec boot loader: finds the roots and their BLS entries, shows a menu when there is a screen, kexecs
 //! into the entry picked. Everything else, a machine's needs too, is a [`Plugin`].
-#[cfg(feature = "addons")]
-mod addons;
 #[cfg(feature = "bt")]
 mod bluetooth;
 #[cfg(feature = "commands")]
@@ -10,10 +8,10 @@ mod commands;
 mod connection;
 #[cfg(feature = "handoff")]
 mod handoff;
-#[cfg(feature = "plugins")]
-mod loaded;
 #[cfg(feature = "net")]
 mod network;
+#[cfg(feature = "plugins")]
+mod plugins;
 #[cfg(feature = "plugins")]
 mod so;
 #[cfg(feature = "uefi")]
@@ -268,11 +266,11 @@ impl Plugin for Power {
     }
 }
 
-/// The plugins built in, by their cargo features. A feature's drivers are in the initramfs or come in an addon.
+/// The plugins built in, by their cargo features. A feature's drivers are in the initramfs or come in a `.psb`.
 pub fn builtin() -> Vec<&'static dyn Plugin> {
     vec![
-        #[cfg(feature = "addons")]
-        &addons::ADDONS,
+        #[cfg(feature = "plugins")]
+        &plugins::FILES,
         #[cfg(any(feature = "luks", feature = "lvm"))]
         &volumes::Volumes,
         #[cfg(feature = "bt")]
@@ -281,8 +279,6 @@ pub fn builtin() -> Vec<&'static dyn Plugin> {
         &network::NET,
         #[cfg(feature = "wifi")]
         &wifi::WIFI,
-        #[cfg(feature = "plugins")]
-        &loaded::Loaded,
         #[cfg(feature = "commands")]
         &commands::Commands,
         #[cfg(feature = "handoff")]
@@ -526,7 +522,7 @@ fn signed(uki: &Path) -> Result<(PathBuf, PathBuf, Option<Vec<String>>), String>
     let at = |e: io::Error| format!("{}: {e}", uki.display());
     // Read once: what is checked is what boots.
     let b = psboot_core::open_file(uki, 0).and_then(|f| psboot_core::read_all(f, psboot_core::room())).map_err(at)?;
-    psboot_addon::pe::verify(&b).map_err(|e| format!("Secure Boot refused {}: {e}", uki.display()))?;
+    psboot_sig::pe::verify(&b).map_err(|e| format!("Secure Boot refused {}: {e}", uki.display()))?;
     let mut f = io::Cursor::new(&b);
     let own = psboot_core::uki::info_of(&mut f).map_err(at)?.cmdline;
     let (kernel, initrd) = psboot_core::uki::split_of(&mut f, Path::new("/tmp/psboot")).map_err(at)?;

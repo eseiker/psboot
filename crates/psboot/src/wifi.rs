@@ -1,4 +1,4 @@
-//! Wi-Fi for network boot: wpa_supplicant (from the wifi addon) on each
+//! Wi-Fi for network boot: wpa_supplicant (from the wifi plugin) on each
 //! wireless interface, with the networks a payload handed over in memory or
 //! the connection.json in psboot's own directory holds, or one picked in the menu, which
 //! is not kept. DHCP and the rest are the network's.

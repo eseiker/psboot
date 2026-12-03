@@ -35,7 +35,7 @@ x86_64 and arm64, unsigned:
 | `psboot-<arch>.efi` | a unified kernel image, for UEFI |
 | `psboot-<arch>.linux`, `.initrd` | for what starts a kernel itself (SYSLINUX, U-Boot's extlinux.conf) |
 | `psboot-<arch>-minimal.efi`, `-minimal.initrd` | disks, USB, input and file systems only |
-| `psboot-<arch>-<name>.psb` | addons: `bt`, `net`, `wifi`, `files`, and `uefi` on x86_64 |
+| `psboot-<arch>-<name>.psb` | plugins: `bt`, `net`, `wifi`, `files`, and `uefi` on x86_64 |
 
 To try it, copy `psboot-x86_64.efi` to `EFI/BOOT/BOOTX64.EFI` (arm64:
 `BOOTAA64.EFI`) on a FAT USB drive. To install it next to the boot loader
@@ -55,7 +55,7 @@ reads it. Other words there are kernel arguments for every entry.
 psboot's directory is the one `psboot.efi` was started from (`EFI/psboot/`
 above; the stub's EFI variables name it), and after it `psboot/` at the top
 of the same file system. Only there does psboot read anything for itself:
-`config`, addons, themes, `connection.json`; of two files the first
+`config`, plugins, themes, `connection.json`; of two files the first
 directory's counts. Any other disk brings entries and nothing more. Where
 the variables are missing (a disk without a GPT, a kernel and initrd
 started by SYSLINUX or extlinux.conf, an image started from memory),
@@ -77,25 +77,25 @@ started by SYSLINUX or extlinux.conf, an image started from memory),
 Firmware comes from an OS on the disks: psboot points the kernel at the
 first `(usr/)lib/firmware` it finds.
 
-### Addons and plugins
+### Plugins
 
 `*.psb` files (cpio archives) in psboot's directory, or one directory
-below it (`psboot/addons/`), are unpacked into its root while it scans the
-disks. An addon brings modules, firmware, themes, programs or plugins,
-and `etc/psboot/features/<name>` in it turns a feature on. One built for
-another kernel version is left out.
+below it (`psboot/plugins/`), are plugins: psboot unpacks them into its
+root while it scans the disks. One brings modules, firmware, themes,
+programs or code, and `etc/psboot/features/<name>` in it turns a feature
+on. One built for another kernel version is left out.
 
-A plugin is a `no_std` shared object, `usr/lib/psboot/plugins/<name>.so`,
+Its code is a `no_std` shared object, `usr/lib/psboot/plugins/<name>.so`,
 that psboot loads into itself. It talks to psboot through one function, in
 JSON (`crates/psboot-plugin`): it adds items to **Advanced**, asks for lists
 and prompts, and hands back a kernel, initrd and command line to boot.
 `plugins/files` is one: a read-only file browser that boots a kernel, UKI or
 BLS entry file.
 
-Under Secure Boot an addon brings programs and plugins only when signed
-with a key whose certificate is in db or the MOK list (and not in dbx or
-MokListX): `psboot-build sign <key.pem> <addon.psb>...`. What a plugin hands
-over does not boot then.
+Under Secure Boot a plugin brings programs and code only when signed with a
+key whose certificate is in db or the MOK list (and not in dbx or MokListX):
+`psboot-build sign <key.pem> <plugin.psb>...`. What its code hands over does
+not boot then.
 
 ### Pads and Wi-Fi
 
@@ -115,7 +115,7 @@ the networks around; a passphrase typed there is for that boot only.
 
 ### Network boot
 
-With the `net` addon psboot takes an address by DHCP and fetches a list of
+With the `net` plugin psboot takes an address by DHCP and fetches a list of
 BLS entry files, one a line, from `psboot.url=` (or the DHCP boot file when
 it is an http URL). They show as one more root; `linux` and `initrd` are
 relative to the list and fetched when the entry boots. `psboot.root=net`
@@ -144,7 +144,7 @@ application, and the OS it boots has efivarfs and efibootmgr.
 | An arm64 board whose firmware boots a kernel | `uefi/build.sh <out> aarch64`; on a Raspberry Pi 4 or 5, config.txt: `kernel=uboot-shim-aa64`, `initramfs psboot.efi followkernel` |
 | Another machine | a crate of its own with `uboot_shim::shim!`, built with `SHIM=<crate> uefi/build.sh` (ps5-bootc has the PS5's) |
 
-psboot started without UEFI and with the `uefi` addon wraps the entry it
+psboot started without UEFI and with the `uefi` plugin wraps the entry it
 boots the same way. The variables the OS sets are kept in the root's
 `boot/psboot/ubootefi.var`: psboot adds a unit to the entry's initrd that
 saves them at shutdown, and writes nothing to the root itself. An initrd
@@ -178,7 +178,7 @@ distribution's kernel.
 
 `crates/psboot` is the binary and a library. Everything past finding roots,
 listing entries and kexec (`psboot-core`) is a `psboot::Plugin`: the cargo
-features `addons`, `bt`, `commands`, `handoff`, `luks`, `lvm`, `net`,
+features `bt`, `commands`, `handoff`, `luks`, `lvm`, `net`,
 `plugins`, `uefi` and `wifi` are each one, and a machine adds its own:
 
 ```rust

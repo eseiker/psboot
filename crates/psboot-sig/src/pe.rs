@@ -2,7 +2,7 @@
 //! hashes the image and reads the PKCS#7; the kernel checks the RSA signature, and that the signer's certificate
 //! is one [`sig`] trusts or is signed by one, through the certificates that come with it. Only SHA-256 with RSA
 //! PKCS#1 v1.5; no timestamps, no certificate's dates or uses.
-use crate::sig::{self, Trust};
+use crate::{self as sig, Trust};
 use sha2::{Digest, Sha256};
 use std::io;
 
@@ -260,7 +260,7 @@ fn signed(p7: &[u8], image: &[u8; 32], t: &Trust) -> By {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sig::Lists;
+    use crate::Lists;
 
     /// A PE32+ of three sections with two of sbsign's signatures: one by a self-signed certificate, one by a
     /// certificate from an intermediate, which comes with it and is from ROOT.

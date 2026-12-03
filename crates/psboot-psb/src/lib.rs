@@ -1,18 +1,14 @@
-//! Plugins (addons): `.psb` files, cpio archives (zstd or not), in psboot's own directories
-//! (psboot_core::home) or a directory in one, and nowhere else on the disks, unpacked into its
-//! root, or put in the initramfs when it is made. One turns features
-//! on: `etc/psboot/features/<name>` names one and lists modules to load that
-//! no device asks for, `usr/lib/psboot/plugins/<name>.so` is code psboot loads (psboot_plugin); kernel modules,
-//! firmware and other files come along. Under Secure Boot one that is not signed (sig) has only modules, firmware,
-//! features and themes.
-//! One made for another kernel is left out. Themes and icon packs in
-//! those directories' `themes/` and `icons/`, the theme's name in
-//! `theme` and pairings and networks in `connection.json` are
-//! copied to where psboot looks for them, /etc/psboot; the first directory with one wins.
-pub mod pe;
-pub mod sig;
+//! Plugins: `.psb` files, cpio archives (zstd or not), in psboot's own directories (psboot_core::home) or a
+//! directory in one, and nowhere else on the disks, unpacked into its root, or put in the initramfs when it is made.
+//! One turns features on: `etc/psboot/features/<name>` names one and lists modules to load that no device asks for,
+//! `usr/lib/psboot/plugins/<name>.so` is code psboot loads (psboot_plugin); kernel modules, firmware and other files
+//! come along. Under Secure Boot one that is not signed (psboot_sig) has only modules, firmware, features and themes.
+//! One made for another kernel is left out. Themes and icon packs in those directories' `themes/` and `icons/`, the
+//! theme's name in `theme` and pairings and networks in `connection.json` are copied to where psboot looks for
+//! them, /etc/psboot; the first directory with one wins.
 
 use psboot_core::{SHARE, cpio, kexec, log};
+use psboot_sig as sig;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -23,7 +19,7 @@ const FEATURES: &str = "etc/psboot/features";
 /// The archives unpacked so far, by file name.
 static DONE: Mutex<Vec<String>> = Mutex::new(vec![]);
 
-/// Unpacks the addons in `dirs`, psboot's own, into `/`; returns the ones that were new.
+/// Unpacks the plugins in `dirs`, psboot's own, into `/`; returns the ones that were new.
 pub fn load(dirs: &[PathBuf]) -> Vec<String> {
     load_into(dirs, Path::new("/"), &kernel())
 }
@@ -82,11 +78,11 @@ fn load_into(dirs: &[PathBuf], root: &Path, kver: &str) -> Vec<String> {
         }
         match unpack(&f, root, kver) {
             Ok(()) => {
-                log!("addon {name}");
+                log!("plugin {name}");
                 DONE.lock().unwrap().push(name.clone());
                 new.push(name);
             }
-            Err(e) => log!("addon {name} left out: {e}"),
+            Err(e) => log!("plugin {name} left out: {e}"),
         }
     }
     new
@@ -149,7 +145,7 @@ fn unzstd(mut b: &[u8]) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Whether the initramfs or an addon has the feature.
+/// Whether the initramfs or a plugin has the feature.
 pub fn has(feature: &str) -> bool {
     Path::new("/").join(FEATURES).join(feature).exists()
 }
@@ -167,11 +163,11 @@ mod tests {
 
     #[test]
     fn loads_once_and_for_its_kernel() {
-        let dir = std::env::temp_dir().join(format!("psboot-addon-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("psboot-psb-{}", std::process::id()));
         let (dirs, root) = ([dir.join("esp/EFI/psboot"), dir.join("esp/psboot")], dir.join("root"));
         let (top, second) = (&dirs[0], &dirs[1]);
-        fs::create_dir_all(top.join("addons/deeper")).unwrap();
-        fs::create_dir_all(second.join("addons")).unwrap();
+        fs::create_dir_all(top.join("plugins/deeper")).unwrap();
+        fs::create_dir_all(second.join("plugins")).unwrap();
         let ko = b"\x7fELF";
         let net = cpio::write([
             Entry::new("etc/psboot/features", D | 0o755, &[]),
@@ -182,15 +178,15 @@ mod tests {
         fs::write(top.join("10-net.psb"), z).unwrap();
         let old = cpio::write([Entry::new("lib/modules/5.0.0/kernel/x.ko", FILE | 0o644, ko)]);
         fs::write(top.join("20-old.psb"), old).unwrap();
-        fs::write(top.join("README"), "not an addon").unwrap();
+        fs::write(top.join("README"), "not a plugin").unwrap();
         fs::write(top.join("30-junk.psb"), "not one either").unwrap();
         // One directory down and no deeper, through no link, a name once.
-        for to in ["addons/40-below.psb", "addons/deeper/50-deeper.psb", "../../psboot/addons/10-net.psb"] {
+        for to in ["plugins/40-below.psb", "plugins/deeper/50-deeper.psb", "../../psboot/plugins/10-net.psb"] {
             fs::copy(top.join("10-net.psb"), top.join(to)).unwrap();
         }
         fs::copy(top.join("10-net.psb"), second.join("60-second.psb")).unwrap();
-        std::os::unix::fs::symlink("addons/deeper", top.join("linked")).unwrap();
-        std::os::unix::fs::symlink("addons/40-below.psb", top.join("70-linked.psb")).unwrap();
+        std::os::unix::fs::symlink("plugins/deeper", top.join("linked")).unwrap();
+        std::os::unix::fs::symlink("plugins/40-below.psb", top.join("70-linked.psb")).unwrap();
         fs::create_dir_all(top.join("themes/dark/icons")).unwrap();
         fs::write(top.join("themes/dark/icons/fedora.svg"), "<svg/>").unwrap();
         fs::write(top.join("theme"), "dark\n").unwrap();

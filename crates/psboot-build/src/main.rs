@@ -1,19 +1,19 @@
 //! Makes psboot's images from a kernel and its modules (build/kernel.sh's, or a distribution's):
-//! `psboot-<arch>.initrd` (psboot, busybox, the base drivers), an addon
+//! `psboot-<arch>.initrd` (psboot, busybox, the base drivers), a plugin
 //! `psboot-<arch>-<feature>.psb` (a cpio archive, zstd) for each feature
 //! that is not in it, `psboot-<arch>.linux` and the UKI `psboot-<arch>.efi`. The base
-//! initramfs' modules.dep and modules.alias name every addon's modules too,
-//! so psboot loads them once an addon is unpacked.
+//! initramfs' modules.dep and modules.alias name every plugin's modules too,
+//! so psboot loads them once a plugin is unpacked.
 //!
 //! Usage: psboot-build <psboot, static> <tree with (usr/)lib/modules/<kver>> <out> [<kernel arguments>]
 //! ARCH=x86_64|aarch64 (default: this machine's); BUSYBOX=<static busybox>; WITH=<features in the
 //! initramfs, comma-separated>; NAME=<the initrd's and UKI's name, psboot-<arch> by default>; FIRMWARE=1: the features' firmware from the tree's (usr/)lib/firmware,
 //! else psboot reads it from the disk; UKIFY_ARGS: more ukify arguments (signing); STUB=<stub/'s psboot-stub.efi> for the UKI
 //! in place of systemd-stub (it takes the initrd a loader gives too), without ukify unless signing; WPA_SUPPLICANT=<static
-//! wpa_supplicant> (build/hostap.sh) for the wifi addon; UBOOT_SHIM=<uboot-shim> (uefi/build.sh) for the uefi one;
-//! PSBOOT_FILES=<libpsboot_files.so> for the files one. With UKIFY_ARGS' --secureboot-private-key the addons are signed
+//! wpa_supplicant> (build/hostap.sh) for the wifi plugin; UBOOT_SHIM=<uboot-shim> (uefi/build.sh) for the uefi one;
+//! PSBOOT_FILES=<libpsboot_files.so> for the files one. With UKIFY_ARGS' --secureboot-private-key the plugins are signed
 //! with it: under Secure Boot psboot takes programs only from signed ones.
-//! psboot-build sign <key.pem> <addon.psb>...: signs addons, with a key in db or the MOK list.
+//! psboot-build sign <key.pem> <plugin.psb>...: signs plugins, with a key in db or the MOK list.
 //! psboot-build kernel <vmlinuz> <out>: arm64's plain Image, which U-Boot's booti and QEMU's -kernel take.
 use psboot_core::cpio::{self, Entry};
 use std::collections::{BTreeMap, BTreeSet};
@@ -165,7 +165,7 @@ fn main() -> ExitCode {
         ["sign", key, ref files @ ..] if !files.is_empty() => files.iter().try_for_each(|f| sign(key, Path::new(f))),
         [psboot, tree, out] => build(psboot, tree, out, ""),
         [psboot, tree, out, cmdline] => build(psboot, tree, out, cmdline),
-        _ => Err("usage: psboot-build <psboot> <tree> <out> [<kernel arguments>] | kernel <vmlinuz> <out> | bios <disk> <uboot-shim> [<kernel arguments>] | sign <key.pem> <addon.psb>...".into()),
+        _ => Err("usage: psboot-build <psboot> <tree> <out> [<kernel arguments>] | kernel <vmlinuz> <out> | bios <disk> <uboot-shim> [<kernel arguments>] | sign <key.pem> <plugin.psb>...".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -253,7 +253,7 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
 
     let w = scratch()?;
     let m = w.join("lib/modules").join(&kver);
-    // Each file of the image: in the base, or in an addon.
+    // Each file of the image: in the base, or in a plugin.
     let mut files: BTreeMap<PathBuf, Option<&str>> = BTreeMap::new();
     let mut add = |rel: &str, what: Option<&'static str>, b: &[u8]| -> Result {
         let p = w.join(rel);
@@ -293,7 +293,7 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
         }
         // One that is only a program, without it.
         if let Some(s) = set.filter(|s| s.dirs.is_empty() && s.bins.iter().all(|(v, _)| env(v).is_empty())) {
-            eprintln!("{}: no {}, no addon", s.name, s.bins.iter().map(|b| b.0).collect::<Vec<_>>().join(", "));
+            eprintln!("{}: no {}, no plugin", s.name, s.bins.iter().map(|b| b.0).collect::<Vec<_>>().join(", "));
             continue;
         }
         if let Some(s) = set {
@@ -340,7 +340,7 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     entries.push(("bin/busybox".into(), cpio::FILE | 0o755, bb));
     entries.push(("bin/psboot".into(), cpio::FILE | 0o755, ps));
     entries.push(("init".into(), cpio::FILE | 0o755, INIT.as_bytes().to_vec()));
-    let mut addons: BTreeMap<&str, Files> = BTreeMap::new();
+    let mut plugins: BTreeMap<&str, Files> = BTreeMap::new();
     for (p, what) in &files {
         let rel = p.strip_prefix(&w).unwrap().to_string_lossy().into_owned();
         let b = fs::read(p).map_err(|e| e.to_string())?;
@@ -351,7 +351,7 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
             d = x.parent();
         }
         let list = match what {
-            Some(f) if !with.iter().any(|x| x == f) => addons.entry(f).or_default(),
+            Some(f) if !with.iter().any(|x| x == f) => plugins.entry(f).or_default(),
             _ => &mut entries,
         };
         for x in dirs.into_iter().rev() {
@@ -386,7 +386,7 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
         Some(k)
     });
     let key = key.flatten().next();
-    for (f, list) in &addons {
+    for (f, list) in &plugins {
         let to = out.join(format!("psboot-{arch}-{f}.psb"));
         pack(list, &to)?;
         key.map_or(Ok(()), |k| sign(k, &to))?;
@@ -442,10 +442,10 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     run(u.stdout(Stdio::null()))
 }
 
-/// Signs an addon (psboot_addon::sig) with an RSA key, in place of a signature it has.
+/// Signs a plugin (psboot_sig) with an RSA key, in place of a signature it has.
 fn sign(key: &str, f: &Path) -> Result {
     let b = fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
-    let data = psboot_addon::sig::split(&b).0;
+    let data = psboot_sig::split(&b).0;
     let mut c = Command::new("openssl")
         .args(["dgst", "-sha256", "-sign", key])
         .stdin(Stdio::piped())
@@ -457,7 +457,7 @@ fn sign(key: &str, f: &Path) -> Result {
     if !o.status.success() || o.stdout.is_empty() {
         return Err(format!("openssl dgst -sign {key}: {}", o.status));
     }
-    fs::write(f, psboot_addon::sig::append(data, &o.stdout)).map_err(|e| format!("{}: {e}", f.display()))?;
+    fs::write(f, psboot_sig::append(data, &o.stdout)).map_err(|e| format!("{}: {e}", f.display()))?;
     println!("{}: signed", f.display());
     Ok(())
 }

@@ -1,5 +1,5 @@
 //! Firmware from an OS on a disk: the kernel looks in its firmware
-//! directory for what the initramfs lacks, so addons need not carry it.
+//! directory for what the initramfs lacks, so plugins need not carry it.
 use crate::disk::{peek_at, umount};
 use crate::log;
 use psboot_blk::probe::probe;
