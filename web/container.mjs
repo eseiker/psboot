@@ -53,12 +53,13 @@ export async function manifest(proxy, ref) {
 }
 
 /**
- * Downloads `url` from now on, whether or not the returned stream is read:
- * the next layers come in while the guest unpacks this one.
+ * Downloads `url` from now on, whether or not the returned stream is read.
+ * `got(n)` sees each chunk come in, `taken(n)` the stream hand it on, and
+ * `end()` the download finish.
  */
-function early(url, signal, count) {
+function early(url, { signal, got, taken, end }) {
   const chunks = [];
-  let end = false;
+  let over = false;
   let error = null;
   let wake = () => {};
   (async () => {
@@ -67,18 +68,20 @@ function early(url, signal, count) {
     for (const r = res.body.getReader(); ; ) {
       const { done, value } = await r.read();
       if (done) break;
-      count(value.length);
+      got(value.length);
       chunks.push(value);
       wake();
     }
   })()
     .catch((e) => (error = e))
-    .finally(() => ((end = true), wake()));
+    .finally(() => ((over = true), end(), wake()));
   return new ReadableStream({
     async pull(c) {
-      while (!chunks.length && !end) await new Promise((r) => (wake = r));
-      if (chunks.length) c.enqueue(chunks.shift());
-      else error ? c.error(error) : c.close();
+      while (!chunks.length && !over) await new Promise((r) => (wake = r));
+      if (!chunks.length) return error ? c.error(error) : c.close();
+      const b = chunks.shift();
+      taken(b.length);
+      c.enqueue(b);
     },
   });
 }
@@ -218,8 +221,10 @@ export async function relabel(disk, label) {
   await disk.flush?.();
 }
 
-// Layers downloaded ahead of the one the guest unpacks.
-const AHEAD = 3;
+// Layers download in order, this many at once, while what came in and is
+// not unpacked yet (kept in memory) is under ROOM bytes.
+const AT_ONCE = 4;
+const ROOM = 512 * 2 ** 20;
 
 /**
  * Unpacks `ref` onto `disk` (an empty ext4, labelled `label`) and writes its
@@ -235,13 +240,25 @@ export async function pull({ kernel, stage, disk, ref, proxy, label, title = ref
   let got = 0;
   const downloads = [];
   const stop = new AbortController();
-  const download = (i) =>
-    layers[i] &&
-    (downloads[i] ??= early(`${img.base}/blobs/${layers[i].digest}`, stop.signal, (n) => {
-      const mib = Math.floor((got += n) / 2 ** 20);
-      if (mib > Math.floor((got - n) / 2 ** 20)) log(`${mib} of ${total} MiB downloaded`);
-    }));
-  for (let j = 0; j <= AHEAD; j++) download(j);
+  let running = 0;
+  let held = 0;
+  const start = (i) => {
+    running++;
+    downloads[i] = early(`${img.base}/blobs/${layers[i].digest}`, {
+      signal: stop.signal,
+      got(n) {
+        held += n;
+        const mib = Math.floor((got += n) / 2 ** 20);
+        if (mib > Math.floor((got - n) / 2 ** 20)) log(`${mib} of ${total} MiB downloaded`);
+      },
+      taken: (n) => ((held -= n), more()),
+      end: () => (running--, more()),
+    });
+  };
+  const more = () => {
+    while (downloads.length < layers.length && running < AT_ONCE && held < ROOM) start(downloads.length);
+  };
+  more();
   let done = false;
   const text = (s) => new Response(s, { headers: { "content-length": String(new TextEncoder().encode(s).length) } });
   const net = fetchRoutes(undefined, {
@@ -255,7 +272,7 @@ export async function pull({ kernel, stage, disk, ref, proxy, label, title = ref
       if (!m || !layers[+m[1]]) return new Response("", { status: 404 });
       const i = +m[1];
       log(`layer ${i + 1} of ${layers.length}: ${layers[i].mediaType}, ${layers[i].size} bytes`);
-      for (let j = i; j <= i + AHEAD; j++) download(j);
+      while (downloads.length <= i) start(downloads.length);
       const body = unpacked(layers[i], downloads[i]);
       // An error here only cuts the guest's connection: say what it was.
       const out = body.pipeThrough(filter(state)).getReader();

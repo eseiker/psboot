@@ -1,7 +1,8 @@
 // psboot in unkernel finds a disk's default entry and hands it over;
 // the host boots it on unkernel's kernel, until a login prompt. Given a
 // container image instead of a disk, it pulls the image onto a new disk
-// first, through the registry proxy (registry-proxy/), as the page does.
+// first, through the registry proxy (registry-proxy/), as the page does,
+// and says where the boot's time went.
 // Usage: node login.mjs <psboot for aarch64, static> <disk.img | image> <minutes> [proxy]
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, truncateSync } from "node:fs";
@@ -58,11 +59,15 @@ const end = await boot({
       process.stdout.write(x);
       tail = (tail + new TextDecoder().decode(x)).slice(-300);
       if (/dropping to a shell|Entering emergency mode/.test(tail)) v.stop();
-      if (/login: $/.test(tail)) {
+      if (!ok && /login: $/.test(tail)) {
         console.error(`\n[login] login prompt at ${s()} s`);
         ok = true;
-        v.stop();
+        // Where the boot's time went, when root has no password (a pulled image).
+        v.write("root\n");
+        setTimeout(() => v.write("systemd-analyze; systemd-analyze blame | head -n 20; systemd-analyze critical-chain; echo DONE-\"\"-BLAME\n"), 3000);
+        setTimeout(() => v.stop(), 120000);
       }
+      if (/DONE--BLAME/.test(tail)) v.stop();
     });
   },
 });
