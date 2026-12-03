@@ -300,7 +300,8 @@ impl Plugin for Network {
     }
 
     fn untrusted(&self, root: &Root, n: usize) -> Option<String> {
-        if root.dev != Path::new(DIR) {
+        // A host that boots the entry itself (a browser's page) is its network, too.
+        if root.dev != Path::new(DIR) || psboot_core::option("handoff").is_some() {
             return None;
         }
         let uki = crate::bls::entries_in(&root.dev).get(n).is_some_and(|(_, e)| e.linux.is_empty());

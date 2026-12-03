@@ -164,10 +164,11 @@ can give psboot a list instead.
 
 Nothing checks what DHCP, TFTP and http:// bring, so such an entry has a
 warning on its icon, and picked in the menu it boots only after one more
-yes. An entry is trusted when `psboot.url=` names an https:// server, or
-under Secure Boot when it is a unified kernel image, which is checked whole;
-of any other entry Secure Boot checks the kernel's signature and nothing
-else. What `psboot.root=net` boots by itself, after the countdown or without
+yes. An entry is trusted when `psboot.url=` names an https:// server, when
+a host boots it itself (`psboot.handoff=`: a browser's page is its network,
+too), or under Secure Boot when it is a unified kernel image, which is
+checked whole; of any other entry Secure Boot checks the kernel's signature
+and nothing else. What `psboot.root=net` boots by itself, after the countdown or without
 a menu, is not asked about. The `https` plugin (`plugins/https`,
 about 1 MB, `PSBOOT_HTTPS=<libpsboot_https.so>` for `psboot-build`) takes
 https:// URLs: rustls, checking the server against Mozilla's roots and the
