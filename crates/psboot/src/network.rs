@@ -18,6 +18,8 @@ use std::thread;
 use std::time::Duration;
 
 const DIR: &str = "/run/psboot-net";
+/// What an address typed in the menu brought.
+const TYPED: &str = "/run/psboot-net-typed";
 const COLOR: u32 = 0x2f7d6d;
 /// How long the roots wait for it when it is asked for, and when it is not but a cable is in.
 const ASKED: Duration = Duration::from_secs(30);
@@ -31,12 +33,24 @@ struct State {
     done: Option<Receiver<Result<(String, String), String>>>,
     started: bool,
     base: Option<String>,
+    /// The address typed in the menu, and whether all of what it boots is fetched (a unified kernel image).
+    typed: Option<(String, bool)>,
+}
+
+/// Where a root's entries came from.
+struct Source {
+    /// The URL their files are relative to.
+    base: String,
+    /// The user named it: psboot.url=, or typed in the menu.
+    named: bool,
+    /// Nothing more to fetch.
+    whole: bool,
 }
 
 pub struct Network(Mutex<State>);
 
 pub static NET: Network =
-    Network(Mutex::new(State { url: None, asked: false, done: None, started: false, base: None }));
+    Network(Mutex::new(State { url: None, asked: false, done: None, started: false, base: None, typed: None }));
 
 #[cfg_attr(not(feature = "wifi"), allow(dead_code))]
 impl Network {
@@ -60,6 +74,50 @@ impl Network {
             }
         }
         vec![]
+    }
+
+    fn source(&self, root: &Path) -> Option<Source> {
+        let s = self.0.lock().unwrap();
+        if root == Path::new(TYPED) {
+            return s.typed.clone().map(|(base, whole)| Source { base, named: true, whole });
+        }
+        let base = s.base.clone().filter(|_| root == Path::new(DIR))?;
+        Some(Source { base, named: s.url.is_some(), whole: false })
+    }
+
+    /// Asks for an address and fetches what is there: the root it makes, or what a plugin makes of one that is
+    /// no URL of psboot's own.
+    fn other(&self) -> Picked {
+        let last = self.0.lock().unwrap().typed.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        let note = "https:// or http://: a list of entries, or a unified kernel image";
+        log!("Address?");
+        let Some(text) = ui::edit(title(), "Address", note, &last) else { return Picked::Nothing };
+        let text = text.trim();
+        if text.is_empty() {
+            return Picked::Nothing;
+        }
+        if !["http://", "https://", "tftp://"].iter().any(|s| text.starts_with(s)) {
+            return crate::plugins().iter().find_map(|p| p.address(text)).unwrap_or_else(|| {
+                ui::tell(title(), "Nothing takes this address", "A URL starts with https://, http:// or tftp://");
+                Picked::Nothing
+            });
+        }
+        let busy = ui::busy(title(), &format!("Fetching {text}"), "");
+        let got = typed(text);
+        drop(busy);
+        match got {
+            Ok(whole) => {
+                log!("network: entries from {text}");
+                self.0.lock().unwrap().typed = Some((text.into(), whole));
+                let look = Look::system("network", "Network", COLOR);
+                Picked::Roots(disk::dir_root(Path::new(TYPED), origin(text), &look).into_iter().collect())
+            }
+            Err(e) => {
+                log!("network: {e}");
+                ui::tell(title(), "Nothing to boot there", &e);
+                Picked::Nothing
+            }
+        }
     }
 
     /// Its root, when the entries are fetched within `wait`; a later look finds what is still on its way.
@@ -101,11 +159,50 @@ fn start(s: &mut State) {
     });
 }
 
-/// A file the server names and where it goes: below DIR, whatever the name.
-fn local(f: &str) -> Result<(&str, PathBuf), String> {
+/// A file the server names and where it goes: below `dir`, whatever the name.
+fn local<'a>(dir: &Path, f: &'a str) -> Result<(&'a str, PathBuf), String> {
     let f = f.trim_start_matches('/');
-    let to = cpio::under(Path::new(DIR), f).ok_or_else(|| format!("{f}: not a path below the list"))?;
+    let to = cpio::under(dir, f).ok_or_else(|| format!("{f}: not a path below the list"))?;
     Ok((f, to))
+}
+
+/// The entry files a list names, into `dir`.
+fn listed(url: &str, list: &str, dir: &Path) -> Result<(), String> {
+    for f in list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let (f, to) = local(dir, f)?;
+        file(&http::join(url, f), &to)?;
+    }
+    Ok(())
+}
+
+/// The file name a unified kernel image at `url` gets.
+fn uki_name(url: &str) -> String {
+    let last = url.split(['?', '#']).next().unwrap_or(url).rsplit('/').next().unwrap_or_default();
+    let ok = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+    let name: String = last.trim_end_matches(".efi").chars().filter(|c| ok(*c)).collect();
+    format!("{}.efi", if name.trim_matches('.').is_empty() { "typed" } else { &name })
+}
+
+/// What is at a URL typed in the menu, into TYPED in place of what was there: a unified kernel image is its one
+/// entry (true), else it is a list of entries as psboot.url= names one.
+fn typed(url: &str) -> Result<bool, String> {
+    let new = Path::new("/run/psboot-net-typing");
+    let _ = std::fs::remove_dir_all(new);
+    let to = new.join("EFI/Linux").join(uki_name(url));
+    file(url, &to)?;
+    let whole = psboot_core::uki::info(&to).is_ok();
+    if !whole {
+        let neither = || format!("{url}: neither a unified kernel image nor a list of entries");
+        let list = std::fs::read(&to).ok().filter(|t| t.len() <= 1 << 20).and_then(|t| String::from_utf8(t).ok());
+        let _ = std::fs::remove_dir_all(new);
+        listed(url, &list.ok_or_else(neither)?, new)?;
+        if !crate::bls::found_in(new) {
+            return Err(format!("{url}: no entries in its list"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(TYPED);
+    std::fs::rename(new, TYPED).map_err(|e| e.to_string())?;
+    Ok(whole)
 }
 
 /// Brings the network up and fetches the entries into DIR: where they came from, and the URL their files are
@@ -113,11 +210,7 @@ fn local(f: &str) -> Result<(&str, PathBuf), String> {
 fn entries(url: Option<String>) -> Result<(String, String), String> {
     let (i, lease) = net::up(Duration::from_secs(30)).ok_or("no network")?;
     let Some(url) = url.or(lease.bootfile.clone().filter(|b| b.contains("://"))) else { return pxe(&i, &lease) };
-    let list = text(&url)?;
-    for f in list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        let (f, to) = local(f)?;
-        file(&http::join(&url, f), &to)?;
-    }
+    listed(&url, &text(&url)?, Path::new(DIR))?;
     Ok((url.clone(), url))
 }
 
@@ -162,7 +255,7 @@ fn pxe(i: &str, l: &net::Lease) -> Result<(String, String), String> {
         let mut conf = format!("title {}\nsort-key pxe-{n:03}\nlinux {}\n", e.title, path(&e.kernel));
         conf.extend(e.initrd.iter().map(|i| format!("initrd {}\n", path(i))));
         conf.push_str(&format!("options {options}\n"));
-        let (_, to) = local(&format!("loader/entries/pxe-{id}.conf"))?;
+        let (_, to) = local(Path::new(DIR), &format!("loader/entries/pxe-{id}.conf"))?;
         std::fs::create_dir_all(to.parent().unwrap_or(Path::new(DIR))).map_err(|e| e.to_string())?;
         std::fs::write(&to, conf).map_err(|e| e.to_string())?;
         n += 1;
@@ -288,33 +381,41 @@ impl Plugin for Network {
         self.fetched(Duration::ZERO)
     }
 
-    /// Its entries are behind one Network item.
-    fn folder(&self, root: &Root) -> Option<ui::Item> {
-        let from = self.0.lock().unwrap().base.clone().unwrap_or_default();
-        (root.dev == Path::new(DIR)).then(|| ui::Item {
-            title: "Network".into(),
-            root: origin(&from).into(),
-            look: Look::system("network", "Network", COLOR),
-            ..Default::default()
-        })
+    /// With an address, or entries from before there was one.
+    fn network(&self) -> Option<ui::Item> {
+        let from = {
+            let s = self.0.lock().unwrap();
+            s.base.clone().or(s.typed.clone().map(|t| t.0))
+        };
+        let root = match (net::lease(), from) {
+            (Some((_, l)), _) => l.ip.to_string(),
+            (None, Some(from)) => origin(&from).into(),
+            (None, None) => return None,
+        };
+        let look = Look::system("network", "Network", COLOR);
+        Some(ui::Item { title: "Network".into(), root, look, ..Default::default() })
+    }
+
+    fn behind(&self, root: &Root) -> bool {
+        [DIR, TYPED].iter().any(|d| root.dev == Path::new(d))
     }
 
     fn untrusted(&self, root: &Root, n: usize) -> Option<String> {
         // A host that boots the entry itself (a browser's page) is its network, too.
-        if root.dev != Path::new(DIR) || psboot_core::option("handoff").is_some() {
+        if !self.behind(root) || psboot_core::option("handoff").is_some() {
             return None;
         }
         let uki = crate::bls::entries_in(&root.dev).get(n).is_some_and(|(_, e)| e.linux.is_empty());
-        let s = self.0.lock().unwrap();
-        doubt(s.base.as_deref().unwrap_or("the network"), s.url.is_some(), uki, crate::kexec::locked_down())
+        let (base, named) = self.source(&root.dev).map_or(("the network".into(), false), |s| (s.base, s.named));
+        doubt(&base, named, uki, crate::kexec::locked_down())
     }
 
     fn fetch(&self, root: &Path, files: &[String]) -> Result<(), String> {
-        let Some(base) = self.0.lock().unwrap().base.clone().filter(|_| root == Path::new(DIR)) else { return Ok(()) };
+        let Some(from) = self.source(root).filter(|s| !s.whole) else { return Ok(()) };
         for f in files {
-            let (f, to) = local(f)?;
+            let (f, to) = local(root, f)?;
             log!("network: {f}");
-            file(&http::join(&base, f), &to)?;
+            file(&http::join(&from.base, f), &to)?;
         }
         Ok(())
     }
@@ -322,6 +423,15 @@ impl Plugin for Network {
     /// Its icon: with a cable in, or when there is no Wi-Fi to show instead;
     /// also when it was started without drivers of its own (built in, as in a browser).
     fn items(&self, place: Place) -> Vec<ui::Item> {
+        if place == Place::Network {
+            let look = Look::system("network", "Other", COLOR);
+            return vec![ui::Item {
+                title: "Other…".into(),
+                root: "Type an address".into(),
+                look,
+                ..Default::default()
+            }];
+        }
         {
             let s = self.0.lock().unwrap();
             if place != Place::Corner || !(s.started || s.base.is_some() || has_modules("net")) {
@@ -350,7 +460,10 @@ impl Plugin for Network {
         }]
     }
 
-    fn picked(&self, _place: Place, _n: usize) -> Picked {
+    fn picked(&self, place: Place, _n: usize) -> Picked {
+        if place == Place::Network {
+            return self.other();
+        }
         let s = net::status();
         ui::tell(title(), "Wired network", if s.is_empty() { "No cable" } else { &s });
         Picked::Nothing
@@ -363,6 +476,7 @@ mod tests {
 
     #[test]
     fn files_stay_below() {
+        let local = |f| local(Path::new(DIR), f);
         assert_eq!(local("/loader/entries/a.conf").unwrap().1, Path::new(DIR).join("loader/entries/a.conf"));
         assert!(local("../../usr/lib/psboot/plugins/x.so").is_err());
         assert!(local("a/../../x").is_err());
@@ -381,18 +495,30 @@ mod tests {
         assert!(doubt("http://10.0.2.2:8088/list", true, false, false).unwrap().contains("from http://10.0.2.2:8088:"));
         assert!(doubt("tftp://10.0.2.2/", false, true, false).is_some());
         assert!(doubt("tftp://10.0.2.2/", false, false, true).unwrap().ends_with("not its initrd or arguments."));
-        let n = Network(Mutex::new(State { url: None, asked: false, done: None, started: true, base: None }));
+        let state = State { url: None, asked: false, done: None, started: true, base: None, typed: None };
+        let n = Network(Mutex::new(state));
         let root = |dev: &str| Root { dev: dev.into(), spec: String::new(), name: String::new(), entries: vec![] };
-        assert!(n.folder(&root("/dev/vda1")).is_none() && n.untrusted(&root("/dev/vda1"), 0).is_none());
+        assert!(!n.behind(&root("/dev/vda1")) && n.untrusted(&root("/dev/vda1"), 0).is_none());
         n.0.lock().unwrap().base = Some("tftp://10.0.2.2/".into());
-        assert_eq!(n.folder(&root(DIR)).unwrap().root, "tftp://10.0.2.2");
-        assert!(n.untrusted(&root(DIR), 0).is_some());
+        assert!(n.behind(&root(DIR)) && n.untrusted(&root(DIR), 0).is_some());
+        // An address typed in the menu is named as psboot.url= names one; one fetched whole has no more to fetch.
+        n.0.lock().unwrap().typed = Some(("https://boot.example/a.efi".into(), true));
+        assert!(n.behind(&root(TYPED)) && n.untrusted(&root(TYPED), 0).is_none());
+        assert_eq!(n.fetch(Path::new(TYPED), &["../a".into()]), Ok(()));
+        assert!(n.fetch(Path::new(DIR), &["../a".into()]).is_err());
+        n.0.lock().unwrap().typed = Some(("http://10.0.2.2/list".into(), false));
+        assert!(n.untrusted(&root(TYPED), 0).unwrap().contains("from http://10.0.2.2:"));
+        assert_eq!(n.items(Place::Network).len(), 1);
+        assert_eq!(uki_name("https://boot.example/a/fedora 43.efi?x=1"), "fedora43.efi");
+        assert_eq!(uki_name("https://boot.example/"), "typed.efi");
+        assert_eq!(uki_name("https://boot.example/.."), "typed.efi");
     }
 
     #[test]
     fn late_answer() {
         let (tx, rx) = channel();
-        let n = Network(Mutex::new(State { url: None, asked: false, done: Some(rx), started: true, base: None }));
+        let state = State { url: None, asked: false, done: Some(rx), started: true, base: None, typed: None };
+        let n = Network(Mutex::new(state));
         assert!(n.late().is_empty());
         assert!(n.0.lock().unwrap().done.is_some(), "still on its way");
         tx.send(Err("no network".into())).unwrap();
