@@ -27,11 +27,12 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-26.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - name: The crates, on files, loop devices and dm
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq e2fsprogs fdisk dosfstools cryptsetup-bin lvm2 >/dev/null
+          sh .github/apt.sh install e2fsprogs fdisk dosfstools cryptsetup-bin lvm2
           cargo test --workspace --locked -- --include-ignored
           cargo test --locked --manifest-path plugins/Cargo.toml
         env:
@@ -41,19 +42,20 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-26.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - name: Ubuntu's kernel, QEMU, busybox
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-x86 busybox-static e2fsprogs btrfs-progs zstd kmod \
+          sh .github/apt.sh install qemu-system-x86 busybox-static e2fsprogs btrfs-progs zstd kmod \
             cpio systemd-ukify systemd-boot-efi dosfstools mtools ovmf syslinux syslinux-common \
             cryptsetup-bin lvm2 sbsigntool python3-virt-firmware shim-signed libnl-3-dev libnl-genl-3-dev libssl-dev libzstd-dev zlib1g-dev \
-            pkg-config bison flex bc libelf-dev libgnutls28-dev uuid-dev >/dev/null
+            pkg-config bison flex bc libelf-dev libgnutls28-dev uuid-dev
           image="$(apt-cache depends linux-image-generic | awk '/Depends: linux-image-[0-9]/ {print $2}')"
           mkdir -p work/debs work/kernel && cd work/debs
-          apt-get download -qq "$image" "${image/image/modules}"
+          sh ../../.github/apt.sh download "$image" "${image/image/modules}"
           # Wi-Fi's modules and mac80211_hwsim, where the release still has them apart.
-          apt-get download -qq "${image/image/modules-extra}" 2>/dev/null || true
+          sh ../../.github/apt.sh download "${image/image/modules-extra}" 2>/dev/null || true
           for d in *.deb; do dpkg-deb -x "$d" ../kernel; done
           sudo chmod -R a+r ../kernel/boot
           [ -w /dev/kvm ] || sudo chmod 666 /dev/kvm
@@ -104,14 +106,15 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-26.04-arm
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - name: QEMU, busybox, Rust, fedora-bootc's kernel
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm qemu-efi-aarch64 busybox-static e2fsprogs \
+          sh .github/apt.sh install qemu-system-arm qemu-efi-aarch64 busybox-static e2fsprogs \
             btrfs-progs zstd kmod cpio systemd-ukify systemd-boot-efi dosfstools mtools fdisk podman libnl-3-dev libnl-genl-3-dev \
-            libssl-dev libzstd-dev zlib1g-dev pkg-config build-essential bison flex bc libelf-dev libgnutls28-dev uuid-dev >/dev/null
-          command -v cargo || { curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal && echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; }
+            libssl-dev libzstd-dev zlib1g-dev pkg-config build-essential bison flex bc libelf-dev libgnutls28-dev uuid-dev
+          command -v cargo || { curl -sSf --retry 3 --max-time 120 https://sh.rustup.rs | sh -s -- -y -q --profile minimal && echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; }
           mkdir -p work/fedora/usr/lib
           sudo podman pull -q quay.io/fedora/fedora-bootc:45
           sudo cp -r "$(sudo podman image mount quay.io/fedora/fedora-bootc:45)/usr/lib/modules" work/fedora/usr/lib/
@@ -158,6 +161,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-26.04
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -172,7 +176,7 @@ jobs:
           node container-test.mjs ../target/aarch64-unknown-linux-musl/release/psboot
       - name: The page, with its sample disks
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq fdisk qemu-user-binfmt >/dev/null
+          sh .github/apt.sh install fdisk qemu-user-binfmt
           bash web/build.sh target/aarch64-unknown-linux-musl/release/psboot site
       - name: The arm64 Alpine sample boots to a login prompt
         run: |
@@ -188,6 +192,7 @@ jobs:
     needs: [unkernel]
     if: github.event_name == 'push'
     runs-on: ubuntu-26.04
+    timeout-minutes: 10
     permissions:
       pages: write
       id-token: write
@@ -203,6 +208,7 @@ jobs:
     needs: [crates, qemu, qemu-arm]
     if: github.event_name == 'push'
     runs-on: ubuntu-26.04
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: write
@@ -224,6 +230,7 @@ jobs:
     needs: [crates, qemu, qemu-arm]
     if: github.event_name == 'push'
     runs-on: ubuntu-26.04
+    timeout-minutes: 20
     concurrency:
       group: nightly
     permissions:
@@ -263,6 +270,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-26.04
+    timeout-minutes: 10
     container: quay.io/fedora/fedora:45
     defaults:
       run:
@@ -281,6 +289,7 @@ jobs:
     if: always()
     needs: [changes, crates, qemu, qemu-arm, unkernel, bootctl-no-efi]
     runs-on: ubuntu-26.04
+    timeout-minutes: 5
     steps:
       - run: |
           echo "${{ join(needs.*.result, ' ') }}"
