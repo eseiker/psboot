@@ -47,15 +47,20 @@ impl V {
 /// LVM's config format: `name = value`, `name { ... }`, values strings,
 /// numbers or [lists]; # comments.
 pub fn parse(text: &str) -> Option<V> {
-    let mut p = Parser(text.as_bytes(), 0);
+    let mut p = Parser(text.as_bytes(), 0, 32);
     let v = p.items()?;
     p.ws();
     (p.1 == p.0.len()).then_some(V::Sec(v))
 }
 
-struct Parser<'a>(&'a [u8], usize);
+/// The text, where it is at, how much deeper sections and lists may nest.
+struct Parser<'a>(&'a [u8], usize, usize);
 
 impl Parser<'_> {
+    fn down(&mut self) -> Option<()> {
+        self.2 = self.2.checked_sub(1)?;
+        Some(())
+    }
     fn ws(&mut self) {
         while let Some(&c) = self.0.get(self.1) {
             if c == b'#' {
@@ -88,7 +93,9 @@ impl Parser<'_> {
             match self.peek()? {
                 b'{' => {
                     self.1 += 1;
+                    self.down()?;
                     let inner = self.items()?;
+                    self.2 += 1;
                     (self.peek()? == b'}').then(|| self.1 += 1)?;
                     v.push((k, V::Sec(inner)));
                 }
@@ -122,6 +129,7 @@ impl Parser<'_> {
             }
             b'[' => {
                 self.1 += 1;
+                self.down()?;
                 let mut a = vec![];
                 loop {
                     match self.peek()? {
@@ -130,7 +138,7 @@ impl Parser<'_> {
                         _ => a.push(self.value()?),
                     }
                 }
-                self.1 += 1;
+                (self.1, self.2) = (self.1 + 1, self.2 + 1);
                 Some(V::A(a))
             }
             _ => self.word()?.parse().ok().map(V::N),
@@ -152,7 +160,7 @@ pub fn pv(dev: &Path) -> Option<(String, String)> {
     f.read_exact_at(&mut head, 0).ok()?;
     let at =
         (0..4).map(|i| i * 512).find(|&at| &head[at..at + 8] == LABEL && &head[at + 24..at + 32] == b"LVM2 001")?;
-    let h = &head[at + le(&head, at + 20, 4) as usize..];
+    let h = head.get(at + le(&head, at + 20, 4) as usize..).filter(|h| h.len() >= 40)?;
     let uuid = String::from_utf8_lossy(&h[..32]).into_owned();
     // Data areas, then metadata areas: (offset, size) lists ending in zeros.
     let mut lists = vec![vec![]];
@@ -174,11 +182,16 @@ pub fn pv(dev: &Path) -> Option<(String, String)> {
         if &m[4..20] != MDA_MAGIC {
             continue;
         }
-        let (off, size) = (le(&m, 40, 8), le(&m, 48, 8) as usize);
+        let (off, size) = (le(&m, 40, 8), le(&m, 48, 8));
+        // Within its area, and LVM's own are a megabyte.
+        if off < 512 || off >= mda_size || size > mda_size.min(8 << 20) {
+            continue;
+        }
+        let (size, from) = (size as usize, mda.checked_add(off)?);
         let mut text = vec![0u8; size];
         // A ring after the 512-byte header.
         let first = size.min((mda_size - off) as usize);
-        f.read_exact_at(&mut text[..first], mda + off).ok()?;
+        f.read_exact_at(&mut text[..first], from).ok()?;
         f.read_exact_at(&mut text[first..], mda + 512).ok()?;
         let text = String::from_utf8_lossy(&text).trim_end_matches('\0').to_string();
         let seqno = parse(&text).and_then(|v| v.sections().next().and_then(|(_, vg)| vg.n("seqno")));
@@ -341,6 +354,37 @@ version = 1
         assert!(table(vg, lvs.get("pool").unwrap(), &pvs).is_err());
         assert!(table(vg, lvs.get("root").unwrap(), &BTreeMap::new()).is_err());
         assert_eq!(dm_name("my-vg", "root"), "my--vg-root");
+        assert!(parse(&"a{".repeat(1 << 20)).is_none());
+        assert!(parse(&format!("a={}", "[".repeat(1 << 20))).is_none());
+        assert!(parse("a{b{c=[[1]]}}").is_some());
+    }
+
+    #[test]
+    fn sizes_past_what_is_there() {
+        let img = std::env::temp_dir().join(format!("psboot-lvm-bad-{}", std::process::id()));
+        let mut b = vec![0u8; 8192];
+        let put = |b: &mut [u8], at: usize, v: &[u8]| b[at..at + v.len()].copy_from_slice(v);
+        put(&mut b, 512, LABEL);
+        put(&mut b, 536, b"LVM2 001");
+        // A data area, the list's end, a metadata area whose text is all there can be.
+        put(&mut b, 512 + 20, &32u32.to_le_bytes());
+        put(&mut b, 544 + 40, &(1u64 << 20).to_le_bytes());
+        put(&mut b, 544 + 72, &4096u64.to_le_bytes());
+        put(&mut b, 544 + 80, &4096u64.to_le_bytes());
+        put(&mut b, 4096 + 4, MDA_MAGIC);
+        put(&mut b, 4096 + 40, &512u64.to_le_bytes());
+        put(&mut b, 4096 + 48, &[0xff; 8]);
+        std::fs::write(&img, &b).unwrap();
+        assert!(pv(&img).is_none());
+        put(&mut b, 4096 + 48, &10u64.to_le_bytes());
+        put(&mut b, 4096 + 512, b"v{seqno=1}");
+        put(&mut b, 512 + 20, &[0xff; 4]);
+        std::fs::write(&img, &b).unwrap();
+        assert!(pv(&img).is_none());
+        put(&mut b, 512 + 20, &32u32.to_le_bytes());
+        std::fs::write(&img, &b).unwrap();
+        assert_eq!(pv(&img).unwrap().1, "v{seqno=1}");
+        std::fs::remove_file(&img).unwrap();
     }
 
     /// LVM's own tools make the volume group, inactive: no device mapper needed.
