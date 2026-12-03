@@ -51,6 +51,8 @@ pub struct Cache {
     got: Vec<Option<Got>>,
     /// A pad's buttons that are shapes, by name, size and colour.
     buttons: HashMap<(String, usize, u32), Option<Sprite>>,
+    /// The mark on what is not to be trusted, and its size.
+    warning: Option<(usize, Option<Sprite>)>,
 }
 
 /// An item's icon, and what it was made for.
@@ -82,6 +84,13 @@ impl Cache {
     fn button(&mut self, name: &str, size: usize, color: u32) -> Option<&Sprite> {
         let made = || icons::decode(button_svg(name, color)?.as_bytes(), size);
         self.buttons.entry((name.to_string(), size, color)).or_insert_with(made).as_ref()
+    }
+
+    fn warning(&mut self, t: &Theme, size: usize) -> Option<&Sprite> {
+        if self.warning.as_ref().is_none_or(|w| w.0 != size) {
+            self.warning = Some((size, t.icon(&["warning".into()]).and_then(|b| icons::decode(&b, size))));
+        }
+        self.warning.as_ref().and_then(|w| w.1.as_ref())
     }
 
     /// The theme's background on `c`.
@@ -281,14 +290,11 @@ pub fn frame(
     top = top.max(below + (70.0 + 32.0 * notes.len() as f32) * s);
 
     let foot = c.h as f32 - 48.0 * s;
-    let keys: &[Hint] = if back {
-        &[("dpad", "← →", "choose"), ("south", "Enter", "pick"), ("east", "Esc", "back")]
-    } else if items.get(sel).is_some_and(|i| i.edit) {
-        &[("dpad", "← →", "choose"), ("south", "Enter", "start"), ("north", "E", "edit"), ("west", "C", "commands")]
-    } else {
-        &[("dpad", "← →", "choose"), ("south", "Enter", "start"), ("west", "C", "commands")]
-    };
-    hints(c, f, cache, t, mid, foot, s, keys);
+    let edit = items.get(sel).is_some_and(|i| i.edit).then_some(("north", "E", "edit"));
+    let (enter, last) = if back { ("pick", ("east", "Esc", "back")) } else { ("start", ("west", "C", "commands")) };
+    let keys: Vec<Hint> =
+        [("dpad", "← →", "choose"), ("south", "Enter", enter)].into_iter().chain(edit).chain([last]).collect();
+    hints(c, f, cache, t, mid, foot, s, &keys);
     // The picked entry in full: its name in the row may be cut short.
     let detail = foot - 64.0 * s;
     if let Some(it) = items.get(sel) {
@@ -366,6 +372,10 @@ pub fn frame(
             }
             None => letter(c, f, it, ix, iy, icon),
         }
+        let mark = (0.36 * icon).round();
+        if let Some(sp) = cache.warning(t, mark as usize).filter(|_| it.warn) {
+            c.sprite(sp, (ix + icon - mark).round() as i64, (iy + icon - mark).round() as i64);
+        }
         let room = cw - 0.1 * icon;
         centre(c, f, on, 0.17 * icon, m, cy + NAME_AT * icon, t.text, &it.title, room);
         centre(c, f, false, 0.14 * icon, m, cy + ROOT_AT * icon, t.dim, &it.root, room);
@@ -433,6 +443,8 @@ pub const EDITING: &[Hint] =
 pub const READING: &[Hint] = &[("dpad", "↑ ↓", "scroll"), ("l1 r1", "", "page"), ("south", "Enter", "OK")];
 /// A message to read.
 pub const TELL: &[Hint] = &[("south", "Enter", "OK"), ("east", "Esc", "back")];
+/// A question before something boots.
+pub const CONFIRM: &[Hint] = &[("south", "Enter", "boot"), ("east", "Esc", "back")];
 /// The command line.
 pub const CONSOLE: &[Hint] = &[
     ("south", "", "type"),
@@ -882,7 +894,14 @@ mod tests {
             ("Fedora Linux 43", "Network", Look::system("network", "Network", 0x2f7d6d)),
         ]
         .into_iter()
-        .map(|(t, r, look)| Item { title: t.into(), root: r.into(), look, edit: true, ..Default::default() })
+        .map(|(t, r, look)| Item {
+            title: t.into(),
+            root: r.into(),
+            look,
+            edit: true,
+            warn: r == "Network",
+            ..Default::default()
+        })
         .chain([("Wi-Fi", "wifi"), ("Bluetooth", "bluetooth"), ("Power", "power")].map(|(t, id)| Item {
             title: t.into(),
             root: "Not connected".into(),
@@ -902,5 +921,8 @@ mod tests {
         assert_eq!((l.step(1, true), l.step(1, false)), (2, 5));
         c.arrow(x + w / 2.0, y + h / 2.0, 1.6);
         keep(&c, "");
+        let why = "Nothing checks what comes from tftp://192.168.7.1:\nanyone on this network can have put it there.";
+        prompt(&mut c, &mut f, &mut cache, &t, "ps5-bootc", "Boot Fedora Linux 43?", None, why, None, CONFIRM);
+        keep(&c, ".confirm");
     }
 }

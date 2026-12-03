@@ -47,10 +47,14 @@ pub struct Item {
     pub off: bool,
     /// Triangle or E returns [`Choice::Edit`] for it.
     pub edit: bool,
+    /// A warning in the corner of its icon: not to be trusted.
+    pub warn: bool,
 }
 
 pub enum Choice {
     Boot(usize),
+    /// The menu's seconds went by: the entry picked then.
+    Waited(usize),
     /// One of the small icons in the corner.
     Tool(usize),
     Shell,
@@ -400,18 +404,19 @@ fn draw(
     let mut s = format!("\x1b[H\x1b[?25l\n  {title}\x1b[K\n\x1b[K\n");
     let rw = items.iter().map(|i| i.root.chars().count()).max().unwrap_or(0).min(w / 3);
     for (i, it) in items.iter().enumerate().skip(top).take(room) {
-        let line = format!(" {:<tw$}  {:>rw$} ", fit(&it.title, w - rw - 4), fit(&it.root, rw), tw = w - rw - 4);
+        let title = if it.warn { format!("! {}", it.title) } else { it.title.clone() };
+        let line = format!(" {:<tw$}  {:>rw$} ", fit(&title, w - rw - 4), fit(&it.root, rw), tw = w - rw - 4);
         let mark = if i == sel { "\x1b[7m" } else { "" };
         s += &format!("  {mark}{line}\x1b[0m\x1b[K\n");
     }
     s += "\x1b[K\n";
     let or = |key: &str, place: &str| or(pad, key, place);
+    let edit = items.get(sel).is_some_and(|i| i.edit).then(|| format!("   {}: edit", or("e", "north")));
+    let (enter, edit) = (or("Enter", "south"), edit.unwrap_or_default());
     let keys = if back {
-        format!("Arrows: choose   {}: pick   {}: back", or("Enter", "south"), or("Esc", "east"))
+        format!("Arrows: choose   {enter}: pick{edit}   {}: back", or("Esc", "east"))
     } else {
-        let edit = items.get(sel).is_some_and(|i| i.edit).then(|| format!("   {}: edit", or("e", "north")));
-        let (boot, commands) = (or("Enter", "south"), or("c", "west"));
-        format!("Arrows: choose   {boot}: boot{}   {commands}: commands", edit.unwrap_or_default())
+        format!("Arrows: choose   {enter}: boot{edit}   {}: commands", or("c", "west"))
     };
     s += &fit(&format!("  {keys}"), cols);
     s += "\x1b[K\n\x1b[K\n";
@@ -843,7 +848,7 @@ pub fn choose(menu: Menu) -> Choice {
     let choice = loop {
         let left = counting.then(|| secs.unwrap_or(0).saturating_sub(start.elapsed().as_secs()));
         if left == Some(0) {
-            break pick(sel);
+            break if sel < n { Choice::Waited(sel) } else { pick(sel) };
         }
         // Each second too, for the notes and icons.
         let now = (sel, left, start.elapsed().as_secs());
@@ -955,6 +960,43 @@ pub fn tell(title: &str, label: &str, note: &str) {
             break;
         }
     }
+}
+
+/// A question on the screen, or the console without one: true for Enter or a pad's button for it, false for Esc.
+pub fn confirm(title: &str, label: &str, note: &str) -> bool {
+    log!("{label}");
+    let mut screen = OnScreen::open();
+    let mut console = match screen {
+        Some(_) => None,
+        None => OpenOptions::new().write(true).open("/dev/console").ok().map(Out::text),
+    };
+    let Some(out) = screen.as_deref_mut().or(console.as_mut()) else { return false };
+    let mut inputs = Inputs::new(serial().then(Term::open).flatten());
+    let mut no_cursor = Cursor::new(0, 0);
+    let mut shown = false;
+    let yes = loop {
+        inputs.scan();
+        if out.pad(inputs.pad()) || !shown {
+            // Text has no hints: the keys go under the note.
+            let keys =
+                format!("{}: boot   {}: back", or(inputs.pad(), "Enter", "south"), or(inputs.pad(), "Esc", "east"));
+            let text = format!("{}\n\n  {keys}", note.replace('\n', "\n  "));
+            let note = if out.pic.is_some() { note } else { &text };
+            out.prompt(title, label, None, note, None, &no_cursor, look::CONFIRM);
+            shown = true;
+        }
+        // A key held since the menu repeats: only one pressed now counts.
+        let events = inputs.events(Duration::from_millis(100), &mut no_cursor).0;
+        let pressed = events.into_iter().filter(|e| e.0 != 1 || e.2 == 1).filter_map(|(t, c, v)| key(t, c, v));
+        let keys: Vec<Key> = pressed.chain(inputs.term().into_iter().map(term_key)).collect();
+        if let Some(k) = keys.iter().find(|k| matches!(k, Key::Boot | Key::Back)) {
+            break *k == Key::Boot;
+        }
+    };
+    if let Some(c) = &mut console {
+        c.done();
+    }
+    yes
 }
 
 /// Text to read on the screen, from its end, scrolled with the arrows or d-pad and a page at a time, until
