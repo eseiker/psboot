@@ -174,7 +174,8 @@ Safari 27+.
 ## Build it, extend it
 
 `build/kernel.sh` builds kernel.org's release in `kernel/version` with
-`kernel/<arch>.config`, and `psboot-build` (`crates/psboot-build`, whose
+`kernel/<arch>.config` (the kernel-bump workflow keeps both on kernel.org's
+newest stable release, a new series from its .3 on), and `psboot-build` (`crates/psboot-build`, whose
 first lines list its arguments) makes the images above from it or from a
 distribution's kernel.
 

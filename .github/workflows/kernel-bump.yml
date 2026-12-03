@@ -1,0 +1,96 @@
+name: kernel-bump
+
+# kernel/version follows kernel.org's stable releases: the newest of its series, or a newer series once that is at .3
+# (its first releases carry the regressions). Each arch's config goes through `build/kernel.sh update` on its own
+# runner, and a change becomes the kernel-bump pull request, which tests then checks.
+
+on:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths: [.github/workflows/kernel-bump.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-bump-${{ github.event.pull_request.number || 'main' }}
+  cancel-in-progress: true
+
+jobs:
+  version:
+    runs-on: ubuntu-26.04
+    outputs:
+      v: ${{ steps.v.outputs.v }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: v
+        run: |
+          v="$(curl -fsSL https://www.kernel.org/releases.json | jq -r --arg cur "$(cat kernel/version)" '
+            def v: split(".") | map(tonumber) | .[2] //= 0;
+            ($cur | v) as $c
+            | [.releases[] | select(.moniker == "stable" or .moniker == "longterm") | .version
+               | select((v[:2]) == $c[:2] or ((v[:2]) > $c[:2] and v[2] >= 3))]
+            | max_by(v) // $cur')"
+          echo "kernel/version $(cat kernel/version) -> $v"
+          echo "v=$v" >> "$GITHUB_OUTPUT"
+
+  config:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-26.04
+          - arch: aarch64
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq build-essential bison flex bc libelf-dev >/dev/null
+          bash build/kernel.sh update "${{ needs.version.outputs.v }}"
+          git diff --stat
+      - uses: actions/upload-artifact@v4
+        with:
+          name: config-${{ matrix.arch }}
+          path: kernel/${{ matrix.arch }}.config
+
+  pr:
+    needs: [version, config]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      V: ${{ needs.version.outputs.v }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: config-*
+          merge-multiple: true
+          path: kernel
+      - run: |
+          echo "$V" > kernel/version
+          if git diff --quiet; then echo "kernel/ is current"; exit 0; fi
+          if git fetch -q origin kernel-bump 2>/dev/null && git diff --quiet FETCH_HEAD -- kernel; then
+            echo "kernel-bump already has this"; exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qam "Linux $V"
+          git push -f origin HEAD:refs/heads/kernel-bump
+          body="build/kernel.sh update $V, on each arch's runner. Lines gone from a config were dropped or renamed by this release."
+          if [ -z "$(gh api "repos/$GITHUB_REPOSITORY/pulls?head=$GITHUB_REPOSITORY_OWNER:kernel-bump&state=open" --jq '.[].number')" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/pulls" -f title="Linux $V" -f head=kernel-bump -f base=main -f body="$body" --jq .html_url
+          else
+            n="$(gh api "repos/$GITHUB_REPOSITORY/pulls?head=$GITHUB_REPOSITORY_OWNER:kernel-bump&state=open" --jq '.[0].number')"
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$n" -f title="Linux $V" --jq .html_url
+          fi
+          # Pushes and pull requests made with this token start no workflows; a dispatch does.
+          gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/tests.yml/dispatches" -f ref=kernel-bump
