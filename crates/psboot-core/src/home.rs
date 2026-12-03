@@ -1,6 +1,7 @@
 //! psboot's own directories, the only ones on the disks it reads for itself: its config here, and what
 //! psboot_psb takes. They are the directory its image was started from, named by the boot loader
-//! interface's EFI variables (the stub's, else the loader's), and `psboot` at the top of that file system.
+//! interface's EFI variables (the stub's, with psboot-stub's own for a partition of an MBR disk, else the
+//! loader's), and `psboot` at the top of that file system.
 //! `psboot.dir=<spec>[:<dir>]` names the first instead, and where there are no variables (no UEFI, an image
 //! from memory); it counts on the kernel's own command line only, as a disk would name itself. A machine
 //! that knows better [`set`]s it.
@@ -72,10 +73,12 @@ fn place_in(kernel: &str, vars: &Path) -> Option<(String, PathBuf)> {
         let (spec, dir) = v.split_once(':').unwrap_or((&v, ""));
         return (!spec.is_empty()).then(|| (spec.into(), clean(Path::new(dir))));
     }
-    ["Stub", "Loader"].iter().find_map(|who| {
-        let uuid = text(vars, &format!("{who}DevicePartUUID"))?;
+    // PartMBR is psboot-stub's own: an MBR disk's partition, as Linux's PARTUUID has it.
+    let pairs = [("StubDevicePartUUID", "Stub"), ("StubDevicePartMBR", "Stub"), ("LoaderDevicePartUUID", "Loader")];
+    pairs.iter().find_map(|(part, who)| {
+        let part = text(vars, part)?;
         let image = clean(Path::new(&text(vars, &format!("{who}ImageIdentifier"))?.replace('\\', "/")));
-        Some((format!("PARTUUID={uuid}"), image.parent()?.into()))
+        Some((format!("PARTUUID={part}"), image.parent()?.into()))
     })
 }
 
@@ -114,6 +117,8 @@ mod tests {
         // Half of the stub's: still the loader's.
         var(&d, "StubImageIdentifier", "\\psboot.efi");
         assert_eq!(place_in("", &d).unwrap().1, Path::new("EFI/systemd"));
+        var(&d, "StubDevicePartMBR", "1a2b3c4d-01");
+        assert_eq!(place_in("", &d), at("PARTUUID=1a2b3c4d-01", ""));
         var(&d, "StubDevicePartUUID", "6b6f6f74-0000-4000-8000-000000000002");
         assert_eq!(place_in("", &d), at("PARTUUID=6b6f6f74-0000-4000-8000-000000000002", ""));
         var(&d, "StubImageIdentifier", "\\EFI\\Linux/..\\psboot.efi");

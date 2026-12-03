@@ -53,13 +53,15 @@ write it), then in a root's `boot/psboot/once`, which psboot removes as it
 reads it. Other words there are kernel arguments for every entry.
 
 psboot's directory is the one `psboot.efi` was started from (`EFI/psboot/`
-above; the stub's EFI variables name it), and after it `psboot/` at the top
-of the same file system. Only there does psboot read anything for itself:
-`config`, plugins, themes, `connection.json`; of two files the first
-directory's counts. Any other disk brings entries and nothing more. Where
-the variables are missing (a disk without a GPT, a kernel and initrd
-started by SYSLINUX or extlinux.conf, an image started from memory),
-`psboot.dir=` names the directory.
+above; the stub's EFI variables name it, on an MBR disk only psboot-stub's),
+and after it `psboot/` at the top of the same file system. Only there does
+psboot read anything for itself: `config`, plugins, themes,
+`connection.json`; of two files the first directory's counts. Any other
+disk brings entries and nothing more. Where the variables are missing (a
+disk without partitions, a kernel and initrd started by SYSLINUX or
+extlinux.conf, an image started from memory), `psboot.dir=` names the
+directory, best by `PARTUUID=` or `UUID=`: another disk can carry the same
+label.
 
 | Option | |
 |---|---|

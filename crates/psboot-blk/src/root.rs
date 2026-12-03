@@ -1,9 +1,10 @@
 //! Finding a root: file systems by LABEL= and UUID=, GPT partitions by
-//! PARTLABEL= and PARTUUID=, then by partition type, on the disks a
-//! [`Disks`] names.
+//! PARTLABEL= and PARTUUID=, MBR ones by PARTUUID= as Linux makes theirs up,
+//! then by partition type, on the disks a [`Disks`] names.
 use crate::gpt::{self, ESP, Entry, LINUX_DATA, ROOT, XBOOTLDR};
 use crate::probe::{Fs, probe};
 use std::fs;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 /// Where BLS entries may be: /boot on its own first, then a root.
@@ -35,9 +36,27 @@ pub trait Disks {
         v
     }
 
+    /// The partition of an MBR disk that Linux gives the PARTUUID `id`: the
+    /// disk's signature and the partition's number, `xxxxxxxx-nn` in hex. No
+    /// disk without a signature, none with a GPT.
+    fn mbr(&self, id: &str) -> Option<PathBuf> {
+        let (sig, n) = id.split_once('-').filter(|(s, n)| s.len() == 8 && n.len() == 2)?;
+        let (sig, n) = (u32::from_str_radix(sig, 16).ok().filter(|&s| s != 0)?, u32::from_str_radix(n, 16).ok()?);
+        let has = |(disk, sector): &(PathBuf, u64)| {
+            let mut b = vec![0; *sector as usize];
+            let read = fs::File::open(disk).is_ok_and(|f| f.read_exact_at(&mut b, 0).is_ok());
+            // Its signature, the four partitions' types (ee: a GPT's), 55 aa.
+            read && b[440..444] == sig.to_le_bytes()
+                && (0..4).all(|i| b[450 + 16 * i] != 0xee)
+                && b[510..512] == [0x55, 0xaa]
+        };
+        self.disks().iter().find(|d| has(d)).and_then(|(disk, _)| self.partition(disk, n))
+    }
+
     /// LABEL= and UUID= name file systems, PARTLABEL= and PARTUUID= GPT
-    /// partitions with one on them, anything else a node. LABEL= and
-    /// PARTLABEL= stand in for each other where `boots` says yes.
+    /// partitions with one on them, PARTUUID= an MBR one too ([`Disks::mbr`]),
+    /// anything else a node. LABEL= and PARTLABEL= stand in for each other
+    /// where `boots` says yes.
     fn find(&self, spec: &str, boots: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
         let by_fs = |f: &dyn Fn(&Fs) -> bool| self.devices().into_iter().find(|d| probe(d).is_some_and(|fs| f(&fs)));
         let by_part = |f: &dyn Fn(&Entry) -> bool| {
@@ -49,7 +68,9 @@ pub trait Disks {
             Some(("PARTLABEL", v)) => {
                 by_part(&|e| e.name == v).or_else(|| by_fs(&|f| f.label == v).filter(|d| boots(d)))
             }
-            Some(("PARTUUID", v)) => by_part(&|e| e.uuid.eq_ignore_ascii_case(v)),
+            Some(("PARTUUID", v)) => {
+                by_part(&|e| e.uuid.eq_ignore_ascii_case(v)).or_else(|| self.mbr(v).filter(|d| probe(d).is_some()))
+            }
             _ => Some(PathBuf::from(spec)).filter(|d| d.exists()),
         }
     }
@@ -160,6 +181,32 @@ mod tests {
         assert_eq!(d.colocated(&p(1), &|x| x == p(3)), Some(p(3)));
         assert_eq!(d.colocated(&p(1), &|_| false), None);
         assert_eq!(d.colocated(Path::new("/fake/other"), &|_| true), None);
+        fs::remove_file(img).unwrap();
+    }
+
+    #[test]
+    fn mbr() {
+        let img = std::env::temp_dir().join(format!("psboot-mbr-{}", std::process::id()));
+        let disk = |table: &str| {
+            fs::File::create(&img).unwrap().set_len(64 << 20).unwrap();
+            let mut c = Command::new("sfdisk").arg("--quiet").arg(&img).stdin(Stdio::piped()).spawn().unwrap();
+            c.stdin.take().unwrap().write_all(table.as_bytes()).unwrap();
+            assert!(c.wait().unwrap().success());
+            Image(img.clone())
+        };
+        let d = disk("label: dos\nlabel-id: 0x1a2b3c4d\nsize=8MiB, type=83\nsize=8MiB, type=ef\n");
+        assert_eq!(d.mbr("1a2b3c4d-02"), Some(PathBuf::from("/fake/p2")));
+        assert_eq!(d.mbr("1A2B3C4D-0a"), Some(PathBuf::from("/fake/p10")));
+        for no in ["1a2b3c4e-02", "1a2b3c4d", "1a2b3c4d-2", "1a2b3c4d-0002-4000-8000-000000000001"] {
+            assert_eq!(d.mbr(no), None, "{no}");
+        }
+        // No signature.
+        fs::File::options().write(true).open(&img).unwrap().write_all_at(&[0; 4], 440).unwrap();
+        assert_eq!(d.mbr("00000000-02"), None);
+        // A GPT's protective MBR.
+        let d = disk("label: gpt\nsize=8MiB\n");
+        fs::File::options().write(true).open(&img).unwrap().write_all_at(&[0x4d, 0x3c, 0x2b, 0x1a], 440).unwrap();
+        assert_eq!(d.mbr("1a2b3c4d-01"), None);
         fs::remove_file(img).unwrap();
     }
 }
