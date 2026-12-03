@@ -15,7 +15,7 @@ pub fn bootable(dev: &Path) -> bool {
     if peek(dev).is_err() {
         return false;
     }
-    let ok = bls::found();
+    let ok = bls::found_in(Path::new(MNT));
     umount(c"/mnt");
     ok
 }
@@ -205,13 +205,12 @@ pub fn spec(dev: &Path, part: Option<&Part>, f: &Fs) -> String {
 
 /// A directory with BLS entries (fetched from the network, say) as a root, each entry looking like `look`.
 pub fn dir_root(dir: &Path, name: &str, look: &icon::Look) -> Option<Root> {
-    fs::create_dir_all(MNT).ok();
-    mount(dir, 0).ok()?;
-    let entries: Vec<Entry> = bls::entries()
+    // An entry without a title is named by its file, as it is when the directory is on /mnt to boot it.
+    let file = |c: &Path| Path::new(MNT).join(c.strip_prefix(dir).unwrap_or(c));
+    let entries: Vec<Entry> = bls::entries_in(dir)
         .iter()
-        .map(|(c, e)| Entry { id: bls::entry_id(c, e), title: bls::title(c, e), look: look.clone() })
+        .map(|(c, e)| Entry { id: bls::entry_id_in(dir, c, e), title: bls::title(&file(c), e), look: look.clone() })
         .collect();
-    umount(c"/mnt");
     let spec = dir.display().to_string();
     (!entries.is_empty()).then(|| Root { dev: dir.into(), spec, name: name.into(), entries })
 }
@@ -249,4 +248,24 @@ pub fn scan(each: &mut dyn FnMut(&Path, &Path)) -> Vec<Root> {
         umount(c"/mnt");
     }
     roots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_directory_as_a_root() {
+        let d = std::env::temp_dir().join(format!("psboot-dir-root-{}", std::process::id()));
+        fs::create_dir_all(d.join("loader/entries")).unwrap();
+        fs::write(d.join("loader/entries/t.conf"), "title T\nlinux /k\noptions composefs=img\n").unwrap();
+        fs::write(d.join("loader/entries/n.conf"), "linux /k\n").unwrap();
+        let look = icon::Look::system("network", "Network", 0);
+        let r = dir_root(&d, "Network", &look).unwrap();
+        let got: Vec<_> = r.entries.iter().map(|e| (e.id.as_str(), e.title.as_str())).collect();
+        assert_eq!(got, [("img", "T"), ("n", "/mnt/loader/entries/n.conf")]);
+        assert_eq!((r.dev.as_path(), r.spec, r.name.as_str()), (d.as_path(), d.display().to_string(), "Network"));
+        assert!(dir_root(&d.join("loader"), "Network", &look).is_none());
+        fs::remove_dir_all(d).unwrap();
+    }
 }
