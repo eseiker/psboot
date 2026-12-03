@@ -201,7 +201,7 @@ impl Volume {
         let Some(t) = self.unlock(pass)? else { return Ok(false) };
         let dev = dm::create(&self.name(), &[t])?;
         crate::log!("{} is open as {}", self.dev.display(), dev.display());
-        KEYS.lock().unwrap().push((self.name(), pass.to_vec()));
+        KEYS.lock().unwrap().push((self.name(), self.dev.clone(), pass.to_vec()));
         Ok(true)
     }
 }
@@ -287,22 +287,46 @@ pub fn locked() -> Vec<Volume> {
     Sysfs.devices().iter().filter_map(|d| Volume::read(d)).filter(|v| !v.is_open()).collect()
 }
 
-/// Passphrases that opened volumes, by the volume's name.
-static KEYS: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(vec![]);
+/// Passphrases that opened volumes: the volume's name, its device, the passphrase.
+static KEYS: Mutex<Vec<(String, PathBuf, Vec<u8>)>> = Mutex::new(vec![]);
 
-/// The initrd with the passphrases added as /etc/cryptsetup-keys.d/<name>.key,
-/// where systemd-cryptsetup looks before it asks; the same when there are none.
-pub fn with_keys(initrd: &Path) -> io::Result<PathBuf> {
+/// The whole disks `dev` is on: a partition's, those under a mapped device.
+fn disks(dev: &Path, sys: &Path) -> Vec<String> {
+    let name = fs::canonicalize(dev).ok().and_then(|d| Some(d.file_name()?.to_string_lossy().into_owned()));
+    let Some(at) = name.as_ref().map(|n| sys.join(n)).filter(|a| a.exists()) else { return vec![] };
+    let under: Vec<PathBuf> = fs::read_dir(at.join("slaves"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| Path::new("/dev").join(e.file_name()))
+        .collect();
+    if !under.is_empty() {
+        return under.iter().flat_map(|d| disks(d, sys)).collect();
+    }
+    let whole = at
+        .join("partition")
+        .exists()
+        .then(|| fs::canonicalize(&at).ok()?.parent()?.file_name().map(|n| n.to_string_lossy().into_owned()));
+    whole.flatten().or(name).into_iter().collect()
+}
+
+/// The initrd with the passphrases of the volumes on `dev`'s disks added as
+/// /etc/cryptsetup-keys.d/<name>.key, where systemd-cryptsetup looks before it asks; the same when
+/// there are none. An entry from elsewhere (another disk, the network) gets none.
+pub fn with_keys(initrd: &Path, dev: &Path) -> io::Result<PathBuf> {
+    let sys = Path::new("/sys/class/block");
+    let on = disks(dev, sys);
     let keys = KEYS.lock().unwrap();
+    let keys: Vec<_> = keys.iter().filter(|(_, d, _)| disks(d, sys).iter().any(|x| on.contains(x))).collect();
     if keys.is_empty() {
         return Ok(initrd.into());
     }
     let mut b = fs::read(initrd)?;
     b.resize(b.len().next_multiple_of(4), 0);
-    let names: Vec<String> = keys.iter().map(|(n, _)| format!("etc/cryptsetup-keys.d/{n}.key")).collect();
+    let names: Vec<String> = keys.iter().map(|(n, ..)| format!("etc/cryptsetup-keys.d/{n}.key")).collect();
     let dirs = [Entry::new("etc", cpio::DIR | 0o755, &[]), Entry::new("etc/cryptsetup-keys.d", cpio::DIR | 0o700, &[])];
     b.extend(cpio::write(
-        dirs.into_iter().chain(names.iter().zip(keys.iter()).map(|(n, (_, k))| Entry::new(n, cpio::FILE | 0o400, k))),
+        dirs.into_iter().chain(names.iter().zip(keys.iter()).map(|(n, (.., k))| Entry::new(n, cpio::FILE | 0o400, k))),
     ));
     let out = PathBuf::from("/tmp/psboot-initrd");
     fs::create_dir_all("/tmp")?;

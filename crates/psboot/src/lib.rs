@@ -80,7 +80,10 @@ pub fn opts(prefix: &str) -> Opts {
         uefi: true,
         pass: vec![],
     };
-    for arg in cmdline().split_whitespace() {
+    // Locked down, a file on a disk adds no kernel arguments: only psboot's options.
+    let given =
+        if kexec::locked_down() { psboot_core::kernel_cmdline().split_whitespace().count() } else { usize::MAX };
+    for (n, arg) in cmdline().split_whitespace().enumerate() {
         let (k, v) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
         let own = k.strip_prefix(prefix).and_then(|k| k.strip_prefix('.'));
         match (own.or_else(|| k.strip_prefix("psboot.")), v) {
@@ -99,7 +102,8 @@ pub fn opts(prefix: &str) -> Opts {
                     "root" | "rootflags" | "rootfstype" | "ostree" | "init" | "rdinit" | "initrd" | "BOOT_IMAGE",
                     Some(_),
                 ) => {}
-                _ => o.pass.push(arg.into()),
+                _ if n < given => o.pass.push(arg.into()),
+                _ => {}
             },
         }
     }
@@ -546,13 +550,19 @@ pub fn run(p: &'static dyn Platform) -> ! {
 /// Kexecs `b`, `what` named in errors: an entry's file.
 fn launch(p: &dyn Platform, o: &Opts, mut b: Boot, what: &Path) -> ! {
     p.prepare(&mut b);
-    let (uefi, more) = once(p.prefix(), o.uefi, efi::once(Path::new(MNT)).as_deref().unwrap_or(""));
+    let (uefi, mut more) = once(p.prefix(), o.uefi, efi::once(Path::new(MNT)).as_deref().unwrap_or(""));
+    // Locked down, a file on a disk adds no kernel arguments.
+    if kexec::locked_down() && !more.is_empty() {
+        log!("Secure Boot: {} left out", more.join(" "));
+        more.clear();
+    }
     p.before_kexec(&b);
     log!("booting {}", b.title);
     if !b.extra.is_empty() {
         log!("extra kernel arguments: {}", b.extra.join(" "));
     }
-    let initrd = luks::with_keys(&b.initrd).unwrap_or_else(|e| fail(format!("cannot add the passphrases: {e}")));
+    let initrd =
+        luks::with_keys(&b.initrd, &b.dev).unwrap_or_else(|e| fail(format!("cannot add the passphrases: {e}")));
     if o.handoff.is_some() {
         by_node(&mut b.options);
     }

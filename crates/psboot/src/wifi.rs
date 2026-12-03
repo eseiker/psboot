@@ -220,8 +220,9 @@ fn seen(results: &str) -> Vec<Seen> {
     v
 }
 
+/// For the screen and the console: no control characters.
 fn name(ssid: &[u8]) -> String {
-    String::from_utf8_lossy(ssid).into_owned()
+    String::from_utf8_lossy(ssid).chars().map(|c| if c.is_control() { '?' } else { c }).collect()
 }
 
 impl Wifi {

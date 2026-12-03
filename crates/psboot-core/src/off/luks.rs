@@ -17,6 +17,6 @@ pub fn locked() -> Vec<Volume> {
     vec![]
 }
 
-pub fn with_keys(initrd: &Path) -> io::Result<PathBuf> {
+pub fn with_keys(initrd: &Path, _dev: &Path) -> io::Result<PathBuf> {
     Ok(initrd.into())
 }
