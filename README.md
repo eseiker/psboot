@@ -47,7 +47,7 @@ PS5 stage-1 (`ps5boot`) is psboot with the PS5's part on top.
 The [nightly release](https://github.com/eseiker/psboot/releases/tag/nightly)
 and `ghcr.io/eseiker/psboot:latest`, both replaced on each push to main,
 hold for x86_64 and arm64 what `psboot-build` (`crates/psboot-build`) makes
-from Fedora's kernel (from fedora-bootc): `psboot-<arch>.efi`, a unified
+on its own kernel: `psboot-<arch>.efi`, a unified
 kernel image for UEFI, `psboot-<arch>.linux` with `psboot-<arch>.initrd`
 for anything that starts a kernel itself (SYSLINUX, U-Boot), the same
 minimal as `psboot-<arch>-minimal.efi` and `psboot-<arch>-minimal.initrd`,
@@ -60,6 +60,14 @@ show up; the other has Bluetooth, wired network and Wi-Fi too. Firmware
 comes from an OS on the disks: with the menu up, psboot points the kernel at the first
 `(usr/)lib/firmware` it finds. Secure Boot has to be off for these unsigned
 images.
+
+The kernel is kernel.org's release named in `kernel/version`, built by
+`build/kernel.sh` with `kernel/<arch>.config` (`make savedefconfig`'s
+output). Built in is what starting it and the menu need (EFI stub,
+kexec_file, the firmware's framebuffer, serial console); the rest are
+modules in the initramfs and the addons. `build/kernel.sh update <version>`
+moves the config to a new release (olddefconfig, then savedefconfig), and
+a build fails when the release drops an option the config names.
 
 ```sh
 podman artifact pull ghcr.io/eseiker/psboot:latest
@@ -187,8 +195,9 @@ LABEL psboot
 ```
 
 The kernel psboot boots gets the same device tree (kexec passes it on); a
-BLS entry's `devicetree` is not used. The board needs Fedora's kernel to
-support it.
+BLS entry's `devicetree` is not used. The board needs psboot's kernel to
+support it: `kernel/aarch64.config` has Rockchip, Broadcom (Raspberry Pi),
+Amlogic, Allwinner and NXP i.MX SoCs.
 
 On a machine with no UEFI at all (a BIOS PC, a PS5), the OS can still get one
 from U-Boot. The `uefi` addon (`UBOOT_SHIM=<uboot-shim>`, from
@@ -307,6 +316,7 @@ them on every pull request
 
 [Apache-2.0](LICENSE). The menu's font is [Inter](https://rsms.me/inter/)
 by Rasmus Andersson (`crates/psboot-ui/fonts`, OFL-1.1). The images on
-ghcr.io also carry GPL-2.0-only (Fedora's kernel) and GPL-2.0 (BusyBox);
-their sources are Fedora's and Ubuntu's source packages. unkernel's SDK
+ghcr.io also carry GPL-2.0-only (Linux: kernel.org's source of the release in
+`kernel/version`, unmodified, with `kernel/<arch>.config`) and GPL-2.0
+(BusyBox, Ubuntu's source package). unkernel's SDK
 is MIT and its kernel GPL-2.0.
