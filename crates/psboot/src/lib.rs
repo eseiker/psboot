@@ -72,7 +72,8 @@ pub fn opts() -> Opts {
             (Some("entry"), Some(v)) => o.entry = Some(v.into()),
             (Some("menu"), Some(v)) => o.menu = v.parse().unwrap_or(o.menu),
             (Some("wait"), Some(v)) => o.wait = v.parse().ok(),
-            (Some("shell"), None) => o.shell = true,
+            // Locked down there is none.
+            (Some("shell"), None) => o.shell = !kexec::locked_down(),
             (Some(_), _) => {}
             // "--" would hand the rest to systemd.
             (None, None) if ["--", "rw", "ro", "rootwait"].contains(&k) => {}
@@ -486,7 +487,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     let _ = SETUP.set((title, plugins));
     let mut o = opts();
     if kexec::locked_down() {
-        log!("locked down (Secure Boot): kexec boots only signed kernels");
+        log!("locked down (Secure Boot): kexec boots only signed kernels, and there is no shell");
     }
     let menu_off = o.menu == 0 || o.entry.is_some() || o.shell || self::plugins().iter().any(|p| p.no_menu());
     let screen = (!menu_off).then(|| ui::start(|| load_modules("menu")));

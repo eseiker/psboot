@@ -509,12 +509,18 @@ export PATH=/bin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
+mount -t securityfs securityfs /sys/kernel/security 2>/dev/null
 exec </dev/console >/dev/console 2>&1
-# Leaving the shell goes back to the menu.
+# Leaving the shell goes back to the menu. Locked down (Secure Boot) there is no shell.
 while :; do
     psboot
-    echo "psboot: dropping to a shell; exit goes back to the menu"
-    setsid cttyhack sh
+    if [ -e /sys/kernel/security/lockdown ] && ! grep -q '\[none\]' /sys/kernel/security/lockdown; then
+        echo "psboot: Secure Boot: no shell; the menu again in 5 s"
+        sleep 5
+    else
+        echo "psboot: dropping to a shell; exit goes back to the menu"
+        setsid cttyhack sh
+    fi
     killall wpa_supplicant 2>/dev/null
 done
 "#;

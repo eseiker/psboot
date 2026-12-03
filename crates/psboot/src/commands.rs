@@ -63,7 +63,10 @@ In the menu, e edits an entry as these commands: its linux and initrd lines, or 
 boots it, Ctrl-c or F2 comes here, and Esc leaves it.
 
 Under Secure Boot linux, initrd, uki, boot and insmod are refused, and set takes psboot's options only: only \
-the menu's entries boot, as they are, and there is no editor.";
+the menu's entries boot, as they are, and there is no editor. Nor is there a shell: sh is refused, and so is a \
+line that is not one of these commands.";
+
+const NO_SHELL: &str = "Secure Boot: no shell, only psboot's commands (help)";
 
 pub struct Commands;
 
@@ -148,7 +151,7 @@ fn run() {
 }
 
 /// Does `cmd` when it is one of psboot's. `locked`: under Secure Boot, when what boots what is typed, loads
-/// code or adds kernel arguments is refused.
+/// code, adds kernel arguments or is a shell's is refused.
 fn exec(t: &mut Typed, cmd: &str, locked: bool) -> Done {
     let (word, rest) = cmd.split_once(char::is_whitespace).map_or((cmd, ""), |(w, r)| (w, r.trim()));
     let said = |r: Result<String, String>| Done::Said(r.unwrap_or_else(|e| e));
@@ -180,11 +183,12 @@ fn exec(t: &mut Typed, cmd: &str, locked: bool) -> Done {
                 .map(|()| String::new())
                 .map_err(|e| format!("{rest}: {e}")),
         ),
-        ("sh", "") => Done::Shell,
+        ("sh", "") if !locked => Done::Shell,
         ("reboot", "") => Done::Power(0),
         ("halt", "") => Done::Power(1),
         ("help", _) => Done::Said(help(rest)),
         ("exit" | "normal", "") => Done::Exit,
+        _ if locked => Done::Said(NO_SHELL.into()),
         _ => Done::Sh,
     }
 }
@@ -399,7 +403,10 @@ mod tests {
     #[test]
     fn secure_boot_refuses() {
         let mut t = Typed::default();
+        let shell = ["sh", "sh -c id", "cat /proc/cmdline", "ls /"];
         for cmd in ["linux /proc/self/exe quiet", "initrd /proc/self/exe", "uki /proc/self/exe", "boot", "insmod loop"]
+            .into_iter()
+            .chain(shell)
         {
             assert!(said(exec(&mut t, cmd, true)).starts_with("Secure Boot: "), "{cmd}");
         }
