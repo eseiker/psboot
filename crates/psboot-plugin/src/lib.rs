@@ -1,7 +1,9 @@
 //! psboot's plugins: shared objects in plugins (.psb), under `usr/lib/psboot/plugins/<name>.so`, that psboot loads
-//! into itself as GRUB loads its modules. A plugin is `no_std`: what it needs from psboot, it asks for through
-//! [`Host::call`] in JSON. psboot draws everything; a plugin offers items and, once one is picked, asks psboot to
-//! show lists and prompts, until it returns or asks for a boot. [`plugin!`] makes one.
+//! into itself as GRUB loads its modules. A plugin is `no_std` and has the hooks of psboot's own plugins
+//! ([`Plugin`]), which psboot calls in JSON ([`Hook`], [`Answer`]); what it needs from psboot, it asks for through
+//! [`Host::call`]. psboot draws everything: once one of its items is picked, a plugin asks psboot to show lists and
+//! prompts, until it returns or asks for a boot. Hooks run on psboot's main thread, [`Plugin::thread`] on one
+//! [`spawn`] started. [`plugin!`] makes one.
 #![no_std]
 extern crate alloc;
 use alloc::format;
@@ -15,7 +17,7 @@ use psboot_json::{Json, quote};
 pub const DIR: &str = "usr/lib/psboot/plugins";
 
 /// Raised when [`Host`] changes.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// What psboot hands a plugin as it starts it.
 #[repr(C)]
@@ -32,8 +34,6 @@ pub struct Host {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Item {
     pub id: String,
-    /// "advanced" (in the Advanced menu), "entries" (after the boot entries) or "corner" (a small icon).
-    pub place: String,
     pub title: String,
     /// The line under the title.
     pub sub: String,
@@ -41,6 +41,125 @@ pub struct Item {
     pub icon: String,
     /// Grey.
     pub off: bool,
+}
+
+/// Where in the menu items go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Place {
+    /// After the entries.
+    Entries,
+    Advanced,
+    /// Small icons in the corner; asked again each second.
+    Corner,
+    /// Behind the power icon.
+    Power,
+}
+
+const PLACES: [(Place, &str); 4] =
+    [(Place::Entries, "entries"), (Place::Advanced, "advanced"), (Place::Corner, "corner"), (Place::Power, "power")];
+
+impl Place {
+    fn name(self) -> &'static str {
+        PLACES.iter().find(|p| p.0 == self).map_or("", |p| p.1)
+    }
+
+    fn from(s: &str) -> Option<Place> {
+        PLACES.iter().find(|p| p.1 == s).map(|p| p.0)
+    }
+}
+
+/// A root: one psboot found (`dev` its device, `spec` as psboot.root= names it), or one a plugin adds, `dev` a
+/// directory of BLS entries (loader/entries/*.conf) and the files they name.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Root {
+    pub dev: String,
+    pub spec: String,
+    pub name: String,
+    /// A theme's icon id, for one a plugin adds.
+    pub icon: String,
+}
+
+/// The entry about to boot.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Boot {
+    pub dev: String,
+    pub spec: String,
+    pub id: String,
+    pub title: String,
+    pub kernel: String,
+    pub initrd: String,
+    /// The entry's own, as edited in the menu.
+    pub options: Vec<String>,
+    /// From psboot's command line and the plugins.
+    pub extra: Vec<String>,
+}
+
+/// What picking an item brought.
+#[derive(Debug, PartialEq)]
+pub enum Picked {
+    Nothing,
+    Roots(Vec<Root>),
+    /// The disks changed: psboot scans them again.
+    Rescan,
+}
+
+/// A plugin: every hook has a default that does nothing.
+pub trait Plugin: Sync {
+    /// First thing, before the disks are looked for; for one that comes in a plugin file, as psboot loads it.
+    fn early(&self) {}
+    /// Each file system while the disks are scanned: `dev` mounted on `root`.
+    fn scanning(&self, _dev: &str, _root: &str) {}
+    fn scanned(&self, _roots: &[Root]) {}
+    /// Roots besides the disks'.
+    fn roots(&self) -> Vec<Root> {
+        vec![]
+    }
+    /// Kernel arguments for the entry.
+    fn arguments(&self, _roots: &[Root]) -> Vec<String> {
+        vec![]
+    }
+    /// The menu is up.
+    fn start(&self) {}
+    fn items(&self, _place: Place) -> Vec<Item> {
+        vec![]
+    }
+    /// Its item `id` was picked: the only hook that may show anything.
+    fn picked(&self, _place: Place, _id: &str) -> Picked {
+        Picked::Nothing
+    }
+    /// The entry is about to load: change it.
+    fn prepare(&self, _b: &mut Boot) {}
+    /// The kexec is next.
+    fn stop(&self) {}
+    /// On its own thread, from [`spawn`].
+    fn thread(&self, _id: &str) {}
+}
+
+/// psboot calling a hook.
+#[derive(Debug, PartialEq)]
+pub enum Hook {
+    Early,
+    Scanning { dev: String, root: String },
+    Scanned(Vec<Root>),
+    Roots,
+    Arguments(Vec<Root>),
+    Start,
+    Items(Place),
+    Picked(Place, String),
+    Prepare(Boot),
+    Stop,
+    Thread(String),
+}
+
+/// A hook's answer.
+#[derive(Debug, PartialEq)]
+pub enum Answer {
+    Done,
+    Roots(Vec<Root>),
+    Words(Vec<String>),
+    Items(Vec<Item>),
+    Rescan,
+    Boot(Boot),
 }
 
 /// A disk psboot found a file system on.
@@ -70,8 +189,8 @@ pub enum ToPlugin {
 /// What a plugin says.
 #[derive(Debug, PartialEq)]
 pub enum FromPlugin {
-    /// Its item, new or changed (by id).
-    Item(Item),
+    /// Runs [`Plugin::thread`] with this id on a thread of its own.
+    Spawn(String),
     /// A list to pick one of; answered by Chose or Back.
     Choose {
         head: String,
@@ -131,7 +250,7 @@ fn q(s: &str) -> String {
 impl Item {
     fn json(&self) -> String {
         let mut f = vec![("id", q(&self.id)), ("title", q(&self.title))];
-        for (k, v) in [("place", &self.place), ("sub", &self.sub), ("icon", &self.icon)] {
+        for (k, v) in [("sub", &self.sub), ("icon", &self.icon)] {
             if !v.is_empty() {
                 f.push((k, q(v)));
             }
@@ -146,7 +265,6 @@ impl Item {
         let s = |k| j.str(k).unwrap_or_default().to_string();
         Item {
             id: s("id"),
-            place: s("place"),
             title: s("title"),
             sub: s("sub"),
             icon: s("icon"),
@@ -157,6 +275,154 @@ impl Item {
 
 fn str_of(j: &Json, k: &str) -> String {
     j.str(k).unwrap_or_default().to_string()
+}
+
+fn list<T>(v: &[T], f: impl Fn(&T) -> String) -> String {
+    format!("[{}]", v.iter().map(f).collect::<Vec<_>>().join(","))
+}
+
+fn words(j: &Json, k: &str) -> Vec<String> {
+    j.list(k).iter().filter_map(|w| if let Json::Str(s) = w { Some(s.clone()) } else { None }).collect()
+}
+
+impl Root {
+    fn json(&self) -> String {
+        fields(&[("dev", q(&self.dev)), ("spec", q(&self.spec)), ("name", q(&self.name)), ("icon", q(&self.icon))])
+    }
+
+    fn from(j: &Json) -> Root {
+        Root { dev: str_of(j, "dev"), spec: str_of(j, "spec"), name: str_of(j, "name"), icon: str_of(j, "icon") }
+    }
+}
+
+impl Boot {
+    fn json(&self) -> String {
+        fields(&[
+            ("dev", q(&self.dev)),
+            ("spec", q(&self.spec)),
+            ("id", q(&self.id)),
+            ("title", q(&self.title)),
+            ("kernel", q(&self.kernel)),
+            ("initrd", q(&self.initrd)),
+            ("options", list(&self.options, |w| q(w))),
+            ("extra", list(&self.extra, |w| q(w))),
+        ])
+    }
+
+    fn from(j: &Json) -> Boot {
+        let s = |k| str_of(j, k);
+        Boot {
+            dev: s("dev"),
+            spec: s("spec"),
+            id: s("id"),
+            title: s("title"),
+            kernel: s("kernel"),
+            initrd: s("initrd"),
+            options: words(j, "options"),
+            extra: words(j, "extra"),
+        }
+    }
+}
+
+impl Hook {
+    pub fn line(&self) -> String {
+        let roots = |r: &[Root]| list(r, Root::json);
+        match self {
+            Hook::Early => fields(&[("early", "true".into())]),
+            Hook::Scanning { dev, root } => fields(&[("scanning", fields(&[("dev", q(dev)), ("root", q(root))]))]),
+            Hook::Scanned(r) => fields(&[("scanned", roots(r))]),
+            Hook::Roots => fields(&[("roots", "true".into())]),
+            Hook::Arguments(r) => fields(&[("arguments", roots(r))]),
+            Hook::Start => fields(&[("start", "true".into())]),
+            Hook::Items(p) => fields(&[("items", q(p.name()))]),
+            Hook::Picked(p, id) => fields(&[("picked", fields(&[("place", q(p.name())), ("id", q(id))]))]),
+            Hook::Prepare(b) => fields(&[("prepare", b.json())]),
+            Hook::Stop => fields(&[("stop", "true".into())]),
+            Hook::Thread(id) => fields(&[("thread", q(id))]),
+        }
+    }
+
+    pub fn parse(line: &str) -> Option<Hook> {
+        let j = Json::parse(line)?;
+        let Json::Obj(m) = &j else { return None };
+        let (k, v) = m.iter().next()?;
+        let roots = || match v {
+            Json::List(l) => l.iter().map(Root::from).collect(),
+            _ => vec![],
+        };
+        let text = || if let Json::Str(t) = v { t.clone() } else { String::new() };
+        Some(match k.as_str() {
+            "early" => Hook::Early,
+            "scanning" => Hook::Scanning { dev: str_of(v, "dev"), root: str_of(v, "root") },
+            "scanned" => Hook::Scanned(roots()),
+            "roots" => Hook::Roots,
+            "arguments" => Hook::Arguments(roots()),
+            "start" => Hook::Start,
+            "items" => Hook::Items(Place::from(&text())?),
+            "picked" => Hook::Picked(Place::from(&str_of(v, "place"))?, str_of(v, "id")),
+            "prepare" => Hook::Prepare(Boot::from(v)),
+            "stop" => Hook::Stop,
+            "thread" => Hook::Thread(text()),
+            _ => return None,
+        })
+    }
+
+    /// Runs the hook on `p`.
+    pub fn call(self, p: &dyn Plugin) -> Answer {
+        match self {
+            Hook::Early => p.early(),
+            Hook::Scanning { dev, root } => p.scanning(&dev, &root),
+            Hook::Scanned(r) => p.scanned(&r),
+            Hook::Roots => return Answer::Roots(p.roots()),
+            Hook::Arguments(r) => return Answer::Words(p.arguments(&r)),
+            Hook::Start => p.start(),
+            Hook::Items(place) => return Answer::Items(p.items(place)),
+            Hook::Picked(place, id) => {
+                return match p.picked(place, &id) {
+                    Picked::Nothing => Answer::Done,
+                    Picked::Roots(r) => Answer::Roots(r),
+                    Picked::Rescan => Answer::Rescan,
+                };
+            }
+            Hook::Prepare(mut b) => {
+                p.prepare(&mut b);
+                return Answer::Boot(b);
+            }
+            Hook::Stop => p.stop(),
+            Hook::Thread(id) => p.thread(&id),
+        }
+        Answer::Done
+    }
+}
+
+impl Answer {
+    pub fn line(&self) -> String {
+        match self {
+            Answer::Done => "{}".into(),
+            Answer::Roots(r) => fields(&[("roots", list(r, Root::json))]),
+            Answer::Words(w) => fields(&[("words", list(w, |w| q(w)))]),
+            Answer::Items(i) => fields(&[("items", list(i, Item::json))]),
+            Answer::Rescan => fields(&[("rescan", "true".into())]),
+            Answer::Boot(b) => fields(&[("boot", b.json())]),
+        }
+    }
+
+    pub fn parse(line: &str) -> Option<Answer> {
+        let j = Json::parse(line)?;
+        Some(if j.get("roots").is_some() {
+            Answer::Roots(j.list("roots").iter().map(Root::from).collect())
+        } else if j.get("words").is_some() {
+            Answer::Words(words(&j, "words"))
+        } else if j.get("items").is_some() {
+            Answer::Items(j.list("items").iter().map(Item::from).collect())
+        } else if j.get("rescan").is_some() {
+            Answer::Rescan
+        } else if let Some(b) = j.get("boot") {
+            Answer::Boot(Boot::from(b))
+        } else {
+            Answer::Done
+        })
+    }
 }
 
 impl Disk {
@@ -207,7 +473,7 @@ impl ToPlugin {
 impl FromPlugin {
     pub fn line(&self) -> String {
         match self {
-            FromPlugin::Item(i) => fields(&[("item", i.json())]),
+            FromPlugin::Spawn(id) => fields(&[("spawn", q(id))]),
             FromPlugin::Disks => fields(&[("disks", "true".into())]),
             FromPlugin::Mount(d) => fields(&[("mount", q(d))]),
             FromPlugin::Uki(p) => fields(&[("uki", q(p))]),
@@ -257,7 +523,7 @@ impl FromPlugin {
             _ => String::new(),
         };
         Some(match k.as_str() {
-            "item" => FromPlugin::Item(Item::from(v)),
+            "spawn" => FromPlugin::Spawn(text()),
             "disks" => FromPlugin::Disks,
             "mount" => FromPlugin::Mount(text()),
             "uki" => FromPlugin::Uki(text()),
@@ -317,9 +583,9 @@ pub fn call(m: &FromPlugin) -> Option<ToPlugin> {
     answer
 }
 
-/// Adds or changes (by id) one of its items.
-pub fn item(i: Item) {
-    call(&FromPlugin::Item(i));
+/// Runs [`Plugin::thread`] with `id` on a thread of its own.
+pub fn spawn(id: &str) {
+    call(&FromPlugin::Spawn(id.into()));
 }
 
 /// The item picked, None for Esc.
@@ -414,22 +680,19 @@ pub fn panicked(i: &core::panic::PanicInfo) -> ! {
     }
 }
 
-/// The plugin's entry points: `$start()` as psboot loads it (it adds its items), `$pick(id)` once one of its items
-/// is picked (it returns to go back to the menu); its allocator and panic handler.
+/// The plugin's entry points for `$p`, a static [`Plugin`]; its allocator and panic handler.
 #[macro_export]
 macro_rules! plugin {
-    ($start:path, $pick:path) => {
+    ($p:expr) => {
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn psboot_plugin_start(h: *const $crate::Host) -> u32 {
             unsafe { $crate::set_host(h) };
-            $start();
             $crate::VERSION
         }
 
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn psboot_plugin_pick(id: *const u8, n: usize) {
-            let id = unsafe { core::slice::from_raw_parts(id, n) };
-            $pick(core::str::from_utf8(id).unwrap_or_default())
+        pub unsafe extern "C" fn psboot_plugin_hook(p: *const u8, n: usize, len: *mut usize) -> *mut u8 {
+            unsafe { $crate::hook(&$p, core::slice::from_raw_parts(p, n), len) }
         }
 
         #[cfg(not(test))]
@@ -444,6 +707,25 @@ macro_rules! plugin {
     };
 }
 
+/// A [`Hook`] line for `p`; its [`Answer`], allocated by psboot, its length in `len`.
+///
+/// # Safety
+/// `len` is writable; [`set_host`] was called.
+pub unsafe fn hook(p: &dyn Plugin, line: &[u8], len: *mut usize) -> *mut u8 {
+    let answer = match core::str::from_utf8(line).ok().and_then(Hook::parse) {
+        Some(h) => h.call(p).line(),
+        None => Answer::Done.line(),
+    };
+    let out = unsafe { (host().alloc)(answer.len(), 1) };
+    if !out.is_null() {
+        unsafe {
+            core::ptr::copy_nonoverlapping(answer.as_ptr(), out, answer.len());
+            *len = answer.len();
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,10 +733,9 @@ mod tests {
 
     #[test]
     fn round_trips() {
-        let item =
-            Item { id: "a".into(), place: "advanced".into(), title: "Browse \"files\"".into(), ..Default::default() };
+        let item = Item { id: "a".into(), title: "Browse \"files\"".into(), ..Default::default() };
         let from = [
-            FromPlugin::Item(item.clone()),
+            FromPlugin::Spawn("scan".into()),
             FromPlugin::Disks,
             FromPlugin::Mount("/dev/vda1".into()),
             FromPlugin::Uki("/a b.efi".into()),
@@ -489,5 +770,39 @@ mod tests {
             assert_eq!(ToPlugin::parse(&m.line()), Some(m));
         }
         assert_eq!(FromPlugin::parse("{\"what\":1}"), None);
+        let root = Root { dev: "/run/net".into(), spec: "net".into(), name: "a \"b\"".into(), icon: "net".into() };
+        let boot = Boot {
+            kernel: "/k".into(),
+            options: vec!["quiet".into(), "a=\"b c\"".into()],
+            extra: vec![],
+            ..Default::default()
+        };
+        let hooks = [
+            Hook::Early,
+            Hook::Scanning { dev: "/dev/vda1".into(), root: "/mnt".into() },
+            Hook::Scanned(vec![root.clone(), Root::default()]),
+            Hook::Roots,
+            Hook::Arguments(vec![]),
+            Hook::Start,
+            Hook::Items(Place::Corner),
+            Hook::Picked(Place::Advanced, "browse".into()),
+            Hook::Prepare(boot.clone()),
+            Hook::Stop,
+            Hook::Thread("t".into()),
+        ];
+        for h in hooks {
+            assert_eq!(Hook::parse(&h.line()), Some(h));
+        }
+        let answers = [
+            Answer::Done,
+            Answer::Roots(vec![root]),
+            Answer::Words(vec!["ip=dhcp".into()]),
+            Answer::Items(vec![item]),
+            Answer::Rescan,
+            Answer::Boot(boot),
+        ];
+        for a in answers {
+            assert_eq!(Answer::parse(&a.line()), Some(a));
+        }
     }
 }

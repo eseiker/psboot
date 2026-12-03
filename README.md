@@ -88,9 +88,12 @@ programs or code, and `etc/psboot/features/<name>` in it turns a feature
 on. One built for another kernel version is left out.
 
 Its code is a `no_std` shared object, `usr/lib/psboot/plugins/<name>.so`,
-that psboot loads into itself. It talks to psboot through one function, in
-JSON (`crates/psboot-plugin`): it adds items to **Advanced**, asks for lists
-and prompts, and hands back a kernel, initrd and command line to boot.
+that psboot loads into itself and that has the hooks of a built-in
+`psboot::Plugin`: psboot calls them in JSON, and the plugin calls psboot back
+through one function (`crates/psboot-plugin`). It adds roots, kernel
+arguments and items to the menu, changes the entry about to boot, runs work
+on a thread of its own, and once its item is picked asks for lists and
+prompts and hands back a kernel, initrd and command line to boot.
 `plugins/files` is one: a read-only file browser that boots a kernel, UKI or
 BLS entry file.
 

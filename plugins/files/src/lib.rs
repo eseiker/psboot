@@ -5,7 +5,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use psboot_plugin::{self as host, Item};
+use psboot_plugin::{self as host, Item, Picked, Place};
 use rustix::fs::{self as fs, FileType, Mode, OFlags};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -17,22 +17,22 @@ enum Kind {
     Other,
 }
 
-psboot_plugin::plugin!(start, pick);
+struct Files;
 
-fn start() {
-    host::item(Item {
-        id: "browse".into(),
-        place: "advanced".into(),
-        title: "Browse files".into(),
-        sub: "A kernel or an entry on any disk".into(),
-        icon: "folder".into(),
-        off: false,
-    });
-}
+psboot_plugin::plugin!(Files);
 
-fn pick(id: &str) {
-    if id == "browse" {
+impl host::Plugin for Files {
+    fn items(&self, place: Place) -> Vec<Item> {
+        if place != Place::Advanced {
+            return vec![];
+        }
+        let sub = "A kernel or an entry on any disk".into();
+        vec![Item { id: "browse".into(), title: "Browse files".into(), sub, icon: "folder".into(), off: false }]
+    }
+
+    fn picked(&self, _place: Place, _id: &str) -> Picked {
         file_systems();
+        Picked::Nothing
     }
 }
 
