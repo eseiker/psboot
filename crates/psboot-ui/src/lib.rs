@@ -452,14 +452,11 @@ impl Pixels {
         }
     }
 
-    fn show(&mut self, c: &gfx::Canvas, turn: Turn) {
+    /// The part `a` of `c` to the screen.
+    fn show(&mut self, c: &gfx::Canvas, turn: Turn, a: gfx::Area) {
         match self {
-            Pixels::Fb(f) => f.show(c, turn),
-            Pixels::Kms(k) => {
-                if let Err(e) = k.show(c, turn) {
-                    log!("KMS menu: {e}");
-                }
-            }
+            Pixels::Fb(f) => f.show(c, turn, a),
+            Pixels::Kms(k) => k.show(c, turn, a),
         }
     }
 }
@@ -469,8 +466,8 @@ struct Pic {
     /// The picture is upright; the screen has it turned.
     turn: Turn,
     c: gfx::Canvas,
-    /// The menu without the cursor.
-    base: gfx::Canvas,
+    /// Where the cursor is drawn, and the picture under it.
+    under: Option<(gfx::Area, Vec<u32>)>,
     f: gfx::Fonts,
     cache: look::Cache,
     theme: theme::Theme,
@@ -504,13 +501,12 @@ impl Out {
                     let turn = Turn::wanted().unwrap_or_else(|| p.panel());
                     let (w, h) = p.size();
                     let (w, h) = turn.size(w, h);
-                    let (c, base) = (gfx::Canvas::new(w, h), gfx::Canvas::new(w, h));
                     let theme = theme::Theme::load();
                     let pic = Pic {
                         px: p,
                         turn,
-                        c,
-                        base,
+                        c: gfx::Canvas::new(w, h),
+                        under: None,
                         f: gfx::Fonts::with(theme.fonts.as_ref()),
                         cache: Default::default(),
                         theme,
@@ -561,22 +557,33 @@ impl Out {
     ) {
         match &mut self.pic {
             Some(p) => {
-                let (c, f, cache, t) = (&mut p.base, &mut p.f, &mut p.cache, &p.theme);
+                let (c, f, cache, t) = (&mut p.c, &mut p.f, &mut p.cache, &p.theme);
                 p.layout = look::frame(c, f, cache, t, title, items, sel, left, notes, back);
-                self.point(cur);
+                self.fresh(cur);
             }
             None => draw(&mut self.tty, self.pad.as_ref(), title, items, sel, left.map(|l| l.0), notes, back),
         }
     }
 
-    /// The cursor moved.
+    /// The picture was drawn again: all of it to the screen, the cursor on it.
+    fn fresh(&mut self, cur: &Cursor) {
+        if let Some(p) = &mut self.pic {
+            p.under = cur.shown.then(|| p.c.arrow(cur.x, cur.y, 1.6 * p.c.h as f32 / 1080.0));
+            p.px.show(&p.c, p.turn, p.c.all());
+        }
+    }
+
+    /// The cursor moved: where it was and where it is now go to the screen.
     fn point(&mut self, cur: &Cursor) {
         if let Some(p) = &mut self.pic {
-            p.c.px.copy_from_slice(&p.base.px);
-            if cur.shown {
-                p.c.arrow(cur.x, cur.y, 1.6 * p.c.h as f32 / 1080.0);
+            let was = p.under.take().map(|(a, px)| {
+                p.c.restore(a, &px);
+                a
+            });
+            p.under = cur.shown.then(|| p.c.arrow(cur.x, cur.y, 1.6 * p.c.h as f32 / 1080.0));
+            for a in was.into_iter().chain(p.under.as_ref().map(|u| u.0)) {
+                p.px.show(&p.c, p.turn, a);
             }
-            p.px.show(&p.c, p.turn);
         }
     }
 
@@ -606,9 +613,8 @@ impl Out {
     ) {
         match &mut self.pic {
             Some(p) => {
-                p.keys =
-                    look::prompt(&mut p.base, &mut p.f, &mut p.cache, &p.theme, title, label, typed, note, osk, keys);
-                self.point(cur);
+                p.keys = look::prompt(&mut p.c, &mut p.f, &mut p.cache, &p.theme, title, label, typed, note, osk, keys);
+                self.fresh(cur);
             }
             None => {
                 let (t, at) = typed.unwrap_or_default();
@@ -634,9 +640,9 @@ impl Out {
     ) {
         match &mut self.pic {
             Some(p) => {
-                let (c, f, cache, t) = (&mut p.base, &mut p.f, &mut p.cache, &p.theme);
+                let (c, f, cache, t) = (&mut p.c, &mut p.f, &mut p.cache, &p.theme);
                 p.keys = look::entry(c, f, cache, t, title, head, lines, at, note, osk, &look::entry_keys(shell));
-                self.point(cur);
+                self.fresh(cur);
             }
             None => {
                 let (rows, cols) = size(&self.tty);
@@ -660,7 +666,7 @@ impl Out {
     /// `text` in rows as wide as the console's.
     fn rows(&mut self, text: &str) -> Vec<String> {
         match &mut self.pic {
-            Some(p) => look::rows(&p.base, &mut p.f, text),
+            Some(p) => look::rows(&p.c, &mut p.f, text),
             None => {
                 let w = size(&self.tty).1.saturating_sub(4).max(20);
                 let row = |l: &str| -> Vec<String> {
@@ -685,10 +691,10 @@ impl Out {
     ) -> usize {
         match &mut self.pic {
             Some(p) => {
-                let (c, f, cache, t) = (&mut p.base, &mut p.f, &mut p.cache, &p.theme);
+                let (c, f, cache, t) = (&mut p.c, &mut p.f, &mut p.cache, &p.theme);
                 let (per, keys) = look::console(c, f, cache, t, title, rows, back, typed, osk, look::CONSOLE);
                 p.keys = keys;
-                self.point(cur);
+                self.fresh(cur);
                 per
             }
             None => {
@@ -714,9 +720,8 @@ impl Out {
     fn page(&mut self, title: &str, head: &str, text: &str, first: usize) -> (usize, usize) {
         match &mut self.pic {
             Some(p) => {
-                let r =
-                    look::page(&mut p.base, &mut p.f, &mut p.cache, &p.theme, title, head, text, first, look::READING);
-                self.point(&Cursor::new(0, 0));
+                let r = look::page(&mut p.c, &mut p.f, &mut p.cache, &p.theme, title, head, text, first, look::READING);
+                self.fresh(&Cursor::new(0, 0));
                 r
             }
             None => {
