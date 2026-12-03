@@ -25,7 +25,8 @@
 # by DHCP's boot file, the wired drivers from an addon on the disk.
 # HOSTAP=<build/hostap.sh's out> adds a network boot over Wi-Fi (mac80211_hwsim, hostapd, WPA3).
 # UBOOT_SHIM=<uefi/build.sh's out> adds one through U-Boot's UEFI, psboot started without any; with PSBOOT_OUT,
-# a BIOS PC's disk whose MBR starts the shim.
+# a BIOS PC's disk whose MBR starts the shim. On arm64 (uefi/build.sh <out> aarch64), QEMU starts the shim as
+# a kernel with psboot's UKI as its initrd, as a board's firmware would.
 # STUB=<psboot-stub.efi> builds psboot's UKIs on it; through U-Boot, one with a cpio appended, which it takes as more of its initrd.
 # On arm64 (ARCH=aarch64, default: this machine's) OVMF is AAVMF; no BIOS, Secure Boot or LUKS runs.
 # Usage: tests/qemu.sh <psboot, static> <dir with boot/vmlinuz-* or (usr/)lib/modules/*/vmlinuz, and the modules> <out>
@@ -509,6 +510,15 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
         ukify build --efi-arch $EFI --linux "$PE" --initrd "$W/psboot-uefi.img" --output "$W/wrap-uki.rd" > /dev/null
     fi
     wrap wrap-uki "$W/wrap-uki.rd"
+fi
+if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" = aarch64 ]; then
+    # A board whose firmware boots a Linux kernel, its DeviceTree in x0 and
+    # its initrd in that: the shim, U-Boot, boots the initrd, psboot's UKI,
+    # through its UEFI, and psboot the entry, which keeps it.
+    ukify build --efi-arch $EFI ${STUB:+--stub "$STUB"} --linux "$PE" --initrd "$W/psboot.img" --output "$W/board.efi" > /dev/null
+    KERNEL="$UBOOT_SHIM" INITRD="$W/board.efi" run uboot-board "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
+    [ "$(grep -acE "efi: EFI v.* by Das U-Boot" "$OUT/uboot-board.log")" -ge 2 ] ||
+        { echo "uboot-board: not booted by psboot under U-Boot's UEFI"; exit 1; }
 fi
 if [ -n "${CRYPT:-}" ]; then
     # The root is in the LUKS volume: psboot asks for its passphrase, opens
