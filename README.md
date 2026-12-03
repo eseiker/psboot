@@ -175,9 +175,10 @@ Safari 27+.
 
 `build/kernel.sh` builds kernel.org's release in `kernel/version` with
 `kernel/<arch>.config` (the kernel-bump workflow keeps both on kernel.org's
-newest stable release, a new series from its .3 on), and `psboot-build` (`crates/psboot-build`, whose
-first lines list its arguments) makes the images above from it or from a
-distribution's kernel.
+newest stable release: the newest of its series, a new series from its .3 on
+or once its own series is end of life), and `psboot-build`
+(`crates/psboot-build`, whose first lines list its arguments) makes the
+images above from it or from a distribution's kernel.
 
 `crates/psboot` is the binary and a library. Everything past finding roots,
 listing entries and kexec (`psboot-core`) is a `psboot::Plugin`: the cargo
