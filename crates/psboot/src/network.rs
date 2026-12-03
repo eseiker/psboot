@@ -139,9 +139,13 @@ impl Feature for Network {
         Ok(())
     }
 
-    /// Its icon: with a cable in, or when there is no Wi-Fi to show instead.
+    /// Its icon: with a cable in, or when there is no Wi-Fi to show instead;
+    /// also when it was started without drivers of its own (built in, as in a browser).
     fn item(&self) -> Option<ui::Item> {
-        self.0.lock().unwrap().p.filter(|p| p.has_modules("net"))?;
+        {
+            let s = self.0.lock().unwrap();
+            s.p.filter(|p| s.started || s.base.is_some() || p.has_modules("net"))?;
+        }
         let wired = net::wired();
         #[cfg(feature = "wifi")]
         if wired.is_none() && crate::wifi::WIFI.running() {
