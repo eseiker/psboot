@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@v5
       - name: The crates, on files, loop devices and dm
         run: |
-          sh .github/apt.sh install e2fsprogs fdisk dosfstools cryptsetup-bin lvm2
+          sh .github/apt.sh install e2fsprogs fdisk dosfstools cryptsetup-bin lvm2 exfatprogs ntfs-3g xorriso
           cargo test --workspace --locked -- --include-ignored
           cargo test --locked --manifest-path plugins/Cargo.toml
           # Each built-in plugin builds without the others.
@@ -51,7 +51,7 @@ jobs:
       - uses: actions/checkout@v5
       - name: Ubuntu's kernel, QEMU, busybox
         run: |
-          sh .github/apt.sh install qemu-system-x86 busybox-static e2fsprogs btrfs-progs zstd kmod \
+          sh .github/apt.sh install qemu-system-x86 busybox-static e2fsprogs btrfs-progs zstd kmod xorriso \
             cpio systemd-ukify systemd-boot-efi dosfstools mtools ovmf syslinux syslinux-common \
             cryptsetup-bin lvm2 sbsigntool python3-virt-firmware shim-signed libnl-3-dev libnl-genl-3-dev libssl-dev libzstd-dev zlib1g-dev \
             pkg-config bison flex bc libelf-dev libgnutls28-dev uuid-dev
@@ -115,7 +115,7 @@ jobs:
       - uses: actions/checkout@v5
       - name: QEMU, busybox, Rust, fedora-bootc's kernel
         run: |
-          sh .github/apt.sh install qemu-system-arm qemu-efi-aarch64 busybox-static e2fsprogs \
+          sh .github/apt.sh install qemu-system-arm qemu-efi-aarch64 busybox-static e2fsprogs xorriso \
             btrfs-progs zstd kmod cpio systemd-ukify systemd-boot-efi dosfstools mtools fdisk podman libnl-3-dev libnl-genl-3-dev \
             libssl-dev libzstd-dev zlib1g-dev pkg-config build-essential bison flex bc libelf-dev libgnutls28-dev uuid-dev
           command -v cargo || { curl -sSf --retry 3 --max-time 120 https://sh.rustup.rs | sh -s -- -y -q --profile minimal && echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; }

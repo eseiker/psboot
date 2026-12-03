@@ -180,8 +180,46 @@ fn mount_with(dev: &Path, at: &CStr, flags: libc::c_ulong, data: Option<&str>, k
     if dev.is_dir() {
         return sys_mount(Some(&node), at, None, libc::MS_BIND, None);
     }
-    let (kind, data) = (c(kind.unwrap_or("ext4"))?, data.map(c).transpose()?);
+    // Linux's NTFS is ntfs3.
+    let kind = if kind == Some("ntfs") { "ntfs3" } else { kind.unwrap_or("ext4") };
+    let (kind, data) = (c(kind)?, data.map(c).transpose()?);
     sys_mount(Some(&node), at, Some(&kind), flags | KEPT, data.as_deref())
+}
+
+/// `file` as a read-only block device, /dev/loopN, that goes once nothing has it open or mounted: to keep until
+/// mounted.
+pub fn loop_device(file: &Path) -> io::Result<(PathBuf, fs::File)> {
+    use std::os::fd::AsRawFd;
+    const SET_FD: libc::Ioctl = 0x4c00;
+    const SET_STATUS64: libc::Ioctl = 0x4c04;
+    const GET_FREE: libc::Ioctl = 0x4c82;
+    if !Path::new("/dev/loop-control").exists() {
+        crate::modules::modprobe(&["loop"]);
+    }
+    let ctl = fs::File::open("/dev/loop-control")?;
+    let n = unsafe { libc::ioctl(ctl.as_raw_fd(), GET_FREE) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let dev = PathBuf::from(format!("/dev/loop{n}"));
+    // devtmpfs makes its node.
+    let mut l = fs::File::open(&dev);
+    for _ in 0..50 {
+        if l.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        l = fs::File::open(&dev);
+    }
+    let (l, f) = (l?, fs::File::open(file)?);
+    if unsafe { libc::ioctl(l.as_raw_fd(), SET_FD, f.as_raw_fd()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // struct loop_info64, its lo_flags LO_FLAGS_AUTOCLEAR.
+    let mut info = [0u8; 232];
+    info[52..56].copy_from_slice(&4u32.to_ne_bytes());
+    unsafe { libc::ioctl(l.as_raw_fd(), SET_STATUS64, info.as_ptr()) };
+    Ok((dev, l))
 }
 
 pub fn umount(at: &CStr) {

@@ -10,5 +10,6 @@ publish.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
+psboot-bootcfg.workspace = true
 psboot-plugin.workspace = true
 rustix = { version = "1.1", default-features = false, features = ["fs", "alloc"] }

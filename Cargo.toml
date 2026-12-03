@@ -20,6 +20,7 @@ psboot-efi = { path = "crates/psboot-efi" }
 psboot-net = { path = "crates/psboot-net" }
 psboot-ui = { path = "crates/psboot-ui", default-features = false }
 psboot-json = { path = "crates/psboot-json" }
+psboot-bootcfg = { path = "crates/psboot-bootcfg" }
 psboot-plugin = { path = "crates/psboot-plugin" }
 libc = "0.2"
 serde_json = "1"

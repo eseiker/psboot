@@ -564,6 +564,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "psboot-blk",
+ "psboot-bootcfg",
  "psboot-bt",
  "psboot-core",
  "psboot-dm",
@@ -578,6 +579,10 @@ dependencies = [
 
 [[package]]
 name = "psboot-blk"
+version = "0.1.0"
+
+[[package]]
+name = "psboot-bootcfg"
 version = "0.1.0"
 
 [[package]]
