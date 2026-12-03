@@ -24,7 +24,8 @@
 # "net", the same with entries, kernel and initrd from an HTTP server named
 # by DHCP's boot file, the wired drivers from an addon on the disk.
 # HOSTAP=<build/hostap.sh's out> adds a network boot over Wi-Fi (mac80211_hwsim, hostapd, WPA3).
-# UBOOT_SHIM=<uefi/build.sh's out> adds one through U-Boot's UEFI, psboot started without any.
+# UBOOT_SHIM=<uefi/build.sh's out> adds one through U-Boot's UEFI, psboot started without any; with PSBOOT_OUT,
+# a BIOS PC's disk whose MBR starts the shim.
 # STUB=<psboot-stub.efi> builds psboot's UKIs on it; through U-Boot, one with a cpio appended, which it takes as more of its initrd.
 # On arm64 (ARCH=aarch64, default: this machine's) OVMF is AAVMF; no BIOS, Secure Boot or LUKS runs.
 # Usage: tests/qemu.sh <psboot, static> <dir with boot/vmlinuz-* or (usr/)lib/modules/*/vmlinuz, and the modules> <out>
@@ -332,6 +333,22 @@ pc_disk() {
     dd if="$W/pcroot.img" of="$W/pc.img" bs=512 seek=2048 conv=notrunc status=none
 }
 
+# A BIOS PC's disk: the uefi addon's shim in a BIOS boot partition, which the
+# MBR starts; U-Boot boots the ESP's psboot.efi, with the arguments from the MBR.
+bios_pc_disk() { # <kernel arguments>
+    rm -f "$W/pcesp.img" "$W/biospc.img"
+    truncate -s 64M "$W/pcesp.img"
+    mkfs.vfat -n PCESP "$W/pcesp.img" > /dev/null
+    mmd -i "$W/pcesp.img" ::/EFI ::/EFI/BOOT
+    mcopy -i "$W/pcesp.img" "$PSBOOT_OUT/psboot-$ARCH.efi" "::/EFI/BOOT/$BOOTEFI"
+    truncate -s 336M "$W/biospc.img"
+    printf 'label: gpt\nstart=2048, size=4096, type=21686148-6449-6E6F-744E-656564454649\nstart=6144, size=131072, type=uefi\nstart=137216, size=409600, type=%s\n' \
+        "$ROOT_TYPE" | sfdisk -q "$W/biospc.img"
+    dd if="$W/pcesp.img" of="$W/biospc.img" bs=512 seek=6144 conv=notrunc status=none
+    dd if="$W/pcroot.img" of="$W/biospc.img" bs=512 seek=137216 conv=notrunc status=none
+    cargo run -q --locked --manifest-path "$HERE/../Cargo.toml" -p psboot-build -- bios "$W/biospc.img" "$UBOOT_SHIM" "$1"
+}
+
 run() { # <name> <what the serial log must show at the end> <extra kernel arguments>; FW=uefi|bios: from a disk, FW=pc|board: PSBOOT_OUT
     local name="$1" want="$2" args="$3" ok=0 ui=fb n=0 boot keys="${KEYS:-}" gpu=(-device "$GPU") serial=(-serial "file:$W/serial")
     local cmdline="console=$CON panic=-1 psboot.menu=6 $args"
@@ -351,6 +368,10 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
         if [ "$ARCH" = aarch64 ]; then gpu=(-device ramfb); else disks+=(-machine i8042=off); fi
         disks+=(-device qemu-xhci -device usb-kbd)
         keys=right,ret
+    elif [ "${FW:-}" = bios-pc ]; then
+        bios_pc_disk "$cmdline"
+        disks=(-drive "file=$W/biospc.img,format=raw,if=none,id=pc" -device "nvme,drive=pc,serial=psboot")
+        boot=()
     elif [ "${FW:-}" = board ]; then
         boot=(-kernel "$PSBOOT_OUT/psboot-$ARCH.linux" -initrd "$PSBOOT_OUT/$MINIMAL.initrd" -append "$cmdline")
         gpu=() ui=serial
@@ -498,6 +519,12 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
     [ -e "$PSBOOT_OUT/$MINIMAL.initrd" ] || MINIMAL=psboot-$ARCH
     pc_disk
     [ -z "${OVMF:-}" ] || FW=pc run pc "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
+    if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
+        # A BIOS PC: the MBR starts the shim, whose U-Boot boots the ESP's psboot.efi, which keeps its UEFI.
+        FW=bios-pc run bios-pc "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" "psboot.entry=pc-1"
+        grep -aq "Booting /\\\\EFI\\\\BOOT\\\\$BOOTEFI" "$OUT/bios-pc.log" &&
+            [ "$(grep -acE "efi: EFI v.* by Das U-Boot" "$OUT/bios-pc.log")" -ge 2 ] || { echo "bios-pc: not booted through U-Boot from the ESP"; exit 1; }
+    fi
     # C takes commands and shows their output; sh opens the shell, and leaving it goes back to the menu,
     # without a countdown now; there set and save write psboot/config (the net run below boots with it), and
     # GRUB's commands boot the kernel typed. SERIAL_KEYS: keys, then the text to wait for and the keys, and so on.

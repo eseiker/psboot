@@ -1,11 +1,42 @@
 /* Real-mode setup (SYSLINUX, GRUB linux16, QEMU -kernel): build boot_params
- * with an int 15h e820 map, then enter the 32-bit entry at code32_start. */
+ * with an int 15h e820 map, then enter the 32-bit entry at code32_start.
+ * Started from a disk's MBR (psboot-build bios copies bytes 0 to 0x1b7 there,
+ * with the shim's first sector in lba), the shim loads itself: disk below. */
 	.code16
 	.text
 	.globl _start
 _start:
+	/* The MBR: the shim's first 16 sectors to 0x9000:0, then disk. */
+	ljmp	$0x07c0, $1f
+1:	xor	%ax, %ax
+	mov	%ax, %ss
+	mov	$0x7c00, %sp
+	mov	%cs, %ax
+	mov	%ax, %ds
+	mov	$dap, %si
+	mov	$0x42, %ah
+	int	$0x13
+	jc	fail
+	mov	lba, %eax
+	mov	lba + 4, %ebx
+	ljmp	$0x9000, $disk
+fail:	mov	$msg, %si
+2:	lodsb
+	test	%al, %al
+	jz	3f
+	mov	$0x0e, %ah
+	xor	%bx, %bx
+	int	$0x10
+	jmp	2b
+3:	hlt
+	jmp	3b
+msg:	.asciz	"psboot: cannot read the shim\r\n"
+	.org	0x1a8
+dap:	.byte	16, 0
+	.word	16, 0, 0x9000
+lba:	.quad	0
 	.org 0x1f1
-	.byte 4				/* setup_sects */
+	.byte 5				/* setup_sects */
 	.word 0				/* root_flags */
 	.long 0				/* syssize (mkbz.py) */
 	.word 0, 0, 0			/* ram_size, vid_mode, root_dev */
@@ -111,4 +142,82 @@ gdt_desc:
 	.word 4 * 8 - 1
 	.long 0
 
+/* From the MBR, at 0x9000:0 with the boot sector and this setup: ebx:eax =
+ * the shim's first LBA, dl = the drive. Reads the 32-bit part through a
+ * buffer at 0x10000 to code32_start (int 15h 87h copies above 1 MiB). */
+	.code16
+#define BUF 0x1000			/* its segment */
+disk:
+	cli
+	mov	%cs, %cx
+	mov	%cx, %ds
+	mov	%cx, %es
+	mov	%cx, %ss
+	mov	$0x3000, %sp
+	sti
+	movzbl	0x1f1, %ecx		/* setup_sects */
+	inc	%ecx
+	add	%ecx, %eax
+	adc	$0, %ebx
+	mov	%eax, dlba
+	mov	%ebx, dlba + 4
+	mov	0x1f4, %ebp		/* syssize: 16-byte units, to sectors */
+	add	$31, %ebp
+	shr	$5, %ebp
+	mov	0x214, %edi		/* code32_start */
+1:	mov	$64, %ecx
+	cmp	%ecx, %ebp
+	jae	2f
+	mov	%ebp, %ecx
+2:	mov	%cx, dcount
+	mov	$ddap, %si
+	mov	$0x42, %ah
+	int	$0x13
+	jc	fail
+	mov	%edi, %eax		/* the copy's destination */
+	mov	%ax, mgdt + 0x1a
+	shr	$16, %eax
+	mov	%al, mgdt + 0x1c
+	mov	%ah, mgdt + 0x1f
+	movzwl	dcount, %ecx
+	shl	$8, %cx			/* words */
+	mov	$mgdt, %si
+	push	%dx
+	mov	$0x87, %ah
+	int	$0x15
+	pop	%dx
+	jc	fail
+	movzwl	dcount, %eax
+	add	%eax, dlba
+	adcl	$0, dlba + 4
+	sub	%eax, %ebp
+	shl	$9, %eax
+	add	%eax, %edi
+	test	%ebp, %ebp
+	jnz	1b
+	movb	$0xff, 0x210		/* type_of_loader */
+	cmpb	$0, cmdline
+	je	start16
+	xor	%eax, %eax
+	mov	%ds, %ax
+	shl	$4, %eax
+	add	$cmdline, %eax
+	mov	%eax, 0x228		/* cmd_line_ptr */
+	jmp	start16
+
+	.balign 4
+ddap:	.byte	16, 0
+dcount:	.word	0
+	.word	0, BUF
+dlba:	.quad	0
+mgdt:	.quad	0, 0
+	.word	0xffff			/* source: BUF */
+	.byte	0, 0, BUF >> 12, 0x93, 0, 0
+	.word	0xffff			/* destination, set above */
+	.byte	0, 0, 0, 0x93, 0, 0
+	.quad	0, 0
+
 	.org 5 * 512
+/* The kernel command line from the MBR (psboot-build bios), NUL-terminated. */
+cmdline:
+	.org 6 * 512

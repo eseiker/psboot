@@ -148,9 +148,11 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["kernel", vmlinuz, out] => plain(Path::new(vmlinuz)).and_then(|k| copy(&k, Path::new(out))),
+        ["bios", disk, shim] => bios(disk, shim, ""),
+        ["bios", disk, shim, cmdline] => bios(disk, shim, cmdline),
         [psboot, tree, out] => build(psboot, tree, out, ""),
         [psboot, tree, out, cmdline] => build(psboot, tree, out, cmdline),
-        _ => Err("usage: psboot-build <psboot> <tree> <out> [<kernel arguments>] | kernel <vmlinuz> <out>".into()),
+        _ => Err("usage: psboot-build <psboot> <tree> <out> [<kernel arguments>] | kernel <vmlinuz> <out> | bios <disk> <uboot-shim> [<kernel arguments>]".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -468,4 +470,14 @@ mod tests {
         assert!(base_file("kernel/drivers/gpu/drm/tiny/simpledrm.ko.zst"));
         assert!(!base_file("kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko.zst"));
     }
+}
+
+/// A BIOS PC's disk: the shim in its BIOS boot partition (or after the MBR),
+/// started by the MBR; U-Boot boots the ESP's psboot.efi with cmdline.
+fn bios(disk: &str, shim: &str, cmdline: &str) -> Result {
+    let s = fs::read(shim).map_err(|e| format!("{shim}: {e}"))?;
+    let d = fs::OpenOptions::new().read(true).write(true).open(disk).map_err(|e| format!("{disk}: {e}"))?;
+    let lba = psboot_core::bios::install(&d, &s, cmdline).map_err(|e| format!("{disk}: {e}"))?;
+    println!("{disk}: the shim at LBA {lba}, the MBR starts it");
+    Ok(())
 }
