@@ -89,7 +89,7 @@ pub fn read(b: &[u8]) -> io::Result<Vec<Entry<'_>>> {
 }
 
 /// `name` under `root`, or None when it would leave it.
-fn under(root: &Path, name: &str) -> Option<PathBuf> {
+pub fn under(root: &Path, name: &str) -> Option<PathBuf> {
     let mut p = root.to_path_buf();
     for c in Path::new(name).components() {
         match c {

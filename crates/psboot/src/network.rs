@@ -3,10 +3,11 @@
 //! of entry files, one a line, relative to it; the files the entries name
 //! are relative to it too, and are fetched when one boots.
 use crate::{Feature, Opts, Platform, log, ui};
+use psboot_core::cpio;
 use psboot_core::disk::{self, Root};
 use psboot_core::icon::Look;
 use psboot_net::{self as net, http};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
@@ -69,14 +70,21 @@ fn start(s: &mut State) {
     });
 }
 
+/// A file the server names and where it goes: below DIR, whatever the name.
+fn local(f: &str) -> Result<(&str, PathBuf), String> {
+    let f = f.trim_start_matches('/');
+    let to = cpio::under(Path::new(DIR), f).ok_or_else(|| format!("{f}: not a path below the list"))?;
+    Ok((f, to))
+}
+
 /// Brings the network up and fetches the list's entries into DIR.
 fn entries(url: Option<String>) -> Result<String, String> {
     let (_, lease) = net::up(Duration::from_secs(30)).ok_or("no network")?;
     let url = url.or(lease.bootfile.filter(|b| b.starts_with("http://"))).ok_or("no psboot.url and no boot file")?;
     let list = http::text(&url).map_err(|e| e.to_string())?;
     for f in list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        let f = f.trim_start_matches('/');
-        http::file(&http::join(&url, f), &Path::new(DIR).join(f)).map_err(|e| e.to_string())?;
+        let (f, to) = local(f)?;
+        http::file(&http::join(&url, f), &to).map_err(|e| e.to_string())?;
     }
     Ok(url)
 }
@@ -132,9 +140,9 @@ impl Feature for Network {
     fn fetch(&self, root: &Path, files: &[String]) -> Result<(), String> {
         let Some(base) = self.0.lock().unwrap().base.clone().filter(|_| root == Path::new(DIR)) else { return Ok(()) };
         for f in files {
-            let f = f.trim_start_matches('/');
+            let (f, to) = local(f)?;
             log!("network: {f}");
-            http::file(&http::join(&base, f), &Path::new(DIR).join(f)).map_err(|e| format!("{f}: {e}"))?;
+            http::file(&http::join(&base, f), &to).map_err(|e| format!("{f}: {e}"))?;
         }
         Ok(())
     }
@@ -172,5 +180,17 @@ impl Feature for Network {
         let s = net::status();
         ui::tell(title, "Wired network", if s.is_empty() { "No cable" } else { &s });
         vec![]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_stay_below() {
+        assert_eq!(local("/loader/entries/a.conf").unwrap().1, Path::new(DIR).join("loader/entries/a.conf"));
+        assert!(local("../../usr/lib/psboot/plugins/x.so").is_err());
+        assert!(local("a/../../x").is_err());
     }
 }

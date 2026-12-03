@@ -67,7 +67,12 @@ pub fn option(key: &str) -> Option<String> {
 /// The kernel command line (PSBOOT_CMDLINE stands in for it in tests), then psboot/config's words,
 /// then psboot/once's.
 pub fn cmdline() -> String {
+    [kernel_cmdline(), config::words().join(" "), config::once_words().join(" ")].join(" ")
+}
+
+/// The part of [`cmdline`] that whoever started psboot gave it.
+pub fn kernel_cmdline() -> String {
     let own =
         std::env::var("PSBOOT_CMDLINE").unwrap_or_else(|_| fs::read_to_string("/proc/cmdline").unwrap_or_default());
-    [own.trim().to_string(), config::words().join(" "), config::once_words().join(" ")].join(" ")
+    own.trim().to_string()
 }
