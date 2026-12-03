@@ -13,8 +13,9 @@ find the boot entries on every disk, show a menu, and kexec the one picked.
   the menu goes on to the entry's initrd as
   `/etc/cryptsetup-keys.d/luks-<UUID>.key`, for volumes on the entry's disk.
 - **Menu**: entries as icons, picked with arrows and Enter, a mouse, a
-  touchpad or a game pad. `e` (triangle) edits the entry's kernel arguments
-  for this boot; `c` (square) opens a command line, and `help` lists it. It
+  touchpad or a game pad. `e` edits the entry's kernel arguments for this
+  boot; `c` opens a command line, and `help` lists it. The hints at the
+  bottom name a pad's buttons for these once one is connected. It
   draws on `/dev/fb0`, else through KMS, else as text on the serial console.
 - **Secure Boot**: the kernel is locked down, and kexec loads only kernels
   signed by a key it trusts (built in, the firmware's db, shim's MOK list).
@@ -35,7 +36,7 @@ x86_64 and arm64, unsigned:
 | `psboot-<arch>.efi` | a unified kernel image, for UEFI |
 | `psboot-<arch>.linux`, `.initrd` | for what starts a kernel itself (SYSLINUX, U-Boot's extlinux.conf) |
 | `psboot-<arch>-minimal.efi`, `-minimal.initrd` | disks, USB, input and file systems only |
-| `psboot-<arch>-<name>.psb` | plugins: `bt`, `net`, `wifi`, `files`, `https`, and `uefi` on x86_64 |
+| `psboot-<arch>-<name>.psb` | plugins: `bt`, `net`, `pad`, `wifi`, `files`, `https`, and `uefi` on x86_64 |
 
 To try it, copy `psboot-x86_64.efi` to `EFI/BOOT/BOOTX64.EFI` (arm64:
 `BOOTAA64.EFI`) on a FAT USB drive. To install it next to the boot loader
@@ -102,7 +103,26 @@ key whose certificate is in db or the MOK list (and not in dbx or MokListX):
 `psboot-build sign <key.pem> <plugin.psb>...`. What its code hands over does
 not boot then.
 
-### Pads and Wi-Fi
+### Game pads
+
+The `pad` plugin has the pads' drivers, which the kernel loads when it
+finds one, and a profile for each kind in `usr/share/psboot/pads/`
+(`crates/psboot-build/src/pads` here). A pad without a profile does nothing
+in the menu. A profile is a file like this one, and `pads/<name>` in
+psboot's directory adds one:
+
+```
+id 045e:*          # vendor:product of the pads it is for, in hex; * is any
+south A            # a button by its place, and what the pad calls it
+north Y 0x134      # and its key code, where the driver's is not Linux's for that place
+```
+
+The places are `south` (pick), `east` (back), `north` (edit), `west`
+(commands), `l1`, `r1`, `l2`, `r2`, `select` and `start`. The name is drawn
+in the hints: `cross`, `circle`, `square` and `triangle` as shapes, any
+other on a pill.
+
+### Bluetooth pads and Wi-Fi
 
 psboot reads no OS's pairings or Wi-Fi passwords and makes no pairings of
 its own. It takes `/psboot/connection.json` from its initramfs (a loader
@@ -115,7 +135,8 @@ in its directory (`/boot/efi/EFI/psboot/connection.json`):
  "networks": [{"ssid": "Home", "psk": "correct horse"}, {"ssid": "Cafe"}]}
 ```
 
-A paired pad connects when its PS button is pressed. The Wi-Fi icon lists
+A paired pad connects when it is switched on (a DualSense: its PS button);
+the `pad` plugin has its driver and buttons. The Wi-Fi icon lists
 the networks around; a passphrase typed there is for that boot only.
 
 ### Network boot

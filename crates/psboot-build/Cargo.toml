@@ -10,3 +10,6 @@ publish.workspace = true
 psboot-sig.workspace = true
 psboot-core.workspace = true
 psboot-efi.workspace = true
+
+[dev-dependencies]
+psboot-ui.workspace = true

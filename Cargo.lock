@@ -600,6 +600,7 @@ dependencies = [
  "psboot-core",
  "psboot-efi",
  "psboot-sig",
+ "psboot-ui",
 ]
 
 [[package]]

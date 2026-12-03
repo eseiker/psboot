@@ -3,9 +3,9 @@
 //! One turns features on: `etc/psboot/features/<name>` names one and lists modules to load that no device asks for,
 //! `usr/lib/psboot/plugins/<name>.so` is code psboot loads (psboot_plugin); kernel modules, firmware and other files
 //! come along. Under Secure Boot one that is not signed (psboot_sig) has only modules, firmware, features and themes.
-//! One made for another kernel is left out. Themes and icon packs in those directories' `themes/` and `icons/`, the
-//! theme's name in `theme` and pairings and networks in `connection.json` are copied to where psboot looks for
-//! them, /etc/psboot; the first directory with one wins.
+//! One made for another kernel is left out. Themes, icon packs and game pads' profiles in those directories'
+//! `themes/`, `icons/` and `pads/`, the theme's name in `theme` and pairings and networks in `connection.json`
+//! are copied to where psboot looks for them; the first directory with one wins.
 
 use psboot_core::{SHARE, cpio, kexec, log};
 use psboot_sig as sig;
@@ -57,6 +57,18 @@ fn load_into(dirs: &[PathBuf], root: &Path, kver: &str) -> Vec<String> {
                 if !to.exists() && copy(&from, &to, &mut psboot_core::room()).is_ok() {
                     log!("{d}: {}", name.to_string_lossy());
                 }
+            }
+        }
+        // Game pads' profiles, a file each.
+        let pads = dir.join("pads");
+        let plain = fs::symlink_metadata(&pads).is_ok_and(|m| m.is_dir());
+        for e in fs::read_dir(pads).into_iter().flatten().flatten().filter(|_| plain) {
+            let to = root.join(SHARE).join("pads").join(e.file_name());
+            if !to.exists()
+                && let Ok(b) = psboot_core::read_file(e.path(), 16 << 10)
+                && fs::create_dir_all(root.join(SHARE).join("pads")).is_ok()
+            {
+                let _ = fs::write(to, b);
             }
         }
         // The theme's name, and Bluetooth pairings.
@@ -190,6 +202,9 @@ mod tests {
         fs::create_dir_all(top.join("themes/dark/icons")).unwrap();
         fs::write(top.join("themes/dark/icons/fedora.svg"), "<svg/>").unwrap();
         fs::write(top.join("theme"), "dark\n").unwrap();
+        fs::create_dir_all(top.join("pads")).unwrap();
+        fs::write(top.join("pads/mine"), "id *\nsouth A\n").unwrap();
+        std::os::unix::fs::symlink("/dev/zero", top.join("pads/zero")).unwrap();
         // Links into psboot's own root: a tree to copy, a file without an end.
         std::os::unix::fs::symlink("/", top.join("themes/all")).unwrap();
         std::os::unix::fs::symlink("/dev/zero", top.join("connection.json")).unwrap();
@@ -207,6 +222,8 @@ mod tests {
         assert!(!root.join(SHARE).join("themes/dark/theme.toml").exists());
         assert!(root.join(SHARE).join("themes/light/theme.toml").exists());
         assert_eq!(fs::read_to_string(root.join("etc/psboot/theme")).unwrap(), "dark\n");
+        assert_eq!(fs::read_to_string(root.join(SHARE).join("pads/mine")).unwrap(), "id *\nsouth A\n");
+        assert!(!root.join(SHARE).join("pads/zero").exists());
         assert_eq!(fs::read_to_string(root.join("etc/psboot/connection.json")).unwrap(), "{}");
         assert!(load_into(&dirs, &root, "6.1.0").is_empty());
         assert!(!root.join(SHARE).join("themes/all").exists());

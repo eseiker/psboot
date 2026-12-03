@@ -85,6 +85,24 @@ const BASE_ARM: &[&str] = &[
 ];
 const FEATURES: &[Set] = &[
     Set { name: "bt", dirs: &["drivers/bluetooth", "net/bluetooth"], always: &["hidp"], bins: &[], files: &[] },
+    // Game pads: their drivers, which load when the kernel finds one, and the profiles that name their buttons.
+    Set {
+        name: "pad",
+        dirs: &[
+            "drivers/hid/hid-nintendo",
+            "drivers/hid/hid-playstation",
+            "drivers/hid/hid-sony",
+            "drivers/input/joystick",
+        ],
+        always: &[],
+        bins: &[],
+        files: &[
+            ("usr/share/psboot/pads/nintendo", include_bytes!("pads/nintendo")),
+            ("usr/share/psboot/pads/other", include_bytes!("pads/other")),
+            ("usr/share/psboot/pads/playstation", include_bytes!("pads/playstation")),
+            ("usr/share/psboot/pads/xbox", include_bytes!("pads/xbox")),
+        ],
+    },
     // Wired: the common PC and board adapters, USB ones and VMs'; all of drivers/net/ethernet is 15 MB.
     Set {
         name: "net",
@@ -258,7 +276,9 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     let under = |dirs: &[&str], m: &str| {
         dirs.iter().any(|d| m.starts_with(&format!("kernel/{d}/")) || m.starts_with(&format!("kernel/{d}.ko")))
     };
-    let base = closure(&|m| under(BASE, m) || under(base_arch, m) || base_file(m));
+    // A plugin's own are not the base's, though in one of its directories.
+    let plugins = |m: &str| FEATURES.iter().any(|s| under(s.dirs, m));
+    let base = closure(&|m| (under(BASE, m) || under(base_arch, m) || base_file(m)) && !plugins(m));
 
     let w = scratch()?;
     let m = w.join("lib/modules").join(&kver);
@@ -534,6 +554,14 @@ fn bios(disk: &str, shim: &str, cmdline: &str) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pads() {
+        let pad = FEATURES.iter().find(|s| s.name == "pad").unwrap();
+        for (to, b) in pad.files {
+            assert!(psboot_ui::pad::add(std::str::from_utf8(b).unwrap()), "{to}");
+        }
+    }
 
     #[test]
     fn modinfo() {

@@ -1,4 +1,4 @@
-//! A cursor moved by mice, touchpads (the DualSense's too), tablets and
+//! A cursor moved by mice, touchpads (a pad's too), tablets and
 //! touch screens; clicks from their buttons and from taps.
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -25,17 +25,17 @@ pub enum Kind {
 const BTN_LEFT: u16 = 0x110;
 const BTN_TOUCH: u16 = 0x14a;
 
-fn ior(nr: u64, len: u64) -> libc::Ioctl {
+pub(crate) fn ior(nr: u64, len: u64) -> libc::Ioctl {
     (0x8000_0000 | len << 16 | 0x45 << 8 | nr) as libc::Ioctl
 }
 
-fn bits(f: &File, nr: u64, len: usize) -> Vec<u8> {
+pub(crate) fn bits(f: &File, nr: u64, len: usize) -> Vec<u8> {
     let mut b = vec![0u8; len];
     unsafe { libc::ioctl(f.as_raw_fd(), ior(nr, len as u64), b.as_mut_ptr()) };
     b
 }
 
-fn has(b: &[u8], i: usize) -> bool {
+pub(crate) fn has(b: &[u8], i: usize) -> bool {
     b.get(i / 8).is_some_and(|x| x >> (i % 8) & 1 == 1)
 }
 
@@ -48,7 +48,7 @@ fn axis(f: &File, code: u64) -> Axis {
 pub fn kind(f: &File) -> Kind {
     // EVIOCGBIT for EV_KEY, EV_REL, EV_ABS; EVIOCGPROP.
     let (keys, rel, abs, props) = (bits(f, 0x21, 96), bits(f, 0x22, 2), bits(f, 0x23, 8), bits(f, 0x09, 4));
-    // BTN_JOYSTICK, BTN_SOUTH; INPUT_PROP_ACCELEROMETER (the DualSense's motion sensors).
+    // BTN_JOYSTICK, BTN_SOUTH; INPUT_PROP_ACCELEROMETER (a pad's motion sensors).
     if has(&keys, 0x120) || has(&keys, 0x130) || has(&props, 6) {
         return Kind::None;
     }

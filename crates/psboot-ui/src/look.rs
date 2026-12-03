@@ -5,6 +5,7 @@ use crate::Item;
 use crate::gfx::{Canvas, Fonts};
 use crate::icons::{self, Sprite};
 use crate::osk::{self, Osk};
+use crate::pad::Profile;
 use crate::theme::{Selection, Theme};
 
 /// Where the entries are: a box for each one on the screen.
@@ -40,6 +41,8 @@ impl Layout {
 /// The background and icon pictures made for one size, kept between frames.
 #[derive(Default)]
 pub struct Cache {
+    /// The pad there is, for its buttons in the hints.
+    pub pad: Option<Profile>,
     bg: Option<Canvas>,
     /// Each item's icon, by its look's name, its size and whether it is grey.
     got: Vec<Option<Got>>,
@@ -103,10 +106,17 @@ fn letter(c: &mut Canvas, f: &mut Fonts, it: &Item, x: f32, y: f32, size: f32) {
     f.text(c, true, fs, x + (size - w) / 2.0, y + size / 2.0 + fs * 0.36, 0xffffff, &t);
 }
 
-/// A pad's button (a shape, or a name on a pill), a key, and what they do.
+/// A pad's buttons by their places (`dpad`, `south`, `l1 r1`, `r2|start` for the first it has), a key, and
+/// what they do.
 pub type Hint<'a> = (&'a str, &'a str, &'a str);
 
-/// The pad's buttons as they look on it.
+/// What the pad calls the buttons at `places`; nothing without a pad.
+fn named(pad: Option<&Profile>, places: &str) -> String {
+    let names = pad.map(|p| places.split(' ').map(|b| p.name(b)).filter(|n| !n.is_empty()).collect::<Vec<_>>());
+    names.unwrap_or_default().join(" ")
+}
+
+/// A pad's buttons that are shapes, by what a profile calls them.
 fn button_svg(name: &str, color: u32) -> Option<String> {
     let shape = match name {
         "cross" => r#"<path d="M11 11l10 10M21 11L11 21" stroke-width="2.6"/>"#,
@@ -133,7 +143,7 @@ fn button_glyph(c: Option<&mut Canvas>, f: &mut Fonts, name: &str, x: f32, y: f3
         }
         return size;
     }
-    // L1, Options: the name on a pill.
+    // Any other name, on a pill.
     let fs = size * 0.5;
     let w = f.width(true, fs, name) + size * 0.6;
     if let Some(c) = c {
@@ -144,8 +154,11 @@ fn button_glyph(c: Option<&mut Canvas>, f: &mut Fonts, name: &str, x: f32, y: f3
 }
 
 /// The hints along the bottom, centred on `mid`, their baseline at `y`.
-fn hints(c: &mut Canvas, f: &mut Fonts, t: &Theme, mid: f32, y: f32, s: f32, hints: &[Hint]) {
+fn hints(c: &mut Canvas, f: &mut Fonts, t: &Theme, pad: Option<&Profile>, mid: f32, y: f32, s: f32, hints: &[Hint]) {
     let (size, fs, gap) = (30.0 * s, 22.0 * s, 10.0 * s);
+    // One with neither a button nor a key is for a pad that is not there.
+    let hints: Vec<_> =
+        hints.iter().map(|h| (named(pad, h.0), h.1, h.2)).filter(|h| !(h.0.is_empty() && h.1.is_empty())).collect();
     let draw = |mut c: Option<&mut Canvas>, f: &mut Fonts, x0: f32| {
         let mut x = x0;
         for (i, (pad, key, what)) in hints.iter().enumerate() {
@@ -217,18 +230,13 @@ pub fn frame(
 
     let foot = c.h as f32 - 48.0 * s;
     let keys: &[Hint] = if back {
-        &[("dpad", "← →", "choose"), ("cross", "Enter", "pick"), ("circle", "Esc", "back")]
+        &[("dpad", "← →", "choose"), ("south", "Enter", "pick"), ("east", "Esc", "back")]
     } else if items.get(sel).is_some_and(|i| i.edit) {
-        &[
-            ("dpad", "← →", "choose"),
-            ("cross", "Enter", "start"),
-            ("triangle", "E", "edit"),
-            ("square", "C", "commands"),
-        ]
+        &[("dpad", "← →", "choose"), ("south", "Enter", "start"), ("north", "E", "edit"), ("west", "C", "commands")]
     } else {
-        &[("dpad", "← →", "choose"), ("cross", "Enter", "start"), ("square", "C", "commands")]
+        &[("dpad", "← →", "choose"), ("south", "Enter", "start"), ("west", "C", "commands")]
     };
-    hints(c, f, t, mid, foot, s, keys);
+    hints(c, f, t, cache.pad.as_ref(), mid, foot, s, keys);
     // The picked entry in full: its name in the row may be cut short.
     let detail = foot - 64.0 * s;
     if let Some(it) = items.get(sel) {
@@ -365,14 +373,14 @@ fn layout(width: f32, icon: f32, n: usize, top: f32, bottom: f32, sel: usize) ->
 }
 
 /// Typing with the keyboard on the screen; the keys show the rest of the pad.
-pub const TYPING: &[Hint] = &[("cross", "", "type"), ("R2", "Enter", "OK"), ("circle", "Esc", "skip")];
+pub const TYPING: &[Hint] = &[("south", "", "type"), ("r2|start", "Enter", "OK"), ("east", "Esc", "skip")];
 /// The same for text to change, with a caret to move.
 pub const EDITING: &[Hint] =
-    &[("cross", "", "type"), ("L1 R1", "← →", "move"), ("R2", "Enter", "OK"), ("circle", "Esc", "back")];
+    &[("south", "", "type"), ("l1 r1", "← →", "move"), ("r2|start", "Enter", "OK"), ("east", "Esc", "back")];
 /// Text to read.
-pub const READING: &[Hint] = &[("dpad", "↑ ↓", "scroll"), ("L1 R1", "", "page"), ("cross", "Enter", "OK")];
+pub const READING: &[Hint] = &[("dpad", "↑ ↓", "scroll"), ("l1 r1", "", "page"), ("south", "Enter", "OK")];
 /// A message to read.
-pub const TELL: &[Hint] = &[("cross", "Enter", "OK"), ("circle", "Esc", "back")];
+pub const TELL: &[Hint] = &[("south", "Enter", "OK"), ("east", "Esc", "back")];
 
 /// `text` in rows of `max` wide.
 fn wrap(f: &mut Fonts, size: f32, text: &str, max: f32) -> Vec<String> {
@@ -413,7 +421,7 @@ pub fn page(
     centre(c, f, true, 34.0 * s, mid, 80.0 * s, t.text, title, bw);
     centre(c, f, true, 26.0 * s, mid, 130.0 * s, t.dim, head, bw);
     let foot = c.h as f32 - 48.0 * s;
-    hints(c, f, t, mid, foot, s, keys);
+    hints(c, f, t, cache.pad.as_ref(), mid, foot, s, keys);
     let (size, line, top) = (24.0 * s, 34.0 * s, 190.0 * s);
     let rows = wrap(f, size, text, bw);
     let per = (((foot - 60.0 * s - top) / line) as usize).max(1);
@@ -472,7 +480,7 @@ pub fn prompt(
     cache.background(c, t);
     centre(c, f, true, 34.0 * s, mid, top, t.text, title, bw);
     centre(c, f, false, 28.0 * s, mid, top + 70.0 * s, t.text, label, bw);
-    hints(c, f, t, mid, c.h as f32 - 48.0 * s, s, keys);
+    hints(c, f, t, cache.pad.as_ref(), mid, c.h as f32 - 48.0 * s, s, keys);
     let Some((typed, at)) = typed else {
         for (i, l) in note.lines().enumerate() {
             centre(c, f, false, 24.0 * s, mid, top + (130.0 + 36.0 * i as f32) * s, t.dim, l, bw);
@@ -507,12 +515,13 @@ pub fn prompt(
             let size = if k.label.chars().count() > 1 { 22.0 } else { 30.0 } * s;
             // The wide keys show their pad button too.
             let pad = match k.press {
-                osk::Press::Shift => "L2",
-                osk::Press::Char(' ') => "triangle",
-                osk::Press::Delete => "square",
-                osk::Press::Done => "R2",
+                osk::Press::Shift => "l2",
+                osk::Press::Char(' ') => "north",
+                osk::Press::Delete => "west",
+                osk::Press::Done => "r2|start",
                 osk::Press::Char(_) => "",
             };
+            let pad = &named(cache.pad.as_ref(), pad);
             let (lw, gw) = (f.width(on, size, &k.label), button_glyph(None, f, pad, 0.0, 0.0, kh * 0.45, t.dim));
             let lx = kx + (kw - lw - if gw > 0.0 { gw + 10.0 * s } else { 0.0 }) / 2.0;
             f.text(c, on, size, lx, ky + kh / 2.0 + size * 0.36, t.text, &k.label);

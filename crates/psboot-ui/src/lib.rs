@@ -21,6 +21,7 @@ mod icons;
 mod kms;
 mod look;
 mod osk;
+pub mod pad;
 mod pointer;
 pub mod theme;
 
@@ -46,7 +47,7 @@ pub enum Choice {
     /// One of the small icons in the corner.
     Tool(usize),
     Shell,
-    /// Esc or circle, when [`choose`] was asked to go back.
+    /// Esc, or a pad's button for it, when [`choose`] was asked to go back.
     Back,
     /// An entry's options, to change before it boots.
     Edit(usize),
@@ -165,7 +166,7 @@ enum Key {
 /// Linux input event codes.
 fn key(kind: u16, code: u16, value: i32) -> Option<Key> {
     match (kind, code, value) {
-        // EV_ABS ABS_HAT0Y: the DualSense's d-pad.
+        // EV_ABS ABS_HAT0X and Y: a pad's d-pad.
         (3, 0x11, -1) => Some(Key::Up),
         (3, 0x11, 1) => Some(Key::Down),
         (3, 0x10, -1) => Some(Key::Left),
@@ -180,14 +181,14 @@ fn key(kind: u16, code: u16, value: i32) -> Option<Key> {
             106 | 0x223 => Key::Right,
             102 | 104 => Key::First,
             107 | 109 => Key::Last,
-            // Enter, keypad Enter, cross, options.
-            28 | 96 | 0x130 | 0x13b => Key::Boot,
-            // C, square.
-            46 | 0x134 => Key::Shell,
-            // E, triangle.
-            18 | 0x133 => Key::Edit,
-            // Esc, circle, Back.
-            1 | 0x131 | 158 => Key::Back,
+            // Enter, keypad Enter.
+            28 | 96 | pad::SOUTH | pad::START => Key::Boot,
+            // C.
+            46 | pad::WEST => Key::Shell,
+            // E.
+            18 | pad::NORTH => Key::Edit,
+            // Esc, Back.
+            1 | 158 | pad::EAST => Key::Back,
             _ => Key::Other,
         }),
         _ => None,
@@ -216,6 +217,8 @@ struct Dev {
     file: File,
     kind: pointer::Kind,
     track: pointer::Track,
+    /// Its profile, of [`Inputs`]', when it is a game pad.
+    pad: Option<usize>,
 }
 
 /// Keys from a terminal on a serial console.
@@ -272,10 +275,19 @@ impl Drop for Term {
     }
 }
 
-/// Event devices, and the serial console's keys for the menu.
-struct Inputs(Vec<Dev>, Option<Term>);
+/// Event devices, the serial console's keys for the menu, and the pads' profiles.
+struct Inputs(Vec<Dev>, Option<Term>, Vec<pad::Profile>);
 
 impl Inputs {
+    fn new(term: Option<Term>) -> Inputs {
+        Inputs(vec![], term, pad::profiles())
+    }
+
+    /// The profile of the pad that came last.
+    fn pad(&self) -> Option<&pad::Profile> {
+        self.0.iter().rev().find_map(|d| d.pad).map(|i| &self.2[i])
+    }
+
     /// Opens event devices it does not have yet; true when there were new ones.
     fn scan(&mut self) -> bool {
         let mut new = false;
@@ -289,7 +301,8 @@ impl Inputs {
             if let Ok(f) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&p) {
                 // Keys stay out of the console underneath.
                 unsafe { libc::ioctl(f.as_raw_fd(), EVIOCGRAB, 1) };
-                self.0.push(Dev { path: p, kind: pointer::kind(&f), file: f, track: Default::default() });
+                let (kind, pad) = (pointer::kind(&f), pad::find(&self.2, &f));
+                self.0.push(Dev { path: p, kind, file: f, track: Default::default(), pad });
                 new = true;
             }
         }
@@ -305,7 +318,7 @@ impl Inputs {
         }
     }
 
-    /// Type, code, value; and what they did to the cursor.
+    /// Type, code, value, a pad's keys as its profile has them; and what they did to the cursor.
     fn events(&mut self, wait: Duration, cur: &mut Cursor) -> (Vec<(u16, u16, i32)>, Vec<Act>) {
         let mut fds: Vec<_> = self
             .0
@@ -315,7 +328,7 @@ impl Inputs {
             .map(|f| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 })
             .collect();
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, wait.as_millis() as _) };
-        let (mut out, mut acts) = (vec![], vec![]);
+        let (mut out, mut acts, profiles) = (vec![], vec![], &self.2);
         self.0.retain_mut(|d| {
             let mut b = [0u8; 24 * 32];
             match d.file.read(&mut b) {
@@ -324,7 +337,11 @@ impl Inputs {
                         let u = |i: usize| u16::from_ne_bytes([e[i], e[i + 1]]);
                         let ev = (u(16), u(18), i32::from_ne_bytes(e[20..24].try_into().unwrap()));
                         acts.extend(cur.event(d.kind, &mut d.track, ev));
-                        out.push(ev);
+                        out.extend(match (d.pad, ev) {
+                            (Some(p), (1, code, v)) => profiles[p].key(code).map(|c| (1, c, v)),
+                            (None, (kind, code, _)) if pad::stray(kind, code) => None,
+                            _ => Some(ev),
+                        });
                     }
                     true
                 }
@@ -335,7 +352,16 @@ impl Inputs {
     }
 }
 
-fn draw(tty: &mut File, title: &str, items: &[Item], sel: usize, left: Option<u64>, notes: &[String], back: bool) {
+fn draw(
+    tty: &mut File,
+    pad: Option<&pad::Profile>,
+    title: &str,
+    items: &[Item],
+    sel: usize,
+    left: Option<u64>,
+    notes: &[String],
+    back: bool,
+) {
     let (rows, cols) = size(tty);
     let w = cols.saturating_sub(4).max(20);
     let room = rows.saturating_sub(10 + notes.len()).max(1);
@@ -349,12 +375,16 @@ fn draw(tty: &mut File, title: &str, items: &[Item], sel: usize, left: Option<u6
         s += &format!("  {mark}{line}\x1b[0m\x1b[K\n");
     }
     s += "\x1b[K\n";
+    let or = |key: &str, place: &str| match pad.map(|p| p.name(place)).filter(|n| !n.is_empty()) {
+        Some(n) => format!("{key} or {n}"),
+        None => key.to_string(),
+    };
     let keys = if back {
-        "Arrows: choose   Enter or cross: pick   Esc or circle: back"
-    } else if items.get(sel).is_some_and(|i| i.edit) {
-        "Arrows: choose   Enter, cross or options: boot   e or triangle: edit   c or square: commands"
+        format!("Arrows: choose   {}: pick   {}: back", or("Enter", "south"), or("Esc", "east"))
     } else {
-        "Arrows: choose   Enter, cross or options: boot   c or square: commands"
+        let edit = items.get(sel).is_some_and(|i| i.edit).then(|| format!("   {}: edit", or("e", "north")));
+        let (boot, commands) = (or("Enter", "south"), or("c", "west"));
+        format!("Arrows: choose   {boot}: boot{}   {commands}: commands", edit.unwrap_or_default())
     };
     s += &fit(&format!("  {keys}"), cols);
     s += "\x1b[K\n\x1b[K\n";
@@ -420,6 +450,8 @@ struct Pic {
 struct Out {
     tty: File,
     pic: Option<Pic>,
+    /// The pad whose buttons the hints name.
+    pad: Option<pad::Profile>,
 }
 
 impl Out {
@@ -447,7 +479,7 @@ impl Out {
                         layout: Default::default(),
                         keys: vec![],
                     };
-                    return Out { tty, pic: Some(pic) };
+                    return Out { tty, pic: Some(pic), pad: None };
                 }
                 Err(e) => log!("no {how} menu: {e}"),
             }
@@ -458,7 +490,19 @@ impl Out {
 
     fn text(mut tty: File) -> Out {
         let _ = tty.write_all(b"\x1b[2J");
-        Out { tty, pic: None }
+        Out { tty, pic: None, pad: None }
+    }
+
+    /// The pad there is now; true when it is another than before, for the hints to be drawn again.
+    fn pad(&mut self, pad: Option<&pad::Profile>) -> bool {
+        if self.pad.as_ref() == pad {
+            return false;
+        }
+        self.pad = pad.cloned();
+        if let Some(p) = &mut self.pic {
+            p.cache.pad = self.pad.clone();
+        }
+        true
     }
 
     /// A cursor for the picture's size.
@@ -483,7 +527,7 @@ impl Out {
                 p.layout = look::frame(c, f, cache, t, title, items, sel, left, notes, back);
                 self.point(cur);
             }
-            None => draw(&mut self.tty, title, items, sel, left.map(|l| l.0), notes, back),
+            None => draw(&mut self.tty, self.pad.as_ref(), title, items, sel, left.map(|l| l.0), notes, back),
         }
     }
 
@@ -594,8 +638,9 @@ pub fn choose(
     };
     let mut out = if screen { Out::open(tty) } else { Out::text(tty) };
     let mut cur = out.cursor();
-    let mut inputs = Inputs(vec![], serial().then(Term::open).flatten());
+    let mut inputs = Inputs::new(serial().then(Term::open).flatten());
     inputs.scan();
+    out.pad(inputs.pad());
     let (start, mut sel, mut counting) = (Instant::now(), default, secs.is_some());
     let mut shown = None;
     let choice = loop {
@@ -615,6 +660,9 @@ pub fn choose(
         // A pad that just connected counts as input.
         if inputs.scan() {
             counting = false;
+        }
+        if out.pad(inputs.pad()) {
+            shown = None;
         }
         let mut picked = None;
         let (events, acts) = inputs.events(Duration::from_millis(100), &mut cur);
@@ -694,23 +742,28 @@ pub fn tell(title: &str, label: &str, note: &str) {
     let was = QUIET.load(Ordering::Relaxed);
     quiet(true);
     let mut out = Out::open(tty);
-    out.prompt(title, label, None, note, None, &Cursor::new(0, 0), look::TELL);
-    let mut inputs = Inputs(vec![], None);
+    let mut inputs = Inputs::new(None);
     let mut no_cursor = Cursor::new(0, 0);
-    while !inputs
-        .events(Duration::from_millis(100), &mut no_cursor)
-        .0
-        .iter()
-        .any(|&(kind, code, v)| kind == 1 && v == 1 && matches!(code, 1 | 28 | 96 | 158 | 0x130 | 0x131 | 0x13b))
-    {
+    let ok = |&(kind, code, v): &(u16, u16, i32)| {
+        kind == 1 && v == 1 && matches!(code, 1 | 28 | 96 | 158 | pad::SOUTH | pad::EAST | pad::START)
+    };
+    let mut shown = false;
+    loop {
         inputs.scan();
+        if out.pad(inputs.pad()) || !shown {
+            out.prompt(title, label, None, note, None, &no_cursor, look::TELL);
+            shown = true;
+        }
+        if inputs.events(Duration::from_millis(100), &mut no_cursor).0.iter().any(ok) {
+            break;
+        }
     }
     out.done();
     quiet(was);
 }
 
-/// Text to read on the screen, from its end, scrolled with the arrows or d-pad and a page at a time with
-/// L1 and R1, until Enter, Esc or a pad's button; on the console, only printed.
+/// Text to read on the screen, from its end, scrolled with the arrows or d-pad and a page at a time, until
+/// Enter, Esc or a pad's button; on the console, only printed.
 pub fn show(title: &str, head: &str, text: &str) {
     let tty = if connected() { OpenOptions::new().write(true).open(TTY).ok() } else { None };
     let Some(tty) = tty else {
@@ -720,7 +773,7 @@ pub fn show(title: &str, head: &str, text: &str) {
     let was = QUIET.load(Ordering::Relaxed);
     quiet(true);
     let mut out = Out::open(tty);
-    let mut inputs = Inputs(vec![], None);
+    let mut inputs = Inputs::new(None);
     let mut no_cursor = Cursor::new(0, 0);
     let (mut first, mut dirty, mut per) = (usize::MAX, true, 1);
     'read: loop {
@@ -729,14 +782,15 @@ pub fn show(title: &str, head: &str, text: &str) {
             dirty = false;
         }
         inputs.scan();
+        dirty |= out.pad(inputs.pad());
         for (kind, code, v) in inputs.events(Duration::from_millis(100), &mut no_cursor).0 {
             let before = first;
             match (kind, code, v) {
                 (1, _, 0) => {}
-                (1, 1 | 28 | 96 | 158 | 0x130 | 0x131 | 0x13b | 0x139, _) => break 'read,
-                // L1, Page Up; R1, Page Down.
-                (1, 0x136 | 104, _) => first = first.saturating_sub(per),
-                (1, 0x137 | 109, _) => first += per,
+                (1, 1 | 28 | 96 | 158 | pad::SOUTH | pad::EAST | pad::START | pad::R2, _) => break 'read,
+                // Page Up, Page Down.
+                (1, 104 | pad::L1, _) => first = first.saturating_sub(per),
+                (1, 109 | pad::R1, _) => first += per,
                 _ => match key(kind, code, v) {
                     Some(Key::Up) => first = first.saturating_sub(1),
                     Some(Key::Down) => first += 1,
@@ -788,7 +842,7 @@ fn byte(s: &str, at: usize) -> usize {
 
 fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool, text: &str) -> Option<String> {
     let mut out = Out::open(tty);
-    let mut inputs = Inputs(vec![], None);
+    let mut inputs = Inputs::new(None);
     let mut cur = out.cursor();
     let (mut s, mut shift, mut osk, mut dirty) = (text.to_string(), false, Osk::default(), true);
     // The caret, in chars.
@@ -813,6 +867,7 @@ fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool, text
             true
         };
         inputs.scan();
+        dirty |= out.pad(inputs.pad());
         let (mut done, mut press) = (None, false);
         let (events, acts) = inputs.events(Duration::from_millis(100), &mut cur);
         if !acts.is_empty() {
@@ -834,34 +889,33 @@ fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool, text
                     false
                 }
                 (1, 0x110..=0x117, _) | (1, _, 0) => false,
-                // Enter, options, R2.
-                (1, 28 | 96 | 0x13b | 0x139, _) => {
+                // Enter.
+                (1, 28 | 96 | pad::START | pad::R2, _) => {
                     done = Some(Some(std::mem::take(&mut s)));
                     false
                 }
-                // Esc, circle, Back.
-                (1, 1 | 0x131 | 158, _) => {
+                // Esc, Back.
+                (1, 1 | 158 | pad::EAST, _) => {
                     done = Some(None);
                     false
                 }
-                // Backspace, square.
-                (1, 14 | 0x134, _) => back(&mut s, &mut at),
+                // Backspace.
+                (1, 14 | pad::WEST, _) => back(&mut s, &mut at),
                 // Delete.
                 (1, 111, _) if at < s.chars().count() => {
                     s.remove(byte(&s, at));
                     true
                 }
-                // Triangle.
-                (1, 0x133, _) => {
+                (1, pad::NORTH, _) => {
                     put(&mut s, &mut at, ' ');
                     true
                 }
-                // The caret: arrows, Home, End on a keyboard; L1, R1 on a pad.
-                (1, 105 | 0x136, _) => {
+                // The caret: arrows, Home, End.
+                (1, 105 | pad::L1, _) => {
                     at = at.saturating_sub(1);
                     true
                 }
-                (1, 106 | 0x137, _) => {
+                (1, 106 | pad::R1, _) => {
                     at = (at + 1).min(s.chars().count());
                     true
                 }
@@ -873,13 +927,11 @@ fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool, text
                     at = s.chars().count();
                     true
                 }
-                // Cross.
-                (1, 0x130, _) => {
+                (1, pad::SOUTH, _) => {
                     press = true;
                     false
                 }
-                // L2.
-                (1, 0x138, _) => {
+                (1, pad::L2, _) => {
                     osk.shift = !osk.shift;
                     true
                 }

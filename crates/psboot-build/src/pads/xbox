@@ -1,0 +1,11 @@
+# Microsoft's, and the many pads that say they are one. Their driver has X and Y the other way round, and
+# the triggers are no buttons.
+id 045e:*
+south A
+east B
+north Y 0x134
+west X 0x133
+l1 LB
+r1 RB
+select View
+start Menu

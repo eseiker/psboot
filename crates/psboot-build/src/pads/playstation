@@ -1,0 +1,12 @@
+# Sony's: DualShock 3 and 4, DualSense.
+id 054c:*
+south cross
+east circle
+north triangle
+west square
+l1 L1
+r1 R1
+l2 L2
+r2 R2
+select Share
+start Options

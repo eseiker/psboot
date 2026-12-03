@@ -80,9 +80,9 @@ jobs:
           sh uefi/build.sh work/uboot-shim
           cargo build -q --locked --release --manifest-path stub/Cargo.toml --target x86_64-unknown-uefi
           export PSBOOT_FILES=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_files.so PSBOOT_HTTPS=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_https.so WPA_SUPPLICANT=work/hostap/wpa_supplicant UBOOT_SHIM=work/uboot-shim STUB=stub/target/x86_64-unknown-uefi/release/psboot-stub.efi
-          # Minimal (the base, and every feature as a plugin), then the default (bt, net and wifi in it).
+          # Minimal (the base, and every feature as a plugin), then the default (bt, net, pad and wifi in it).
           NAME=psboot-x86_64-minimal cargo run -q --locked -p psboot-build -- target/x86_64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
-          WITH=bt,net,wifi cargo run -q --locked -p psboot-build -- target/x86_64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
+          WITH=bt,net,pad,wifi cargo run -q --locked -p psboot-build -- target/x86_64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
           cp work/psboot-kernel/lib/modules/*/config work/psboot/psboot-x86_64.config
       - name: psboot boots entries through its menu (fb0, KMS), UKIs from an ESP, the bootc install, LUKS and LVM; started by UEFI, with Secure Boot, and BIOS; PC, board; over wired and Wi-Fi networks
         run: |
@@ -138,7 +138,7 @@ jobs:
           cargo build -q --locked --release --manifest-path stub/Cargo.toml --target aarch64-unknown-uefi
           sh uefi/build.sh work/uboot-shim aarch64
           NAME=psboot-aarch64-minimal cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
-          WITH=bt,net,wifi cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
+          WITH=bt,net,pad,wifi cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
           cp work/psboot-kernel/lib/modules/*/config work/psboot/psboot-aarch64.config
       - name: psboot boots entries (Fedora's zboot kernel) through its menu, UKIs from an ESP; started by UEFI; PC, board, board through U-Boot
         run: |
@@ -250,7 +250,7 @@ jobs:
           cat > notes.md <<EOF
           psboot from main at ${GITHUB_SHA::7}, on its own kernel: Linux $kver, kernel.org's source unmodified, with \`psboot-<arch>.config\`; replaced on each push to main.
 
-          - \`psboot-<arch>.efi\` (UKI), \`psboot-<arch>.linux\` + \`psboot-<arch>.initrd\`: Bluetooth, wired network and Wi-Fi in it.
+          - \`psboot-<arch>.efi\` (UKI), \`psboot-<arch>.linux\` + \`psboot-<arch>.initrd\`: Bluetooth, game pads, wired network and Wi-Fi in it.
           - \`psboot-<arch>-minimal.efi\`, \`psboot-<arch>-minimal.initrd\` (with the same \`.linux\`): disks, USB, input and file systems only.
           - \`psboot-<arch>-<feature>.psb\`: plugins, next to \`psboot-<arch>.efi\`, one directory below it, or in \`psboot/\` on its file system, which \`psboot.dir=\` names for the \`.linux\` (\`uefi\`, U-Boot's UEFI: x86_64 only).
           EOF
