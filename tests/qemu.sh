@@ -43,6 +43,9 @@ mkdir -p "$OUT"
 
 ARCH="${ARCH:-$(uname -m)}"
 first() { for f in "$@"; do [ -e "$f" ] && echo "$f" && return; done; }
+# What psboot said in a run's log: the kernel writes its own lines ("[    3.402587] ...") to the
+# serial port in the middle of psboot's.
+said() { sed -zE 's/\[ *[0-9]+\.[0-9]+\] [^\n]*\n//g' "$OUT/$1.log"; }
 VMLINUZ="$(first "$TREE"/boot/vmlinuz-* "$TREE"/usr/lib/modules/*/vmlinuz)"
 KVER="$(basename "$(first "$TREE"/usr/lib/modules/* "$TREE"/lib/modules/*)")"
 # What QEMU's -kernel and the firmware start: arm64's Image.gz is no PE
@@ -505,7 +508,8 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
     FW=board run board "PSBOOT-QEMU-FINAL console=$CON psboot-test=typed" ""
     unset SERIAL_KEYS
     grep -aq "psboot: dropping to a shell" "$OUT/board.log" || { echo "board: no shell"; exit 1; }
-    grep -aq "psboot/config on .*: psboot.wait=1 psboot-test.config=1" "$OUT/board.log" || { echo "board: not saved"; exit 1; }
+    said board | grep -aq "psboot/config on .*: psboot.wait=1 psboot-test.config=1" ||
+        { echo "board: not saved"; grep -a "psboot/config\|psboot: \\$ save" "$OUT/board.log"; exit 1; }
     grep -aq "psboot: addon psboot-$ARCH-bt.psb" "$OUT/board.log" ||
         { echo "board: no Bluetooth addon"; grep -a "psboot: addon" "$OUT/board.log"; exit 1; }
     # Network boot: the wired drivers from the addon on the disk, the
