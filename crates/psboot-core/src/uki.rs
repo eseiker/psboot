@@ -56,7 +56,11 @@ fn find<'a>(s: &'a [Section], name: &str) -> Option<&'a Section> {
     s.iter().find(|x| x.name == name)
 }
 
+/// A section of text; one of a megabyte is no command line.
 fn text(f: &mut File, s: &Section) -> io::Result<String> {
+    if s.len > 1 << 20 {
+        return Err(bad("a text section that large"));
+    }
     let mut b = vec![0u8; s.len as usize];
     f.seek(SeekFrom::Start(s.at))?;
     f.read_exact(&mut b)?;
@@ -70,7 +74,7 @@ pub struct Info {
 }
 
 pub fn info(path: &Path) -> io::Result<Info> {
-    let mut f = File::open(path)?;
+    let mut f = crate::open_file(path, 0)?;
     let s = sections(&mut f)?;
     if find(&s, ".linux").is_none() {
         return Err(bad("no .linux"));
@@ -87,7 +91,7 @@ pub fn osrel<'a>(osrel: &'a str, key: &str) -> Option<&'a str> {
 /// The kernel and initrd as files in `dir`. A UKI without an initrd gets an
 /// empty cpio archive: kexec_file_load wants one.
 pub fn split(path: &Path, dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
-    let mut f = File::open(path)?;
+    let mut f = crate::open_file(path, 0)?;
     let s = sections(&mut f)?;
     fs::create_dir_all(dir)?;
     let (kernel, initrd) = (dir.join("linux"), dir.join("initrd"));
@@ -231,6 +235,14 @@ mod tests {
         assert_eq!(fs::read(r).unwrap(), crate::cpio::EMPTY);
         assert_eq!(crate::cpio::EMPTY.len() % 4, 0);
         assert!(info(&dir.join("out/linux")).is_err());
+        // A command line of 4 GiB in a file with holes.
+        let mut pe = fs::read(&p).unwrap();
+        let e = 0x40 + 24 + 0x20 + 40;
+        pe[e + 8..e + 12].fill(0xff);
+        pe[e + 16..e + 20].fill(0xff);
+        fs::write(&p, pe).unwrap();
+        File::options().write(true).open(&p).unwrap().set_len(5 << 30).unwrap();
+        assert!(info(&p).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

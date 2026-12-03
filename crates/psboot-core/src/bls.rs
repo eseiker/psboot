@@ -78,7 +78,7 @@ fn with_uki(mut e: BLSEntry, efi: &str) -> BLSEntry {
 fn type1(dir: &Path) -> Vec<(PathBuf, BLSEntry)> {
     files(dir, "conf")
         .into_iter()
-        .filter_map(|p| match parse(&fs::read_to_string(&p).ok()?) {
+        .filter_map(|p| match parse(&crate::read_text(&p, 64 << 10).ok()?) {
             Ok(e) => {
                 let efi = e.efi.as_ref().filter(|_| value(&e.linux).is_empty()).map(|v| value(v).to_string());
                 Some((
@@ -114,8 +114,11 @@ fn type2(dir: &Path) -> Vec<(PathBuf, BLSEntry)> {
 }
 
 fn files(dir: &Path, ext: &str) -> Vec<PathBuf> {
+    // Files only: a link may lead to a device that opening is enough to start (a watchdog).
     fs::read_dir(dir)
-        .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == ext)).collect())
+        .map(|d| {
+            d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == ext) && p.is_file()).collect()
+        })
         .unwrap_or_default()
 }
 

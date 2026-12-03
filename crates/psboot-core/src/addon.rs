@@ -11,7 +11,7 @@
 //! copied to where psboot looks for them, /etc/psboot.
 use crate::{cpio, log, sig};
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -44,16 +44,21 @@ fn load_into(top: &Path, root: &Path, kver: &str) -> Vec<String> {
     for d in ["themes", "icons"] {
         for e in fs::read_dir(top.join("psboot").join(d)).into_iter().flatten().flatten() {
             let to = root.join(SHARE).join(d).join(e.file_name());
-            if e.path().is_dir() && !to.exists() && copy(&e.path(), &to).is_ok() {
+            // Not a link to a directory: that may be psboot's own root.
+            let dir = e.file_type().is_ok_and(|t| t.is_dir());
+            if dir && !to.exists() && copy(&e.path(), &to, &mut crate::room()).is_ok() {
                 log!("{d}: {}", e.file_name().to_string_lossy());
             }
         }
     }
     // The theme's name, and Bluetooth pairings.
-    for f in ["theme", "connection.json"] {
+    for (f, cap) in [("theme", 64 << 10), ("connection.json", 1 << 20)] {
         let to = root.join("etc/psboot").join(f);
-        if !to.exists() && fs::create_dir_all(root.join("etc/psboot")).is_ok() {
-            let _ = fs::copy(top.join("psboot").join(f), to);
+        if !to.exists()
+            && let Ok(b) = crate::read_file(top.join("psboot").join(f), cap)
+            && fs::create_dir_all(root.join("etc/psboot")).is_ok()
+        {
+            let _ = fs::write(to, b);
         }
     }
     let mut new = vec![];
@@ -75,7 +80,7 @@ fn load_into(top: &Path, root: &Path, kver: &str) -> Vec<String> {
 }
 
 fn unpack(f: &Path, root: &Path, kver: &str) -> io::Result<()> {
-    let b = fs::read(f)?;
+    let b = crate::read_file(f, crate::room())?;
     let (b, s) = sig::split(&b);
     let locked = crate::kexec::locked_down();
     if let (true, Some(s)) = (locked, s) {
@@ -107,15 +112,15 @@ fn data(e: &cpio::Entry) -> bool {
     e.mode & 0o170000 == cpio::DIR || (e.mode & 0o170000 == cpio::FILE && under.iter().any(|d| n.starts_with(d)))
 }
 
-/// Files and directories, no links, none over 16 MB.
-fn copy(from: &Path, to: &Path) -> io::Result<()> {
+/// Files and directories, no links, none over 16 MB, `room` bytes in all.
+fn copy(from: &Path, to: &Path, room: &mut u64) -> io::Result<()> {
     fs::create_dir_all(to)?;
     for e in fs::read_dir(from)?.flatten() {
         let (t, dst) = (e.file_type()?, to.join(e.file_name()));
         if t.is_dir() {
-            copy(&e.path(), &dst)?;
+            copy(&e.path(), &dst, room)?;
         } else if t.is_file() && e.metadata()?.len() <= 16 << 20 {
-            fs::copy(e.path(), dst)?;
+            *room = room.checked_sub(fs::copy(e.path(), dst)?).ok_or_else(|| io::Error::other("too large"))?;
         }
     }
     Ok(())
@@ -123,9 +128,10 @@ fn copy(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Every frame, as zstd -T0 may write more than one.
 fn unzstd(mut b: &[u8]) -> io::Result<Vec<u8>> {
-    let mut out = vec![];
+    let (mut out, room) = (vec![], crate::room());
     while !b.is_empty() {
-        ruzstd::decoding::StreamingDecoder::new(&mut b).map_err(io::Error::other)?.read_to_end(&mut out)?;
+        let d = ruzstd::decoding::StreamingDecoder::new(&mut b).map_err(io::Error::other)?;
+        out.extend(crate::read_all(d, room - out.len() as u64)?);
     }
     Ok(out)
 }
@@ -166,12 +172,37 @@ mod tests {
         fs::create_dir_all(top.join("psboot/themes/dark/icons")).unwrap();
         fs::write(top.join("psboot/themes/dark/icons/fedora.svg"), "<svg/>").unwrap();
         fs::write(top.join("psboot/theme"), "dark\n").unwrap();
+        // Links into psboot's own root: a tree to copy, a file without an end.
+        std::os::unix::fs::symlink("/", top.join("psboot/themes/all")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", top.join("psboot/connection.json")).unwrap();
         assert_eq!(load_into(&top, &root, "6.1.0"), ["10-net.psb"]);
         assert_eq!(fs::read(root.join("lib/modules/6.1.0/kernel/r8169.ko")).unwrap(), ko);
         assert!(!root.join("lib/modules/5.0.0").exists());
         assert!(root.join(SHARE).join("themes/dark/icons/fedora.svg").exists());
         assert_eq!(fs::read_to_string(root.join("etc/psboot/theme")).unwrap(), "dark\n");
+        assert!(!root.join(SHARE).join("themes/all").exists() && !root.join("etc/psboot/connection.json").exists());
         assert!(load_into(&top, &root, "6.1.0").is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn files_of_a_disk_are_small_and_regular() {
+        let dir = std::env::temp_dir().join(format!("psboot-read-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let at = |n: &str| dir.join(n);
+        fs::write(at("file"), "12345").unwrap();
+        std::os::unix::fs::symlink("file", at("link")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", at("zero")).unwrap();
+        let fifo = std::ffi::CString::new(at("fifo").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(crate::read_text(at("file"), 5).unwrap(), "12345");
+        for (n, cap) in [("file", 4), ("link", 5), ("zero", 5), ("fifo", 5), ("none", 5)] {
+            assert!(crate::read_file(at(n), cap).is_err(), "{n}");
+        }
+        // A kernel may be a link to one, not to a device or a FIFO.
+        assert!(crate::open_file(&at("link"), 0).is_ok());
+        assert!(crate::open_file(&at("zero"), 0).is_err() && crate::open_file(&at("fifo"), 0).is_err());
+        assert!(crate::read_all(&[0u8; 9][..], 8).is_err() && crate::read_all(&[0u8; 8][..], 8).is_ok());
         fs::remove_dir_all(dir).unwrap();
     }
 }

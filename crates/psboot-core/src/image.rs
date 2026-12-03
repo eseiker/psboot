@@ -1,32 +1,34 @@
 //! Kernels kexec_file_load cannot take as they are: arm64's takes a plain
 //! Image, not Image.gz (Debian, Ubuntu) or an EFI zboot image (Fedora).
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 /// `kernel`, else its Image unpacked to `dir`.
 pub fn plain(kernel: &Path, dir: &Path) -> io::Result<PathBuf> {
+    // A file and what it unpacks to: no more than there is room for.
+    let room = crate::room();
+    let read = || crate::read_all(crate::open_file(kernel, 0)?, room);
     let mut head = [0u8; 32];
-    let n = File::open(kernel)?.read(&mut head)?;
+    let n = crate::open_file(kernel, 0)?.read(&mut head)?;
     let head = &head[..n];
     let (data, kind) = if head.starts_with(&[0x1f, 0x8b]) {
-        (fs::read(kernel)?, "gzip".to_string())
+        (read()?, "gzip".to_string())
     } else if head.len() == 32 && head.starts_with(b"MZ") && &head[4..8] == b"zimg" {
         // The zboot header: payload offset and size, then the compression.
         let u = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().unwrap()) as usize;
         let kind = String::from_utf8_lossy(&head[24..32]).trim_end_matches('\0').to_string();
-        let all = fs::read(kernel)?;
+        let all = read()?;
         let (at, len) = (u(8), u(12));
         let data = all.get(at..at + len).ok_or_else(|| io::Error::other("zboot payload past the end"))?;
         (data.to_vec(), kind)
     } else {
         return Ok(kernel.to_path_buf());
     };
-    let mut out = vec![];
-    match kind.as_str() {
-        "gzip" => flate2::read::MultiGzDecoder::new(&data[..]).read_to_end(&mut out)?,
+    let out = match kind.as_str() {
+        "gzip" => crate::read_all(flate2::read::MultiGzDecoder::new(&data[..]), room)?,
         k if k.starts_with("zstd") => {
-            ruzstd::decoding::StreamingDecoder::new(&data[..]).map_err(io::Error::other)?.read_to_end(&mut out)?
+            crate::read_all(ruzstd::decoding::StreamingDecoder::new(&data[..]).map_err(io::Error::other)?, room)?
         }
         k => return Err(io::Error::other(format!("{}: {k} compression", kernel.display()))),
     };
