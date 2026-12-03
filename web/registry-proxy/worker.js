@@ -12,7 +12,8 @@ const tokens = new Map();
 export default {
   async fetch(req, env) {
     const origin = req.headers.get("origin") ?? "";
-    const allowed = LOCAL.test(origin) || (env.ORIGINS ?? "").split(",").map((o) => o.trim()).includes(origin);
+    // No Origin is not in the list, even an unset or empty one (which splits to one empty name).
+    const allowed = origin && (LOCAL.test(origin) || (env.ORIGINS ?? "").split(",").map((o) => o.trim()).includes(origin));
     if (!allowed) return new Response("origin not allowed\n", { status: 403 });
     const cors = {
       "access-control-allow-origin": origin,

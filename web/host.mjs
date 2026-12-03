@@ -102,11 +102,18 @@ async function take(conn, host) {
   }
 }
 
+/** The URL of `path`, which a guest names, under the directory of `page`; null if it leads to another host or out of it. */
+export function within(path, page) {
+  const dir = new URL(".", page);
+  const u = new URL(path.slice(1), dir);
+  return u.origin === dir.origin && u.pathname.startsWith(dir.pathname) ? u : null;
+}
+
 /**
  * The initramfs as unkernel's kernel unpacks it, cpio or gzip: dracut's are
  * zstd, often behind an uncompressed early cpio and before a gzip one.
  */
-function flatten(b) {
+export function flatten(b) {
   const parts = [];
   let at = 0;
   while (at < b.length) {
@@ -139,26 +146,38 @@ function cpio(names) {
 // dracut's iscsi hook dies without iscsi_tcp, wanted or not.
 const NO_HOOKS = cpio(["var/lib/dracut/hooks", "lib/dracut/hooks"].map((d) => `${d}/cmdline/90-parse-iscsiroot.sh`));
 
+// An entry's files are anyone's: a part that ends past the initramfs is refused, not walked for ever.
+const cut = () => {
+  throw new Error("an initramfs part is cut short or corrupt");
+};
+
 /** Where the zstd frame at `at` ends: its header, blocks and checksum. */
 function zstdEnd(b, at) {
   const fhd = b[at + 4];
   const [single, check, dict, size] = [(fhd >> 5) & 1, (fhd >> 2) & 1, fhd & 3, fhd >> 6];
   at += 5 + (single ? 0 : 1) + [0, 1, 2, 4][dict] + (size ? 1 << size : single);
   for (;;) {
+    if (at + 3 > b.length) cut();
     const h = b[at] | (b[at + 1] << 8) | (b[at + 2] << 16);
     at += 3 + (((h >> 1) & 3) === 1 ? 1 : h >> 3);
-    if (h & 1) return at + (check ? 4 : 0);
+    if (h & 1) {
+      at += check ? 4 : 0;
+      return at <= b.length ? at : cut();
+    }
   }
 }
 
 function cpioEnd(b, at) {
-  const pad = (n) => (n + 3) & ~3;
+  const pad = (n) => n + (-n & 3);
   for (;;) {
     const hex = (o) => parseInt(ascii(b, at + o, 8), 16);
     const [size, nlen] = [hex(54), hex(94)];
     const name = ascii(b, at + 110, nlen - 1);
-    at = pad(pad(at + 110 + nlen) + size);
-    if (name === "TRAILER!!!" || at >= b.length) return at;
+    const end = pad(at + 110 + nlen) + size;
+    // Not a number, from a header that is not hex, is neither; the last padding may be missing.
+    if (!(end > at && end <= pad(b.length))) cut();
+    at = Math.min(pad(end), b.length);
+    if (name === "TRAILER!!!" || at === b.length) return at;
   }
 }
 
