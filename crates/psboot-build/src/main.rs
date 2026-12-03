@@ -19,7 +19,7 @@ use psboot_core::cpio::{self, Entry};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -158,7 +158,7 @@ fn base_file(path: &str) -> bool {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["kernel", vmlinuz, out] => plain(Path::new(vmlinuz)).and_then(|k| copy(&k, Path::new(out))),
+        ["kernel", vmlinuz, out] => plain(Path::new(vmlinuz), Path::new(out)),
         ["bios", disk, shim] => bios(disk, shim, ""),
         ["bios", disk, shim, cmdline] => bios(disk, shim, cmdline),
         ["sign", key, ref files @ ..] if !files.is_empty() => files.iter().try_for_each(|f| sign(key, Path::new(f))),
@@ -184,10 +184,23 @@ fn run(c: &mut Command) -> Result {
     if s.success() { Ok(()) } else { Err(format!("{c:?}: {s}")) }
 }
 
-/// arm64's Image: unpacked from Image.gz or an EFI zboot image; other kernels as they are.
-fn plain(vmlinuz: &Path) -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("psboot-build-{}", std::process::id()));
-    psboot_core::image::plain(vmlinuz, &dir).map_err(|e| format!("{}: {e}", vmlinuz.display()))
+/// A new directory under the temporary one, this user's alone: no one else can have made it or guessed its name.
+fn scratch() -> Result<PathBuf> {
+    let mut r = [0u8; 8];
+    fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut r)).map_err(|e| format!("/dev/urandom: {e}"))?;
+    let dir = std::env::temp_dir().join(format!("psboot-build-{:016x}", u64::from_ne_bytes(r)));
+    fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+/// arm64's Image at `to`: unpacked from Image.gz or an EFI zboot image; other kernels as they are.
+fn plain(vmlinuz: &Path, to: &Path) -> Result {
+    let dir = scratch()?;
+    let r = psboot_core::image::plain(vmlinuz, &dir)
+        .map_err(|e| format!("{}: {e}", vmlinuz.display()))
+        .and_then(|k| copy(&k, to));
+    let _ = fs::remove_dir_all(&dir);
+    r
 }
 
 fn env(k: &str) -> String {
@@ -237,8 +250,7 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     };
     let base = closure(&|m| under(BASE, m) || under(base_arch, m) || base_file(m));
 
-    let w = std::env::temp_dir().join(format!("psboot-build-{}-root", std::process::id()));
-    let _ = fs::remove_dir_all(&w);
+    let w = scratch()?;
     let m = w.join("lib/modules").join(&kver);
     // Each file of the image: in the base, or in an addon.
     let mut files: BTreeMap<PathBuf, Option<&str>> = BTreeMap::new();
@@ -388,8 +400,7 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
         .find(|p| p.exists())
         .ok_or("no vmlinuz")?;
     let linux = out.join(format!("psboot-{arch}.linux"));
-    let image = if arch == "aarch64" { plain(&vmlinuz)? } else { vmlinuz.clone() };
-    copy(&image, &linux)?;
+    if arch == "aarch64" { plain(&vmlinuz, &linux) } else { copy(&vmlinuz, &linux) }?;
     fs::set_permissions(&linux, fs::Permissions::from_mode(0o644)).map_err(|e| e.to_string())?;
     // systemd-stub takes an EFI zboot image as it is.
     let mut head = [0u8; 8];
@@ -520,5 +531,13 @@ mod tests {
         assert!(!base_file("kernel/drivers/scsi/qla2xxx/qla2xxx.ko.xz"));
         assert!(base_file("kernel/drivers/gpu/drm/tiny/simpledrm.ko.zst"));
         assert!(!base_file("kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko.zst"));
+    }
+
+    #[test]
+    fn scratch_is_private() {
+        let (a, b) = (scratch().unwrap(), scratch().unwrap());
+        assert_ne!(a, b);
+        assert_eq!(fs::metadata(&a).unwrap().permissions().mode() & 0o7777, 0o700);
+        [a, b].iter().for_each(|d| fs::remove_dir_all(d).unwrap());
     }
 }
