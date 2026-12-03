@@ -81,23 +81,31 @@ unsafe fn rd<T: Copy>(a: *const u8) -> T {
     unsafe { ptr::read_unaligned(a as *const T) }
 }
 
-/// The sections named `name` of the PE image loaded at `base`, as loaded.
-unsafe fn sections(base: *const u8, name: &[u8]) -> impl Iterator<Item = &'static [u8]> {
-    unsafe {
-        let pe = base.add(rd::<u32>(base.add(0x3c)) as usize);
-        let n = rd::<u16>(pe.add(6)) as usize;
-        let first = pe.add(0x18 + rd::<u16>(pe.add(0x14)) as usize);
-        (0..n).map(move |i| first.add(i * 40)).filter_map(move |s| {
-            let id = core::slice::from_raw_parts(s, 8);
-            (id.starts_with(name) && id[name.len()..].iter().all(|&b| b == 0)).then(|| {
-                core::slice::from_raw_parts(base.add(rd::<u32>(s.add(12)) as usize), rd::<u32>(s.add(8)) as usize)
-            })
-        })
-    }
+/// The image `li` is of, as the firmware loaded it.
+unsafe fn loaded(li: &LoadedImageProtocol) -> &'static [u8] {
+    unsafe { core::slice::from_raw_parts(li.image_base as *const u8, li.image_size as usize) }
 }
 
-unsafe fn section(base: *const u8, name: &[u8]) -> Option<&'static [u8]> {
-    unsafe { sections(base, name).next() }
+/// The little-endian number of `n` bytes at `at`, when `b` is that long.
+fn le(b: &[u8], at: usize, n: usize) -> Option<usize> {
+    Some(b.get(at..at + n)?.iter().rev().fold(0, |v, &x| v << 8 | x as usize))
+}
+
+/// The sections named `name` of the PE `image`, as loaded; one that its headers put outside the image is none.
+fn sections<'a>(image: &'a [u8], name: &[u8]) -> impl Iterator<Item = &'a [u8]> {
+    let pe = le(image, 0x3c, 4);
+    let n = pe.and_then(|pe| le(image, pe + 6, 2)).unwrap_or(0);
+    let first = pe.and_then(|pe| Some(pe + 0x18 + le(image, pe + 0x14, 2)?));
+    (0..n).filter_map(move |i| {
+        let s = first? + i * 40;
+        let id = image.get(s..s + 8)?;
+        let (at, len) = (le(image, s + 12, 4)?, le(image, s + 8, 4)?);
+        (id.starts_with(name) && id[name.len()..].iter().all(|&b| b == 0)).then(|| image.get(at..at + len))?
+    })
+}
+
+fn section<'a>(image: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    sections(image, name).next()
 }
 
 unsafe fn pages_of(bs: &BootServices, len: usize, ty: MemoryType) -> Result<*mut u8, Status> {
@@ -298,129 +306,147 @@ fn text(s: &[u8]) -> &[u8] {
     s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())].trim_ascii()
 }
 
-unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
-    unsafe {
-        let bs = &*(*st).boot_services;
-        let mut li: *mut c_void = null_mut();
-        ok((bs.handle_protocol)(image, &LoadedImageProtocol::GUID, &mut li))?;
-        let li = &*(li as *const LoadedImageProtocol);
-        let base = li.image_base as *const u8;
-        let linux = section(base, b".linux").ok_or(Status::LOAD_ERROR)?;
-        vars::export(&*(*st).runtime_services, bs, li);
+/// `parts` one after the other in `buf`, each with zeros after it to a multiple of 4.
+fn join(parts: &[&[u8]], buf: &mut [u8]) {
+    let mut at = 0;
+    for p in parts {
+        let end = at + p.len().next_multiple_of(4);
+        buf[at..at + p.len()].copy_from_slice(p);
+        buf[at + p.len()..end].fill(0);
+        at = end;
+    }
+}
 
-        // Under Secure Boot only what was verified: this image's sections and the addons'.
-        let sb = secure_boot(&*st);
-        let addons = addon::load(bs, image, li, sb);
-        let all = || once(base).chain(addons.iter());
-        let before = match previous(bs)? {
-            _ if sb => &[][..],
-            b => b,
-        };
-        step(2);
-        // Microcode first, then the initrds, the one given last.
-        let mut parts = [&[][..]; PARTS];
-        let mut n = 0;
-        for p in all().filter_map(|b| section(b, b".ucode")).chain(all().filter_map(|b| section(b, b".initrd"))) {
-            parts[n] = p;
-            n += 1;
-        }
-        parts[n] = before;
-        let parts = &parts[..=n];
-        let len: usize = parts.iter().map(|p| p.len().next_multiple_of(4)).sum();
-        let handover = handover_entry(linux);
-        if len > 0 {
-            let buf = pages(bs, len)?;
-            let mut at = 0;
-            for p in parts {
-                ptr::copy_nonoverlapping(p.as_ptr(), buf.add(at), p.len());
-                ptr::write_bytes(buf.add(at + p.len()), 0, p.len().next_multiple_of(4) - p.len());
-                at += p.len().next_multiple_of(4);
-            }
-            let initrd = &raw mut INITRD;
-            (*initrd).data = buf;
-            (*initrd).len = len;
-        }
-        if len > 0 && handover.is_none() {
-            let initrd = &raw mut INITRD;
-            let mut h: Handle = null_mut();
-            let path = &INITRD_PATH as *const _ as *const c_void;
-            ok((bs.install_protocol_interface)(
-                &mut h,
-                &DevicePathProtocol::GUID,
-                InterfaceType::NATIVE_INTERFACE,
-                path,
-            ))?;
-            ok((bs.install_protocol_interface)(
+/// `parts` as the initrd, when there is any: INITRD, which with `offer` the kernel's EFI stub finds on LoadFile2.
+unsafe fn initrd(bs: &BootServices, parts: &[&[u8]], offer: bool) -> Result<(), Status> {
+    let len: usize = parts.iter().map(|p| p.len().next_multiple_of(4)).sum();
+    if len == 0 {
+        return Ok(());
+    }
+    let buf = unsafe { core::slice::from_raw_parts_mut(pages(bs, len)?, len) };
+    join(parts, buf);
+    let initrd = &raw mut INITRD;
+    unsafe {
+        (*initrd).data = buf.as_ptr();
+        (*initrd).len = len;
+    }
+    if offer {
+        let mut h: Handle = null_mut();
+        let path = &INITRD_PATH as *const _ as *const c_void;
+        ok(unsafe {
+            (bs.install_protocol_interface)(&mut h, &DevicePathProtocol::GUID, InterfaceType::NATIVE_INTERFACE, path)
+        })?;
+        ok(unsafe {
+            (bs.install_protocol_interface)(
                 &mut h,
                 &LoadFile2Protocol::GUID,
                 InterfaceType::NATIVE_INTERFACE,
                 initrd as *const c_void,
-            ))?;
-        }
-
-        // The last .dtb, or a .dtbauto for the firmware's machine, of this image and then the addons.
-        let fw = dt::firmware(&*st);
-        let machine = fw.and_then(dt::compatible);
-        let tree = all().fold(None, |t, b| {
-            let auto = sections(b, b".dtbauto").find(|d| machine.is_some() && dt::compatible(d) == machine);
-            auto.or(section(b, b".dtb")).or(t)
-        });
-        // CPUs on a spin table that Linux started cannot be taken back for kexec: psboot keeps to one, and
-        // the next kernel starts them.
-        let spin = tree.or(fw).is_some_and(dt::spin_table);
-        let tree = tree.is_some_and(|d| dt::install(bs, d).is_ok());
-
-        step(3);
-        let kernel = load(bs, image, null(), linux, sb, true)?;
-        step(4);
-        let mut kli: *mut c_void = null_mut();
-        ok((bs.handle_protocol)(kernel, &LoadedImageProtocol::GUID, &mut kli))?;
-        let kli = &mut *(kli as *mut LoadedImageProtocol);
-        // The arguments given (UCS-2), else .cmdline, then the addons'.
-        let cmdline = section(base, b".cmdline");
-        let given = if li.load_options_size > 2 && !(sb && cmdline.is_some()) {
-            let o = core::slice::from_raw_parts(li.load_options as *const u16, li.load_options_size as usize / 2);
-            &o[..o.iter().position(|&c| c == 0).unwrap_or(o.len())]
-        } else {
-            &[]
-        };
-        let own = if given.is_empty() { cmdline.map_or(&[][..], text) } else { &[] };
-        let extra = || {
-            let one = spin.then_some(&b"nr_cpus=1"[..]);
-            addons.iter().filter_map(|b| section(b, b".cmdline")).map(text).filter(|t| !t.is_empty()).chain(one)
-        };
-        let len = given.len() + own.len() + extra().map(|t| t.len() + 1).sum::<usize>();
-        if len > 0 {
-            let w = pages(bs, (len + 1) * 2)? as *mut u16;
-            let mut at = 0;
-            for c in given.iter().copied().chain(own.iter().map(|&b| b as u16)) {
-                *w.add(at) = c;
-                at += 1;
-            }
-            for t in extra() {
-                if at > 0 {
-                    *w.add(at) = b' ' as u16;
-                    at += 1;
-                }
-                for &b in t {
-                    *w.add(at) = b as u16;
-                    at += 1;
-                }
-            }
-            *w.add(at) = 0;
-            kli.load_options = w as *const c_void;
-            kli.load_options_size = ((at + 1) * 2) as u32;
-        }
-        step(5);
-        if let Some(entry) = handover {
-            return handover_boot(bs, kernel, st, kli, linux, entry);
-        }
-        let s = (bs.start_image)(kernel, null_mut(), null_mut());
-        if tree {
-            dt::restore(bs, fw.map_or(null(), |d| d.as_ptr()));
-        }
-        Ok(s)
+            )
+        })?;
     }
+    Ok(())
+}
+
+/// The kernel's arguments in `w`, a NUL after them: `given`, else `own`, then each of `extra` after a space.
+/// Returns how many characters they are.
+fn arguments<'a>(w: &mut [u16], given: &[u16], own: &[u8], extra: impl Iterator<Item = &'a [u8]>) -> usize {
+    let mut at = 0;
+    for c in given.iter().copied().chain(own.iter().map(|&b| b as u16)) {
+        w[at] = c;
+        at += 1;
+    }
+    for t in extra {
+        if at > 0 {
+            w[at] = b' ' as u16;
+            at += 1;
+        }
+        for &b in t {
+            w[at] = b as u16;
+            at += 1;
+        }
+    }
+    w[at] = 0;
+    at
+}
+
+unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
+    let (table, bs) = unsafe { (&*st, &*(*st).boot_services) };
+    let mut li: *mut c_void = null_mut();
+    ok(unsafe { (bs.handle_protocol)(image, &LoadedImageProtocol::GUID, &mut li) })?;
+    let li = unsafe { &*(li as *const LoadedImageProtocol) };
+    let this = unsafe { loaded(li) };
+    let linux = section(this, b".linux").ok_or(Status::LOAD_ERROR)?;
+    unsafe { vars::export(&*table.runtime_services, bs, li) };
+
+    // Under Secure Boot only what was verified: this image's sections and the addons'.
+    let sb = secure_boot(table);
+    let addons = unsafe { addon::load(bs, image, li, sb) };
+    let all = || once(this).chain(addons.iter());
+    let before = match unsafe { previous(bs) }? {
+        _ if sb => &[][..],
+        b => b,
+    };
+    step(2);
+    // Microcode first, then the initrds, the one given last.
+    let mut parts = [&[][..]; PARTS];
+    let mut n = 0;
+    for p in all().filter_map(|b| section(b, b".ucode")).chain(all().filter_map(|b| section(b, b".initrd"))) {
+        parts[n] = p;
+        n += 1;
+    }
+    parts[n] = before;
+    let handover = handover_entry(linux);
+    unsafe { initrd(bs, &parts[..=n], handover.is_none()) }?;
+
+    // The last .dtb, or a .dtbauto for the firmware's machine, of this image and then the addons.
+    let fw = dt::firmware(table);
+    let machine = fw.and_then(dt::compatible);
+    let tree = all().fold(None, |t, b| {
+        let auto = sections(b, b".dtbauto").find(|d| machine.is_some() && dt::compatible(d) == machine);
+        auto.or(section(b, b".dtb")).or(t)
+    });
+    // CPUs on a spin table that Linux started cannot be taken back for kexec: psboot keeps to one, and
+    // the next kernel starts them.
+    let spin = tree.or(fw).is_some_and(dt::spin_table);
+    let tree = tree.is_some_and(|d| unsafe { dt::install(bs, d) }.is_ok());
+
+    step(3);
+    let kernel = unsafe { load(bs, image, null(), linux, sb, true) }?;
+    step(4);
+    let mut kli: *mut c_void = null_mut();
+    ok(unsafe { (bs.handle_protocol)(kernel, &LoadedImageProtocol::GUID, &mut kli) })?;
+    let kli = unsafe { &mut *(kli as *mut LoadedImageProtocol) };
+    // The arguments given (UCS-2), else .cmdline, then the addons'.
+    let cmdline = section(this, b".cmdline");
+    let given = if li.load_options_size > 2 && !(sb && cmdline.is_some()) {
+        let (o, n) = (li.load_options as *const u16, li.load_options_size as usize / 2);
+        let o = unsafe { core::slice::from_raw_parts(o, n) };
+        &o[..o.iter().position(|&c| c == 0).unwrap_or(o.len())]
+    } else {
+        &[]
+    };
+    let own = if given.is_empty() { cmdline.map_or(&[][..], text) } else { &[] };
+    let extra = || {
+        let one = spin.then_some(&b"nr_cpus=1"[..]);
+        addons.iter().filter_map(|b| section(b, b".cmdline")).map(text).filter(|t| !t.is_empty()).chain(one)
+    };
+    let len = given.len() + own.len() + extra().map(|t| t.len() + 1).sum::<usize>();
+    if len > 0 {
+        let w = unsafe { core::slice::from_raw_parts_mut(pages(bs, (len + 1) * 2)? as *mut u16, len + 1) };
+        let n = arguments(w, given, own, extra());
+        kli.load_options = w.as_ptr() as *const c_void;
+        kli.load_options_size = ((n + 1) * 2) as u32;
+    }
+    step(5);
+    if let Some(entry) = handover {
+        return unsafe { handover_boot(bs, kernel, st, kli, linux, entry) };
+    }
+    let s = unsafe { (bs.start_image)(kernel, null_mut(), null_mut()) };
+    if tree {
+        unsafe { dt::restore(bs, fw.map_or(null(), |d| d.as_ptr())) };
+    }
+    Ok(s)
 }
 
 /// x86: where the kernel's 64-bit EFI handover entry is from its image's start. psboot boots through it, its
