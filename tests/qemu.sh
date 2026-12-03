@@ -458,7 +458,7 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
     # U-Boot first, psboot as its EFI application, given as the shim's initrd (as a
     # loader with no UEFI would start them): psboot boots the entry itself, which
     # keeps U-Boot's UEFI. The kernel with its initramfs after it, then a UKI
-    # (psboot-stub: with the uefi addon after it, as a loader would append it).
+    # (psboot-stub: with the uefi addon in front, as the PS5 loader puts its cpio).
     wrap() { # <name> <initrd>
         KERNEL="$UBOOT_SHIM" INITRD="$2" run "$1" "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
         [ "$(grep -acE "efi: EFI v.* by Das U-Boot" "$OUT/$1.log")" -ge 2 ] && ! grep -aq "booting through UEFI" "$OUT/$1.log" &&
@@ -468,7 +468,7 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
     wrap wrap "$W/wrap.rd"
     if [ -n "${STUB:-}" ]; then
         ukify build --efi-arch $EFI --stub "$STUB" --linux "$PE" --initrd "$W/psboot.img" --output "$W/wrap.efi" > /dev/null
-        cat "$W/wrap.efi" "$W/uefi.cpio" > "$W/wrap-uki.rd"
+        cat "$W/uefi.cpio" "$W/wrap.efi" > "$W/wrap-uki.rd"
     else
         ukify build --efi-arch $EFI --linux "$PE" --initrd "$W/psboot-uefi.img" --output "$W/wrap-uki.rd" > /dev/null
     fi

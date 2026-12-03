@@ -290,6 +290,21 @@ unsafe fn pe_end(a: u64, size: u64) -> u64 {
     if end <= size { end } else { 0 }
 }
 
+/// The length of the cpio archives (newc) at a, up to their last trailer, or 0.
+unsafe fn cpio_len(a: u64, size: u64) -> u64 {
+    let hex = |p: u64| (0..8).try_fold(0, |v, i| Some(v << 4 | (rd::<u8>(p + i) as char).to_digit(16)? as u64));
+    let (mut off, mut end) = (0, 0);
+    while off + 110 <= size && rd::<[u8; 5]>(a + off) == *b"07070" {
+        let (Some(len), Some(nlen)) = (hex(a + off + 54), hex(a + off + 94)) else { break };
+        let name = a + off + 110;
+        off = ((off + 110 + nlen).next_multiple_of(4) + len).next_multiple_of(4);
+        if off <= size && nlen == 11 && rd::<[u8; 11]>(name) == *b"TRAILER!!!\0" {
+            end = off;
+        }
+    }
+    end
+}
+
 /// The end of the ESP image (an MBR, partition 1 of type 0xef) at a, or 0.
 unsafe fn esp_end(a: u64) -> u64 {
     if rd::<u16>(a + 510) != 0xaa55 || rd::<u8>(a + 450) != 0xef {
@@ -320,8 +335,15 @@ pub unsafe extern "C" fn shim_main(bp: u64) -> u64 {
     let rda = if rdsz == 0 { 0 } else { rd::<u32>(bp + 0x218) as u64 | (rd::<u32>(bp + 0xc0) as u64) << 32 };
     // The initrd is an EFI application (a UKI, or a kernel with its initramfs
     // after it) or an ESP image; what follows either is the application's
-    // initrd or goes after the ESP's initrd.img (a loader's cpio: the PS5 Pro's
-    // GPU firmware). head.s maps only the first 4 GiB here without 1 GiB pages.
+    // initrd or goes after the ESP's initrd.img. The PS5 loader's cpio
+    // (connection.json, the Pro's GPU firmware) is in front: it goes behind.
+    // head.s maps only the first 4 GiB here without 1 GiB pages.
+    if rdsz >= 512 && (gib_pages() || rda + rdsz <= 1 << 32) {
+        let pre = cpio_len(rda, rdsz);
+        if pre != 0 && pre + 512 <= rdsz && (pe_end(rda + pre, rdsz - pre) != 0 || esp_end(rda + pre) != 0) {
+            core::slice::from_raw_parts_mut(rda as *mut u8, rdsz as usize).rotate_left(pre as usize);
+        }
+    }
     let seen = rdsz >= 512 && (gib_pages() || rda + 0x1000 <= 1 << 32);
     let (efi, esp_end) = match seen {
         false => (0, 0),
