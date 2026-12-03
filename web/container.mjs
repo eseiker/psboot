@@ -279,7 +279,9 @@ export async function pull({ kernel, stage, disk, ref, proxy, label, title = ref
       const p = new URL(req.url).pathname;
       if (p === "/count") return text(`${layers.length}\n`);
       if (p === "/title") return text(`${title}\n`);
-      if (p === "/options") return text(`root=LABEL=${label} rw enforcing=0\n`);
+      // The disk has ext4 features (orphan_file) an older e2fsck refuses, and
+      // the kernel replays the journal anyway.
+      if (p === "/options") return text(`root=LABEL=${label} rw enforcing=0 fsck.mode=skip\n`);
       if (p === "/done") return (done = true), text("ok\n");
       const m = /^\/layer\/(\d+)$/.exec(p);
       if (!m || !layers[+m[1]]) return new Response("", { status: 404 });
