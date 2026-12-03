@@ -451,6 +451,16 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
     grep -aq "PSBOOT-QEMU-EFIVARS ExecStart=/bin/sh /usr/lib/psboot/efivars setup /boot/psboot" "$OUT/uboot.log" &&
         ! grep -aq "PSBOOT-QEMU-FINAL.* init=" "$OUT/uboot.log" || { echo "uboot: no efivars unit in the initrd"; exit 1; }
     grep -aE "efi: EFI v.* by Das U-Boot" "$OUT/uboot.log" || { echo "uboot: no UEFI from U-Boot"; exit 1; }
+    # U-Boot first, psboot on its ESP (as a loader with no UEFI would start them):
+    # psboot boots the entry itself, which keeps U-Boot's UEFI.
+    truncate -s $(( ($(stat -c %s "$KERNEL") + $(stat -c %s "$W/psboot-uefi.img")) / 1048576 + 16 ))M "$W/wrap.img"
+    echo "start=2048, type=ef" | sfdisk -q "$W/wrap.img"
+    mformat -i "$W/wrap.img@@1M" ::
+    mcopy -i "$W/wrap.img@@1M" "$KERNEL" ::/vmlinuz
+    mcopy -i "$W/wrap.img@@1M" "$W/psboot-uefi.img" ::/initrd.img
+    KERNEL="$UBOOT_SHIM" INITRD="$W/wrap.img" run wrap "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
+    [ "$(grep -acE "efi: EFI v.* by Das U-Boot" "$OUT/wrap.log")" -ge 2 ] && ! grep -aq "booting through UEFI" "$OUT/wrap.log" &&
+        grep -aq "PSBOOT-QEMU-EFIVARS ExecStart=" "$OUT/wrap.log" || { echo "wrap: not booted by psboot under U-Boot's UEFI"; exit 1; }
 fi
 if [ -n "${CRYPT:-}" ]; then
     # The root is in the LUKS volume: psboot asks for its passphrase, opens
