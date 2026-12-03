@@ -26,6 +26,7 @@ pub use psboot_core::{MNT, bls, cmdline, disk, kexec, log, modules, name, set_na
 pub use psboot_ui as ui;
 
 use disk::Root;
+use std::cell::RefCell;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -187,7 +188,7 @@ pub trait Plugin: Sync {
         vec![]
     }
 
-    /// Roots that have come since: asked each time the menu is about to show.
+    /// Roots that have come since: asked when the menu is about to show, and each second while it is up.
     fn late(&self) -> Vec<Root> {
         vec![]
     }
@@ -362,6 +363,8 @@ enum Pick {
     /// The same, to change first.
     Edit(PathBuf, String),
     Item(&'static dyn Plugin, Place, usize),
+    /// Roots that came while the menu was up, the entry picked then and the seconds left of the countdown.
+    More(Vec<Root>, Option<usize>, Option<u64>),
     Again,
 }
 
@@ -390,7 +393,7 @@ fn shell() -> Pick {
 }
 
 /// The boot menu; `secs` None for no countdown.
-fn menu(roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick {
+fn menu(roots: &[Root], dev: &Path, secs: Option<u64>, picked: Option<usize>) -> Pick {
     let mut shown = vec![];
     let mut at = vec![];
     // Locked down, the kernel's arguments stay as signed.
@@ -426,6 +429,12 @@ fn menu(roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick {
         items(Place::Corner).into_iter().map(|c| c.2).chain(off).collect()
     };
     let default = roots.iter().take_while(|r| r.dev != dev).map(|r| r.entries.len()).sum::<usize>();
+    let default = picked.unwrap_or(default);
+    let late = RefCell::new(vec![]);
+    let news = || {
+        late.borrow_mut().extend(plugins().iter().flat_map(|p| p.late()));
+        !late.borrow().is_empty()
+    };
     let lockdown = kexec::locked_down().then(|| "Secure Boot: only signed kernels boot".to_string());
     let notes = || lockdown.clone().into_iter().collect();
     // Nothing to count down to.
@@ -438,7 +447,9 @@ fn menu(roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick {
         secs,
         notes: &notes,
         back: false,
+        news: &news,
     }) {
+        ui::Choice::News(i, left) => Pick::More(late.into_inner(), (i < entries).then_some(i), left),
         // The icons of a second ago.
         ui::Choice::Tool(k) => match items(Place::Corner).get(k) {
             Some(c) => Pick::Item(c.0, Place::Corner, c.1),
@@ -491,9 +502,15 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
         let again = Path::new(AGAIN).exists();
         fs::write(AGAIN, "").ok();
         let mut secs = (!again).then_some(o.menu);
+        let mut picked = None;
         while s.up() {
             roots.extend(self::plugins().iter().flat_map(|p| p.late()));
-            match menu(&roots, &dev, secs) {
+            match menu(&roots, &dev, secs, picked.take()) {
+                Pick::More(more, at, left) => {
+                    roots.extend(more);
+                    (picked, secs) = (at, left);
+                    continue;
+                }
                 Pick::Entry(d, n) => {
                     (dev, want) = (d, n);
                     break;

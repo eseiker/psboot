@@ -58,6 +58,8 @@ pub enum Choice {
     Back,
     /// An entry's options, to change before it boots.
     Edit(usize),
+    /// [`Menu::news`] said so: what was picked then, and the seconds left of the countdown.
+    News(usize, Option<u64>),
 }
 
 /// The menu's modules, loading in the background.
@@ -800,17 +802,28 @@ pub struct Menu<'a> {
     pub notes: &'a dyn Fn() -> Vec<String>,
     /// Esc returns [`Choice::Back`].
     pub back: bool,
+    /// Asked each second: true ends the menu with [`Choice::News`], for one with other entries.
+    pub news: &'a dyn Fn() -> bool,
 }
 
 impl Default for Menu<'_> {
     fn default() -> Self {
-        Menu { title: "", entries: &[], tools: &Vec::new, default: 0, secs: None, notes: &Vec::new, back: false }
+        Menu {
+            title: "",
+            entries: &[],
+            tools: &Vec::new,
+            default: 0,
+            secs: None,
+            notes: &Vec::new,
+            back: false,
+            news: &|| false,
+        }
     }
 }
 
 /// Shows the entries until one is picked, or the menu's seconds go by without input.
 pub fn choose(menu: Menu) -> Choice {
-    let Menu { title, entries, tools, default, secs, notes, back } = menu;
+    let Menu { title, entries, tools, default, secs, notes, back, news } = menu;
     let n = entries.len();
     let mut items = entries.to_vec();
     let pick = |i: usize| if i < n { Choice::Boot(i) } else { Choice::Tool(i - n) };
@@ -835,6 +848,9 @@ pub fn choose(menu: Menu) -> Choice {
         // Each second too, for the notes and icons.
         let now = (sel, left, start.elapsed().as_secs());
         if shown != Some(now) {
+            if news() {
+                break Choice::News(sel, left);
+            }
             items.truncate(n);
             items.extend(tools().into_iter().map(|t| Item { tool: true, ..t }));
             sel = sel.min(items.len().saturating_sub(1));
