@@ -64,7 +64,7 @@ const end = await boot({
         ok = true;
         // Where the boot's time went, when root has no password (a pulled image).
         v.write("root\n");
-        setTimeout(() => v.write("systemd-analyze; systemd-analyze blame | head -n 20; systemd-analyze critical-chain; echo DONE-\"\"-BLAME\n"), 3000);
+        setTimeout(() => v.write("systemd-analyze; systemd-analyze blame | head -n 20; systemd-analyze critical-chain; for p in /proc/[0-9]*; do ls -l $p/fd 2>/dev/null | grep -q /dev/input && echo input: $(cat $p/comm); done; echo DONE-\"\"-BLAME\n"), 3000);
         setTimeout(() => v.stop(), 120000);
       }
       if (/DONE--BLAME/.test(tail)) v.stop();

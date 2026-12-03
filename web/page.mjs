@@ -13,11 +13,13 @@ let vm = null;
 
 term.onData((d) => vm?.write(d));
 
-// Keys go to the guest's keyboard while a program has it open (psboot's menu), else to the console.
+// Keys go to the guest's keyboard while a program has it open (psboot's menu)
+// and its screen is shown, unless the console has the focus; else to the
+// console. A booted OS may hold the keyboard with no screen (logind does).
 for (const type of ["keydown", "keyup"]) {
   addEventListener(type, (e) => {
     const code = domCodeToLinux(e.code);
-    if (vm?.evdev?.keyboardOpen && code) {
+    if (vm?.evdev?.keyboardOpen && code && !screen.hidden && !$("term").contains(document.activeElement)) {
       vm.evdev.key(code, type === "keydown");
       e.preventDefault();
       e.stopPropagation();
