@@ -786,18 +786,31 @@ impl Drop for OnScreen {
     }
 }
 
-/// Shows the entries until one is picked, or `secs` go by without input (none: no countdown). `tools` gives
-/// small icons for the corner (Wi-Fi, Bluetooth) and `notes` lines under them, asked again each second; with
-/// `back`, Esc returns [`Choice::Back`].
-pub fn choose(
-    title: &str,
-    entries: &[Item],
-    tools: &dyn Fn() -> Vec<Item>,
-    default: usize,
-    secs: Option<u64>,
-    notes: &dyn Fn() -> Vec<String>,
-    back: bool,
-) -> Choice {
+/// What [`choose`] shows.
+pub struct Menu<'a> {
+    pub title: &'a str,
+    pub entries: &'a [Item],
+    /// Small icons for the corner (Wi-Fi, Bluetooth), asked again each second.
+    pub tools: &'a dyn Fn() -> Vec<Item>,
+    /// The entry picked at first.
+    pub default: usize,
+    /// Seconds without input until the picked entry is taken; none: no countdown.
+    pub secs: Option<u64>,
+    /// Lines under the corner's icons, asked again each second.
+    pub notes: &'a dyn Fn() -> Vec<String>,
+    /// Esc returns [`Choice::Back`].
+    pub back: bool,
+}
+
+impl Default for Menu<'_> {
+    fn default() -> Self {
+        Menu { title: "", entries: &[], tools: &Vec::new, default: 0, secs: None, notes: &Vec::new, back: false }
+    }
+}
+
+/// Shows the entries until one is picked, or the menu's seconds go by without input.
+pub fn choose(menu: Menu) -> Choice {
+    let Menu { title, entries, tools, default, secs, notes, back } = menu;
     let n = entries.len();
     let mut items = entries.to_vec();
     let pick = |i: usize| if i < n { Choice::Boot(i) } else { Choice::Tool(i - n) };

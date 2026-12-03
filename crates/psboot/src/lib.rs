@@ -372,7 +372,7 @@ fn submenu(place: Place) -> Pick {
         return Pick::Again;
     }
     let shown: Vec<ui::Item> = found.iter().map(|f| f.2.clone()).collect();
-    match ui::choose(title(), &shown, &Vec::new, 0, None, &Vec::new, true) {
+    match ui::choose(ui::Menu { title: title(), entries: &shown, back: true, ..Default::default() }) {
         ui::Choice::Boot(i) => Pick::Item(found[i].0, place, found[i].1),
         ui::Choice::Shell => shell(),
         _ => Pick::Again,
@@ -425,7 +425,15 @@ fn menu(roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick {
     let notes = || lockdown.clone().into_iter().collect();
     // Nothing to count down to.
     let secs = secs.filter(|_| entries > 0);
-    match ui::choose(title(), &shown, &tools, default.min(entries.saturating_sub(1)), secs, &notes, false) {
+    match ui::choose(ui::Menu {
+        title: title(),
+        entries: &shown,
+        tools: &tools,
+        default: default.min(entries.saturating_sub(1)),
+        secs,
+        notes: &notes,
+        back: false,
+    }) {
         // The icons of a second ago.
         ui::Choice::Tool(k) => match items(Place::Corner).get(k) {
             Some(c) => Pick::Item(c.0, Place::Corner, c.1),

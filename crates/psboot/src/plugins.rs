@@ -383,7 +383,7 @@ fn answer(m: FromPlugin) -> ToPlugin {
                 return ToPlugin::Back;
             }
             let d = default.min(shown.len() - 1);
-            match ui::choose(&head, &shown, &Vec::new, d, None, &Vec::new, true) {
+            match ui::choose(ui::Menu { title: &head, entries: &shown, default: d, back: true, ..Default::default() }) {
                 ui::Choice::Boot(i) => ToPlugin::Chose(i),
                 _ => ToPlugin::Back,
             }

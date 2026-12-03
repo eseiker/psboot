@@ -447,7 +447,14 @@ impl Plugin for Wifi {
                 ..Default::default()
             });
             log!("Wi-Fi networks: {}", items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>().join(", "));
-            match ui::choose(title, &items, &ui::again, 0, None, &notes, true) {
+            match ui::choose(ui::Menu {
+                title,
+                entries: &items,
+                tools: &ui::again,
+                notes: &notes,
+                back: true,
+                ..Default::default()
+            }) {
                 ui::Choice::Tool(_) => {}
                 ui::Choice::Boot(k) => {
                     let Some(s) = found.get(k).cloned().or_else(|| hidden(title)) else { continue };
