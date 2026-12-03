@@ -13,6 +13,7 @@ pub mod modules;
 pub mod syslinux;
 pub mod uki;
 
+use std::ffi::CStr;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -20,7 +21,20 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 /// Where a root is mounted while it is looked at.
-pub const MNT: &str = "/mnt";
+pub const MNT_C: &CStr = c"/mnt";
+/// [`MNT_C`] as text.
+pub const MNT: &str = text(MNT_C);
+
+/// Where efivarfs is.
+pub(crate) const EFIVARS: &CStr = c"/sys/firmware/efi/efivars";
+
+/// A mount point as text: each is named once, as mount(2) takes it.
+pub(crate) const fn text(at: &CStr) -> &str {
+    match at.to_str() {
+        Ok(s) => s,
+        Err(_) => panic!("a mount point that is not text"),
+    }
+}
 
 /// Where themes and icon packs are, from the initramfs, plugins or psboot's directory ([`home`]).
 pub const SHARE: &str = "usr/share/psboot";
@@ -105,16 +119,8 @@ pub fn room() -> u64 {
 
 /// Mounts efivarfs, unless it is (it has variables).
 pub fn efivarfs() {
-    if fs::read_dir("/sys/firmware/efi/efivars").is_ok_and(|mut d| d.next().is_some()) {
+    if fs::read_dir(text(EFIVARS)).is_ok_and(|mut d| d.next().is_some()) {
         return;
     }
-    unsafe {
-        libc::mount(
-            c"efivarfs".as_ptr(),
-            c"/sys/firmware/efi/efivars".as_ptr(),
-            c"efivarfs".as_ptr(),
-            0,
-            std::ptr::null(),
-        )
-    };
+    let _ = disk::sys_mount(Some(c"efivarfs"), EFIVARS, Some(c"efivarfs"), 0, None);
 }

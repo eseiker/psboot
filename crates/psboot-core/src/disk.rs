@@ -1,5 +1,5 @@
 //! Roots: finding, mounting and listing them.
-use crate::{MNT, bls, icon, log};
+use crate::{MNT, MNT_C, bls, icon, log, text};
 use psboot_blk::gpt;
 use psboot_blk::probe::{Fs, probe};
 use psboot_blk::root::{Disks, Part, Sysfs};
@@ -16,7 +16,7 @@ pub fn bootable(dev: &Path) -> bool {
         return false;
     }
     let ok = bls::found_in(Path::new(MNT));
-    umount(c"/mnt");
+    umount(MNT_C);
     ok
 }
 
@@ -50,27 +50,32 @@ pub fn gpt_auto_root(dev: &Path) -> Option<String> {
 }
 
 pub fn mount(dev: &Path, flags: libc::c_ulong) -> io::Result<()> {
-    mount_at(dev, MNT, flags)
+    mount_with(dev, MNT_C, flags, None, kind(dev))
 }
 
 pub fn mount_at(dev: &Path, at: &str, flags: libc::c_ulong) -> io::Result<()> {
-    mount_with(dev, at, flags, None, probe(dev).map(|f| f.kind))
+    mount_with(dev, &c(at)?, flags, None, kind(dev))
+}
+
+/// The file system on `dev`, as mount(2) names it.
+fn kind(dev: &Path) -> Option<&'static str> {
+    probe(dev).map(|f| f.kind)
 }
 
 /// Read-only on /mnt without replaying a journal or log: looking at every
 /// file system must not write to them (a system that hibernated, say). The
 /// one that boots is mounted again with mount().
 pub fn peek(dev: &Path) -> io::Result<()> {
-    peek_at(dev, MNT, false)
+    peek_as(dev, MNT_C, false, kind(dev))
 }
 
 /// `top`: btrfs' top level, whatever its default subvolume.
 pub fn peek_at(dev: &Path, at: &str, top: bool) -> io::Result<()> {
-    peek_as(dev, at, top, probe(dev).map(|f| f.kind))
+    peek_as(dev, &c(at)?, top, kind(dev))
 }
 
 /// [`peek_at`] of a device that is probed already: `kind` is its file system.
-pub(crate) fn peek_as(dev: &Path, at: &str, top: bool, kind: Option<&'static str>) -> io::Result<()> {
+pub(crate) fn peek_as(dev: &Path, at: &CStr, top: bool, kind: Option<&'static str>) -> io::Result<()> {
     let keep = match kind {
         Some("ext4") => Some("noload"),
         Some("xfs") => Some("norecovery"),
@@ -114,7 +119,7 @@ pub fn mapped(name: &str) -> Option<PathBuf> {
 }
 
 /// Where another root is mounted to look at it.
-const OTHER: &str = "/tmp/psboot-root";
+const OTHER: &CStr = c"/tmp/psboot-root";
 
 /// The looks read from other roots in one scan: by device, subvolume, ostree deployment and the UKI's os-release.
 type Looks = HashMap<(PathBuf, Option<String>, Option<String>, Option<String>), icon::Look>;
@@ -134,16 +139,16 @@ fn look(e: &bls::Entry, dev: &Path, seen: &mut Looks) -> icon::Look {
     if let Some(l) = seen.get(&key) {
         return l.clone();
     }
-    fs::create_dir_all(OTHER).ok();
-    if peek_at(&d, OTHER, subvol.is_some()).is_err() {
+    fs::create_dir_all(text(OTHER)).ok();
+    if peek_as(&d, OTHER, subvol.is_some(), kind(&d)).is_err() {
         return icon::look(&tree, uki);
     }
-    let mut t = Path::new(OTHER).join(subvol.unwrap_or_default().trim_start_matches('/'));
+    let mut t = Path::new(text(OTHER)).join(subvol.unwrap_or_default().trim_start_matches('/'));
     if let Some(o) = arg("ostree=") {
         t.push(o.trim_start_matches('/'));
     }
     let l = icon::look(&t, uki);
-    umount(c"/tmp/psboot-root");
+    umount(OTHER);
     seen.insert(key, l.clone());
     l
 }
@@ -151,21 +156,32 @@ fn look(e: &bls::Entry, dev: &Path, seen: &mut Looks) -> icon::Look {
 /// On every file system of a disk: nothing on it is run, and its device nodes are not psboot's.
 const KEPT: libc::c_ulong = libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC;
 
-/// `kind`: the file system [`probe`] found on `dev`.
-fn mount_with(dev: &Path, at: &str, flags: libc::c_ulong, data: Option<&str>, kind: Option<&str>) -> io::Result<()> {
-    // An entry's options are a disk's text: a NUL in them is an error, not psboot's end.
-    let c = |s: &str| CString::new(s).map_err(io::Error::other);
-    let node = c(dev.to_str().ok_or_else(|| io::Error::other("a name that is not text"))?)?;
-    let at = c(at)?;
-    if dev.is_dir() {
-        let r = unsafe { libc::mount(node.as_ptr(), at.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };
-        return if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
-    }
-    let fstype = c(kind.unwrap_or("ext4"))?;
-    let data = data.map(c).transpose()?;
-    let data = data.as_ref().map_or(std::ptr::null(), |d| d.as_ptr().cast());
-    let r = unsafe { libc::mount(node.as_ptr(), at.as_ptr(), fstype.as_ptr(), flags | KEPT, data) };
+/// mount(2).
+pub(crate) fn sys_mount(
+    src: Option<&CStr>,
+    at: &CStr,
+    kind: Option<&CStr>,
+    flags: libc::c_ulong,
+    data: Option<&CStr>,
+) -> io::Result<()> {
+    let p = |s: Option<&CStr>| s.map_or(std::ptr::null(), CStr::as_ptr);
+    let r = unsafe { libc::mount(p(src), at.as_ptr(), p(kind), flags, p(data).cast()) };
     if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// An entry's options are a disk's text: a NUL in them is an error, not psboot's end.
+fn c(s: &str) -> io::Result<CString> {
+    CString::new(s).map_err(io::Error::other)
+}
+
+/// `kind`: the file system [`probe`] found on `dev`.
+fn mount_with(dev: &Path, at: &CStr, flags: libc::c_ulong, data: Option<&str>, kind: Option<&str>) -> io::Result<()> {
+    let node = c(dev.to_str().ok_or_else(|| io::Error::other("a name that is not text"))?)?;
+    if dev.is_dir() {
+        return sys_mount(Some(&node), at, None, libc::MS_BIND, None);
+    }
+    let (kind, data) = (c(kind.unwrap_or("ext4"))?, data.map(c).transpose()?);
+    sys_mount(Some(&node), at, Some(&kind), flags | KEPT, data.as_deref())
 }
 
 pub fn umount(at: &CStr) {
@@ -173,10 +189,7 @@ pub fn umount(at: &CStr) {
 }
 
 pub fn remount_rw_at(at: &CStr) -> bool {
-    let r = unsafe {
-        libc::mount(std::ptr::null(), at.as_ptr(), std::ptr::null(), libc::MS_REMOUNT | KEPT, std::ptr::null())
-    };
-    r == 0
+    sys_mount(None, at, None, libc::MS_REMOUNT | KEPT, None).is_ok()
 }
 
 pub struct Root {
@@ -222,7 +235,7 @@ pub fn scan(each: &mut dyn FnMut(&Path, &Path)) -> Vec<Root> {
     crate::home::find();
     for dev in Sysfs.devices() {
         let Some(f) = probe(&dev) else { continue };
-        if peek_as(&dev, MNT, false, Some(f.kind)).is_err() {
+        if peek_as(&dev, MNT_C, false, Some(f.kind)).is_err() {
             continue;
         }
         each(&dev, Path::new(MNT));
@@ -245,7 +258,7 @@ pub fn scan(each: &mut dyn FnMut(&Path, &Path)) -> Vec<Root> {
                 .collect();
             roots.push(Root { dev: dev.clone(), spec, name, entries });
         }
-        umount(c"/mnt");
+        umount(MNT_C);
     }
     roots
 }

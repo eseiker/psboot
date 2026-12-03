@@ -63,7 +63,7 @@ fn plain(root: &Path, dir: &Path) -> bool {
 
 fn place() -> Option<(String, PathBuf)> {
     crate::efivarfs();
-    place_in(&crate::kernel_cmdline(), Path::new("/sys/firmware/efi/efivars"))
+    place_in(&crate::kernel_cmdline(), Path::new(crate::text(crate::EFIVARS)))
 }
 
 /// Its file system as psboot.root= names one, and the directory: the option on `kernel`, the kernel's own

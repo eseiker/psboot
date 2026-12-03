@@ -70,7 +70,7 @@ fn hand(port: u32, kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()
     if answer.trim_end() != "ok" {
         return Err(io::Error::other(format!("the host will not boot it: {}", answer.trim_end())));
     }
-    disk::umount(c"/mnt");
+    disk::umount(psboot_core::MNT_C);
     stop();
     unsafe { libc::sync() };
     unsafe { libc::reboot(libc::RB_AUTOBOOT) };

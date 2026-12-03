@@ -1,5 +1,6 @@
 //! kexec_file_load; PSBOOT_KEXEC names a kexec-tools stand-in for tests.
-use std::ffi::CString;
+use crate::disk::{sys_mount, umount};
+use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -47,17 +48,10 @@ pub fn locked_down() -> bool {
 }
 
 fn read_lockdown() -> bool {
-    let p = Path::new("/sys/kernel/security/lockdown");
+    const AT: &CStr = c"/sys/kernel/security";
+    let p = Path::new(crate::text(AT)).join("lockdown");
     if !p.exists() {
-        unsafe {
-            libc::mount(
-                c"securityfs".as_ptr(),
-                c"/sys/kernel/security".as_ptr(),
-                c"securityfs".as_ptr(),
-                0,
-                std::ptr::null(),
-            )
-        };
+        let _ = sys_mount(Some(c"securityfs"), AT, Some(c"securityfs"), 0, None);
     }
     std::fs::read_to_string(p).is_ok_and(|s| !s.contains("[none]"))
 }
@@ -65,7 +59,7 @@ fn read_lockdown() -> bool {
 /// Does not return when it works. `before` runs once the kernel is loaded.
 pub fn exec(kernel: &Path, initrd: &Path, cmdline: &str, before: &dyn Fn()) -> io::Result<()> {
     load(kernel, initrd, cmdline)?;
-    crate::disk::umount(c"/mnt");
+    umount(crate::MNT_C);
     before();
     if let Ok(k) = std::env::var("PSBOOT_KEXEC") {
         Command::new(&k).arg("-e").status()?;

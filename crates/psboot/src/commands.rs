@@ -143,7 +143,7 @@ fn run() {
         log!("$ {cmd}");
     }
     if t.root.is_some() {
-        disk::umount(c"/mnt");
+        disk::umount(psboot_core::MNT_C);
     }
 }
 
@@ -223,7 +223,7 @@ fn root(t: &mut Typed, spec: &str) -> Result<String, String> {
     let dev = disk::node(spec).or_else(|| Some(PathBuf::from(spec)).filter(|p| p.exists()));
     let dev = dev.ok_or_else(|| format!("{spec}: not found"))?;
     if t.root.take().is_some() {
-        disk::umount(c"/mnt");
+        disk::umount(psboot_core::MNT_C);
     }
     mount(&dev).map_err(|e| format!("cannot mount {}: {e}", dev.display()))?;
     t.root = Some(dev.clone());
@@ -260,7 +260,7 @@ fn with_file(file: &str) -> Option<PathBuf> {
             return false;
         }
         let there = Path::new(MNT).join(file.trim_start_matches('/')).exists();
-        disk::umount(c"/mnt");
+        disk::umount(psboot_core::MNT_C);
         there
     })
 }

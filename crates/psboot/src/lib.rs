@@ -649,7 +649,7 @@ fn edit(o: &Opts, args: &[String], dev: &Path, want: &str) -> Option<(PathBuf, P
         (bls::title(c, e), entry_lines(word, &bls::entry_files(e), &now))
     });
     let Some((title, mut lines)) = found else {
-        disk::umount(c"/mnt");
+        disk::umount(psboot_core::MNT_C);
         return None;
     };
     log!("editing {title}");
@@ -669,7 +669,7 @@ fn edit(o: &Opts, args: &[String], dev: &Path, want: &str) -> Option<(PathBuf, P
             // The command line has /mnt for its own root.
             ui::Edited::Shell(l) => {
                 lines = l;
-                disk::umount(c"/mnt");
+                disk::umount(psboot_core::MNT_C);
                 if let Some(p) = commands {
                     p.picked(Place::Advanced, 0);
                 }
@@ -681,7 +681,7 @@ fn edit(o: &Opts, args: &[String], dev: &Path, want: &str) -> Option<(PathBuf, P
             ui::Edited::Back => break None,
         }
     };
-    disk::umount(c"/mnt");
+    disk::umount(psboot_core::MNT_C);
     if files.is_some() {
         log!("{title} as edited: {}", lines.join("; "));
     }

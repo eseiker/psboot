@@ -1,13 +1,14 @@
 //! Firmware from an OS on a disk: the kernel looks in its firmware
 //! directory for what the initramfs lacks, so plugins need not carry it.
 use crate::disk::{peek_as, umount};
-use crate::log;
+use crate::{log, text};
 use psboot_blk::probe::probe;
 use psboot_blk::root::{Disks, Sysfs};
+use std::ffi::CStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const AT: &str = "/run/psboot-firmware";
+const AT: &CStr = c"/run/psboot-firmware";
 
 const PATH: &str = "/sys/module/firmware_class/parameters/path";
 
@@ -18,20 +19,20 @@ pub fn from(first: &[PathBuf]) -> bool {
     if fs::read_to_string(PATH).is_ok_and(|p| !p.trim().is_empty()) {
         return true;
     }
-    fs::create_dir_all(AT).ok();
+    fs::create_dir_all(text(AT)).ok();
     let mut others = Sysfs.devices();
     others.retain(|d| !first.contains(d));
     for dev in first.iter().chain(&others) {
         if probe(dev).is_none_or(|f| peek_as(dev, AT, true, Some(f.kind)).is_err()) {
             continue;
         }
-        if let Some(dir) = find(Path::new(AT))
+        if let Some(dir) = find(Path::new(text(AT)))
             && fs::write(PATH, dir.as_os_str().as_encoded_bytes()).is_ok()
         {
             log!("firmware from {}", dev.display());
             return true;
         }
-        umount(c"/run/psboot-firmware");
+        umount(AT);
     }
     false
 }
@@ -39,7 +40,7 @@ pub fn from(first: &[PathBuf]) -> bool {
 /// Before the root is mounted to boot it.
 pub fn release() {
     let _ = fs::write(PATH, "\n");
-    umount(c"/run/psboot-firmware");
+    umount(AT);
 }
 
 /// (usr/)lib/firmware in the tree, in a btrfs subvolume of it, or in an ostree deployment.

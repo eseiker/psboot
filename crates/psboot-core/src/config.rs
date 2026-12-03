@@ -1,8 +1,9 @@
 //! `config` in the first of psboot's directories ([`crate::home`]) that has one: kernel command line words
 //! that come after the kernel's own, so they win. The menu's `set` and `unset` change them for this boot,
 //! `save` writes them.
-use crate::disk::{mount_at, umount};
-use std::ffi::CString;
+use crate::disk::{mount_at, sys_mount, umount};
+use crate::text;
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -18,6 +19,9 @@ static CONFIG: Mutex<Option<(PathBuf, PathBuf, Vec<String>)>> = Mutex::new(None)
 static ONCE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 const NONE: &str = "psboot's directory was not found";
+
+/// Where its file system is mounted to write the file.
+const AT: &CStr = c"/run/psboot-config";
 
 fn key(w: &str) -> &str {
     w.split_once('=').map_or(w, |(k, _)| k)
@@ -75,12 +79,11 @@ pub fn unset(k: &str) -> bool {
 pub fn save() -> io::Result<(PathBuf, PathBuf)> {
     let c = CONFIG.lock().unwrap();
     let (dev, file, ws) = c.as_ref().ok_or_else(|| io::Error::other(NONE))?;
-    let at = "/run/psboot-config";
-    fs::create_dir_all(at)?;
-    mount_at(dev, at, 0)?;
-    let r = fs::write(Path::new(at).join(file), ws.join(" ") + "\n");
+    fs::create_dir_all(text(AT))?;
+    mount_at(dev, text(AT), 0)?;
+    let r = fs::write(Path::new(text(AT)).join(file), ws.join(" ") + "\n");
     unsafe { libc::sync() };
-    umount(c"/run/psboot-config");
+    umount(AT);
     r.map(|()| (file.clone(), dev.clone()))
 }
 
@@ -110,10 +113,7 @@ fn writable(root: &Path, f: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     }
     // A remount without them would take them off.
     const KEPT: libc::c_ulong = libc::MS_REMOUNT | libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC;
-    let remount = |flags| {
-        let r = unsafe { libc::mount(std::ptr::null(), at.as_ptr(), std::ptr::null(), KEPT | flags, std::ptr::null()) };
-        if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
-    };
+    let remount = |flags| sys_mount(None, &at, None, KEPT | flags, None);
     remount(0)?;
     let r = f();
     remount(libc::MS_RDONLY)?;
