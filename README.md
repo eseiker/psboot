@@ -80,6 +80,7 @@ label.
 | `psboot.shell` | a shell on the console |
 | `psboot.theme=` | a theme's name |
 | `psboot.ui=` | `text` or `kms` |
+| `psboot.rotate=` | `90`, `180` or `270`: the menu turned clockwise, for a panel on its side the kernel does not know; `0` for none |
 | `psboot.url=` | the list of entries for network boot (without it, PXE) |
 | `psboot.uefi=0` | boot without U-Boot's UEFI (below) |
 

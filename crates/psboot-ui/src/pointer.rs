@@ -1,5 +1,6 @@
 //! A cursor moved by mice, touchpads (a pad's too), tablets and
 //! touch screens; clicks from their buttons and from taps.
+use crate::turn::Turn;
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
@@ -16,8 +17,10 @@ pub enum Kind {
     /// Keys and pads only: their sticks move nothing.
     None,
     Mouse,
-    /// Absolute: QEMU's tablet, touch screens.
+    /// Absolute, over all of the picture: QEMU's tablet.
     Tablet([Axis; 2]),
+    /// Absolute, the panel's own: a touch screen.
+    Touch([Axis; 2]),
     /// Relative while touched.
     Touchpad([Axis; 2]),
 }
@@ -60,7 +63,13 @@ pub fn kind(f: &File) -> Kind {
     }
     let xy = [axis(f, 0), axis(f, 1)];
     // INPUT_PROP_DIRECT; BTN_TOOL_FINGER, INPUT_PROP_POINTER.
-    if !has(&props, 1) && (has(&keys, 0x145) || has(&props, 0)) { Kind::Touchpad(xy) } else { Kind::Tablet(xy) }
+    if has(&props, 1) {
+        Kind::Touch(xy)
+    } else if has(&keys, 0x145) || has(&props, 0) {
+        Kind::Touchpad(xy)
+    } else {
+        Kind::Tablet(xy)
+    }
 }
 
 /// One device's touch.
@@ -80,6 +89,8 @@ pub struct Cursor {
     pub shown: bool,
     w: f32,
     h: f32,
+    /// How the picture is turned on the panel, for touches on it.
+    turn: Turn,
 }
 
 pub enum Act {
@@ -89,7 +100,11 @@ pub enum Act {
 
 impl Cursor {
     pub fn new(w: usize, h: usize) -> Cursor {
-        Cursor { x: w as f32 / 2.0, y: h as f32 / 2.0, shown: false, w: w as f32, h: h as f32 }
+        Cursor { x: w as f32 / 2.0, y: h as f32 / 2.0, shown: false, w: w as f32, h: h as f32, turn: Turn::default() }
+    }
+
+    pub fn turned(self, turn: Turn) -> Cursor {
+        Cursor { turn, ..self }
     }
 
     fn go(&mut self, x: f32, y: f32) -> Option<Act> {
@@ -116,12 +131,13 @@ impl Cursor {
                 let d = v as f32 * s * (1.0 + (v.abs() as f32 / 10.0).min(2.0));
                 if code == 0 { self.go(self.x + d, self.y) } else { self.go(self.x, self.y + d) }
             }
-            (Kind::Tablet(a), 3, 0 | 1) => {
-                let a = a[code as usize];
+            (Kind::Tablet(a) | Kind::Touch(a), 3, 0 | 1) => {
+                let (i, a) = (code as usize, a[code as usize]);
                 let f = (v - a.min) as f32 / (a.max - a.min) as f32;
-                if code == 0 { self.go(f * self.w, self.y) } else { self.go(self.x, f * self.h) }
+                let (i, f) = if matches!(kind, Kind::Touch(_)) { self.turn.touch(i, f) } else { (i, f) };
+                if i == 0 { self.go(f * self.w, self.y) } else { self.go(self.x, f * self.h) }
             }
-            (Kind::Tablet(_), 1, BTN_TOUCH) => {
+            (Kind::Tablet(_) | Kind::Touch(_), 1, BTN_TOUCH) => {
                 t.click |= v == 1;
                 None
             }
@@ -177,6 +193,28 @@ mod tests {
         let acts = run(&mut c, Kind::Tablet([a; 2]), &mut t, &[(1, BTN_TOUCH, 1), (3, 0, 32767), (3, 1, 0), (0, 0, 0)]);
         assert_eq!(acts, [false, false, true]);
         assert_eq!((c.x, c.y), (1919.0, 0.0));
+    }
+
+    #[test]
+    fn touch() {
+        // A panel 800 by 1280, its right side up: the picture is 1280 by 800.
+        let (x, y) = (Axis { min: 0, max: 799, res: 0 }, Axis { min: 0, max: 1279, res: 0 });
+        let at = |degrees, k: fn([Axis; 2]) -> Kind, px, py| {
+            let turn = Turn::degrees(degrees).unwrap();
+            let (w, h) = turn.size(800, 1280);
+            let (mut c, mut t) = (Cursor::new(w, h).turned(turn), Track::default());
+            let acts = run(&mut c, k([x, y]), &mut t, &[(1, BTN_TOUCH, 1), (3, 0, px), (3, 1, py), (0, 0, 0)]);
+            assert_eq!(acts, [false, false, true]);
+            (c.x.round(), c.y.round())
+        };
+        // The panel's top right corner, then a finger a quarter along its top and a tenth down its side.
+        assert_eq!(at(90, Kind::Touch, 799, 0), (0.0, 0.0));
+        assert_eq!(at(0, Kind::Touch, 200, 128), (200.0, 128.0));
+        assert_eq!(at(90, Kind::Touch, 200, 128), (128.0, 600.0));
+        assert_eq!(at(180, Kind::Touch, 200, 128), (600.0, 1152.0));
+        assert_eq!(at(270, Kind::Touch, 200, 128), (1152.0, 200.0));
+        // A tablet's are the picture's.
+        assert_eq!(at(90, Kind::Tablet, 200, 128), (320.0, 80.0));
     }
 
     #[test]

@@ -224,7 +224,7 @@ static SETUP: OnceLock<(&'static str, Vec<&'static dyn Plugin>)> = OnceLock::new
 
 /// Every `psboot.<key>` option: psboot's own and the menu's, then the plugins'.
 pub fn options() -> Vec<&'static str> {
-    let own = ["root", "entry", "menu", "wait", "shell", "theme", "ui"];
+    let own = ["root", "entry", "menu", "wait", "shell", "theme", "ui", "rotate"];
     own.into_iter().chain(plugins().iter().flat_map(|p| p.options().iter().copied())).collect()
 }
 

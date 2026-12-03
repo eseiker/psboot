@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
+use turn::Turn;
 
 mod fb;
 mod gfx;
@@ -25,6 +26,7 @@ mod osk;
 pub mod pad;
 mod pointer;
 pub mod theme;
+mod turn;
 mod typing;
 
 pub use typing::{Console, Edited, ask, ask_text, edit, edit_entry};
@@ -107,6 +109,12 @@ fn serial() -> bool {
 }
 
 static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// The machine's panel is mounted turned: the menu is drawn turned by `degrees` clockwise (90, 180 or 270),
+/// where `psboot.rotate=` does not say.
+pub fn rotate(degrees: u16) {
+    turn::TOLD.store(degrees, Ordering::Relaxed);
+}
 
 pub fn quiet(on: bool) {
     if QUIET.swap(on, Ordering::Relaxed) != on {
@@ -436,11 +444,19 @@ impl Pixels {
         }
     }
 
-    fn show(&mut self, c: &gfx::Canvas) {
+    /// How the kernel says a picture is turned for the panel.
+    fn panel(&self) -> Turn {
         match self {
-            Pixels::Fb(f) => f.show(c),
+            Pixels::Fb(_) => kms::panel(),
+            Pixels::Kms(k) => k.turn,
+        }
+    }
+
+    fn show(&mut self, c: &gfx::Canvas, turn: Turn) {
+        match self {
+            Pixels::Fb(f) => f.show(c, turn),
             Pixels::Kms(k) => {
-                if let Err(e) = k.show(c) {
+                if let Err(e) = k.show(c, turn) {
                     log!("KMS menu: {e}");
                 }
             }
@@ -450,6 +466,8 @@ impl Pixels {
 
 struct Pic {
     px: Pixels,
+    /// The picture is upright; the screen has it turned.
+    turn: Turn,
     c: gfx::Canvas,
     /// The menu without the cursor.
     base: gfx::Canvas,
@@ -463,6 +481,7 @@ struct Pic {
 
 /// Where the menu goes: a picture on /dev/fb0, else through KMS, else text
 /// on the console; psboot.ui=kms tries KMS first, psboot.ui=text only text.
+/// The picture is turned as psboot.rotate= says, else [`rotate`], else the kernel.
 struct Out {
     tty: File,
     pic: Option<Pic>,
@@ -482,11 +501,14 @@ impl Out {
             match Pixels::open(how, &tty) {
                 Ok(p) => {
                     log!("menu through {how}");
+                    let turn = Turn::wanted().unwrap_or_else(|| p.panel());
                     let (w, h) = p.size();
+                    let (w, h) = turn.size(w, h);
                     let (c, base) = (gfx::Canvas::new(w, h), gfx::Canvas::new(w, h));
                     let theme = theme::Theme::load();
                     let pic = Pic {
                         px: p,
+                        turn,
                         c,
                         base,
                         f: gfx::Fonts::with(theme.fonts.as_ref()),
@@ -523,7 +545,7 @@ impl Out {
 
     /// A cursor for the picture's size.
     fn cursor(&self) -> Cursor {
-        self.pic.as_ref().map_or(Cursor::new(0, 0), |p| Cursor::new(p.c.w, p.c.h))
+        self.pic.as_ref().map_or(Cursor::new(0, 0), |p| Cursor::new(p.c.w, p.c.h).turned(p.turn))
     }
 
     /// `left`: seconds left, of how many; `back`: Esc goes back.
@@ -554,7 +576,7 @@ impl Out {
             if cur.shown {
                 p.c.arrow(cur.x, cur.y, 1.6 * p.c.h as f32 / 1080.0);
             }
-            p.px.show(&p.c);
+            p.px.show(&p.c, p.turn);
         }
     }
 

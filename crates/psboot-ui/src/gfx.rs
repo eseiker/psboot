@@ -1,5 +1,6 @@
 //! Drawing the menu into memory: filled and rounded boxes, icons, the mouse arrow, text in Inter.
 use crate::icons::Sprite;
+use crate::turn::Turn;
 use fontdue::{Font, FontSettings, Metrics};
 use std::collections::HashMap;
 
@@ -21,6 +22,23 @@ fn mix(dst: u32, src: u32, a: f32) -> u32 {
 impl Canvas {
     pub fn new(w: usize, h: usize) -> Canvas {
         Canvas { w, h, px: vec![0; w * h] }
+    }
+
+    /// Copies it, turned, to a screen's XRGB8888 memory, a row every `pitch` bytes.
+    pub fn show(&self, turn: Turn, out: &mut [u8], pitch: usize) {
+        let (w, h) = turn.size(self.w, self.h);
+        let from = |x: usize, y: usize| {
+            let (x, y) = turn.back().place(x, y, w, h);
+            (y * self.w + x) as isize
+        };
+        for y in 0..h {
+            // Along a row of the screen the picture's pixels are a step apart, whatever the turn.
+            let (mut at, step) = (from(0, y), from(1.min(w - 1), y) - from(0, y));
+            for d in out[y * pitch..][..w * 4].chunks_exact_mut(4) {
+                d.copy_from_slice(&self.px[at as usize].to_le_bytes());
+                at += step;
+            }
+        }
     }
 
     fn blend(&mut self, x: i64, y: i64, color: u32, a: f32) {
@@ -211,5 +229,28 @@ impl Fonts {
 impl Default for Fonts {
     fn default() -> Fonts {
         Fonts::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turned() {
+        let mut c = Canvas::new(5, 3);
+        c.px.iter_mut().enumerate().for_each(|(i, p)| *p = 0x10_0000 + i as u32);
+        for t in [0, 90, 180, 270].map(|d| Turn::degrees(d).unwrap()) {
+            // A screen with rows longer than its pixels.
+            let ((w, h), pitch) = (t.size(c.w, c.h), 28);
+            let mut out = vec![0xee; h * pitch];
+            c.show(t, &mut out, pitch);
+            for (x, y) in (0..c.h).flat_map(|y| (0..c.w).map(move |x| (x, y))) {
+                let (px, py) = t.place(x, y, c.w, c.h);
+                let at = py * pitch + px * 4;
+                assert_eq!(out[at..at + 4], c.px[y * c.w + x].to_le_bytes(), "{t:?} {x} {y}");
+            }
+            assert!(out.chunks(pitch).all(|row| row[w * 4..].iter().all(|&b| b == 0xee)));
+        }
     }
 }

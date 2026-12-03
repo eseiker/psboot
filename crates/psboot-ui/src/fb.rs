@@ -1,6 +1,7 @@
 //! The menu on the framebuffer console's own buffer: /dev/fb0 mapped, the
 //! console stopped drawing (KD_GRAPHICS) while it shows.
 use crate::gfx::Canvas;
+use crate::turn::Turn;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -112,15 +113,10 @@ impl Fb {
         Ok(Fb { tty, map: NonNull::new(map.cast()).unwrap(), len, start, pitch, w, h })
     }
 
-    pub fn show(&mut self, c: &Canvas) {
+    /// `c` turned is the mode's size.
+    pub fn show(&mut self, c: &Canvas, turn: Turn) {
         let out = unsafe { std::slice::from_raw_parts_mut(self.map.as_ptr(), self.len) };
-        for y in 0..c.h.min(self.h) {
-            let row = self.start + y * self.pitch;
-            let row = &mut out[row..row + c.w.min(self.w) * 4];
-            for (d, s) in row.chunks_exact_mut(4).zip(&c.px[y * c.w..]) {
-                d.copy_from_slice(&s.to_le_bytes());
-            }
-        }
+        c.show(turn, &mut out[self.start..], self.pitch);
     }
 }
 
