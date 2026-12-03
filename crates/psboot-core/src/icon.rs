@@ -5,6 +5,7 @@
 use crate::{MNT, uki::osrel};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Clone, Default)]
 pub struct Look {
@@ -13,7 +14,7 @@ pub struct Look {
     /// 0xRRGGBB, from ANSI_COLOR.
     pub color: Option<u32>,
     /// A PNG, SVG or ICNS file's bytes.
-    pub icon: Option<Vec<u8>>,
+    pub icon: Option<Arc<[u8]>>,
     /// The icon is the file system's own (.VolumeIcon), before a theme's.
     pub own: bool,
     /// Names a theme's icons go by: os-release ID with VARIANT_ID, ID, ID_LIKE; or "network", "locked".
@@ -46,7 +47,7 @@ pub fn look(tree: &Path, uki: Option<&str>) -> Look {
         name: key("NAME").to_string(),
         color: osrel(&rel, "ANSI_COLOR").and_then(ansi),
         own: own.is_some(),
-        icon: own.or_else(|| logo(tree, osrel(&rel, "LOGO")?)),
+        icon: own.or_else(|| logo(tree, osrel(&rel, "LOGO")?)).map(Arc::from),
         ids,
     }
 }

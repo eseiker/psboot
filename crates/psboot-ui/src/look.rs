@@ -68,8 +68,9 @@ impl Cache {
         }
         if self.got[i].as_ref().is_none_or(|g| (&g.name[..], g.size, g.off) != (&it.look.name[..], size, it.off)) {
             let own = it.look.icon.as_deref().filter(|_| it.look.own);
-            let b = own.map(Vec::from).or_else(|| t.icon(&it.look.ids)).or_else(|| it.look.icon.clone());
-            let mut icon = b.and_then(|b| icons::decode(&b, size));
+            let themed = if own.is_none() { t.icon(&it.look.ids) } else { None };
+            let b = own.or(themed.as_deref()).or(it.look.icon.as_deref());
+            let mut icon = b.and_then(|b| icons::decode(b, size));
             if let Some(sp) = icon.as_mut().filter(|_| it.off) {
                 grey(sp);
             }
@@ -870,7 +871,7 @@ mod tests {
         let look = |name: &str, color, icon: Option<&[u8]>| Look {
             name: name.into(),
             color,
-            icon: icon.map(Vec::from),
+            icon: icon.map(Into::into),
             ..Default::default()
         };
         let items: Vec<Item> = [
