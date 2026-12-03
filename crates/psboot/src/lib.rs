@@ -65,7 +65,7 @@ pub fn opts() -> Opts {
     let given =
         if kexec::locked_down() { psboot_core::kernel_cmdline().split_whitespace().count() } else { usize::MAX };
     for (n, arg) in cmdline().split_whitespace().enumerate() {
-        let (k, v) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
+        let (k, v) = psboot_core::config::key_value(arg);
         match (own(k), v) {
             (Some("root"), Some(v)) => o.root = Some(v.into()),
             (Some("entry"), Some(v)) => o.entry = Some(v.into()),
@@ -602,7 +602,7 @@ pub(crate) fn mount(dev: &Path) -> io::Result<()> {
 /// The entry's kernel arguments, and after them the extra ones: from the boot
 /// loader's command line, the plugins' `args`, and root= if none.
 fn arguments(o: &Opts, args: &[String], dev: &Path, mut options: Vec<String>) -> (Vec<String>, Vec<String>) {
-    let key = |a: &str| a.split_once('=').map_or(a, |(k, _)| k).to_string();
+    let key = psboot_core::config::key;
     let given = |a: &String| o.pass.iter().any(|x| key(x) == key(a));
     let mut extra = vec![];
     for a in o.pass.iter().chain(args.iter().filter(|a| !given(a))) {
@@ -696,8 +696,8 @@ fn once(args: &str) -> Vec<String> {
         log!("{}/once for this boot: {args}", psboot_core::config::DIR);
     }
     args.split_whitespace().for_each(psboot_core::config::once);
-    let key = |a: &str| a.split_once('=').map_or(a, |(k, _)| k).to_string();
-    let more: Vec<String> = args.split_whitespace().filter(|a| own(&key(a)).is_none()).map(String::from).collect();
+    let key = psboot_core::config::key;
+    let more: Vec<String> = args.split_whitespace().filter(|a| own(key(a)).is_none()).map(String::from).collect();
     if kexec::locked_down() && !more.is_empty() {
         log!("Secure Boot: {} left out", more.join(" "));
         return vec![];

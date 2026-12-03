@@ -23,8 +23,14 @@ const NONE: &str = "psboot's directory was not found";
 /// Where its file system is mounted to write the file.
 const AT: &CStr = c"/run/psboot-config";
 
-fn key(w: &str) -> &str {
-    w.split_once('=').map_or(w, |(k, _)| k)
+/// A command line word's key, and its value when it has one.
+pub fn key_value(w: &str) -> (&str, Option<&str>) {
+    w.split_once('=').map_or((w, None), |(k, v)| (k, Some(v)))
+}
+
+/// A command line word's key.
+pub fn key(w: &str) -> &str {
+    key_value(w).0
 }
 
 /// psboot's directories are `dirs` on `dev`, which is mounted on `root`: the first config in them, else one
@@ -138,6 +144,19 @@ mod tests {
         set("amdgpu.dc=1").unwrap();
         assert!(unset("quiet") && !unset("quiet"));
         assert_eq!(super::words(), ["psboot.menu=5", "amdgpu.dc=1"]);
+    }
+
+    #[test]
+    fn keys_and_values() {
+        assert_eq!((key("a=b=c"), key("quiet"), key("=")), ("a", "quiet", ""));
+        assert_eq!(
+            [key_value("a=b=c"), key_value("quiet"), key_value("a=")],
+            [("a", Some("b=c")), ("quiet", None), ("a", Some(""))]
+        );
+        // An option is the last word with its key that has a value.
+        assert_eq!(crate::option_in("psboot.menu=3 menu=4 psboot.menu", "menu").as_deref(), Some("3"));
+        assert_eq!(crate::option_in("psboot.menu=3 psboot.menu=", "menu").as_deref(), Some(""));
+        assert_eq!(crate::option_in("psboot.menus=3 psboot.shell", "shell"), None);
     }
 
     #[test]

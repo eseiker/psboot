@@ -62,7 +62,7 @@ pub fn option(key: &str) -> Option<String> {
 
 fn option_in(s: &str, key: &str) -> Option<String> {
     s.split_whitespace().rev().find_map(|a| {
-        let (k, v) = a.split_once('=')?;
+        let (k, Some(v)) = config::key_value(a) else { return None };
         (k.strip_prefix("psboot.")? == key).then(|| v.to_string())
     })
 }

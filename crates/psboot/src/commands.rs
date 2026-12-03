@@ -285,7 +285,7 @@ fn insmod(rest: &str, locked: bool) -> Result<String, String> {
 
 /// `w` with `psboot.` when it is one of psboot's options.
 fn word_of(w: &str) -> String {
-    let k = w.split_once('=').map_or(w, |(k, _)| k);
+    let k = config::key(w);
     if crate::options().contains(&k) { format!("psboot.{w}") } else { w.into() }
 }
 
