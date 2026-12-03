@@ -34,7 +34,7 @@ mount -t devtmpfs devtmpfs /dev
 mkdir /r
 for a in $(cat /proc/cmdline); do case $a in root=*) r=\${a#root=} ;; esac; done
 mount -o ro "$r" /r
-echo "etc: $(ls /r/etc | tr '\\n' ' ')keep=$(cat /r/etc/keep) x: $(ls /r/opt/x | tr '\\n' ' ')$(grep ^root: /r/etc/shadow)"
+echo "etc: $(ls /r/etc | tr '\\n' ' ')keep=$(cat /r/etc/keep) x: $(ls /r/opt/x | tr '\\n' ' ')$(grep ^root: /r/etc/shadow) autologin: $(grep -l 'autologin root' /r/etc/systemd/system/*/psboot.conf | wc -l)"
 echo "big: $(sha256sum /r/opt/big | cut -c1-16) $(cat $(find /r/opt/long -name name))"
 echo "booted: $(cat /proc/cmdline)"
 poweroff -f
@@ -141,7 +141,8 @@ console.log("\n=== boot");
 out = "";
 await boot({ kernel, stage1, cmdline: "psboot.root=LABEL=psb-test psboot.entry=container", opts: { memoryMiB: 256, disks: [disk] }, attach: (vm) => show(vm) });
 check(/booted: .*root=\/dev\/wda rw enforcing=0 fsck.mode=skip/.test(out), "psboot boots the entry pull wrote, root= by its node");
-check(/etc: keep new shadow keep=upper /.test(out), "upper layers win, and .wh. files remove what is below");
+check(/etc: keep new shadow systemd keep=upper /.test(out), "upper layers win, and .wh. files remove what is below");
+check(/autologin: 2/.test(out), "the consoles log in as root");
 check(/x: b root::20000:/.test(out), "an opaque directory hides what is below; root has no password");
 check(out.includes(`big: ${createHash("sha256").update(big).digest("hex").slice(0, 16)}`), "a zstd layer of many blocks unpacks intact");
 check(/big: \S+ long/.test(out), "a pax header with no name gives a long path");
