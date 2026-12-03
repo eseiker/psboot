@@ -1,14 +1,14 @@
-//! Plugins (addons): `.psb` files, cpio archives (zstd or not), in `psboot/addons/` on a file system
-//! psboot looks at (the ESP it came from, say), unpacked into its
+//! Plugins (addons): `.psb` files, cpio archives (zstd or not), in psboot's own directories
+//! (psboot_core::home) or a directory in one, and nowhere else on the disks, unpacked into its
 //! root, or put in the initramfs when it is made. One turns features
 //! on: `etc/psboot/features/<name>` names one and lists modules to load that
 //! no device asks for, `usr/lib/psboot/plugins/<name>.so` is code psboot loads (psboot_plugin); kernel modules,
 //! firmware and other files come along. Under Secure Boot one that is not signed (sig) has only modules, firmware,
 //! features and themes.
 //! One made for another kernel is left out. Themes and icon packs in
-//! `psboot/themes/` and `psboot/icons/`, the theme's name in
-//! `psboot/theme` and pairings and networks in `psboot/connection.json` are
-//! copied to where psboot looks for them, /etc/psboot.
+//! those directories' `themes/` and `icons/`, the theme's name in
+//! `theme` and pairings and networks in `connection.json` are
+//! copied to where psboot looks for them, /etc/psboot; the first directory with one wins.
 pub mod pe;
 pub mod sig;
 
@@ -18,48 +18,60 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const DIR: &str = "psboot/addons";
 const FEATURES: &str = "etc/psboot/features";
 
 /// The archives unpacked so far, by file name.
 static DONE: Mutex<Vec<String>> = Mutex::new(vec![]);
 
-/// Unpacks the addons in `top`'s psboot/addons into `/`; returns the ones that were new.
-pub fn load(top: &Path) -> Vec<String> {
-    load_into(top, Path::new("/"), &kernel())
+/// Unpacks the addons in `dirs`, psboot's own, into `/`; returns the ones that were new.
+pub fn load(dirs: &[PathBuf]) -> Vec<String> {
+    load_into(dirs, Path::new("/"), &kernel())
 }
 
 fn kernel() -> String {
     fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_string()
 }
 
-fn load_into(top: &Path, root: &Path, kver: &str) -> Vec<String> {
-    let mut files: Vec<PathBuf> = fs::read_dir(top.join(DIR))
+/// The directories in `dir`, or its `.psb` files, in name order; none of them a link, nor `dir`.
+fn list(dir: &Path, dirs: bool) -> Vec<PathBuf> {
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return vec![];
+    }
+    let mut v: Vec<PathBuf> = fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| if dirs { t.is_dir() } else { t.is_file() }))
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "psb"))
+        .filter(|p| dirs || p.extension().is_some_and(|e| e == "psb"))
         .collect();
-    files.sort();
-    for d in ["themes", "icons"] {
-        for e in fs::read_dir(top.join("psboot").join(d)).into_iter().flatten().flatten() {
-            let to = root.join(SHARE).join(d).join(e.file_name());
-            // Not a link to a directory: that may be psboot's own root.
-            let dir = e.file_type().is_ok_and(|t| t.is_dir());
-            if dir && !to.exists() && copy(&e.path(), &to, &mut psboot_core::room()).is_ok() {
-                log!("{d}: {}", e.file_name().to_string_lossy());
+    v.sort();
+    v
+}
+
+fn load_into(dirs: &[PathBuf], root: &Path, kver: &str) -> Vec<String> {
+    // A directory's own, then those of the directories in it, no deeper.
+    let below = |d: &PathBuf| [d.clone()].into_iter().chain(list(d, true));
+    let files: Vec<PathBuf> = dirs.iter().flat_map(below).flat_map(|d| list(&d, false)).collect();
+    for dir in dirs {
+        for d in ["themes", "icons"] {
+            for from in list(&dir.join(d), true) {
+                let name = from.file_name().unwrap_or_default();
+                let to = root.join(SHARE).join(d).join(name);
+                if !to.exists() && copy(&from, &to, &mut psboot_core::room()).is_ok() {
+                    log!("{d}: {}", name.to_string_lossy());
+                }
             }
         }
-    }
-    // The theme's name, and Bluetooth pairings.
-    for (f, cap) in [("theme", 64 << 10), ("connection.json", 1 << 20)] {
-        let to = root.join("etc/psboot").join(f);
-        if !to.exists()
-            && let Ok(b) = psboot_core::read_file(top.join("psboot").join(f), cap)
-            && fs::create_dir_all(root.join("etc/psboot")).is_ok()
-        {
-            let _ = fs::write(to, b);
+        // The theme's name, and Bluetooth pairings.
+        for (f, cap) in [("theme", 64 << 10), ("connection.json", 1 << 20)] {
+            let to = root.join("etc/psboot").join(f);
+            if !to.exists()
+                && let Ok(b) = psboot_core::read_file(dir.join(f), cap)
+                && fs::create_dir_all(root.join("etc/psboot")).is_ok()
+            {
+                let _ = fs::write(to, b);
+            }
         }
     }
     let mut new = vec![];
@@ -156,8 +168,10 @@ mod tests {
     #[test]
     fn loads_once_and_for_its_kernel() {
         let dir = std::env::temp_dir().join(format!("psboot-addon-{}", std::process::id()));
-        let (top, root) = (dir.join("esp"), dir.join("root"));
-        fs::create_dir_all(top.join(DIR)).unwrap();
+        let (dirs, root) = ([dir.join("esp/EFI/psboot"), dir.join("esp/psboot")], dir.join("root"));
+        let (top, second) = (&dirs[0], &dirs[1]);
+        fs::create_dir_all(top.join("addons/deeper")).unwrap();
+        fs::create_dir_all(second.join("addons")).unwrap();
         let ko = b"\x7fELF";
         let net = cpio::write([
             Entry::new("etc/psboot/features", D | 0o755, &[]),
@@ -165,24 +179,41 @@ mod tests {
             Entry::new("lib/modules/6.1.0/kernel/r8169.ko", FILE | 0o644, ko),
         ]);
         let z = ruzstd::encoding::compress_to_vec(&net[..], ruzstd::encoding::CompressionLevel::Fastest);
-        fs::write(top.join(DIR).join("10-net.psb"), z).unwrap();
+        fs::write(top.join("10-net.psb"), z).unwrap();
         let old = cpio::write([Entry::new("lib/modules/5.0.0/kernel/x.ko", FILE | 0o644, ko)]);
-        fs::write(top.join(DIR).join("20-old.psb"), old).unwrap();
-        fs::write(top.join(DIR).join("README"), "not an addon").unwrap();
-        fs::write(top.join(DIR).join("30-junk.psb"), "not one either").unwrap();
-        fs::create_dir_all(top.join("psboot/themes/dark/icons")).unwrap();
-        fs::write(top.join("psboot/themes/dark/icons/fedora.svg"), "<svg/>").unwrap();
-        fs::write(top.join("psboot/theme"), "dark\n").unwrap();
+        fs::write(top.join("20-old.psb"), old).unwrap();
+        fs::write(top.join("README"), "not an addon").unwrap();
+        fs::write(top.join("30-junk.psb"), "not one either").unwrap();
+        // One directory down and no deeper, through no link, a name once.
+        for to in ["addons/40-below.psb", "addons/deeper/50-deeper.psb", "../../psboot/addons/10-net.psb"] {
+            fs::copy(top.join("10-net.psb"), top.join(to)).unwrap();
+        }
+        fs::copy(top.join("10-net.psb"), second.join("60-second.psb")).unwrap();
+        std::os::unix::fs::symlink("addons/deeper", top.join("linked")).unwrap();
+        std::os::unix::fs::symlink("addons/40-below.psb", top.join("70-linked.psb")).unwrap();
+        fs::create_dir_all(top.join("themes/dark/icons")).unwrap();
+        fs::write(top.join("themes/dark/icons/fedora.svg"), "<svg/>").unwrap();
+        fs::write(top.join("theme"), "dark\n").unwrap();
         // Links into psboot's own root: a tree to copy, a file without an end.
-        std::os::unix::fs::symlink("/", top.join("psboot/themes/all")).unwrap();
-        std::os::unix::fs::symlink("/dev/zero", top.join("psboot/connection.json")).unwrap();
-        assert_eq!(load_into(&top, &root, "6.1.0"), ["10-net.psb"]);
+        std::os::unix::fs::symlink("/", top.join("themes/all")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", top.join("connection.json")).unwrap();
+        for t in ["dark", "light"] {
+            fs::create_dir_all(second.join("themes").join(t)).unwrap();
+            fs::write(second.join("themes").join(t).join("theme.toml"), "").unwrap();
+        }
+        fs::write(second.join("theme"), "light\n").unwrap();
+        fs::write(second.join("connection.json"), "{}").unwrap();
+        assert_eq!(load_into(&dirs, &root, "6.1.0"), ["10-net.psb", "40-below.psb", "60-second.psb"]);
         assert_eq!(fs::read(root.join("lib/modules/6.1.0/kernel/r8169.ko")).unwrap(), ko);
         assert!(!root.join("lib/modules/5.0.0").exists());
         assert!(root.join(SHARE).join("themes/dark/icons/fedora.svg").exists());
+        // The first directory with a theme of that name, a theme's name or pairings.
+        assert!(!root.join(SHARE).join("themes/dark/theme.toml").exists());
+        assert!(root.join(SHARE).join("themes/light/theme.toml").exists());
         assert_eq!(fs::read_to_string(root.join("etc/psboot/theme")).unwrap(), "dark\n");
-        assert!(!root.join(SHARE).join("themes/all").exists() && !root.join("etc/psboot/connection.json").exists());
-        assert!(load_into(&top, &root, "6.1.0").is_empty());
+        assert_eq!(fs::read_to_string(root.join("etc/psboot/connection.json")).unwrap(), "{}");
+        assert!(load_into(&dirs, &root, "6.1.0").is_empty());
+        assert!(!root.join(SHARE).join("themes/all").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

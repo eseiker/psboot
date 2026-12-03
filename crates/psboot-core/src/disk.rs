@@ -203,13 +203,14 @@ pub fn dir_root(dir: &Path, name: &str, look: &icon::Look) -> Option<Root> {
 pub fn scan(each: &mut dyn FnMut(&Path, &Path)) -> Vec<Root> {
     let parts = Sysfs.partitions();
     let mut roots = vec![];
+    crate::home::find();
     for dev in Sysfs.devices() {
         let Some(f) = probe(&dev) else { continue };
         if peek(&dev).is_err() {
             continue;
         }
         each(&dev, Path::new(MNT));
-        crate::config::found(&dev, Path::new(MNT));
+        crate::config::found(&dev, Path::new(MNT), &crate::home::on(&dev, Path::new(MNT)));
         let list = bls::entries();
         if !list.is_empty() {
             let part = parts.iter().find(|p| p.dev == dev);

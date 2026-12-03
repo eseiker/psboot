@@ -1,5 +1,5 @@
-//! psboot/config, on the first file system with a psboot/ directory: kernel command line words that
-//! come after the kernel's own, so they win. The menu's `set` and `unset` change them for this boot,
+//! `config` in the first of psboot's directories ([`crate::home`]) that has one: kernel command line words
+//! that come after the kernel's own, so they win. The menu's `set` and `unset` change them for this boot,
 //! `save` writes them.
 use crate::disk::{mount_at, umount};
 use std::ffi::CString;
@@ -12,26 +12,31 @@ use std::sync::Mutex;
 /// Below a root (its /boot/psboot): what a booted system leaves for psboot, `once` here.
 pub const DIR: &str = "boot/psboot";
 
-/// The file system's device, and the words.
-static CONFIG: Mutex<Option<(PathBuf, Vec<String>)>> = Mutex::new(None);
+/// The file system's device, the file on it, and the words.
+static CONFIG: Mutex<Option<(PathBuf, PathBuf, Vec<String>)>> = Mutex::new(None);
 /// Words for this boot only, from the root's [`DIR`]/once; after the file's, so they win.
 static ONCE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+const NONE: &str = "psboot's directory was not found";
 
 fn key(w: &str) -> &str {
     w.split_once('=').map_or(w, |(k, _)| k)
 }
 
-/// `root` is `dev` mounted: its psboot/config, if it is the first with a psboot/ directory.
-pub fn found(dev: &Path, root: &Path) {
+/// psboot's directories are `dirs` on `dev`, which is mounted on `root`: the first config in them, else one
+/// to write in the first, the first time.
+pub fn found(dev: &Path, root: &Path, dirs: &[PathBuf]) {
     let mut c = CONFIG.lock().unwrap();
-    if c.is_none() && root.join("psboot").is_dir() {
-        let text = crate::read_text(root.join("psboot/config"), 64 << 10).unwrap_or_default();
-        *c = Some((dev.into(), text.split_whitespace().map(String::from).collect()));
+    let files = || dirs.iter().map(|d| d.join("config"));
+    let there = |f: &PathBuf| fs::symlink_metadata(root.join(f)).is_ok_and(|m| m.is_file());
+    if let (None, Some(file)) = (&*c, files().find(there).or_else(|| files().next())) {
+        let text = crate::read_text(root.join(&file), 64 << 10).unwrap_or_default();
+        *c = Some((dev.into(), file, text.split_whitespace().map(String::from).collect()));
     }
 }
 
 pub fn words() -> Vec<String> {
-    CONFIG.lock().unwrap().as_ref().map(|c| c.1.clone()).unwrap_or_default()
+    CONFIG.lock().unwrap().as_ref().map(|c| c.2.clone()).unwrap_or_default()
 }
 
 /// In place of a word with the same key, else at the end.
@@ -44,7 +49,7 @@ fn put(ws: &mut Vec<String>, w: &str) {
 
 pub fn set(w: &str) -> Result<(), String> {
     let mut c = CONFIG.lock().unwrap();
-    let (_, ws) = c.as_mut().ok_or("no file system has a psboot directory")?;
+    let (_, _, ws) = c.as_mut().ok_or(NONE)?;
     put(ws, w);
     Ok(())
 }
@@ -60,23 +65,23 @@ pub fn once_words() -> Vec<String> {
 
 pub fn unset(k: &str) -> bool {
     let mut c = CONFIG.lock().unwrap();
-    let Some((_, ws)) = c.as_mut() else { return false };
+    let Some((_, _, ws)) = c.as_mut() else { return false };
     let n = ws.len();
     ws.retain(|x| key(x) != k);
     ws.len() != n
 }
 
-/// Writes psboot/config; returns its device.
-pub fn save() -> io::Result<PathBuf> {
+/// Writes the file; returns it and its device.
+pub fn save() -> io::Result<(PathBuf, PathBuf)> {
     let c = CONFIG.lock().unwrap();
-    let (dev, ws) = c.as_ref().ok_or_else(|| io::Error::other("no file system has a psboot directory"))?;
+    let (dev, file, ws) = c.as_ref().ok_or_else(|| io::Error::other(NONE))?;
     let at = "/run/psboot-config";
     fs::create_dir_all(at)?;
     mount_at(dev, at, 0)?;
-    let r = fs::write(Path::new(at).join("psboot/config"), ws.join(" ") + "\n");
+    let r = fs::write(Path::new(at).join(file), ws.join(" ") + "\n");
     unsafe { libc::sync() };
     umount(c"/run/psboot-config");
-    r.map(|()| dev.clone())
+    r.map(|()| (file.clone(), dev.clone()))
 }
 
 /// [`DIR`]/once: arguments for one boot only, which the booted system can write
@@ -121,7 +126,14 @@ mod tests {
 
     #[test]
     fn words() {
-        *CONFIG.lock().unwrap() = Some((PathBuf::new(), vec!["psboot.menu=3".into(), "quiet".into()]));
+        let d = std::env::temp_dir().join(format!("psboot-config-{}", std::process::id()));
+        fs::create_dir_all(d.join("psboot")).unwrap();
+        fs::write(d.join("psboot/config"), "psboot.menu=3 quiet\n").unwrap();
+        found(Path::new("/dev/none"), &d, &[]);
+        found(Path::new("/dev/esp"), &d, &["EFI/psboot".into(), "psboot".into()]);
+        found(Path::new("/dev/other"), &d, &["".into()]);
+        fs::remove_dir_all(&d).unwrap();
+        assert_eq!(CONFIG.lock().unwrap().as_ref().unwrap().1, Path::new("psboot/config"));
         set("psboot.menu=5").unwrap();
         set("amdgpu.dc=1").unwrap();
         assert!(unset("quiet") && !unset("quiet"));

@@ -21,12 +21,12 @@ arguments, as they are.
 initrd <file>: its initramfs.
 boot: boots them (not under Secure Boot).
 
-set: shows psboot/config, words read after the kernel command line on every start.
+set: shows the config in psboot's directory, words read after the kernel command line on every start.
 set <word>...: puts words in it for this boot: psboot's options (menu=, entry=, theme=, ui=, uefi=...; \
 psboot. is added) or kernel arguments for every entry (not under Secure Boot). A word replaces the one \
 with the same key.
 unset <key>...: takes words out of it for this boot.
-save: writes it to psboot/config on the disk it came from.
+save: writes it there.
 
 cd <dir>: the directory sh's commands run in.
 sh: leaves for a shell on the console; its exit comes back to the menu.
@@ -159,8 +159,8 @@ fn run() {
                 format!("{} taken out", if gone.is_empty() { "nothing".into() } else { gone.join(" ") })
             }
             "save" => match config::save() {
-                Ok(d) => format!("psboot/config on {}: {}", d.display(), config::words().join(" ")),
-                Err(e) => format!("cannot save psboot/config: {e}"),
+                Ok((f, d)) => format!("{} on {}: {}", f.display(), d.display(), config::words().join(" ")),
+                Err(e) => format!("cannot save the config: {e}"),
             },
             "help" => HELP.into(),
             "cd" => std::env::set_current_dir(if rest.is_empty() { "/" } else { rest })
@@ -199,7 +199,7 @@ fn set(words: &str) -> String {
         }
     }
     let now = config::words();
-    if now.is_empty() { "psboot/config is empty".into() } else { now.join("\n") }
+    if now.is_empty() { "the config is empty".into() } else { now.join("\n") }
 }
 
 /// What `cmd` writes, and how it ended if not well; stopped after 30 s.

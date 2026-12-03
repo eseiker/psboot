@@ -1,9 +1,9 @@
-//! Addons ([`psboot_addon`]): unpacked from every file system as the disks are scanned; the drivers of a
-//! feature are there when the initramfs or an addon names it.
+//! Addons ([`psboot_addon`]): unpacked from psboot's own directories ([`home`]) when the scan of the disks
+//! comes to them; the drivers of a feature are there when the initramfs or an addon names it.
 use crate::{Plugin, Root};
 use psboot_addon as addon;
-use psboot_core::{firmware, modules};
-use std::path::Path;
+use psboot_core::{firmware, home, modules};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct Addons {
@@ -27,8 +27,9 @@ impl Plugin for Addons {
         vec![]
     }
 
-    fn scanning(&self, _dev: &Path, root: &Path) {
-        if !addon::load(root).is_empty() {
+    fn scanning(&self, dev: &Path, root: &Path) {
+        let dirs: Vec<PathBuf> = home::on(dev, root).iter().map(|d| root.join(d)).collect();
+        if !addon::load(&dirs).is_empty() {
             self.new.store(true, Ordering::Relaxed);
         }
     }

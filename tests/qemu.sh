@@ -198,6 +198,11 @@ if [ -n "${OVMF_SB:-}" ]; then
             > "$W/root/boot/loader/entries/0-$k.conf"
     done
 fi
+# psboot/ on a file system that is not psboot's own: none of it is read.
+mkdir -p "$W/root/psboot/addons" "$W/root/psboot/themes/old"
+echo "file etc/psboot-test-old $W/final 644" | t cpio > "$W/root/psboot/addons/old.psb"
+cp "$HERE/../themes/classic/theme.toml" "$W/root/psboot/themes/old/"
+echo psboot-test.old=1 > "$W/root/psboot/config"
 truncate -s 96M "$W/root.img"
 mkfs.ext4 -q -L kroot -d "$W/root" "$W/root.img"
 
@@ -221,7 +226,8 @@ mmd -i "$W/esp.img" ::/EFI ::/EFI/Linux ::/EFI/bootc ::/loader ::/loader/entries
 mcopy -i "$W/esp.img" "$W/entry.efi" ::/EFI/bootc/entry.efi
 mcopy -i "$W/esp.img" "$W/type2.efi" ::/EFI/Linux/test.efi
 mcopy -i "$W/esp.img" "$W/bootc.conf" ::/loader/entries/bootc_psboottest-1-0.conf
-# Addons: one to unpack, one for another kernel to leave out.
+# Addons: one to unpack, one for another kernel to leave out. The runs QEMU starts name the ESP as psboot's
+# own file system (psboot.dir=).
 printf '%s\n' "dir etc 755" "dir etc/psboot 755" "dir etc/psboot/features 755" \
     "file etc/psboot/features/qemu $W/osrel 644" | t cpio | zstd -q > "$W/test.psb"
 echo "file lib/modules/0.0-other/x.ko $W/osrel 644" | t cpio > "$W/other.psb"
@@ -233,7 +239,6 @@ if [ -n "${OVMF_SB:-}" ]; then
         printf '%s\n' "dir usr 755" "dir usr/sbin 755" "file usr/sbin/psboot-test-$k $W/osrel 755" | t cpio > "$W/$k.psb"
     done
     cargo run -q --locked --manifest-path "$HERE/../Cargo.toml" -p psboot-build -- sign "$W/db.key" "$W/signed.psb" > /dev/null
-    mcopy -i "$W/esp.img" "$W/signed.psb" "$W/unsigned.psb" ::/psboot/addons/
     # And a UKI boots signed with such a key, not once its command line is changed. Their entries sort last.
     ukify build --efi-arch $EFI --linux "$W/root/boot/vmlinuz-own" --initrd "$W/final.img" --cmdline "console=$CON psboot-test=uki-own" \
         --secureboot-private-key "$W/db.key" --secureboot-certificate "$W/db.crt" --output "$W/own.efi" > /dev/null
@@ -276,34 +281,37 @@ if [ -n "${CRYPT:-}" ]; then
     $SUDO losetup -d "$loop"
 fi
 
-# psboot as a UKI on an ESP of its own, the firmware's default boot file;
-# with SB=1 signed with the test's key. On STUB when given, with two of
-# systemd-stub's addons, one signed (with SB) and one not.
+# psboot as a UKI on an ESP of its own (a GPT partition: the stub names it by its GUID), the firmware's
+# default boot file, an addon next to it and with SB=1 the two in psboot/addons; with SB=1 signed with the
+# test's key. On STUB when given, with two of systemd-stub's addons, one signed (with SB) and one not.
 uefi_disk() { # <kernel arguments>
-    local sign=()
+    local sign=() esp="$W/boot.img@@1M"
     [ -z "${SB:-}" ] || sign=(--secureboot-private-key "$W/db.key" --secureboot-certificate "$W/db.crt")
     ukify build --efi-arch $EFI ${STUB:+--stub "$STUB"} --linux "$PE" --initrd "$W/psboot.img" --cmdline "$1" "${sign[@]}" --output "$W/psboot.efi" > /dev/null
     rm -f "$W/boot.img"
-    truncate -s 160M "$W/boot.img"
-    mkfs.vfat -n PSBOOT "$W/boot.img" > /dev/null
-    mmd -i "$W/boot.img" ::/EFI ::/EFI/BOOT
+    truncate -s 162M "$W/boot.img"
+    printf 'label: gpt\nstart=2048, size=327680, type=uefi\n' | sfdisk -q "$W/boot.img"
+    mformat -i "$esp" -T 327680 -v PSBOOT ::
+    mmd -i "$esp" ::/EFI ::/EFI/BOOT ::/psboot ::/psboot/addons
+    mcopy -i "$esp" "$W/test.psb" ::/EFI/BOOT/boot.psb
+    [ -z "${SB:-}" ] || mcopy -i "$esp" "$W/signed.psb" "$W/unsigned.psb" ::/psboot/addons/
     if [ -n "${STUB:-}" ]; then
         local a=/usr/lib/systemd/boot/efi/addon$EFI.efi.stub
         ukify build --stub $a --cmdline psboot-test.addon=signed "${sign[@]}" --output "$W/a.addon.efi" > /dev/null
         ukify build --stub $a --cmdline psboot-test.addon=unsigned --output "$W/b.addon.efi" > /dev/null
-        mmd -i "$W/boot.img" ::/loader ::/loader/addons
-        mcopy -i "$W/boot.img" "$W/a.addon.efi" "$W/b.addon.efi" ::/loader/addons/
+        mmd -i "$esp" ::/loader ::/loader/addons
+        mcopy -i "$esp" "$W/a.addon.efi" "$W/b.addon.efi" ::/loader/addons/
     fi
     local g=6b6f6f74-0000-4000-8000-000000000001
     if [ "${SB:-}" = shim ]; then
         # Microsoft's keys start the distribution's shim, which starts psboot
         # by the test's key in its MOK list.
-        mcopy -i "$W/boot.img" "$SHIM" ::/EFI/BOOT/BOOTX64.EFI
-        mcopy -i "$W/boot.img" "$W/psboot.efi" ::/EFI/BOOT/grubx64.efi
+        mcopy -i "$esp" "$SHIM" ::/EFI/BOOT/BOOTX64.EFI
+        mcopy -i "$esp" "$W/psboot.efi" ::/EFI/BOOT/grubx64.efi
         virt-fw-vars -i "${OVMF%/*}/OVMF_VARS_4M.ms.fd" -o "$W/vars.fd" --add-mok $g "$W/db.crt" > /dev/null 2>&1
         return
     fi
-    mcopy -i "$W/boot.img" "$W/psboot.efi" "::/EFI/BOOT/$BOOTEFI"
+    mcopy -i "$esp" "$W/psboot.efi" "::/EFI/BOOT/$BOOTEFI"
     if [ -n "${SB:-}" ]; then
         virt-fw-vars -i "$(vars_in)" -o "$W/vars.fd" --set-pk $g "$W/db.crt" --add-kek $g "$W/db.crt" --add-db $g "$W/db.crt" \
             --sb > /dev/null 2>&1
@@ -447,6 +455,12 @@ addons() { # <name> <the end>
         { echo "$1: not '$2' from the addons"; grep -a "Command line:" "$OUT/$1.log"; exit 1; }
 }
 
+# Nothing from the root's psboot/: an addon, a theme, config.
+other() { # <name>
+    ! grep -aqE "psboot: addon old\.psb|psboot: themes: old|psboot-test\.old" "$OUT/$1.log" ||
+        { echo "$1: read what is not psboot's own"; grep -aE "psboot: (addon|themes)|psboot-test\.old" "$OUT/$1.log"; exit 1; }
+}
+
 signed() { # <name>
     grep -aqE "psboot: addon signed\.psb.?$" "$OUT/$1.log" && grep -aq "psboot: addon unsigned.psb left out" "$OUT/$1.log" ||
         { echo "$1: not only the signed addon"; grep -a "psboot: addon" "$OUT/$1.log"; exit 1; }
@@ -455,9 +469,10 @@ signed() { # <name>
 # arm64 (emulated: GitHub's arm runners have no KVM) only runs what differs
 # by architecture: a UKI's zboot kernel unpacked for kexec, and the pc and
 # board runs below.
-run uki "PSBOOT-QEMU-FINAL.*psboot-test=uki-entry" "psboot.root=LABEL=KESP"
+run uki "PSBOOT-QEMU-FINAL.*psboot-test=uki-entry" "psboot.root=LABEL=KESP psboot.dir=LABEL=KESP"
 grep -aq "psboot: addon test.psb" "$OUT/uki.log" && grep -aq "psboot: addon other.psb left out: its modules are for 0.0-other" "$OUT/uki.log" ||
     { echo "uki: addons"; grep -a "psboot: addon" "$OUT/uki.log"; exit 1; }
+other uki
 if [ "$ARCH" != aarch64 ]; then
     # C takes a command and shows its output; Esc goes back to the menu, which has no countdown then.
     KEYS=c STEPS='psboot: Command?:=uname,ret;psboot: $ uname:ret;psboot: Command?:esc;psboot: Command?:ret' \
@@ -468,7 +483,8 @@ if [ "$ARCH" != aarch64 ]; then
         run kms "PSBOOT-QEMU-FINAL psboot-test.first=1 .*psboot-test=final.* psboot-test.edited=1" \
         "psboot.root=LABEL=kroot psboot.ui=kms"
     # Any entry but the highlighted one; the theme from the ESP, whose tile it looks for.
-    POINT=1 run pointer "PSBOOT-QEMU-FINAL.*psboot-test=(own|unsigned|uki-entry|uki-type2)" "psboot.root=LABEL=kroot psboot.theme=classic"
+    POINT=1 run pointer "PSBOOT-QEMU-FINAL.*psboot-test=(own|unsigned|uki-entry|uki-type2)" \
+        "psboot.root=LABEL=kroot psboot.theme=classic psboot.dir=LABEL=KESP"
     grep -aq "psboot: themes: classic" "$OUT/pointer.log" || { echo "pointer: no theme from the ESP"; exit 1; }
     run uki-type2 "PSBOOT-QEMU-FINAL.*psboot-test=uki-type2" "psboot.root=LABEL=KESP psboot.entry=2"
     # Advanced (before the power icon), Browse files, the root, /boot, its kernel (after loader/ and final.img), its
@@ -496,6 +512,10 @@ if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ]; then
     # fb0 and KMS both find virtio-gpu's output unlit after it took over from the firmware's.
     FW=uefi run uefi "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
     addons uefi "psboot-test.addon=signed psboot-test.addon=unsigned"
+    # Its own is where the firmware started it from: not the ESP's psboot/, another disk's here.
+    grep -aq "psboot: addon boot.psb" "$OUT/uefi.log" && ! grep -aqE "psboot: (addon test\.psb|themes: classic)" "$OUT/uefi.log" ||
+        { echo "uefi: not the addon next to psboot.efi"; grep -aE "psboot: (addon|themes|its directory|no )" "$OUT/uefi.log"; exit 1; }
+    other uefi
     FW=uefi run uefi-kms "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.ui=kms"
     # The entry's kernel still has EFI runtime services after the kexec.
     grep -aE "^\[ +[0-9.]+\] efi: EFI v" "$OUT/uefi.log" | tail -1
@@ -585,7 +605,7 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
     SERIAL_KEYS+="set wait=1 psboot-test.config=1\\n|psboot: \$ set|save\\n|psboot: \$ save|"
     SERIAL_KEYS+="root LABEL=pcroot\\n|psboot: \$ root|linux /boot/vmlinuz console=$CON psboot-test=typed\\n|"
     SERIAL_KEYS+="psboot: \$ linux|initrd /boot/final.img\\n|psboot: \$ initrd|boot\\n"
-    FW=board run board "PSBOOT-QEMU-FINAL console=$CON psboot-test=typed" ""
+    FW=board run board "PSBOOT-QEMU-FINAL console=$CON psboot-test=typed" "psboot.dir=LABEL=pcroot:psboot"
     unset SERIAL_KEYS
     grep -aq "psboot: dropping to a shell" "$OUT/board.log" || { echo "board: no shell"; exit 1; }
     said board | grep -aq "psboot/config on .*: psboot.wait=1 psboot-test.config=1" ||
@@ -604,7 +624,7 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
     done
     "$BUSYBOX" httpd -f -p 127.0.0.1:8088 -h "$W/http" &
     NET=http://10.0.2.2:8088/entries.txt FW=board run net "PSBOOT-QEMU-FINAL.*psboot-test=net-2.* psboot-test.config=1" \
-        "psboot.root=net psboot.entry=net-2"
+        "psboot.root=net psboot.entry=net-2 psboot.dir=LABEL=pcroot:psboot"
     kill $!
     grep -aq "psboot: network: entries from http://10.0.2.2:8088/entries.txt" "$OUT/net.log" ||
         { echo "net: no entries from the network"; grep -a "psboot: \(addon\|network\)" "$OUT/net.log"; exit 1; }
