@@ -1,10 +1,19 @@
 //! SDP: the pad's records (client) and the host's (server).
-use super::sock::{accept, connect, listen, recv, send};
+use super::sock::{accept, connect, listen, recv, send, timeout};
 use super::trace::note;
 use std::io;
+use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 pub const PSM_SDP: u16 = 1;
+/// Lists in lists: a record's attributes have four or so.
+const DEPTH: usize = 16;
+/// What a peer's records may take: bytes, and requests to get them in parts.
+const RECORDS: usize = 1 << 16;
+const PARTS: u16 = 256;
+/// Connections the server holds at once.
+const CLIENTS: usize = 8;
 
 /// An SDP data element (Core spec, Vol 3 Part B 3).
 #[derive(Debug, PartialEq)]
@@ -18,6 +27,11 @@ pub enum De {
 }
 
 pub fn de(b: &[u8]) -> Option<(De, &[u8])> {
+    de_in(b, DEPTH)
+}
+
+/// The element at the start of `b` and what follows it; `depth` lists may nest in it.
+fn de_in(b: &[u8], depth: usize) -> Option<(De, &[u8])> {
     let (&h, rest) = b.split_first()?;
     let (kind, size) = (h >> 3, h & 7);
     let n = |k: usize| rest.get(..k).map(|x| x.iter().fold(0usize, |a, &v| a << 8 | v as usize));
@@ -36,7 +50,7 @@ pub fn de(b: &[u8]) -> Option<(De, &[u8])> {
         6 | 7 => {
             let (mut l, mut r) = (vec![], v);
             while !r.is_empty() {
-                let (x, next) = de(r)?;
+                let (x, next) = de_in(r, depth.checked_sub(1)?)?;
                 l.push(x);
                 r = next;
             }
@@ -66,10 +80,20 @@ pub fn uint(d: Option<&De>) -> u64 {
 /// Every attribute of the records with service class `uuid`.
 pub fn sdp(peer: [u8; 6], uuid: u16) -> io::Result<De> {
     let fd = connect(PSM_SDP, peer)?;
+    gather(uuid, |req| {
+        send(&fd, req)?;
+        let mut r = vec![0u8; 4096];
+        let n = recv(&fd, &mut r)?;
+        r.truncate(n);
+        Ok(r)
+    })
+}
+
+/// The same, from what `ask` gets for each request: the records come in parts, up to RECORDS bytes in PARTS parts.
+fn gather(uuid: u16, mut ask: impl FnMut(&[u8]) -> io::Result<Vec<u8>>) -> io::Result<De> {
     let bad = || io::Error::other("bad SDP response");
-    let (mut all, mut cont, mut tid) = (vec![], vec![0u8], 0u16);
-    loop {
-        tid += 1;
+    let (mut all, mut cont) = (vec![], vec![0u8]);
+    for tid in 1..=PARTS {
         let mut p = vec![0x35, 3, 0x19];
         p.extend(uuid.to_be_bytes());
         p.extend([0xff, 0xff, 0x35, 5, 0x0a, 0, 0, 0xff, 0xff]);
@@ -78,20 +102,20 @@ pub fn sdp(peer: [u8; 6], uuid: u16) -> io::Result<De> {
         req.extend(tid.to_be_bytes());
         req.extend((p.len() as u16).to_be_bytes());
         req.extend(p);
-        send(&fd, &req)?;
-        let mut r = vec![0u8; 4096];
-        let n = recv(&fd, &mut r)?;
-        r.truncate(n);
-        if r.first() != Some(&0x07) || n < 7 {
+        let r = ask(&req)?;
+        if r.first() != Some(&0x07) || r.len() < 7 {
             return Err(bad());
         }
         let count = u16::from_be_bytes([r[5], r[6]]) as usize;
         all.extend_from_slice(r.get(7..7 + count).ok_or_else(bad)?);
         cont = r.get(7 + count..).filter(|c| !c.is_empty() && c.len() == 1 + c[0] as usize).ok_or_else(bad)?.to_vec();
-        if cont == [0] {
+        if all.len() > RECORDS {
+            break;
+        } else if cont == [0] {
             return de(&all).map(|(d, _)| d).ok_or_else(bad);
         }
     }
+    Err(bad())
 }
 
 /// A data element sequence around `items`.
@@ -246,17 +270,31 @@ fn sdp_answer(req: &[u8]) -> Vec<u8> {
 }
 
 pub fn sdp_server() -> io::Result<()> {
-    let l = listen(PSM_SDP)?;
+    let l = listen(PSM_SDP, None)?;
+    // Each connection's thread holds a clone: the count is the connections open.
+    let open = Arc::new(());
     loop {
         let (c, _) = accept(&l)?;
-        thread::spawn(move || {
+        // Anyone in range gets here, with no pairing: a few at a time, each for half a minute.
+        if Arc::strong_count(&open) > CLIENTS {
+            continue;
+        }
+        timeout(&c, 10);
+        let (held, end) = (open.clone(), Instant::now() + Duration::from_secs(30));
+        let t = thread::Builder::new().spawn(move || {
+            let _held = held;
             let mut b = [0u8; 1024];
-            while let Ok(n) = recv(&c, &mut b) {
+            while Instant::now() < end
+                && let Ok(n) = recv(&c, &mut b)
+            {
                 if n == 0 || send(&c, &sdp_answer(&b[..n])).is_err() {
                     break;
                 }
             }
         });
+        if let Err(e) = t {
+            note(format!("SDP: {e}"));
+        }
     }
 }
 
@@ -279,6 +317,33 @@ mod tests {
         let Some(De::List(l)) = attr(&d, 0x0206) else { panic!() };
         assert_eq!(l[0], De::List(vec![De::Uint(0x22), De::Data(vec![5, 1, 9, 5])]));
         assert_eq!(attr(&d, 0x0202), None);
+    }
+
+    #[test]
+    fn sdp_bounds() {
+        // 20,000 lists, each in the one before.
+        let deep: Vec<u8> = (0..20_000u32).rev().flat_map(|i| [&[0x37][..], &(i * 5).to_be_bytes()].concat()).collect();
+        assert_eq!(de(&deep), None);
+        assert!(de(&deep[deep.len() - 5 * DEPTH..]).is_some());
+        // Records in two parts; then a peer that always has more.
+        let part = |data: &[u8], cont: &[u8]| {
+            [&[0x07, 0, 0, 0, 0][..], &(data.len() as u16).to_be_bytes(), data, cont].concat()
+        };
+        let mut parts = vec![part(&[9, 0, 0], &[0]), part(&[0x35, 3], &[1, 7])];
+        let d = gather(0x1124, |req| {
+            assert_eq!(req.ends_with(&[1, 7]), parts.len() == 1);
+            Ok(parts.pop().unwrap())
+        });
+        assert_eq!(d.unwrap(), De::List(vec![De::Uint(0)]));
+        for (size, asks) in [(0, PARTS as usize), (4000, RECORDS / 4000 + 1)] {
+            let mut asked = 0;
+            let more = gather(0x1124, |_| {
+                asked += 1;
+                Ok(part(&vec![0; size], &[1, 7]))
+            });
+            assert!(more.is_err());
+            assert_eq!(asked, asks);
+        }
     }
 
     #[test]
