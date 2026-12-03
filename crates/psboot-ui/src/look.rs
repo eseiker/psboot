@@ -7,6 +7,7 @@ use crate::icons::{self, Sprite};
 use crate::osk::{self, Osk};
 use crate::pad::Profile;
 use crate::theme::{Selection, Theme};
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
@@ -48,6 +49,8 @@ pub struct Cache {
     bg: Option<Arc<Canvas>>,
     /// Each item's icon, by its look's name, its size and whether it is grey.
     got: Vec<Option<Got>>,
+    /// A pad's buttons that are shapes, by name, size and colour.
+    buttons: HashMap<(String, usize, u32), Option<Sprite>>,
 }
 
 type Got = (String, usize, bool, Option<Sprite>);
@@ -67,6 +70,11 @@ impl Cache {
             self.got[i] = Some((it.look.name.clone(), size, it.off, sp));
         }
         self.got[i].as_ref().and_then(|g| g.3.as_ref())
+    }
+
+    fn button(&mut self, name: &str, size: usize, color: u32) -> Option<&Sprite> {
+        let made = || icons::decode(button_svg(name, color)?.as_bytes(), size);
+        self.buttons.entry((name.to_string(), size, color)).or_insert_with(made).as_ref()
     }
 
     /// The theme's background on `c`.
@@ -139,15 +147,20 @@ fn named(pad: Option<&Profile>, places: &str) -> String {
 }
 
 /// A pad's buttons that are shapes, by what a profile calls them.
-fn button_svg(name: &str, color: u32) -> Option<String> {
-    let shape = match name {
+fn shape(name: &str) -> Option<&'static str> {
+    Some(match name {
         "cross" => r#"<path d="M11 11l10 10M21 11L11 21" stroke-width="2.6"/>"#,
         "circle" => r#"<circle cx="16" cy="16" r="5.5" stroke-width="2.4"/>"#,
         "square" => r#"<rect x="11" y="11" width="10" height="10" stroke-width="2.4"/>"#,
         "triangle" => r#"<path d="M16 9.5l6.5 11h-13z" stroke-width="2.4" stroke-linejoin="round"/>"#,
         "dpad" => r#"<path d="M13 6h6v7h7v6h-7v7h-6v-7H6v-6h7z" fill="currentColor" stroke="none"/>"#,
         _ => return None,
-    };
+    })
+}
+
+/// One of them as a picture in `color`.
+fn button_svg(name: &str, color: u32) -> Option<String> {
+    let shape = shape(name)?;
     let ring = if name == "dpad" { "" } else { r#"<circle cx="16" cy="16" r="14" stroke-width="1.8"/>"# };
     Some(format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" color="#{color:06x}"><g fill="none" stroke="#{color:06x}">{ring}{shape}</g></svg>"##
@@ -155,13 +168,22 @@ fn button_svg(name: &str, color: u32) -> Option<String> {
 }
 
 /// A button at `x`, its middle at `y`; how wide it is. Drawn only with `c`.
-fn button_glyph(c: Option<&mut Canvas>, f: &mut Fonts, name: &str, x: f32, y: f32, size: f32, color: u32) -> f32 {
+fn button_glyph(
+    c: Option<&mut Canvas>,
+    f: &mut Fonts,
+    cache: &mut Cache,
+    name: &str,
+    x: f32,
+    y: f32,
+    size: f32,
+    color: u32,
+) -> f32 {
     if name.is_empty() {
         return 0.0;
     }
-    if let Some(svg) = button_svg(name, color) {
-        if let Some((c, sp)) = c.zip(icons::decode(svg.as_bytes(), size as usize)) {
-            c.sprite(&sp, x.round() as i64, (y - size / 2.0).round() as i64);
+    if shape(name).is_some() {
+        if let Some((c, sp)) = c.zip(cache.button(name, size as usize, color)) {
+            c.sprite(sp, x.round() as i64, (y - size / 2.0).round() as i64);
         }
         return size;
     }
@@ -176,18 +198,19 @@ fn button_glyph(c: Option<&mut Canvas>, f: &mut Fonts, name: &str, x: f32, y: f3
 }
 
 /// The hints along the bottom, centred on `mid`, their baseline at `y`.
-fn hints(c: &mut Canvas, f: &mut Fonts, t: &Theme, pad: Option<&Profile>, mid: f32, y: f32, s: f32, hints: &[Hint]) {
+fn hints(c: &mut Canvas, f: &mut Fonts, cache: &mut Cache, t: &Theme, mid: f32, y: f32, s: f32, hints: &[Hint]) {
     let (size, fs, gap) = (30.0 * s, 22.0 * s, 10.0 * s);
     // One with neither a button nor a key is for a pad that is not there.
+    let pad = cache.pad.as_ref();
     let hints: Vec<_> =
         hints.iter().map(|h| (named(pad, h.0), h.1, h.2)).filter(|h| !(h.0.is_empty() && h.1.is_empty())).collect();
-    let draw = |mut c: Option<&mut Canvas>, f: &mut Fonts, x0: f32| {
+    let mut draw = |mut c: Option<&mut Canvas>, f: &mut Fonts, x0: f32| {
         let mut x = x0;
         for (i, (pad, key, what)) in hints.iter().enumerate() {
             if i > 0 {
                 x += 40.0 * s;
             }
-            let g = button_glyph(c.as_deref_mut(), f, pad, x, y - fs * 0.36, size, t.dim);
+            let g = button_glyph(c.as_deref_mut(), f, cache, pad, x, y - fs * 0.36, size, t.dim);
             x += g + if g > 0.0 { gap } else { 0.0 };
             for (text, bold) in [(*key, true), (*what, false)].into_iter().filter(|p| !p.0.is_empty()) {
                 if let Some(c) = c.as_deref_mut() {
@@ -258,7 +281,7 @@ pub fn frame(
     } else {
         &[("dpad", "← →", "choose"), ("south", "Enter", "start"), ("west", "C", "commands")]
     };
-    hints(c, f, t, cache.pad.as_ref(), mid, foot, s, keys);
+    hints(c, f, cache, t, mid, foot, s, keys);
     // The picked entry in full: its name in the row may be cut short.
     let detail = foot - 64.0 * s;
     if let Some(it) = items.get(sel) {
@@ -465,7 +488,7 @@ pub fn page(
     centre(c, f, true, 34.0 * s, mid, 80.0 * s, t.text, title, bw);
     centre(c, f, true, 26.0 * s, mid, 130.0 * s, t.dim, head, bw);
     let foot = c.h as f32 - 48.0 * s;
-    hints(c, f, t, cache.pad.as_ref(), mid, foot, s, keys);
+    hints(c, f, cache, t, mid, foot, s, keys);
     let (size, line, top) = (24.0 * s, 34.0 * s, 190.0 * s);
     let rows = wrap(f, size, text, bw);
     let per = (((foot - 60.0 * s - top) / line) as usize).max(1);
@@ -551,7 +574,7 @@ pub fn console(
     cache.background(c, t);
     centre(c, f, true, 30.0 * s, mid, 70.0 * s, t.text, title, bw);
     let foot = c.h as f32 - 48.0 * s;
-    hints(c, f, t, cache.pad.as_ref(), mid, foot, s, keys);
+    hints(c, f, cache, t, mid, foot, s, keys);
     // From the bottom: the keyboard, the field over it, the rows in what is left.
     let unit = (bw / osk::WIDTH).min(64.0 * s);
     let keys_top = foot - 56.0 * s - if osk.is_some() { osk::HEIGHT as f32 * unit } else { 0.0 };
@@ -598,7 +621,7 @@ pub fn entry(
     centre(c, f, true, 34.0 * s, mid, 80.0 * s, t.text, title, bw);
     centre(c, f, false, 26.0 * s, mid, 128.0 * s, t.dim, head, bw);
     let foot = c.h as f32 - 48.0 * s;
-    hints(c, f, t, cache.pad.as_ref(), mid, foot, s, keys);
+    hints(c, f, cache, t, mid, foot, s, keys);
     // From the bottom: the keyboard, the note over it, the lines in what is left.
     let unit = (bw / osk::WIDTH).min(64.0 * s);
     let keys_top = foot - 56.0 * s - if osk.is_some() { osk::HEIGHT as f32 * unit } else { 0.0 };
@@ -643,7 +666,7 @@ pub fn prompt(
     cache.background(c, t);
     centre(c, f, true, 34.0 * s, mid, top, t.text, title, bw);
     centre(c, f, false, 28.0 * s, mid, top + 70.0 * s, t.text, label, bw);
-    hints(c, f, t, cache.pad.as_ref(), mid, c.h as f32 - 48.0 * s, s, keys);
+    hints(c, f, cache, t, mid, c.h as f32 - 48.0 * s, s, keys);
     let Some((typed, at)) = typed else {
         for (i, l) in note.lines().enumerate() {
             centre(c, f, false, 24.0 * s, mid, top + (130.0 + 36.0 * i as f32) * s, t.dim, l, bw);
@@ -661,7 +684,7 @@ pub fn prompt(
 fn keyboard(
     c: &mut Canvas,
     f: &mut Fonts,
-    cache: &Cache,
+    cache: &mut Cache,
     t: &Theme,
     osk: &Osk,
     y0: f32,
@@ -692,10 +715,10 @@ fn keyboard(
                 osk::Press::Char(_) => "",
             };
             let pad = &named(cache.pad.as_ref(), pad);
-            let (lw, gw) = (f.width(on, size, &k.label), button_glyph(None, f, pad, 0.0, 0.0, kh * 0.45, t.dim));
+            let (lw, gw) = (f.width(on, size, &k.label), button_glyph(None, f, cache, pad, 0.0, 0.0, kh * 0.45, t.dim));
             let lx = kx + (kw - lw - if gw > 0.0 { gw + 10.0 * s } else { 0.0 }) / 2.0;
             f.text(c, on, size, lx, ky + kh / 2.0 + size * 0.36, t.text, &k.label);
-            button_glyph(Some(c), f, pad, lx + lw + 10.0 * s, ky + kh / 2.0, kh * 0.45, t.dim);
+            button_glyph(Some(c), f, cache, pad, lx + lw + 10.0 * s, ky + kh / 2.0, kh * 0.45, t.dim);
             (kx, ky, kw, kh)
         })
         .collect()
@@ -716,6 +739,23 @@ mod tests {
         assert_eq!(l.step(0, true), l.cells.iter().position(|c| c.unwrap().1 > ys[0]).unwrap());
         let many = layout(1920.0, 150.0, 80, 80.0, 900.0, 79);
         assert!(many.cells[79].is_some() && many.cells[0].is_none());
+    }
+
+    #[test]
+    fn buttons() {
+        let (mut c, mut f, mut cache) = (Canvas::new(200, 60), Fonts::new(), Cache::default());
+        // Measured and drawn frame after frame, a shape is made once.
+        for _ in 0..3 {
+            assert_eq!(button_glyph(None, &mut f, &mut cache, "cross", 0.0, 0.0, 30.0, 0xffffff), 30.0);
+            assert_eq!(button_glyph(Some(&mut c), &mut f, &mut cache, "cross", 4.0, 30.0, 30.0, 0xffffff), 30.0);
+        }
+        assert_eq!(cache.buttons.len(), 1);
+        assert_eq!(c.px.iter().any(|&p| p != 0), cfg!(feature = "svg"));
+        // Another size or colour is another picture; a name on a pill is none.
+        button_glyph(Some(&mut c), &mut f, &mut cache, "cross", 50.0, 30.0, 20.0, 0xffffff);
+        button_glyph(Some(&mut c), &mut f, &mut cache, "cross", 90.0, 30.0, 20.0, 0xa3a9b3);
+        assert!(button_glyph(Some(&mut c), &mut f, &mut cache, "L1", 130.0, 30.0, 30.0, 0xffffff) > 30.0);
+        assert_eq!(cache.buttons.len(), 3);
     }
 
     #[test]
