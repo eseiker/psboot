@@ -170,10 +170,15 @@ DEFAULT, IPAPPEND 2) are the root's entries. It asks as a PXE client of
 architecture 0 on x86 and 11 on ARM64 with user class `psboot`, so a server
 can give psboot a list instead.
 
+The Network item is there whenever psboot has an address, with or without
+entries, and its last item, Other, asks for an address: the URL of such a
+list or of a unified kernel image, which is fetched whole. Any other text
+(an image's name, say) is for a plugin that takes it.
+
 Nothing checks what DHCP, TFTP and http:// bring, so such an entry has a
 warning on its icon, and picked in the menu it boots only after one more
-yes. An entry is trusted when `psboot.url=` names an https:// server, when
-a host boots it itself (`psboot.handoff=`: a browser's page is its network,
+yes. An entry is trusted when `psboot.url=` or the address typed in Other
+names an https:// server, when a host boots it itself (`psboot.handoff=`: a browser's page is its network,
 too), or under Secure Boot when it is a unified kernel image, which is
 checked whole; of any other entry Secure Boot checks the kernel's signature
 and nothing else. What `psboot.root=net` boots by itself, after the countdown or without

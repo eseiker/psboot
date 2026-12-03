@@ -53,10 +53,17 @@ pub enum Place {
     Corner,
     /// Behind the power icon.
     Power,
+    /// In the Network menu, after its entries.
+    Network,
 }
 
-const PLACES: [(Place, &str); 4] =
-    [(Place::Entries, "entries"), (Place::Advanced, "advanced"), (Place::Corner, "corner"), (Place::Power, "power")];
+const PLACES: [(Place, &str); 5] = [
+    (Place::Entries, "entries"),
+    (Place::Advanced, "advanced"),
+    (Place::Corner, "corner"),
+    (Place::Power, "power"),
+    (Place::Network, "network"),
+];
 
 impl Place {
     fn name(self) -> &'static str {
@@ -138,6 +145,11 @@ pub trait Plugin: Sync {
     fn get(&self, _url: &str, _to: &str, _max: u64) -> Option<Result<u64, String>> {
         None
     }
+    /// An address typed in the Network menu that is no http://, https:// or tftp:// URL (an image's name,
+    /// say): None when it does not take such a one, else as [`Plugin::picked`], and it may show what it needs to.
+    fn address(&self, _text: &str) -> Option<Picked> {
+        None
+    }
 }
 
 /// psboot calling a hook.
@@ -155,6 +167,7 @@ pub enum Hook {
     Stop,
     Thread(String),
     Get { url: String, to: String, max: u64 },
+    Address(String),
 }
 
 /// A hook's answer.
@@ -355,6 +368,7 @@ impl Hook {
             Hook::Get { url, to, max } => {
                 fields(&[("get", fields(&[("url", q(url)), ("to", q(to)), ("max", max.to_string())]))])
             }
+            Hook::Address(t) => fields(&[("address", q(t))]),
         }
     }
 
@@ -380,6 +394,7 @@ impl Hook {
             "stop" => Hook::Stop,
             "thread" => Hook::Thread(text()),
             "get" => Hook::Get { url: str_of(v, "url"), to: str_of(v, "to"), max: v.num("max").unwrap_or(0.0) as u64 },
+            "address" => Hook::Address(text()),
             _ => return None,
         })
     }
@@ -412,6 +427,14 @@ impl Hook {
                     None => Answer::Done,
                     Some(Ok(n)) => Answer::Size(n),
                     Some(Err(e)) => Answer::Error(e),
+                };
+            }
+            Hook::Address(t) => {
+                return match p.address(&t) {
+                    None => Answer::Done,
+                    Some(Picked::Nothing) => Answer::Roots(vec![]),
+                    Some(Picked::Roots(r)) => Answer::Roots(r),
+                    Some(Picked::Rescan) => Answer::Rescan,
                 };
             }
         }
@@ -838,6 +861,8 @@ mod tests {
             Hook::Stop,
             Hook::Thread("t".into()),
             Hook::Get { url: "https://a/b".into(), to: "/run/x".into(), max: 1 << 40 },
+            Hook::Items(Place::Network),
+            Hook::Address("quay.io/fedora/fedora-bootc:43".into()),
         ];
         for h in hooks {
             assert_eq!(Hook::parse(&h.line()), Some(h));

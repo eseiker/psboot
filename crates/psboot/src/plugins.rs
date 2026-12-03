@@ -183,6 +183,16 @@ impl crate::Plugin for Files {
         }
     }
 
+    fn address(&self, text: &str) -> Option<Picked> {
+        let n = PLUGINS.lock().unwrap().len();
+        (0..n).find_map(|k| match call(k, true, Hook::Address(text.into())) {
+            Answer::Roots(r) if r.is_empty() => Some(Picked::Nothing),
+            Answer::Roots(r) => Some(Picked::Roots(roots(Answer::Roots(r)))),
+            Answer::Rescan => Some(Picked::Rescan),
+            _ => None,
+        })
+    }
+
     fn prepare(&self, b: &mut Boot) {
         let n = PLUGINS.lock().unwrap().len();
         for k in 0..n {
@@ -300,6 +310,7 @@ fn abi_place(p: Place) -> abi::Place {
         Place::Advanced => abi::Place::Advanced,
         Place::Corner => abi::Place::Corner,
         Place::Power => abi::Place::Power,
+        Place::Network => abi::Place::Network,
     }
 }
 

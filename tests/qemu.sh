@@ -671,19 +671,21 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
     mkdir -p "$W/http/loader/entries"
     cp "$VMLINUZ" "$W/http/vmlinuz"
     cp "$W/final.img" "$W/http/final.img"
-    for v in 1 2; do
+    for v in 1 2 3; do
         printf '%s\n' "title Network entry $v" "linux /vmlinuz" "initrd /final.img" "options console=$CON psboot-test=net-$v" \
             > "$W/http/loader/entries/net-$v.conf"
-        echo "loader/entries/net-$v.conf" >> "$W/http/entries.txt"
     done
+    printf '%s\n' loader/entries/net-1.conf loader/entries/net-2.conf > "$W/http/entries.txt"
+    echo loader/entries/net-3.conf > "$W/http/other.txt"
     "$BUSYBOX" httpd -f -p 127.0.0.1:8088 -h "$W/http" &
     NET=http://10.0.2.2:8088/entries.txt FW=board run net "PSBOOT-QEMU-FINAL.*psboot-test=net-2.* psboot-test.config=1" \
         "psboot.root=net psboot.entry=net-2 psboot.dir=LABEL=pcroot:psboot"
     # In the menu its entries are behind Network, where the countdown is with psboot.root=net. Nothing checks HTTP:
-    # the second one (net-1) asks first, Esc goes back to the menu with Network picked, and the first boots once
-    # agreed to.
-    SERIAL_KEYS="\\x1b[B\\r|Boot Network entry 1?|\\x1b|Arrows:|\\r|Network: 2 entries|\\r|Boot Network entry 2?|\\r"
-    NET=http://10.0.2.2:8088/entries.txt FW=board run net-menu "PSBOOT-QEMU-FINAL.*psboot-test=net-2" \
+    # the second one (net-1) asks first, and Esc goes back to the menu with Network picked. There the last item,
+    # Other, takes the address of another list, whose entry is after the two and boots once agreed to.
+    SERIAL_KEYS="\\x1b[B\\r|Boot Network entry 1?|\\x1b|Arrows:|\\r|Network: 2 entries|\\x1b[F\\r|Address:|"
+    SERIAL_KEYS+="http://10.0.2.2:8088/other.txt\\n|Network: 3 entries|\\x1b[B\\x1b[B\\r|Boot Network entry 3?|\\r"
+    NET=http://10.0.2.2:8088/entries.txt FW=board run net-menu "PSBOOT-QEMU-FINAL.*psboot-test=net-3" \
         "psboot.root=net psboot.dir=LABEL=pcroot:psboot"
     unset SERIAL_KEYS
     kill $!
