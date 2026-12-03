@@ -112,7 +112,7 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm qemu-efi-aarch64 busybox-static e2fsprogs \
             btrfs-progs zstd kmod cpio systemd-ukify systemd-boot-efi dosfstools mtools fdisk podman libnl-3-dev libnl-genl-3-dev \
-            libssl-dev libzstd-dev zlib1g-dev pkg-config build-essential bison flex bc libelf-dev >/dev/null
+            libssl-dev libzstd-dev zlib1g-dev pkg-config build-essential bison flex bc libelf-dev libgnutls28-dev uuid-dev >/dev/null
           command -v cargo || { curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal && echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; }
           mkdir -p work/fedora/usr/lib
           sudo podman pull -q quay.io/fedora/fedora-bootc:45
@@ -135,12 +135,14 @@ jobs:
           export PSBOOT_FILES=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_files.so WPA_SUPPLICANT=work/hostap/wpa_supplicant STUB=stub/target/aarch64-unknown-uefi/release/psboot-stub.efi
           rustup target add aarch64-unknown-uefi
           cargo build -q --locked --release --manifest-path stub/Cargo.toml --target aarch64-unknown-uefi
+          sh uefi/build.sh work/uboot-shim aarch64
           NAME=psboot-aarch64-minimal cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
           WITH=bt,net,wifi cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
           cp work/psboot-kernel/lib/modules/*/config work/psboot/psboot-aarch64.config
-      - name: psboot boots entries (Fedora's zboot kernel) through its menu, UKIs from an ESP; started by UEFI; PC, board
+      - name: psboot boots entries (Fedora's zboot kernel) through its menu, UKIs from an ESP; started by UEFI; PC, board, board through U-Boot
         run: |
-          OVMF=/usr/share/AAVMF/AAVMF_CODE.fd PSBOOT_OUT=work/psboot \
+          OVMF=/usr/share/AAVMF/AAVMF_CODE.fd PSBOOT_OUT=work/psboot UBOOT_SHIM=work/uboot-shim \
+            STUB=stub/target/aarch64-unknown-uefi/release/psboot-stub.efi \
             bash tests/qemu.sh target/aarch64-unknown-linux-gnu/release/psboot work/fedora work/shots
       - uses: actions/upload-artifact@v4
         if: always()

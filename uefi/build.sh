@@ -1,11 +1,18 @@
 #!/bin/sh
-# build.sh <out>: uboot-shim, U-Boot (coreboot64 payload, UEFI) behind a
+# build.sh <out> [aarch64]: uboot-shim, U-Boot (coreboot64 payload, UEFI) behind a
 # bzImage header, so anything that boots a Linux kernel on x86_64 boots it.
+# aarch64: U-Boot alone (board/psboot/arm64 from u-boot.patch), itself an arm64
+# Linux Image that runs on the DeviceTree its firmware gives and boots the initrd.
 # UBOOT=<U-Boot tree> uses that tree as it is; else U-Boot at u-boot.rev,
 # with u-boot.patch, is fetched into a temporary directory. PS5=1 builds
 # for the PS5 (src/ps5.rs). Needs Rust's x86_64-unknown-none target.
 set -eu
 out=$(realpath "$1")
+cfg=psboot cross=
+if [ "${2:-x86_64}" = aarch64 ]; then
+  cfg=psboot_arm64
+  [ "$(uname -m)" = aarch64 ] || cross=aarch64-linux-gnu-
+fi
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -15,9 +22,13 @@ if [ -z "${UBOOT:-}" ]; then
   git -C "$UBOOT" fetch -q --depth 1 https://github.com/u-boot/u-boot "$(cat "$here/u-boot.rev")"
   git -C "$UBOOT" checkout -q FETCH_HEAD
   git -C "$UBOOT" apply "$here/u-boot.patch"
-  cp "$here/psboot_defconfig" "$UBOOT/configs/"
-  make -s -C "$UBOOT" psboot_defconfig
-  make -s -C "$UBOOT" -j"$(nproc)" u-boot.bin
+  cp "$here/${cfg}_defconfig" "$UBOOT/configs/"
+  make -s -C "$UBOOT" ${cross:+CROSS_COMPILE=$cross} "${cfg}_defconfig"
+  make -s -C "$UBOOT" ${cross:+CROSS_COMPILE=$cross} -j"$(nproc)" u-boot.bin
+fi
+if [ "$cfg" = psboot_arm64 ]; then
+  cp "$UBOOT/u-boot.bin" "$out"
+  exit
 fi
 UBOOT_BIN=$(realpath "$UBOOT/u-boot.bin") cargo build -q --release --locked --target x86_64-unknown-none \
   --manifest-path "$here/Cargo.toml" --target-dir "$work/target" ${PS5:+--features ps5}

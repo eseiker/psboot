@@ -247,6 +247,15 @@ partition (GPT; on an MBR disk, the gap before the first partition) and its
 boot code, the shim's first 440 bytes, to the MBR. The shim reads the rest of
 itself through the BIOS, and U-Boot boots the ESP's `EFI/BOOT/BOOTX64.EFI`
 (psboot.efi) with those arguments.
+An arm64 board whose firmware boots a Linux kernel (a Raspberry Pi's, a
+vendor U-Boot's extlinux.conf, ...) gets `uefi/build.sh <out> aarch64`: U-Boot
+as an arm64 kernel Image, for no board in particular, that runs on the
+DeviceTree the firmware gives it and boots its initrd, psboot.efi, through
+its UEFI with the firmware's kernel arguments. On a Raspberry Pi 4 or 5,
+config.txt: `kernel=uboot-shim-aa64` and `initramfs psboot.efi followkernel`.
+Where the CPUs wait on a spin table (no PSCI), which Linux cannot hand back
+for a kexec, psboot-stub adds `nr_cpus=1`: psboot runs on one CPU and the
+next kernel starts the rest.
 A root's `boot/psboot/once` holds arguments for the next boot only, for when
 the boot loader's command line is out of the OS's reach. Its words come after
 psboot/config's, for this boot: psboot's (`psboot.`, or the platform's prefix,
