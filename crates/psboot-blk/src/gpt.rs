@@ -59,7 +59,9 @@ pub struct Entry {
 /// Where a header says its entries are: their LBA, how many, the size of one.
 fn header(h: &[u8]) -> Option<(u64, usize, usize)> {
     let there = h.len() >= 92 && &h[..8] == SIGNATURE;
-    there.then(|| (le(h, 72, 8), le(h, 80, 4).min(256) as usize, le(h, 84, 4) as usize)).filter(|h| h.2 >= 128)
+    there
+        .then(|| (le(h, 72, 8), le(h, 80, 4).min(256) as usize, le(h, 84, 4) as usize))
+        .filter(|h| (128..=4096).contains(&h.2))
 }
 
 fn used(entries: &[u8], size: usize) -> Vec<Entry> {
@@ -97,7 +99,7 @@ pub fn table_at(f: &File, lba: u64, sector: u64) -> Option<Vec<Entry>> {
     f.read_exact_at(&mut h, lba * sector).ok()?;
     let (at, n, size) = header(&h)?;
     let mut e = vec![0; (n * size).next_multiple_of(sector as usize)];
-    f.read_exact_at(&mut e, at * sector).ok()?;
+    f.read_exact_at(&mut e, at.checked_mul(sector)?).ok()?;
     Some(used(&e[..n * size], size))
 }
 
@@ -149,6 +151,10 @@ mod tests {
         }
         assert!(in_image(&start[..1024]).is_none());
         assert!(in_image(&[0; 4096]).is_none());
+        let mut h = start[512..1024].to_vec();
+        assert_eq!(header(&h).map(|h| (h.1, h.2)), Some((128, 128)));
+        put(&mut h, 84, 0xffff_ffff, 4);
+        assert!(header(&h).is_none());
         let _ = std::fs::remove_file(&img);
     }
 }
