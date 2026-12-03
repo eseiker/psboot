@@ -37,7 +37,6 @@ static STATUS: Mutex<String> = Mutex::new(String::new());
 static PEERS: Mutex<Vec<[u8; 6]>> = Mutex::new(vec![]);
 /// Pads connected now.
 static PADS: Mutex<Vec<[u8; 6]>> = Mutex::new(vec![]);
-static READY: AtomicBool = AtomicBool::new(false);
 
 /// For the menu: what Bluetooth is doing.
 pub fn status() -> String {
@@ -75,11 +74,6 @@ pub fn start<F: Fn() -> Vec<String> + Send + Copy + 'static>(keys: Vec<Key>, loa
             fail(format!("{e}"));
         }
     });
-}
-
-/// Whether the adapter is up.
-pub fn ready() -> bool {
-    READY.load(Ordering::Relaxed)
 }
 
 /// How many pads are connected.
@@ -201,7 +195,6 @@ fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
     }
     m.cmd(0x0007, index, &[1])?; // Connectable
     m.cmd(0x0005, index, &[1])?; // Powered
-    READY.store(true, Ordering::Relaxed);
     let a = address(&m, index).map_or("?".into(), show);
     let paired: Vec<String> = keys.iter().map(|k| show(k.peer)).collect();
     set(match paired.is_empty() {

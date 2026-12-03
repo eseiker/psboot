@@ -1,38 +1,24 @@
 #!/bin/bash
-# The psboot binary as a boot loader in QEMU: its menu as a picture on a
-# virtio GPU (fb0, then KMS), then a kexec into a BLS entry whose initrd
-# only says it got there; then the same from an ESP with unified kernel
-# images (a type 1 entry with `uki`, and one in EFI/Linux). Screenshots of
-# the menu land in <out>. BOOTC_DISK=<disk image> also boots that (bootc's
-# composefs backend with systemd-boot, from tests/bootc-composefs.sh) to
-# its root, and powers it off there. OVMF=<OVMF_CODE.fd> adds runs where
-# the firmware starts psboot as a UKI from an ESP, as on a UEFI PC.
-# SYSLINUX=<dir with mbr/mbr.bin> adds one where SeaBIOS starts it through
-# SYSLINUX from an MBR disk, as on a BIOS PC. CRYPT=1 adds a disk with LUKS2
-# and LVM in it (made with sudo); the passphrase is typed on the menu's
-# screen. OVMF_SB=<OVMF_CODE secboot.fd> adds Secure Boot runs, with a key
-# of its own enrolled: psboot's UKI and one entry signed with it, one not;
-# SHIM=<shimx64.efi> one more with that key in shim's MOK list. The
-# pointer run picks an entry with a click of QEMU's virtio tablet, in the
-# classic theme from the ESP.
-# PSBOOT_OUT=<psboot-build's out> adds two with its files, each picking
-# the second entry of a root on btrfs on NVMe, with drivers psboot loads
-# itself and the Bluetooth addon on that root: "pc", where OVMF starts the UKI with its arguments as load options
-# (as efibootmgr --unicode gives them), keys on a USB keyboard; "board", its
-# kernel and minimal initrd (psboot-<arch>-minimal.initrd when there is one) started without UEFI (on arm64 with a device tree, as
-# U-Boot would), no screen, the menu and keys on the serial console; and
-# "net", the same with entries, kernel and initrd from an HTTP server named
-# by DHCP's boot file, the wired drivers from an addon on the disk.
-# HOSTAP=<build/hostap.sh's out> adds a network boot over Wi-Fi (mac80211_hwsim, hostapd, WPA3).
-# UBOOT_SHIM=<uefi/build.sh's out> adds one through U-Boot's UEFI, psboot started without any; with PSBOOT_OUT,
-# a BIOS PC's disk whose MBR starts the shim. On arm64 (uefi/build.sh <out> aarch64), QEMU starts the shim as
-# a kernel with psboot's UKI as its initrd, as a board's firmware would.
-# PSBOOT_FILES=<libpsboot_files.so> adds the plugin to the initrd and a run that boots the root's kernel from the
-# Advanced menu's file browser.
-# STUB=<psboot-stub.efi> builds psboot's UKIs on it; through U-Boot, one with a cpio appended, which it takes as more of its initrd.
-# On arm64 (ARCH=aarch64, default: this machine's) OVMF is AAVMF; no BIOS, Secure Boot or LUKS runs.
+# psboot as a boot loader in QEMU: its menu on a virtio GPU (fb0, then KMS), then a kexec into a BLS entry whose
+# initrd only says it got there; then the same from an ESP with unified kernel images. Screenshots land in <out>.
 # Usage: tests/qemu.sh <psboot, static> <dir with boot/vmlinuz-* or (usr/)lib/modules/*/vmlinuz, and the modules> <out>
-# KVM=1 uses /dev/kvm.
+# More runs, by what is set:
+#   ARCH=aarch64                       default: this machine's. OVMF is AAVMF; no BIOS, Secure Boot or LUKS runs
+#   KVM=1                              /dev/kvm
+#   OVMF=<OVMF_CODE.fd>                the firmware starts psboot as a UKI from an ESP; a tablet's click picks an entry
+#   OVMF_SB=<OVMF_CODE secboot.fd>     Secure Boot, a key of its own enrolled: psboot's UKI and one entry signed, one not
+#   SHIM=<shimx64.efi>                 the same through shim, that key in its MOK list
+#   SYSLINUX=<dir with mbr/mbr.bin>    SeaBIOS starts it through SYSLINUX from an MBR disk
+#   CRYPT=1                            a root on LVM in LUKS2 (made with sudo), the passphrase typed on the menu
+#   BOOTC_DISK=<disk image>            tests/bootc-composefs.sh's, booted to its root
+#   PSBOOT_OUT=<psboot-build's out>    its files, a root on btrfs on NVMe, drivers psboot loads itself: "pc" (OVMF starts
+#                                      the UKI, arguments as load options, a USB keyboard), "board" (kernel and minimal
+#                                      initrd without UEFI, on the serial console), "net" (entries, kernel and initrd
+#                                      from an HTTP server named by DHCP's boot file)
+#   HOSTAP=<build/hostap.sh's out>     network boot over Wi-Fi (mac80211_hwsim, hostapd, WPA3)
+#   UBOOT_SHIM=<uefi/build.sh's out>   through U-Boot's UEFI; with PSBOOT_OUT, a BIOS PC's disk whose MBR starts the shim
+#   PSBOOT_FILES=<libpsboot_files.so>  boots the root's kernel from the Advanced menu's file browser
+#   STUB=<psboot-stub.efi>             psboot's UKIs on it; through U-Boot, one with a cpio appended
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -520,7 +506,7 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
     # U-Boot first, psboot as its EFI application, given as the shim's initrd (as a
     # loader with no UEFI would start them): psboot boots the entry itself, which
     # keeps U-Boot's UEFI. The kernel with its initramfs after it, then a UKI
-    # (psboot-stub: with the uefi addon in front, as the PS5 loader puts its cpio).
+    # (psboot-stub: with the uefi addon in front, as a loader that appends its cpio does).
     wrap() { # <name> <initrd>
         KERNEL="$UBOOT_SHIM" INITRD="$2" run "$1" "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
         [ "$(grep -acE "efi: EFI v.* by Das U-Boot" "$OUT/$1.log")" -ge 2 ] && ! grep -aq "booting through UEFI" "$OUT/$1.log" &&
