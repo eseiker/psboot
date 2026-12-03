@@ -107,7 +107,7 @@ pub fn split_of(f: &mut (impl Read + Seek), dir: &Path) -> io::Result<(PathBuf, 
         let Some(x) = find(&s, name) else { return Ok(false) };
         f.seek(SeekFrom::Start(x.at))?;
         let n = io::copy(&mut f.by_ref().take(x.len), &mut File::create(to)?)?;
-        if n != x.len { Err(bad("section past the end of the file")) } else { Ok(true) }
+        if n == x.len { Ok(true) } else { Err(bad("section past the end of the file")) }
     };
     if !copy(".linux", &kernel)? {
         return Err(bad("no .linux"));
@@ -131,13 +131,13 @@ pub fn build(stub: &[u8], parts: &[(&str, &[u8])]) -> io::Result<Vec<u8>> {
     if table + (count + parts.len()) * 40 > headers || field(opt + 144)? != 0 {
         return Err(bad("no room in the stub's headers, or the stub is signed"));
     }
-    let mut out = stub.to_vec();
+    let sections = u16::try_from(count + parts.len()).map_err(|_| bad("too many sections"))?;
     let (mut va, mut raw) = (0, 0);
     for s in (0..count).map(|i| table + i * 40) {
         va = va.max(field(s + 12)? + field(s + 8)?);
         raw = raw.max(field(s + 20)? + field(s + 16)?);
     }
-    out.truncate(raw.max(headers));
+    let mut out = stub.get(..raw.max(headers)).ok_or_else(|| bad("stub shorter than its headers say"))?.to_vec();
     for (i, (name, data)) in parts.iter().enumerate() {
         let s = table + (count + i) * 40;
         va = va.next_multiple_of(salign);
@@ -153,7 +153,7 @@ pub fn build(stub: &[u8], parts: &[(&str, &[u8])]) -> io::Result<Vec<u8>> {
         out.resize(at + size, 0);
         va += data.len();
     }
-    out[pe + 6..pe + 8].copy_from_slice(&((count + parts.len()) as u16).to_le_bytes());
+    out[pe + 6..pe + 8].copy_from_slice(&sections.to_le_bytes());
     let image = u32::try_from(va.next_multiple_of(salign)).map_err(|_| bad("too big"))?;
     out[opt + 56..opt + 60].copy_from_slice(&image.to_le_bytes());
     out[opt + 64..opt + 68].fill(0);
@@ -225,6 +225,8 @@ pub(crate) mod tests {
         let (k, r) = split(&dir.join("u.efi"), &dir.join("out")).unwrap();
         assert_eq!((fs::read(k).unwrap(), fs::read(r).unwrap()), (b"KERNEL".to_vec(), b"CPIO".to_vec()));
         assert!(build(&uki, &parts).is_err(), "no room for three more");
+        // Cut short: in its headers, where the new sections' entries go, and in its own section.
+        assert!(build(&stub[..0x1c0], &parts).is_err() && build(&stub[..0x5ff], &parts).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

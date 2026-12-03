@@ -78,7 +78,7 @@ fn read(tree: &Path, rel: &str) -> Option<Vec<u8>> {
         match fs::read_link(&full) {
             Ok(to) => {
                 let base = if to.is_absolute() { PathBuf::new() } else { p.parent()?.to_path_buf() };
-                p = inside(&base.join(to))?;
+                p = inside(&base.join(to));
             }
             Err(_) => {
                 let m = fs::metadata(&full).ok()?;
@@ -90,7 +90,7 @@ fn read(tree: &Path, rel: &str) -> Option<Vec<u8>> {
 }
 
 /// A path made relative, `..` kept from leaving the top.
-fn inside(p: &Path) -> Option<PathBuf> {
+fn inside(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {
@@ -101,7 +101,7 @@ fn inside(p: &Path) -> Option<PathBuf> {
             _ => {}
         }
     }
-    Some(out)
+    out
 }
 
 /// "0;38;2;R;G;B" or a plain ANSI colour such as "1;34".
