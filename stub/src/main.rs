@@ -324,6 +324,7 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
         parts[n] = before;
         let parts = &parts[..=n];
         let len: usize = parts.iter().map(|p| p.len().next_multiple_of(4)).sum();
+        let handover = handover_entry(linux);
         if len > 0 {
             let buf = pages(bs, len)?;
             let mut at = 0;
@@ -335,6 +336,9 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
             let initrd = &raw mut INITRD;
             (*initrd).data = buf;
             (*initrd).len = len;
+        }
+        if len > 0 && handover.is_none() {
+            let initrd = &raw mut INITRD;
             let mut h: Handle = null_mut();
             let path = &INITRD_PATH as *const _ as *const c_void;
             ok((bs.install_protocol_interface)(
@@ -405,12 +409,89 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
             kli.load_options_size = ((at + 1) * 2) as u32;
         }
         led(5);
+        if let Some(entry) = handover {
+            return handover_boot(bs, kernel, st, kli, linux, entry);
+        }
         let s = (bs.start_image)(kernel, null_mut(), null_mut());
         if tree {
             dt::restore(bs, fw.map_or(null(), |d| d.as_ptr()));
         }
         Ok(s)
     }
+}
+
+/// x86: where the kernel's 64-bit EFI handover entry is from its image's start. psboot boots through it, its
+/// initrd in boot_params: started from its PE entry, the kernel's EFI stub would load the initrd from LoadFile2
+/// and describe it in an INITRD config table, which outlives it, and which kernels kexec'd later read and wipe,
+/// over whatever is there by then.
+#[cfg(target_arch = "x86_64")]
+fn handover_entry(linux: &[u8]) -> Option<usize> {
+    let u16_at = |o: usize| linux.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |o: usize| linux.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let ok = linux.get(0x202..0x206) == Some(b"HdrS") && u16_at(0x206)? >= 0x20b && u16_at(0x236)? & 8 != 0;
+    let off = u32_at(0x264).filter(|&o| ok && o != 0)?;
+    Some((*linux.get(0x1f1)? as usize + 1) * 512 + off as usize + 0x200)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn handover_entry(_: &[u8]) -> Option<usize> {
+    None
+}
+
+/// Starts the kernel at its handover entry with boot_params: its setup header, the command line, the initrd.
+#[cfg(target_arch = "x86_64")]
+unsafe fn handover_boot(
+    bs: &BootServices,
+    kernel: Handle,
+    st: *const SystemTable,
+    kli: &LoadedImageProtocol,
+    linux: &[u8],
+    entry: usize,
+) -> Result<Status, Status> {
+    unsafe {
+        let bp = pages(bs, 4096)?;
+        ptr::write_bytes(bp, 0, 4096);
+        let end = (0x202 + linux[0x201] as usize).min(0x290);
+        ptr::copy_nonoverlapping(linux.as_ptr().add(0x1f1), bp.add(0x1f1), end - 0x1f1);
+        *bp.add(0x210) = 0xff;
+        let set = |lo: usize, hi: usize, v: u64| {
+            ptr::write_unaligned(bp.add(lo) as *mut u32, v as u32);
+            ptr::write_unaligned(bp.add(hi) as *mut u32, (v >> 32) as u32);
+        };
+        // The load options, as ASCII.
+        let n = kli.load_options_size as usize / 2;
+        let w =
+            core::slice::from_raw_parts(kli.load_options as *const u16, if kli.load_options.is_null() { 0 } else { n });
+        let cmdline = pages(bs, w.len() + 1)?;
+        let mut at = 0;
+        for &c in w.iter().take_while(|&&c| c != 0) {
+            *cmdline.add(at) = if c < 0x80 { c as u8 } else { b'?' };
+            at += 1;
+        }
+        *cmdline.add(at) = 0;
+        set(0x228, 0x0c8, cmdline as u64);
+        let initrd = &raw const INITRD;
+        if (*initrd).len > 0 {
+            set(0x218, 0x0c0, (*initrd).data as u64);
+            set(0x21c, 0x0c4, (*initrd).len as u64);
+        }
+        let f: unsafe extern "sysv64" fn(Handle, *const SystemTable, *mut u8) =
+            core::mem::transmute(kli.image_base as usize + entry);
+        f(kernel, st, bp);
+        Err(Status::LOAD_ERROR)
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn handover_boot(
+    _: &BootServices,
+    _: Handle,
+    _: *const SystemTable,
+    _: &LoadedImageProtocol,
+    _: &[u8],
+    _: usize,
+) -> Result<Status, Status> {
+    Err(Status::UNSUPPORTED)
 }
 
 #[panic_handler]

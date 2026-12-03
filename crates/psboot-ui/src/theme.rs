@@ -179,6 +179,24 @@ fn builtin(id: &str) -> Option<&'static str> {
         "locked" => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8b929c"/><stop offset="1" stop-color="#4b5058"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><path d="M48 58V46a16 16 0 0 1 32 0v12" fill="none" stroke="#fff" stroke-width="7"/><rect x="38" y="56" width="52" height="40" rx="7" fill="#fff"/><circle cx="64" cy="74" r="5" fill="#4b5058"/><rect x="62" y="74" width="4" height="12" fill="#4b5058"/></svg>"##
         }
+        "advanced" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8b929c"/><stop offset="1" stop-color="#4b5058"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><g fill="none" stroke="#fff" stroke-width="8" stroke-linecap="round"><path d="M40 44h48M40 64h48M40 84h48"/></g><g fill="#fff"><circle cx="54" cy="44" r="8"/><circle cx="76" cy="64" r="8"/><circle cx="50" cy="84" r="8"/></g></svg>"##
+        }
+        "terminal" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8b929c"/><stop offset="1" stop-color="#4b5058"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><rect x="32" y="38" width="64" height="52" rx="6" fill="#fff"/><path d="M42 54l10 8-10 8" fill="none" stroke="#4b5058" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><path d="M58 72h16" stroke="#4b5058" stroke-width="5" stroke-linecap="round"/></svg>"##
+        }
+        "folder" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5ab0f0"/><stop offset="1" stop-color="#2463b5"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><path d="M34 46a4 4 0 0 1 4-4h16l6 6h30a4 4 0 0 1 4 4v32a4 4 0 0 1-4 4H38a4 4 0 0 1-4-4z" fill="#fff"/></svg>"##
+        }
+        "file" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8b929c"/><stop offset="1" stop-color="#4b5058"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><path d="M46 32h26l14 14v46a4 4 0 0 1-4 4H46a4 4 0 0 1-4-4V36a4 4 0 0 1 4-4z" fill="#fff"/><path d="M72 32v14h14" fill="none" stroke="#4b5058" stroke-width="4"/></svg>"##
+        }
+        "disk" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8b929c"/><stop offset="1" stop-color="#4b5058"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><rect x="30" y="48" width="68" height="32" rx="6" fill="#fff"/><circle cx="84" cy="64" r="5" fill="#4b5058"/><path d="M40 64h28" stroke="#4b5058" stroke-width="4"/></svg>"##
+        }
+        "kernel" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5ab0f0"/><stop offset="1" stop-color="#2463b5"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><path d="M64 30l28 16v36L64 98 36 82V46z" fill="#fff"/><path d="M64 30v34l28-18M64 64L36 46" fill="none" stroke="#2463b5" stroke-width="4"/></svg>"##
+        }
         _ => return None,
     })
 }

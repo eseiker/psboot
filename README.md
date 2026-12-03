@@ -52,7 +52,8 @@ kernel image for UEFI, `psboot-<arch>.linux` with `psboot-<arch>.initrd`
 for anything that starts a kernel itself (SYSLINUX, U-Boot), the same
 minimal as `psboot-<arch>-minimal.efi` and `psboot-<arch>-minimal.initrd`,
 and the addons `psboot-<arch>-bt.psb` (Bluetooth), `psboot-<arch>-net.psb`
-(wired network), `psboot-<arch>-wifi.psb` (Wi-Fi, with wpa_supplicant) and,
+(wired network), `psboot-<arch>-wifi.psb` (Wi-Fi, with wpa_supplicant),
+`psboot-<arch>-files.psb` (a file browser, below) and,
 on x86_64, `psboot-x86_64-uefi.psb` (U-Boot's UEFI). The minimal initramfs
 has psboot and the modules for disks, USB, input and file systems (on arm64
 also SoC USB, PHYs, clocks and the like), which psboot loads as devices
@@ -105,6 +106,23 @@ Bluetooth pad in the menu with the minimal image, copy `psboot-<arch>-bt.psb` to
 in the initramfs instead (`NAME=` names the initramfs and UKI), and `FIRMWARE=1` puts the firmware its drivers name
 in the addon, for machines with no OS on the disks. The Wi-Fi addon takes
 `WPA_SUPPLICANT=<static wpa_supplicant>`, which `build/hostap.sh` builds.
+
+An addon is a plugin, and its code is a `no_std` shared object,
+`usr/lib/psboot/plugins/<name>.so`, which psboot loads into itself as GRUB
+loads its modules: it maps the segments, applies the relocations and gives
+the few symbols it needs (`memcpy` and the like). A plugin calls psboot
+through one function, in JSON (`crates/psboot-plugin`): it adds items, and
+once one is picked it asks psboot to show lists and prompts, to mount a
+disk read-only, then hands it a kernel, initrd and command line to boot.
+Only psboot draws. Their items are in **Advanced**, the last entry of the
+menu, with the command line. Plugins build apart from the crates, in
+`plugins/` (`cargo build --release --manifest-path plugins/Cargo.toml --target
+<arch>-unknown-linux-gnu`). `plugins/files` (`psboot-<arch>-files.psb`,
+`PSBOOT_FILES=<libpsboot_files.so>` for `psboot-build`) browses every file
+system read-only and boots a kernel, a unified kernel image or a BLS entry
+file found there. Under Secure Boot an addon with code is left out, as only
+psboot's own signed image may bring code, and what plugins hand over does
+not boot.
 
 psboot reads no OS's pairings or Wi-Fi passwords. It takes what a payload
 that loads it from memory hands over in its initramfs,

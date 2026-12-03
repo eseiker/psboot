@@ -6,6 +6,7 @@ mod bluetooth;
 mod commands;
 #[cfg(feature = "net")]
 mod network;
+mod plugins;
 #[cfg(feature = "wifi")]
 mod wifi;
 
@@ -244,6 +245,7 @@ pub fn features() -> &'static [&'static dyn Feature] {
 /// Stops every feature, before a kexec.
 pub fn stop() {
     features().iter().for_each(|f| f.stop());
+    plugins::stop();
 }
 
 /// No platform: drivers built in, or modules for [`modules::autoload`];
@@ -331,10 +333,10 @@ enum Pick {
     /// The same, its kernel arguments to change first.
     Edit(PathBuf, String),
     Unlock,
+    Advanced,
     Commands,
     Feature(&'static dyn Feature),
     Again,
-    Default,
 }
 
 /// The boot menu: the root and entry number picked; `secs` None for no countdown.
@@ -360,10 +362,9 @@ fn menu(p: &dyn Platform, roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick
         let look = ui::Look::system("locked", "Locked", 0x6b7280);
         items.push(ui::Item { title: "Unlock encrypted volumes".into(), look, ..Default::default() });
     }
-    let ours = items.len();
-    if ours == 0 && features().iter().all(|f| f.item().is_none()) {
-        return Pick::Default;
-    }
+    let unlock = items.len() > entries;
+    let look = ui::Look::system("advanced", "Advanced", 0x6b7280);
+    items.push(ui::Item { title: "Advanced".into(), root: "Other ways to boot".into(), look, ..Default::default() });
     let power = !p.menu_items().is_empty();
     let tools = || {
         let look = ui::Look::system("power", "Power", 0x6b7280);
@@ -384,7 +385,8 @@ fn menu(p: &dyn Platform, roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick
                 None => Pick::Again,
             }
         }
-        ui::Choice::Boot(i) if i >= entries => Pick::Unlock,
+        ui::Choice::Boot(i) if i == entries && unlock => Pick::Unlock,
+        ui::Choice::Boot(i) if i >= entries => Pick::Advanced,
         ui::Choice::Boot(i) => {
             let (d, n) = at[i].clone();
             Pick::Entry(d, n)
@@ -395,6 +397,29 @@ fn menu(p: &dyn Platform, roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick
         }
         ui::Choice::Shell => Pick::Commands,
         ui::Choice::Back => Pick::Again,
+    }
+}
+
+/// The Advanced menu: the plugins' items, then the command line.
+fn advanced(p: &'static dyn Platform, o: &Opts) -> Pick {
+    let found = plugins::items("advanced");
+    let mut items: Vec<ui::Item> = found.iter().map(|(_, i)| plugins::ui_item(i)).collect();
+    let look = ui::Look::system("terminal", "Command line", 0x6b7280);
+    items.push(ui::Item {
+        title: "Command line".into(),
+        root: "psboot's commands and sh".into(),
+        look,
+        ..Default::default()
+    });
+    log!("Advanced");
+    match ui::choose(p.title(), &items, &Vec::new, 0, None, &Vec::new, true) {
+        ui::Choice::Boot(i) if i < found.len() => {
+            let (k, item) = &found[i];
+            plugins::pick(p, o, *k, &item.id);
+            Pick::Again
+        }
+        ui::Choice::Boot(_) | ui::Choice::Shell => Pick::Commands,
+        _ => Pick::Again,
     }
 }
 
@@ -452,8 +477,13 @@ pub fn run(p: &'static dyn Platform) -> ! {
         let again = Path::new(AGAIN).exists();
         fs::write(AGAIN, "").ok();
         let mut secs = (!again).then_some(o.menu);
+        plugins::start();
         while s.up() {
-            match menu(p, &roots, &dev, secs) {
+            let pick = match menu(p, &roots, &dev, secs) {
+                Pick::Advanced => advanced(p, &o),
+                pick => pick,
+            };
+            match pick {
                 Pick::Entry(d, n) => {
                     (dev, want) = (d, n);
                     break;
@@ -485,8 +515,7 @@ pub fn run(p: &'static dyn Platform) -> ! {
                     want = o.entry.clone().unwrap_or_else(|| "1".into());
                     secs = None;
                 }
-                Pick::Again => secs = None,
-                Pick::Default => break,
+                Pick::Again | Pick::Advanced => secs = None,
             }
         }
     }

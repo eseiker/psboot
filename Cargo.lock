@@ -569,9 +569,11 @@ name = "psboot"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "psboot-blk",
  "psboot-bt",
  "psboot-core",
  "psboot-net",
+ "psboot-plugin",
  "psboot-ui",
 ]
 
@@ -606,6 +608,7 @@ dependencies = [
  "libc",
  "pbkdf2",
  "psboot-blk",
+ "psboot-json",
  "ruzstd",
  "serde_json",
  "sha1",
@@ -613,10 +616,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "psboot-json"
+version = "0.1.0"
+
+[[package]]
 name = "psboot-net"
 version = "0.1.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "psboot-plugin"
+version = "0.1.0"
+dependencies = [
+ "psboot-json",
 ]
 
 [[package]]

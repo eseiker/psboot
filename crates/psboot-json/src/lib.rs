@@ -1,6 +1,11 @@
 //! Just enough JSON for what a payload hands over in memory and what psboot keeps: ps5-linux-loader's
-//! ps5-bt-sync.json, `{"devices": [{"peer": .., "key": ..}], ..}`, and the like.
-use std::collections::BTreeMap;
+//! ps5-bt-sync.json, `{"devices": [{"peer": .., "key": ..}], ..}`, and the like; and what plugins say.
+#![no_std]
+extern crate alloc;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+use alloc::{format, vec};
 
 #[derive(Debug, PartialEq)]
 pub enum Json {
@@ -125,7 +130,7 @@ impl Parser<'_> {
             b'n' => self.word("null", Json::Null),
             _ => {
                 let n = self.0[self.1..].iter().take_while(|b| b"+-.eE0123456789".contains(b)).count();
-                let v = std::str::from_utf8(&self.0[self.1..self.1 + n]).ok()?.parse().ok()?;
+                let v = core::str::from_utf8(&self.0[self.1..self.1 + n]).ok()?.parse().ok()?;
                 self.1 += n;
                 Some(Json::Num(v))
             }
@@ -152,7 +157,7 @@ impl Parser<'_> {
                         b'f' => '\u{c}',
                         b'u' => {
                             let hex = |p: &mut Self| {
-                                let h = std::str::from_utf8(p.0.get(p.1..p.1 + 4)?).ok()?;
+                                let h = core::str::from_utf8(p.0.get(p.1..p.1 + 4)?).ok()?;
                                 p.1 += 4;
                                 u32::from_str_radix(h, 16).ok()
                             };

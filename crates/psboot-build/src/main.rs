@@ -10,7 +10,8 @@
 //! initramfs, comma-separated>; NAME=<the initrd's and UKI's name, psboot-<arch> by default>; FIRMWARE=1: the features' firmware from the tree's (usr/)lib/firmware,
 //! else psboot reads it from the disk; UKIFY_ARGS: more ukify arguments (signing); STUB=<stub/'s psboot-stub.efi> for the UKI
 //! in place of systemd-stub (it takes the initrd a loader gives too), without ukify unless signing; WPA_SUPPLICANT=<static
-//! wpa_supplicant> (build/hostap.sh) for the wifi addon; UBOOT_SHIM=<uboot-shim> (uefi/build.sh) for the uefi one.
+//! wpa_supplicant> (build/hostap.sh) for the wifi addon; UBOOT_SHIM=<uboot-shim> (uefi/build.sh) for the uefi one;
+//! PSBOOT_FILES=<libpsboot_files.so> for the files one.
 //! psboot-build kernel <vmlinuz> <out>: arm64's plain Image, which U-Boot's booti and QEMU's -kernel take.
 use psboot_core::cpio::{self, Entry};
 use std::collections::{BTreeMap, BTreeSet};
@@ -122,6 +123,14 @@ const FEATURES: &[Set] = &[
         ],
         always: &[],
         bins: &[("WPA_SUPPLICANT", "usr/sbin/wpa_supplicant")],
+        files: &[],
+    },
+    // The file browser in the Advanced menu: a plugin (crates/psboot-files).
+    Set {
+        name: "files",
+        dirs: &[],
+        always: &[],
+        bins: &[("PSBOOT_FILES", "usr/lib/psboot/plugins/files.so")],
         files: &[],
     },
     // UEFI for kernels started without it: U-Boot behind a bzImage header (uefi/build.sh).
@@ -458,6 +467,16 @@ while :; do
 done
 "#;
 
+/// A BIOS PC's disk: the shim in its BIOS boot partition (or after the MBR),
+/// started by the MBR; U-Boot boots the ESP's psboot.efi with cmdline.
+fn bios(disk: &str, shim: &str, cmdline: &str) -> Result {
+    let s = fs::read(shim).map_err(|e| format!("{shim}: {e}"))?;
+    let d = fs::OpenOptions::new().read(true).write(true).open(disk).map_err(|e| format!("{disk}: {e}"))?;
+    let lba = psboot_core::bios::install(&d, &s, cmdline).map_err(|e| format!("{disk}: {e}"))?;
+    println!("{disk}: the shim at LBA {lba}, the MBR starts it");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,14 +489,4 @@ mod tests {
         assert!(base_file("kernel/drivers/gpu/drm/tiny/simpledrm.ko.zst"));
         assert!(!base_file("kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko.zst"));
     }
-}
-
-/// A BIOS PC's disk: the shim in its BIOS boot partition (or after the MBR),
-/// started by the MBR; U-Boot boots the ESP's psboot.efi with cmdline.
-fn bios(disk: &str, shim: &str, cmdline: &str) -> Result {
-    let s = fs::read(shim).map_err(|e| format!("{shim}: {e}"))?;
-    let d = fs::OpenOptions::new().read(true).write(true).open(disk).map_err(|e| format!("{disk}: {e}"))?;
-    let lba = psboot_core::bios::install(&d, &s, cmdline).map_err(|e| format!("{disk}: {e}"))?;
-    println!("{disk}: the shim at LBA {lba}, the MBR starts it");
-    Ok(())
 }
