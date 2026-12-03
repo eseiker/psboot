@@ -1,16 +1,23 @@
 //! Boot Loader Specification entries of the root mounted on /mnt: type 1
 //! (loader/entries/*.conf) and type 2 (EFI/Linux/*.efi, unified kernel images).
 use crate::{MNT, log, uki};
-use boot_loader_spec::{BLSEntry, BLSKey, BLSValue};
 use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 
-pub fn value(v: &BLSValue) -> &str {
-    match v {
-        BLSValue::Value(s) | BLSValue::ValueWithComment(s, _) => s,
-    }
+/// An entry: the keys psboot uses, as its file has them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Entry {
+    pub title: Option<String>,
+    pub version: Option<String>,
+    pub machine_id: Option<String>,
+    pub sort_key: Option<String>,
+    /// Empty when it boots a unified kernel image, `efi`.
+    pub linux: String,
+    pub initrd: Vec<String>,
+    pub efi: Option<String>,
+    /// A line each.
+    pub options: Vec<String>,
 }
 
 /// UAPI version order: digit runs numerically, the rest bytewise.
@@ -40,55 +47,57 @@ fn vercmp(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// Type 1, keeping to the keys the parser knows: `uki` is read as `efi`,
-/// others (`profile`, `uki-url`) are left out.
-fn parse(text: &str) -> Result<BLSEntry, String> {
-    let mut known = String::new();
+/// Type 1: `uki` is read as `efi`, the last of a key that is given twice counts, `initrd` and `options` add
+/// up, and other keys (`devicetree`, `profile`, `uki-url`) are left out.
+fn parse(text: &str) -> Result<Entry, String> {
+    let mut e = Entry::default();
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or_default().trim();
         let Some((k, v)) = line.split_once(char::is_whitespace) else { continue };
-        let k = if k == "uki" { "efi" } else { k };
-        if BLSKey::from_str(k).is_ok() {
-            known += &format!("{k} {}\n", v.trim());
+        let v = v.trim().to_string();
+        match k {
+            "title" => e.title = Some(v),
+            "version" => e.version = Some(v),
+            "machine-id" | "machine_id" => e.machine_id = Some(v),
+            "sort-key" | "sort_key" => e.sort_key = Some(v),
+            "linux" => e.linux = v,
+            "initrd" => e.initrd.push(v),
+            "efi" | "uki" => e.efi = Some(v),
+            "options" => e.options.push(v),
+            _ => {}
         }
     }
-    BLSEntry::parse(&known)
+    if e.linux.is_empty() && e.efi.is_none() { Err("neither linux nor efi".into()) } else { Ok(e) }
 }
 
 /// A UKI's own command line, when its entry gives none, and its title.
-fn with_uki(mut e: BLSEntry, efi: &str) -> BLSEntry {
+fn with_uki(mut e: Entry, efi: &str) -> Entry {
     let Some(i) = resolve(efi).and_then(|p| uki::info(&p).ok()) else { return e };
     if e.options.is_empty() && !i.cmdline.is_empty() {
-        e.options.push(BLSValue::Value(i.cmdline));
+        e.options.push(i.cmdline);
     }
     let name = uki::osrel(&i.osrel, "PRETTY_NAME").or_else(|| uki::osrel(&i.osrel, "NAME"));
     if e.title.is_none()
         && let Some(n) = name
     {
-        e.title = Some(BLSValue::Value(n.to_string()));
+        e.title = Some(n.to_string());
     }
     if e.version.is_none()
         && let Some(v) = uki::osrel(&i.osrel, "VERSION_ID")
     {
-        e.version = Some(BLSValue::Value(v.to_string()));
+        e.version = Some(v.to_string());
     }
     e
 }
 
-fn type1(dir: &Path) -> Vec<(PathBuf, BLSEntry)> {
+fn type1(dir: &Path) -> Vec<(PathBuf, Entry)> {
     files(dir, "conf")
         .into_iter()
         .filter_map(|p| match parse(&crate::read_text(&p, 64 << 10).ok()?) {
-            Ok(e) => {
-                let efi = e.efi.as_ref().filter(|_| value(&e.linux).is_empty()).map(|v| value(v).to_string());
-                Some((
-                    p,
-                    match efi {
-                        Some(f) => with_uki(e, &f),
-                        None => e,
-                    },
-                ))
-            }
+            Ok(e) => match e.efi.clone().filter(|_| e.linux.is_empty()) {
+                Some(f) => Some((p, with_uki(e, &f))),
+                None => Some((p, e)),
+            },
             Err(err) => {
                 log!("skipping {}: {err}", p.display());
                 None
@@ -98,16 +107,14 @@ fn type1(dir: &Path) -> Vec<(PathBuf, BLSEntry)> {
 }
 
 /// UKIs found on their own, as systemd-boot finds them.
-fn type2(dir: &Path) -> Vec<(PathBuf, BLSEntry)> {
+fn type2(dir: &Path) -> Vec<(PathBuf, Entry)> {
     files(dir, "efi")
         .into_iter()
         .filter_map(|p| {
             let rel = p.strip_prefix(MNT).ok()?.to_string_lossy().into_owned();
             let i = uki::info(&p).ok()?;
-            let mut e = BLSEntry::parse(&format!("efi /{rel}")).ok()?;
-            if let Some(id) = uki::osrel(&i.osrel, "IMAGE_ID").or_else(|| uki::osrel(&i.osrel, "ID")) {
-                e.sort_key = Some(BLSValue::Value(id.to_string()));
-            }
+            let id = uki::osrel(&i.osrel, "IMAGE_ID").or_else(|| uki::osrel(&i.osrel, "ID"));
+            let e = Entry { efi: Some(format!("/{rel}")), sort_key: id.map(String::from), ..Default::default() };
             Some((p, with_uki(e, &format!("/{rel}"))))
         })
         .collect()
@@ -124,21 +131,20 @@ fn files(dir: &Path, ext: &str) -> Vec<PathBuf> {
 
 /// systemd-boot's order: entries with a sort-key first, by it, then by
 /// machine-id; then the newest version; then the file name, descending.
-fn order(a: &(PathBuf, BLSEntry), b: &(PathBuf, BLSEntry)) -> Ordering {
-    let get = |e: &BLSEntry, f: fn(&BLSEntry) -> &Option<BLSValue>| f(e).as_ref().map(|v| value(v).to_string());
-    let (ka, kb) = (get(&a.1, |e| &e.sort_key), get(&b.1, |e| &e.sort_key));
-    let ver = |e: &BLSEntry| get(e, |e| &e.version).unwrap_or_else(|| "0".into());
+fn order(a: &(PathBuf, Entry), b: &(PathBuf, Entry)) -> Ordering {
+    let (ka, kb) = (&a.1.sort_key, &b.1.sort_key);
+    let ver = |e: &'_ Entry| e.version.as_deref().unwrap_or("0").to_string();
     ka.is_none()
         .cmp(&kb.is_none())
-        .then_with(|| ka.cmp(&kb))
-        .then_with(|| get(&a.1, |e| &e.machine_id).cmp(&get(&b.1, |e| &e.machine_id)))
+        .then_with(|| ka.cmp(kb))
+        .then_with(|| a.1.machine_id.cmp(&b.1.machine_id))
         .then_with(|| vercmp(&ver(&b.1), &ver(&a.1)))
         .then_with(|| vercmp(&b.0.to_string_lossy(), &a.0.to_string_lossy()))
 }
 
 /// Every entry of the root on /mnt, in boot order: /boot/loader/entries or
 /// loader/entries (an ESP or XBOOTLDR), and EFI/Linux.
-pub fn entries() -> Vec<(PathBuf, BLSEntry)> {
+pub fn entries() -> Vec<(PathBuf, Entry)> {
     let mnt = Path::new(MNT);
     let mut v = entries_dir().map(|d| type1(&d)).unwrap_or_default();
     for d in ["boot/EFI/Linux", "EFI/Linux"] {
@@ -158,42 +164,41 @@ pub fn found() -> bool {
 }
 
 /// The kernel and initrd to kexec: the entry's, or split out of its UKI.
-pub fn boot_files(conf: &Path, e: &BLSEntry) -> Result<(PathBuf, PathBuf), String> {
+pub fn boot_files(conf: &Path, e: &Entry) -> Result<(PathBuf, PathBuf), String> {
     let missing = |what: &str| format!("{what} of {} not found", conf.display());
-    if !value(&e.linux).is_empty() {
-        let kernel = resolve(value(&e.linux)).ok_or_else(|| missing("kernel"))?;
-        let initrd = e.initrd.first().and_then(|i| resolve(value(i))).ok_or_else(|| missing("initrd"))?;
+    if !e.linux.is_empty() {
+        let kernel = resolve(&e.linux).ok_or_else(|| missing("kernel"))?;
+        let initrd = e.initrd.first().and_then(|i| resolve(i)).ok_or_else(|| missing("initrd"))?;
         return Ok((kernel, initrd));
     }
-    let efi = e.efi.as_ref().and_then(|f| resolve(value(f))).ok_or_else(|| missing("UKI"))?;
+    let efi = e.efi.as_ref().and_then(|f| resolve(f)).ok_or_else(|| missing("UKI"))?;
     uki::split(&efi, Path::new("/tmp/psboot")).map_err(|err| format!("{}: {err}", efi.display()))
 }
 
 /// The files boot_files() reads, as the entry names them.
-pub fn entry_files(e: &BLSEntry) -> Vec<String> {
-    let linux = value(&e.linux);
-    if linux.is_empty() {
-        return e.efi.iter().map(|f| value(f).to_string()).collect();
+pub fn entry_files(e: &Entry) -> Vec<String> {
+    if e.linux.is_empty() {
+        return e.efi.iter().cloned().collect();
     }
-    [linux].into_iter().chain(e.initrd.first().map(value)).map(String::from).collect()
+    [&e.linux].into_iter().chain(e.initrd.first()).cloned().collect()
 }
 
 /// The entry's UKI, when that is what it boots.
-pub fn uki_file(e: &BLSEntry) -> Option<PathBuf> {
-    resolve(value(e.efi.as_ref().filter(|_| value(&e.linux).is_empty())?))
+pub fn uki_file(e: &Entry) -> Option<PathBuf> {
+    resolve(e.efi.as_ref().filter(|_| e.linux.is_empty())?)
 }
 
 /// The os-release in the entry's UKI.
-pub fn uki_osrel(e: &BLSEntry) -> Option<String> {
+pub fn uki_osrel(e: &Entry) -> Option<String> {
     uki::info(&uki_file(e)?).ok().map(|i| i.osrel)
 }
 
-pub fn options(e: &BLSEntry) -> Vec<String> {
-    e.options.iter().flat_map(|v| value(v).split_whitespace().map(String::from)).collect()
+pub fn options(e: &Entry) -> Vec<String> {
+    e.options.iter().flat_map(|v| v.split_whitespace().map(String::from)).collect()
 }
 
 /// The same entry after updates: ostree's deployment, composefs' image, else the file name.
-pub fn entry_id(conf: &Path, e: &BLSEntry) -> String {
+pub fn entry_id(conf: &Path, e: &Entry) -> String {
     let opts = options(e);
     let arg = |k: &str| opts.iter().find_map(|a| a.strip_prefix(k));
     let deployment = arg("ostree=")
@@ -204,12 +209,12 @@ pub fn entry_id(conf: &Path, e: &BLSEntry) -> String {
         .unwrap_or_else(|| conf.file_stem().unwrap_or_default().to_string_lossy().into_owned())
 }
 
-pub fn title(conf: &Path, e: &BLSEntry) -> String {
-    e.title.as_ref().map_or_else(|| conf.display().to_string(), |t| value(t).to_string())
+pub fn title(conf: &Path, e: &Entry) -> String {
+    e.title.clone().unwrap_or_else(|| conf.display().to_string())
 }
 
 /// psboot.entry=: a number from 1, or an entry id.
-pub fn pick<'a>(list: &'a [(PathBuf, BLSEntry)], want: &str) -> Result<&'a (PathBuf, BLSEntry), String> {
+pub fn pick<'a>(list: &'a [(PathBuf, Entry)], want: &str) -> Result<&'a (PathBuf, Entry), String> {
     if let Ok(n) = want.parse::<usize>() {
         return list.get(n.wrapping_sub(1)).ok_or_else(|| format!("no BLS entry number {n}"));
     }
@@ -243,10 +248,17 @@ mod tests {
     #[test]
     fn keys_the_parser_does_not_know() {
         let e = parse("title\tA UKI # comment\nuki /EFI/bootc/a.efi\nprofile 1\nsort-key bootc-fedora-0\n").unwrap();
-        assert_eq!(e.efi.as_ref().map(value), Some("/EFI/bootc/a.efi"));
-        assert_eq!(e.title.as_ref().map(value), Some("A UKI"));
-        assert_eq!(e.sort_key.as_ref().map(value), Some("bootc-fedora-0"));
-        assert!(value(&e.linux).is_empty());
+        assert_eq!(e.efi.as_deref(), Some("/EFI/bootc/a.efi"));
+        assert_eq!(e.title.as_deref(), Some("A UKI"));
+        assert_eq!(e.sort_key.as_deref(), Some("bootc-fedora-0"));
+        assert!(e.linux.is_empty());
+        // The last of a key, every initrd and options line; neither linux nor efi is no entry.
+        let e = parse("linux /a\nlinux\t/k\ninitrd /i1\ninitrd /i2\noptions a b\noptions c\nmachine_id m\n").unwrap();
+        assert_eq!(
+            (e.linux.as_str(), e.initrd.len(), options(&e), e.machine_id.as_deref()),
+            ("/k", 2, vec!["a".to_string(), "b".into(), "c".into()], Some("m"))
+        );
+        assert!(parse("title x\noptions y\n").is_err() && parse("linux\n").is_err());
     }
 
     #[test]

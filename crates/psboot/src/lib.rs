@@ -630,7 +630,7 @@ fn edit(o: &Opts, args: &[String], dev: &Path, want: &str) -> Option<(PathBuf, P
     }
     let list = bls::entries();
     let found = bls::pick(&list, want).ok().map(|(c, e)| {
-        let word = if bls::value(&e.linux).is_empty() { "uki" } else { "linux" };
+        let word = if e.linux.is_empty() { "uki" } else { "linux" };
         let now = arguments(o, args, dev, bls::options(e)).0.join(" ");
         (bls::title(c, e), entry_lines(word, &bls::entry_files(e), &now))
     });

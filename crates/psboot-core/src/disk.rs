@@ -1,6 +1,5 @@
 //! Roots: finding, mounting and listing them.
 use crate::{MNT, bls, icon, log};
-use boot_loader_spec::BLSEntry;
 use psboot_blk::gpt;
 use psboot_blk::probe::{Fs, probe};
 use psboot_blk::root::{Disks, Part, Sysfs};
@@ -118,7 +117,7 @@ type Looks = HashMap<(PathBuf, Option<String>, Option<String>, Option<String>), 
 /// How the entry looks: from its own tree when that has an os-release, else
 /// from the root= it names (a root apart from /boot, in a subvolume, on LVM,
 /// in an opened LUKS volume), mounted read-only for it.
-fn look(e: &BLSEntry, dev: &Path, seen: &mut Looks) -> icon::Look {
+fn look(e: &bls::Entry, dev: &Path, seen: &mut Looks) -> icon::Look {
     let opts = bls::options(e);
     let (tree, uki) = (bls::deployment(&opts), bls::uki_osrel(e));
     let arg = |k: &str| opts.iter().find_map(|a| a.strip_prefix(k));
