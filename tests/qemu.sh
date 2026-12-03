@@ -6,7 +6,8 @@
 #   ARCH=aarch64                       default: this machine's. OVMF is AAVMF; no BIOS, Secure Boot or LUKS runs
 #   KVM=1                              /dev/kvm
 #   OVMF=<OVMF_CODE.fd>                the firmware starts psboot as a UKI from an ESP; a tablet's click picks an entry
-#   OVMF_SB=<OVMF_CODE secboot.fd>     Secure Boot, a key of its own enrolled: psboot's UKI and one entry signed, one not
+#   OVMF_SB=<OVMF_CODE secboot.fd>     Secure Boot, a key of its own enrolled: psboot's UKI and one entry signed, one not;
+#                                      a UKI entry signed, and one changed after
 #   SHIM=<shimx64.efi>                 the same through shim, that key in its MOK list
 #   SYSLINUX=<dir with mbr/mbr.bin>    SeaBIOS starts it through SYSLINUX from an MBR disk
 #   CRYPT=1                            a root on LVM in LUKS2 (made with sudo), the passphrase typed on the menu
@@ -233,6 +234,15 @@ if [ -n "${OVMF_SB:-}" ]; then
     done
     cargo run -q --locked --manifest-path "$HERE/../Cargo.toml" -p psboot-build -- sign "$W/db.key" "$W/signed.psb" > /dev/null
     mcopy -i "$W/esp.img" "$W/signed.psb" "$W/unsigned.psb" ::/psboot/addons/
+    # And a UKI boots signed with such a key, not once its command line is changed. Their entries sort last.
+    ukify build --efi-arch $EFI --linux "$W/root/boot/vmlinuz-own" --initrd "$W/final.img" --cmdline "console=$CON psboot-test=uki-own" \
+        --secureboot-private-key "$W/db.key" --secureboot-certificate "$W/db.crt" --output "$W/own.efi" > /dev/null
+    LC_ALL=C sed "s/psboot-test=uki-own/psboot-test=uki-bad/" "$W/own.efi" > "$W/bad.efi"
+    for k in own bad; do
+        echo "uki /EFI/bootc/$k.efi" > "$W/uki-$k.conf"
+        mcopy -i "$W/esp.img" "$W/$k.efi" ::/EFI/bootc/
+        mcopy -i "$W/esp.img" "$W/uki-$k.conf" ::/loader/entries/
+    done
 fi
 mcopy -i "$W/esp.img" "$HERE/../themes/classic/theme.toml" ::/psboot/themes/classic/
 
@@ -548,6 +558,10 @@ if [ -n "${OVMF_SB:-}" ] && [ -n "${OVMF:-}" ]; then
     # Kernel messages printed from their own thread would split psboot's line.
     SB=1 FW=uefi run sb-unsigned "kexec refused [^ ]*vmlinuz-unsigned" \
         "psboot.root=LABEL=kroot psboot.entry=0-unsigned loglevel=1"
+    # A UKI is checked as the firmware checks one: all of it, by its own signature.
+    SB=1 FW=uefi run sb-uki "PSBOOT-QEMU-FINAL.*psboot-test=uki-own" "psboot.root=LABEL=KESP psboot.entry=uki-own"
+    SB=1 FW=uefi run sb-uki-changed "Secure Boot refused [^ ]*bad.efi: it is not what was signed" \
+        "psboot.root=LABEL=KESP psboot.entry=uki-bad loglevel=1"
     # SHIM=<shimx64.efi signed by Microsoft>: started through it, psboot
     # boots the distribution's kernel, whose CA shim hands on.
     [ -z "${SHIM:-}" ] || { SB=shim FW=uefi run sb-shim "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot" &&

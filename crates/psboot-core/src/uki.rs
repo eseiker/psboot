@@ -22,7 +22,7 @@ fn bad(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("not a UKI: {what}"))
 }
 
-fn sections(f: &mut File) -> io::Result<Vec<Section>> {
+fn sections(f: &mut (impl Read + Seek)) -> io::Result<Vec<Section>> {
     let mut head = [0u8; 64];
     f.seek(SeekFrom::Start(0))?;
     f.read_exact(&mut head)?;
@@ -57,7 +57,7 @@ fn find<'a>(s: &'a [Section], name: &str) -> Option<&'a Section> {
 }
 
 /// A section of text; one of a megabyte is no command line.
-fn text(f: &mut File, s: &Section) -> io::Result<String> {
+fn text(f: &mut (impl Read + Seek), s: &Section) -> io::Result<String> {
     if s.len > 1 << 20 {
         return Err(bad("a text section that large"));
     }
@@ -74,13 +74,17 @@ pub struct Info {
 }
 
 pub fn info(path: &Path) -> io::Result<Info> {
-    let mut f = crate::open_file(path, 0)?;
-    let s = sections(&mut f)?;
+    info_of(&mut crate::open_file(path, 0)?)
+}
+
+/// [`info`] of a UKI that is read already.
+pub fn info_of(f: &mut (impl Read + Seek)) -> io::Result<Info> {
+    let s = sections(f)?;
     if find(&s, ".linux").is_none() {
         return Err(bad("no .linux"));
     }
-    let get = |f: &mut File, n| find(&s, n).map_or(Ok(String::new()), |x| text(f, x));
-    Ok(Info { cmdline: get(&mut f, ".cmdline")?, osrel: get(&mut f, ".osrel")? })
+    let mut get = |n| find(&s, n).map_or(Ok(String::new()), |x| text(f, x));
+    Ok(Info { cmdline: get(".cmdline")?, osrel: get(".osrel")? })
 }
 
 /// An os-release value, unquoted.
@@ -91,14 +95,18 @@ pub fn osrel<'a>(osrel: &'a str, key: &str) -> Option<&'a str> {
 /// The kernel and initrd as files in `dir`. A UKI without an initrd gets an
 /// empty cpio archive: kexec_file_load wants one.
 pub fn split(path: &Path, dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
-    let mut f = crate::open_file(path, 0)?;
-    let s = sections(&mut f)?;
+    split_of(&mut crate::open_file(path, 0)?, dir)
+}
+
+/// [`split`] of a UKI that is read already.
+pub fn split_of(f: &mut (impl Read + Seek), dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    let s = sections(f)?;
     fs::create_dir_all(dir)?;
     let (kernel, initrd) = (dir.join("linux"), dir.join("initrd"));
     let mut copy = |name: &str, to: &Path| -> io::Result<bool> {
         let Some(x) = find(&s, name) else { return Ok(false) };
         f.seek(SeekFrom::Start(x.at))?;
-        let n = io::copy(&mut (&mut f).take(x.len), &mut File::create(to)?)?;
+        let n = io::copy(&mut f.by_ref().take(x.len), &mut File::create(to)?)?;
         if n != x.len { Err(bad("section past the end of the file")) } else { Ok(true) }
     };
     if !copy(".linux", &kernel)? {

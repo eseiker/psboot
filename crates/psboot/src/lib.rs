@@ -494,17 +494,34 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     for p in self::plugins() {
         p.fetch(&dev, &bls::entry_files(e)).unwrap_or_else(|e| fail(e));
     }
-    let (kernel, initrd) = bls::boot_files(conf, e).unwrap_or_else(|e| fail(e));
+    let (kernel, initrd, own) = match bls::uki_file(e).filter(|_| kexec::locked_down()) {
+        Some(u) => signed(&u).map(|(k, i, own)| (k, i, own.unwrap_or_else(|| bls::options(e)))),
+        None => bls::boot_files(conf, e).map(|(k, i)| (k, i, bls::options(e))),
+    }
+    .unwrap_or_else(|e| fail(e));
     let (options, extra) = match edited {
         Some(a) => {
             log!("kernel arguments as edited: {}", a.join(" "));
             (a, vec![])
         }
-        None => arguments(&o, &args, &dev, bls::options(e)),
+        None => arguments(&o, &args, &dev, own),
     };
     let spec = roots.iter().find(|r| r.dev == dev).map_or_else(|| dev.display().to_string(), |r| r.spec.clone());
     let (id, title) = (bls::entry_id(conf, e), bls::title(conf, e));
     launch(Boot { spec, id, title, dev, kernel, initrd, options, extra, file: conf.clone() })
+}
+
+/// A UKI as the firmware starts one under Secure Boot: its kernel and initrd when a Secure Boot key signed it,
+/// and its own command line when it has one, which systemd-stub then takes in place of the entry's options.
+fn signed(uki: &Path) -> Result<(PathBuf, PathBuf, Option<Vec<String>>), String> {
+    let at = |e: io::Error| format!("{}: {e}", uki.display());
+    // Read once: what is checked is what boots.
+    let b = psboot_core::open_file(uki, 0).and_then(|f| psboot_core::read_all(f, psboot_core::room())).map_err(at)?;
+    psboot_addon::pe::verify(&b).map_err(|e| format!("Secure Boot refused {}: {e}", uki.display()))?;
+    let mut f = io::Cursor::new(&b);
+    let own = psboot_core::uki::info_of(&mut f).map_err(at)?.cmdline;
+    let (kernel, initrd) = psboot_core::uki::split_of(&mut f, Path::new("/tmp/psboot")).map_err(at)?;
+    Ok((kernel, initrd, (!own.is_empty()).then(|| own.split_whitespace().map(String::from).collect())))
 }
 
 /// Boots `b`: the plugins change it, one may boot it its own way, else it is kexec'd.

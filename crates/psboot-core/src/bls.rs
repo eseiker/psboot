@@ -178,10 +178,14 @@ pub fn entry_files(e: &BLSEntry) -> Vec<String> {
     [linux].into_iter().chain(e.initrd.first().map(value)).map(String::from).collect()
 }
 
+/// The entry's UKI, when that is what it boots.
+pub fn uki_file(e: &BLSEntry) -> Option<PathBuf> {
+    resolve(value(e.efi.as_ref().filter(|_| value(&e.linux).is_empty())?))
+}
+
 /// The os-release in the entry's UKI.
 pub fn uki_osrel(e: &BLSEntry) -> Option<String> {
-    let efi = e.efi.as_ref().filter(|_| value(&e.linux).is_empty())?;
-    uki::info(&resolve(value(efi))?).ok().map(|i| i.osrel)
+    uki::info(&uki_file(e)?).ok().map(|i| i.osrel)
 }
 
 pub fn options(e: &BLSEntry) -> Vec<String> {
