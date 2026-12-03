@@ -441,10 +441,10 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     run(u.stdout(Stdio::null()))
 }
 
-/// Signs an addon (psboot_core::sig) with an RSA key, in place of a signature it has.
+/// Signs an addon (psboot_addon::sig) with an RSA key, in place of a signature it has.
 fn sign(key: &str, f: &Path) -> Result {
     let b = fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
-    let data = psboot_core::sig::split(&b).0;
+    let data = psboot_addon::sig::split(&b).0;
     let mut c = Command::new("openssl")
         .args(["dgst", "-sha256", "-sign", key])
         .stdin(Stdio::piped())
@@ -456,7 +456,7 @@ fn sign(key: &str, f: &Path) -> Result {
     if !o.status.success() || o.stdout.is_empty() {
         return Err(format!("openssl dgst -sign {key}: {}", o.status));
     }
-    fs::write(f, psboot_core::sig::append(data, &o.stdout)).map_err(|e| format!("{}: {e}", f.display()))?;
+    fs::write(f, psboot_addon::sig::append(data, &o.stdout)).map_err(|e| format!("{}: {e}", f.display()))?;
     println!("{}: signed", f.display());
     Ok(())
 }
@@ -516,7 +516,7 @@ done
 fn bios(disk: &str, shim: &str, cmdline: &str) -> Result {
     let s = fs::read(shim).map_err(|e| format!("{shim}: {e}"))?;
     let d = fs::OpenOptions::new().read(true).write(true).open(disk).map_err(|e| format!("{disk}: {e}"))?;
-    let lba = psboot_core::bios::install(&d, &s, cmdline).map_err(|e| format!("{disk}: {e}"))?;
+    let lba = psboot_efi::bios::install(&d, &s, cmdline).map_err(|e| format!("{disk}: {e}"))?;
     println!("{disk}: the shim at LBA {lba}, the MBR starts it");
     Ok(())
 }

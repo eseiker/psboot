@@ -1,5 +1,5 @@
 //! Roots: finding, mounting and listing them.
-use crate::{MNT, bls, dm, icon, log};
+use crate::{MNT, bls, icon, log};
 use boot_loader_spec::BLSEntry;
 use psboot_blk::gpt;
 use psboot_blk::probe::{Fs, probe};
@@ -90,15 +90,22 @@ pub fn node(spec: &str) -> Option<PathBuf> {
         return Sysfs.find(&s, &|_| true);
     }
     if let Some(n) = spec.strip_prefix("/dev/mapper/") {
-        return dm::find(n);
+        return mapped(n);
     }
-    #[cfg(feature = "lvm")]
     if let Some((vg, lv)) = spec.strip_prefix("/dev/").and_then(|r| r.split_once('/'))
-        && let Some(d) = dm::find(&crate::lvm::dm_name(vg, lv))
+        && let Some(d) = mapped(&format!("{}-{}", vg.replace('-', "--"), lv.replace('-', "--")))
     {
         return Some(d);
     }
     Sysfs.find(spec, &|_| true)
+}
+
+/// The node of the device mapper device `name`, when there is one.
+pub fn mapped(name: &str) -> Option<PathBuf> {
+    fs::read_dir("/sys/block").ok()?.flatten().find_map(|e| {
+        let n = fs::read_to_string(e.path().join("dm/name")).ok()?;
+        (n.trim() == name).then(|| PathBuf::from("/dev").join(e.file_name()))
+    })
 }
 
 /// Where another root is mounted to look at it.

@@ -1,9 +1,10 @@
 //! Loaded plugins ([`psboot_plugin`]): shared objects loaded into psboot as the menu comes up, their items in the
 //! Advanced menu; psboot shows what they ask for once one is picked, and boots what they hand it.
+use crate::so;
 use crate::{Boot, Picked, Place, launch, log, title, ui};
 use psboot_blk::probe::probe;
 use psboot_blk::root::{Disks, Sysfs};
-use psboot_core::{cpio, disk, kexec, so, uki};
+use psboot_core::{cpio, disk, kexec, uki};
 use psboot_plugin::{DIR, Disk, FromPlugin, Host, Item, ToPlugin, VERSION};
 use std::alloc::{Layout, alloc, dealloc};
 use std::cell::RefCell;

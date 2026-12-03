@@ -1,11 +1,11 @@
 //! LUKS1 and LUKS2 volumes opened read-only with a passphrase, as
 //! `cryptsetup open --readonly` would; the passphrases go on to the entry's
 //! initrd so that systemd-cryptsetup does not ask again.
-use crate::cpio::{self, Entry};
 use crate::dm;
 use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use base64ct::{Base64, Encoding};
 use psboot_blk::root::{Disks, Sysfs};
+use psboot_core::cpio::{self, Entry};
 use serde_json::Value;
 use sha2::Digest;
 use std::fs::{self, File};
@@ -185,7 +185,7 @@ impl Volume {
     }
 
     pub fn is_open(&self) -> bool {
-        dm::find(&self.name()).is_some()
+        psboot_core::disk::mapped(&self.name()).is_some()
     }
 
     /// The volume key and the dm-crypt table, or None for a wrong passphrase.
@@ -230,7 +230,7 @@ impl Volume {
         }
         let Some(t) = self.unlock(pass)? else { return Ok(false) };
         let dev = dm::create(&self.name(), &[t])?;
-        crate::log!("{} is open as {}", self.dev.display(), dev.display());
+        psboot_core::log!("{} is open as {}", self.dev.display(), dev.display());
         KEYS.lock().unwrap().push((self.name(), self.dev.clone(), pass.to_vec()));
         Ok(true)
     }
@@ -266,7 +266,7 @@ fn unlock2(j: &Value, f: &File, pass: &[u8], sectors: u64, dev: &Path) -> io::Re
             }
             t @ ("argon2i" | "argon2id") => {
                 let algo = if t == "argon2i" { argon2::Algorithm::Argon2i } else { argon2::Algorithm::Argon2id };
-                let most = MEMORY.min(crate::meminfo("MemTotal").map_or(MEMORY, |m| m >> 10));
+                let most = MEMORY.min(psboot_core::meminfo("MemTotal").map_or(MEMORY, |m| m >> 10));
                 let memory = n(&kdf["memory"], "memory", 8..=most)?;
                 let (time, cpus) = (n(&kdf["time"], "time", 1..=WORK / memory)?, n(&kdf["cpus"], "cpus", 1..=64)?);
                 let params = argon2::Params::new(memory as u32, time as u32, cpus as u32, Some(k.len()))

@@ -1,0 +1,13 @@
+[package]
+name = "psboot-addon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+psboot-core.workspace = true
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
+sha2 = "0.11"

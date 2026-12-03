@@ -3,8 +3,7 @@
 //! built-in theme's. Icons for an entry's ids come from the theme's
 //! `icons/`, then the packs it names in /usr/share/psboot/icons, then the
 //! built-in ones (network, wired, wifi, bluetooth, refresh/restart, power, locked).
-use psboot_core::addon::SHARE;
-use psboot_core::{log, option};
+use psboot_core::{SHARE, log, option};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};

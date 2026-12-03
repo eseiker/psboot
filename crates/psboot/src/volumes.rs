@@ -1,12 +1,22 @@
-//! Roots in LUKS volumes and on LVM: logical volumes are made as the disks are looked at, a locked volume asks
-//! its passphrase when no root is found or from the menu, and the entry's initrd gets the passphrases.
-use crate::{Boot, Picked, Place, Plugin, fail, log, title, ui};
-use psboot_core::{luks, lvm};
+//! Roots in LUKS volumes and on LVM ([`psboot_dm`]): logical volumes are made as the disks are looked at, a
+//! locked volume asks its passphrase when no root is found or from the menu, and the entry's initrd gets the
+//! passphrases.
+use crate::Plugin;
+#[cfg(feature = "luks")]
+use crate::{Boot, Picked, Place, fail, log, title, ui};
+#[cfg(feature = "luks")]
+use psboot_dm::luks;
 
 pub struct Volumes;
 
+fn activate() {
+    #[cfg(feature = "lvm")]
+    psboot_dm::lvm::activate();
+}
+
 /// Asks for a passphrase until a locked LUKS volume opens with it, then makes the logical volumes on what
 /// opened; false when none did.
+#[cfg(feature = "luks")]
 fn unlock() -> bool {
     let mut note = String::new();
     for _ in 0..3 {
@@ -29,7 +39,7 @@ fn unlock() -> bool {
             }
         }
         if opened {
-            lvm::activate();
+            activate();
             return true;
         }
         log!("wrong passphrase");
@@ -44,13 +54,15 @@ impl Plugin for Volumes {
     }
 
     fn devices(&self) {
-        lvm::activate();
+        activate();
     }
 
+    #[cfg(feature = "luks")]
     fn unlock(&self) -> Option<bool> {
         (!luks::locked().is_empty()).then(unlock)
     }
 
+    #[cfg(feature = "luks")]
     fn items(&self, place: Place) -> Vec<ui::Item> {
         if place != Place::Entries || luks::locked().is_empty() {
             return vec![];
@@ -59,10 +71,12 @@ impl Plugin for Volumes {
         vec![ui::Item { title: "Unlock encrypted volumes".into(), look, ..Default::default() }]
     }
 
+    #[cfg(feature = "luks")]
     fn picked(&self, _place: Place, _n: usize) -> Picked {
         if unlock() { Picked::Rescan } else { Picked::Nothing }
     }
 
+    #[cfg(feature = "luks")]
     fn prepare(&self, b: &mut Boot) {
         b.initrd =
             luks::with_keys(&b.initrd, &b.dev).unwrap_or_else(|e| fail(format!("cannot add the passphrases: {e}")));

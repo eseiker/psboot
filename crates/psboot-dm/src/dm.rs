@@ -1,4 +1,5 @@
 //! Device mapper: read-only devices from a table, as dmsetup makes them.
+use psboot_core::disk::mapped;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -50,17 +51,9 @@ fn ioctl(ctl: &File, nr: u64, name: &str, flags: u32, targets: &[Target]) -> io:
     Ok(b)
 }
 
-/// The node of the device mapper device `name`, when there is one.
-pub fn find(name: &str) -> Option<PathBuf> {
-    fs::read_dir("/sys/block").ok()?.flatten().find_map(|e| {
-        let n = fs::read_to_string(e.path().join("dm/name")).ok()?;
-        (n.trim() == name).then(|| PathBuf::from("/dev").join(e.file_name()))
-    })
-}
-
 /// A read-only device `name` made of `targets`; its node.
 pub fn create(name: &str, targets: &[Target]) -> io::Result<PathBuf> {
-    if let Some(p) = find(name) {
+    if let Some(p) = mapped(name) {
         return Ok(p);
     }
     if name.len() >= 128 {

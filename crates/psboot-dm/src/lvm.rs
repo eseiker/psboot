@@ -1,7 +1,8 @@
 //! LVM2: logical volumes of linear and striped segments, made read-only
 //! from the volume group's text metadata, as `vgchange -ay` would.
-use crate::{dm, log};
+use crate::dm;
 use psboot_blk::root::{Disks, Sysfs};
+use psboot_core::log;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -265,7 +266,7 @@ pub fn activate() -> Vec<PathBuf> {
         for (lv_name, lv) in vg.get("logical_volumes").map(|v| v.sections().collect::<Vec<_>>()).unwrap_or_default() {
             let visible = matches!(lv.get("status"), Some(V::A(s)) if s.contains(&V::S("VISIBLE".into())));
             let dm = dm_name(name, lv_name);
-            if !visible || dm::find(&dm).is_some() || FAILED.lock().unwrap().contains(&dm) {
+            if !visible || psboot_core::disk::mapped(&dm).is_some() || FAILED.lock().unwrap().contains(&dm) {
                 continue;
             }
             match table(vg, lv, &pvs).and_then(|t| dm::create(&dm, &t).map_err(|e| e.to_string())) {
