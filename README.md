@@ -14,7 +14,10 @@ find the boot entries on every disk, show a menu, and kexec the one picked.
   `/etc/cryptsetup-keys.d/luks-<UUID>.key`, for volumes on the entry's disk.
 - **Menu**: entries as icons, picked with arrows and Enter, a mouse, a
   touchpad or a game pad. `e` edits the entry's kernel arguments for this
-  boot; `c` opens a command line, and `help` lists it. The hints at the
+  boot; `c` opens a command line like GRUB's, with its line editing keys,
+  Tab's completion and the earlier lines on Up: `help` lists psboot's
+  commands (`ls`, `root`, `search`, `linux`, `initrd`, `boot`, `insmod`...),
+  and any other line runs by sh. The hints at the
   bottom name a pad's buttons for these once one is connected. It
   draws on `/dev/fb0`, else through KMS, else as text on the serial console.
 - **Secure Boot**: the kernel is locked down, and kexec loads only kernels

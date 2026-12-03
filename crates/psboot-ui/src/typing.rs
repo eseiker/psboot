@@ -1,20 +1,22 @@
 //! Text typed in the menu, through one line editor ([`crate::line`]): on the screen from a keyboard, a pad's
 //! buttons and the keyboard on the screen; on the serial console from a terminal's keys.
-use crate::line::{self, Decoder, Key, Line};
+use crate::line::{self, Decoder, History, Key, Line};
 use crate::osk::{Osk, Press};
 use crate::pointer::{Act, Cursor};
 use crate::{Inputs, Out, QUIET, Raw, TTY, connected, look, pad, quiet, size};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-/// What a pad's buttons are that differ from one screen to another: l1, r1, and r2 or start (the keyboard
-/// on the screen's Done too).
+/// What a pad's buttons are that differ from one screen to another: l1, r1, select, and r2 or start (the
+/// keyboard on the screen's Done too).
 struct Pad {
     l1: Key,
     r1: Key,
+    select: Option<Key>,
     done: Key,
 }
 
@@ -26,6 +28,9 @@ struct Keys {
     shift: bool,
     ctrl: bool,
     alt: bool,
+    /// Whether the keyboard on the screen is of use: a pad or a pointer did something, and no keyboard typed
+    /// since. A screen with room for it shows it whatever this says.
+    shown: bool,
 }
 
 impl Keys {
@@ -37,6 +42,7 @@ impl Keys {
             shift: false,
             ctrl: false,
             alt: false,
+            shown: false,
         }
     }
 
@@ -44,10 +50,13 @@ impl Keys {
     /// keyboard on the screen changed, another pad came.
     fn read(&mut self, out: &mut Out, pad: &Pad) -> (Vec<Key>, bool) {
         self.inputs.scan();
+        let was = self.shown;
         let mut dirty = out.pad(self.inputs.pad());
+        self.shown |= dirty && self.inputs.pad().is_some();
         let (mut keys, mut press) = (vec![], false);
         let (events, acts) = self.inputs.events(Duration::from_millis(100), &mut self.cur);
         if !acts.is_empty() {
+            self.shown = true;
             let (x, y) = (self.cur.x, self.cur.y);
             let hit = out
                 .pic
@@ -62,6 +71,7 @@ impl Keys {
             }
         }
         for (kind, code, v) in events {
+            self.shown |= v != 0 && pad::stray(kind, code);
             match (kind, code, v) {
                 // Shift, Ctrl, Alt: held.
                 (1, 42 | 54, _) => self.shift = v != 0,
@@ -74,13 +84,17 @@ impl Keys {
                 (1, pad::NORTH, _) => keys.push(Key::Char(' ')),
                 (1, pad::L1, _) => keys.push(pad.l1),
                 (1, pad::R1, _) => keys.push(pad.r1),
+                (1, pad::SELECT, _) => keys.extend(pad.select),
                 (1, pad::START | pad::R2, _) => keys.push(pad.done),
                 (1, pad::SOUTH, _) => press = true,
                 (1, pad::L2, _) => {
                     self.osk.shift = !self.osk.shift;
                     dirty = true;
                 }
-                (1, c, _) if let Some(k) = line::keyboard(c, self.shift, self.ctrl, self.alt) => keys.push(k),
+                (1, c, _) if let Some(k) = line::keyboard(c, self.shift, self.ctrl, self.alt) => {
+                    self.shown = false;
+                    keys.push(k);
+                }
                 // A pad's d-pad.
                 _ => {
                     if let Some(k) = crate::key(kind, code, v) {
@@ -99,7 +113,7 @@ impl Keys {
                 Press::Shift => {}
             }
         }
-        (keys, dirty)
+        (keys, dirty || self.shown != was)
     }
 }
 
@@ -136,7 +150,7 @@ fn screen() -> Option<File> {
 }
 
 fn ask_screen(tty: File, title: &str, label: &str, note: &str, shown: bool, text: &str) -> Option<String> {
-    const PAD: Pad = Pad { l1: Key::Left, r1: Key::Right, done: Key::Enter };
+    const PAD: Pad = Pad { l1: Key::Left, r1: Key::Right, select: None, done: Key::Enter };
     let mut out = Out::open(tty);
     let mut keys = Keys::new(&out);
     let (mut line, mut dirty) = (Line::new(text), true);
@@ -195,32 +209,51 @@ impl Stdin {
             }
         }
     }
+
+    /// A line typed on the serial console after `prompt`, starting as `text`, edited in place; not `shown`
+    /// for a passphrase. None for Esc, when stdin ends, and when it is no terminal.
+    fn line(
+        &mut self,
+        prompt: &str,
+        text: &str,
+        shown: bool,
+        history: &mut History,
+        complete: &dyn Fn(&str) -> Vec<String>,
+    ) -> Option<String> {
+        let _raw = Raw::on(0)?;
+        let cols = File::open("/dev/console").map_or(80, |c| size(&c).1);
+        let room = cols.saturating_sub(prompt.chars().count());
+        let mut line = Line::new(text);
+        let mut out = io::stdout();
+        loop {
+            let (typed, at) = if shown { line::window(&line.text(), line.at(), room) } else { Default::default() };
+            // The line again, and the cursor back to the caret.
+            let _ = write!(out, "\r{prompt}{typed}\x1b[K\r\x1b[{}C", prompt.chars().count() + at);
+            let _ = out.flush();
+            let done = match self.key() {
+                Some(Key::Enter) => Some(line.text()),
+                Some(Key::Esc) | None => None,
+                Some(k) => {
+                    if let Some(found) = command_key(&mut line, k, history, complete) {
+                        let _ = writeln!(out, "\n{found}");
+                    }
+                    continue;
+                }
+            };
+            let _ = writeln!(out);
+            return done;
+        }
+    }
 }
 
-/// A line typed on the serial console after `prompt`, starting as `text`, edited in place; not `shown` for a
-/// passphrase. None for Esc, or when stdin ends.
-fn read_line(stdin: &mut Stdin, prompt: &str, text: &str, shown: bool) -> Option<String> {
-    let _raw = Raw::on(0)?;
-    let cols = File::open("/dev/console").map_or(80, |c| size(&c).1);
-    let room = cols.saturating_sub(prompt.chars().count());
-    let mut line = Line::new(text);
-    let mut out = io::stdout();
-    loop {
-        let (typed, at) = if shown { line::window(&line.text(), line.at(), room) } else { Default::default() };
-        // The line again, and the cursor back to the caret.
-        let _ = write!(out, "\r{prompt}{typed}\x1b[K\r\x1b[{}C", prompt.chars().count() + at);
-        let _ = out.flush();
-        let done = match stdin.key() {
-            Some(Key::Enter) => Some(line.text()),
-            Some(Key::Esc) | None => None,
-            Some(k) => {
-                line.key(k);
-                continue;
-            }
-        };
-        let _ = writeln!(out);
-        return done;
-    }
+/// A line from stdin that is no terminal, as it comes; None when stdin ends.
+fn piped(prompt: &str) -> Option<String> {
+    print!("{prompt}");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    let read = io::stdin().read_line(&mut line);
+    println!();
+    read.is_ok_and(|n| n > 0).then(|| line.trim_end_matches(['\n', '\r']).to_string())
 }
 
 fn ask_console(label: &str, note: &str, shown: bool, text: &str) -> Option<String> {
@@ -229,22 +262,143 @@ fn ask_console(label: &str, note: &str, shown: bool, text: &str) -> Option<Strin
     }
     let prompt = format!("{label}: ");
     if unsafe { libc::isatty(0) } == 1 {
-        return read_line(&mut Stdin::default(), &prompt, text, shown);
+        return Stdin::default().line(&prompt, text, shown, &mut History::new(), &|_| vec![]);
     }
-    // Not a terminal: a line as it comes; an empty one keeps `text`.
     if !text.is_empty() {
         println!("Now: {text}\nEnter keeps it, or type it anew.");
     }
-    print!("{prompt}");
-    let _ = io::stdout().flush();
-    let mut line = String::new();
-    let read = io::stdin().read_line(&mut line);
-    println!();
-    match read {
-        Ok(n) if n > 0 => Some(match line.trim_end_matches(['\n', '\r']) {
-            "" => text.to_string(),
-            l => l.to_string(),
-        }),
-        _ => None,
+    piped(&prompt).map(|l| if l.is_empty() { text.to_string() } else { l })
+}
+
+/// A key that changes the line the command line is at: Up and Down for an earlier one, Tab to complete it
+/// with what `complete` finds for what is before the caret, Ctrl-c to empty it, else the line's own. Returns
+/// what Tab found to choose from, to show.
+fn command_key(
+    line: &mut Line,
+    k: Key,
+    history: &mut History,
+    complete: &dyn Fn(&str) -> Vec<String>,
+) -> Option<String> {
+    match k {
+        Key::Up | Key::Down => {
+            if let Some(l) = history.step(k == Key::Up, &line.text()) {
+                line.set(&l, usize::MAX);
+            }
+        }
+        Key::Tab => {
+            let found = line.complete(&complete(&line.before()));
+            return (!found.is_empty()).then(|| line::names(&found));
+        }
+        Key::Shell => line.set("", 0),
+        k => drop(line.key(k)),
+    }
+    None
+}
+
+/// The lines the command line was given, for as long as psboot runs.
+static HISTORY: Mutex<History> = Mutex::new(History::new());
+
+/// The command line's console, as GRUB's: what was typed and what it brought stay over the line being typed.
+/// The screen is its own until it is dropped.
+pub struct Console {
+    title: String,
+    prompt: String,
+    /// The screen, its keys, and whether the kernel's messages were quiet before. None on the serial
+    /// console, where the terminal keeps what was printed.
+    screen: Option<(Out, Keys, bool)>,
+    rows: Vec<String>,
+    /// How many rows back from the last one the screen shows, and how many a page holds.
+    back: usize,
+    per: usize,
+    /// Keys typed after an Enter, before its line was done with.
+    ahead: VecDeque<Key>,
+    stdin: Stdin,
+}
+
+impl Console {
+    pub fn open(title: &str) -> Console {
+        let screen = screen().map(|tty| {
+            let was = QUIET.load(Ordering::Relaxed);
+            quiet(true);
+            let out = Out::open(tty);
+            let keys = Keys::new(&out);
+            (out, keys, was)
+        });
+        let prompt = format!("{}> ", psboot_core::name());
+        let (rows, ahead, stdin) = Default::default();
+        Console { title: title.into(), prompt, screen, rows, back: 0, per: 1, ahead, stdin }
+    }
+
+    /// The screen again; `typed`: the line being typed and its caret.
+    fn draw(&mut self, typed: Option<(&str, usize)>) {
+        if let Some((out, keys, _)) = &mut self.screen {
+            let typed = typed.map(|(t, at)| (self.prompt.as_str(), t, at));
+            let osk = keys.shown.then_some(&keys.osk);
+            self.per = out.console(&self.title, &self.rows, self.back, typed, osk, &keys.cur);
+        }
+    }
+
+    /// Adds `text` under what is there.
+    pub fn print(&mut self, text: &str) {
+        let Some((out, ..)) = &mut self.screen else { return println!("{text}") };
+        self.rows.extend(out.rows(text));
+        // More than anyone scrolls back through.
+        self.rows.drain(..self.rows.len().saturating_sub(4000));
+        self.back = 0;
+        self.draw(None);
+    }
+
+    /// A line typed at the prompt, with the earlier ones on Up and Down; Tab completes the word before the
+    /// caret to what `complete` finds for the line up to there (whole words to put in its place). None for
+    /// Esc, or when a console that is no screen ends.
+    pub fn read(&mut self, complete: &dyn Fn(&str) -> Vec<String>) -> Option<String> {
+        const PAD: Pad = Pad { l1: Key::PageUp, r1: Key::PageDown, select: Some(Key::Tab), done: Key::Enter };
+        let mut history = HISTORY.lock().unwrap();
+        // From the last line, wherever Up and Down were left.
+        history.push("");
+        if self.screen.is_none() {
+            let typed = match unsafe { libc::isatty(0) } {
+                1 => self.stdin.line(&self.prompt, "", true, &mut history, complete),
+                _ => piped(&self.prompt),
+            };
+            history.push(typed.as_deref().unwrap_or_default().trim());
+            return typed;
+        }
+        let (mut line, mut dirty) = (Line::default(), true);
+        loop {
+            if dirty {
+                self.draw(Some((&line.text(), line.at())));
+            }
+            let (out, keys, _) = self.screen.as_mut()?;
+            let (typed, moved) = keys.read(out, &PAD);
+            dirty = moved || !typed.is_empty();
+            self.ahead.extend(typed);
+            while let Some(k) = self.ahead.pop_front() {
+                match k {
+                    Key::Enter => {
+                        history.push(line.text().trim());
+                        self.print(&format!("{}{}", self.prompt, line.text()));
+                        return Some(line.text());
+                    }
+                    Key::Esc => return None,
+                    Key::PageUp => self.back = (self.back + self.per).min(self.rows.len().saturating_sub(self.per)),
+                    Key::PageDown => self.back = self.back.saturating_sub(self.per),
+                    k => {
+                        if let Some(found) = command_key(&mut line, k, &mut history, complete) {
+                            self.print(&found);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        if let Some((out, _, was)) = self.screen.take() {
+            out.done();
+            quiet(was);
+        }
     }
 }

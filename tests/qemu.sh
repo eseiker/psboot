@@ -484,10 +484,12 @@ grep -aq "psboot: plugin test.psb" "$OUT/uki.log" && grep -aq "psboot: plugin ot
     { echo "uki: plugins"; grep -a "psboot: plugin" "$OUT/uki.log"; exit 1; }
 other uki
 if [ "$ARCH" != aarch64 ]; then
-    # C takes a command and shows its output; Esc goes back to the menu, which has no countdown then.
-    KEYS=c STEPS='psboot: Command?:=uname,ret;psboot: $ uname:ret;psboot: Command?:esc;psboot: Command?:ret' \
+    # C opens the command line: Tab completes one of psboot's commands, another line runs by sh, Up brings it back to
+    # run again, and what they wrote scrolls; Esc goes back to the menu, which has no countdown then.
+    KEYS=c STEPS='psboot: Command?:=lsm,tab,ret,=uname,ret;psboot: $ uname:up,ret,=hel,tab,ret,pgup,pgdn,esc;psboot: $ help:ret' \
         run fb "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
-    grep -aq 'psboot: \$ uname' "$OUT/fb.log" || { echo "fb: no command"; exit 1; }
+    said fb | grep -aqE 'psboot: \$ lsmod.?$' && [ "$(said fb | grep -acE 'psboot: \$ uname.?$')" = 2 ] ||
+        { echo "fb: no commands, completed and brought back"; grep -a 'psboot: \$' "$OUT/fb.log"; exit 1; }
     # E edits the entry's kernel arguments: some at the start, some at the end.
     KEYS=e STEPS="psboot: editing the kernel arguments:home,=psboot-test.first=1 ,end,= psboot-test.edited=1,ret" \
         run kms "PSBOOT-QEMU-FINAL psboot-test.first=1 .*psboot-test=final.* psboot-test.edited=1" \
@@ -612,11 +614,14 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
             [ "$(grep -acE "efi: EFI v.* by Das U-Boot" "$OUT/bios-pc.log")" -ge 2 ] || { echo "bios-pc: not booted through U-Boot from the ESP"; exit 1; }
     fi
     # C takes commands and shows their output; sh opens the shell, and leaving it goes back to the menu,
-    # without a countdown now; there set and save write psboot/config (the net run below boots with it), and
-    # GRUB's commands boot the kernel typed. SERIAL_KEYS: keys, then the text to wait for and the keys, and so on.
+    # without a countdown now; there set and save (completed by Tab) write psboot/config (the net run below boots
+    # with it), and GRUB's commands boot the kernel typed: after root, Up brings its line back, Ctrl-a and Ctrl-k
+    # empty it, and ls shows the root among the disks. SERIAL_KEYS: keys, then the text to wait for and the keys,
+    # and so on.
     SERIAL_KEYS="c|Command|echo psboot \$((6 * 7))\\n|psboot 42|sh\\n|dropping|exit\\n|Arrows:|c|Command|"
-    SERIAL_KEYS+="set wait=1 psboot-test.config=1\\n|psboot: \$ set|save\\n|psboot: \$ save|"
-    SERIAL_KEYS+="root LABEL=pcroot\\n|psboot: \$ root|linux /boot/vmlinuz console=$CON psboot-test=typed\\n|"
+    SERIAL_KEYS+="set wait=1 psboot-test.config=1\\n|psboot: \$ set|sav\\x09\\n|psboot: \$ save|"
+    SERIAL_KEYS+="root LABEL=pcroot\\n|psboot: \$ root|\\x1b[A\\x01\\x0bls\\n|the root, on /mnt|"
+    SERIAL_KEYS+="linux /boot/vmlinuz console=$CON psboot-test=typed\\n|"
     SERIAL_KEYS+="psboot: \$ linux|initrd /boot/final.img\\n|psboot: \$ initrd|boot\\n"
     FW=board run board "PSBOOT-QEMU-FINAL console=$CON psboot-test=typed" "psboot.dir=LABEL=pcroot:psboot"
     unset SERIAL_KEYS

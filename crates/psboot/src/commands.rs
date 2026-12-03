@@ -1,6 +1,10 @@
-//! The menu's command line (C): psboot's commands ([`HELP`]), else sh's.
-use crate::{Boot, Picked, Place, Plugin, disk, fail, launch, log, mount, title, ui};
-use psboot_core::{MNT, config, cpio, kexec};
+//! The menu's command line (C), a console as GRUB's: psboot's commands ([`COMMANDS`]), under GRUB's names where
+//! it has them, else sh's.
+use crate::typed::{self, Typed};
+use crate::{Boot, Picked, Place, Plugin, Power, disk, fail, launch, log, mount, title, ui};
+use psboot_blk::probe::probe;
+use psboot_blk::root::{Disks, Sysfs};
+use psboot_core::{MNT, config, kexec};
 use std::fs;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
@@ -10,87 +14,56 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const NOTE: &str = "help lists psboot's commands; others run by sh. Esc goes back";
+/// Said when it opens.
+const NOTE: &str = "help lists psboot's commands; any other line runs by sh. Tab completes a command, a file or \
+a disk; Up and Down bring earlier lines back; Esc goes back to the menu.";
 
-const HELP: &str = "psboot's commands are these; any other line runs by sh, with no input, for 30 s at most, and \
-its output is shown.
+const HELP: &str = "psboot's commands are these, under GRUB's names where it has them. Any other line runs by sh, \
+with no input, for 30 s at most. So do cat and echo, and ls with arguments: they are sh's, which sees the root on \
+/mnt, and take its pipes and redirections.";
 
-root <disk>: mounts a disk read-only on /mnt: LABEL=, UUID=, PARTUUID= or /dev/...
-linux <kernel> [arguments]: the kernel to boot, on the root (without one, in psboot's initramfs), and its \
-arguments, as they are.
-initrd <file>: its initramfs.
-boot: boots them (not under Secure Boot).
+/// A command's name, its arguments, and what it does.
+const COMMANDS: &[(&str, &str, &str)] = &[
+    ("ls", "", "the file systems on the disks, as root names them: by label, UUID and partition UUID"),
+    ("root", "[<disk>]", "mounts a disk read-only on /mnt: LABEL=, UUID=, PARTUUID= or /dev/...; alone, says which"),
+    ("search", "[--file|--label|--fs-uuid] <name>", "the same for the first file system with that file, label or UUID"),
+    (
+        "linux",
+        "<kernel> [<argument>...]",
+        "the kernel to boot, on the root (without one, in psboot's initramfs), and its arguments, as they are",
+    ),
+    ("initrd", "<file>", "its initramfs"),
+    ("uki", "<file> [<argument>...]", "a unified kernel image's kernel and initramfs, in place of both"),
+    ("boot", "", "boots them"),
+    (
+        "set",
+        "[<word>...]",
+        "shows the config in psboot's directory, words read after the kernel command line on every start; with \
+         words, puts them in it for this boot: psboot's options (menu=, entry=, theme=, ui=, uefi=...; psboot. is \
+         added) or kernel arguments for every entry. A word replaces the one with the same key",
+    ),
+    ("unset", "<key>...", "takes words out of it for this boot"),
+    ("save", "", "writes it there"),
+    ("lsmod", "", "the kernel's modules that are loaded"),
+    ("insmod", "<module> [<parameter>...]", "loads one, as modprobe does"),
+    ("cd", "[<dir>]", "the directory sh's commands run in"),
+    ("sh", "", "leaves for a shell on the console; its exit comes back to the menu"),
+    ("reboot", "", "restarts the machine"),
+    ("halt", "", "switches it off"),
+    ("help", "[<command>]", "this, or what one command does"),
+    ("exit", "", "back to the menu; so are normal and Esc"),
+    ("normal", "", "back to the menu"),
+];
 
-set: shows the config in psboot's directory, words read after the kernel command line on every start.
-set <word>...: puts words in it for this boot: psboot's options (menu=, entry=, theme=, ui=, uefi=...; \
-psboot. is added) or kernel arguments for every entry (not under Secure Boot). A word replaces the one \
-with the same key.
-unset <key>...: takes words out of it for this boot.
-save: writes it there.
+const KEYS: &str = "The line is edited with GRUB's keys: Ctrl-a and Ctrl-e to its ends, Ctrl-b and Ctrl-f along \
+it, Ctrl-d and Ctrl-h delete, Ctrl-k, Ctrl-u and Ctrl-w cut and Ctrl-y puts back; Ctrl-p and Ctrl-n are Up and \
+Down, PageUp and PageDown scroll.
 
-cd <dir>: the directory sh's commands run in.
-sh: leaves for a shell on the console; its exit comes back to the menu.
-help: this.
-exit, or Esc: back to the menu.";
+Under Secure Boot linux, initrd, uki, boot and insmod are refused, and set takes psboot's options only: only \
+the menu's entries boot, as they are.";
 
 /// psboot's options, which `set` gives `psboot.`.
 const OPTIONS: &[&str] = &["root", "entry", "menu", "wait", "shell", "url", "uefi", "handoff", "theme", "ui"];
-
-/// What `root`, `linux` and `initrd` set.
-#[derive(Default)]
-struct Typed {
-    root: Option<PathBuf>,
-    linux: Option<(PathBuf, Vec<String>)>,
-    initrd: Option<PathBuf>,
-}
-
-impl Typed {
-    /// A file on the root, or in psboot's own initramfs without one.
-    fn file(&self, f: &str) -> Result<PathBuf, String> {
-        let at = match self.root {
-            Some(_) => Path::new(MNT).join(f.trim_start_matches('/')),
-            None => PathBuf::from(f),
-        };
-        if at.is_file() { Ok(at) } else { Err(format!("{f}: no such file")) }
-    }
-
-    fn root(&mut self, spec: &str) -> Result<String, String> {
-        if spec.is_empty() {
-            return Ok(self.root.as_ref().map_or("no root".into(), |d| d.display().to_string()));
-        }
-        let dev = disk::node(spec).or_else(|| Some(PathBuf::from(spec)).filter(|p| p.exists()));
-        let dev = dev.ok_or_else(|| format!("{spec}: not found"))?;
-        if self.root.take().is_some() {
-            disk::umount(c"/mnt");
-        }
-        mount(&dev).map_err(|e| format!("cannot mount {}: {e}", dev.display()))?;
-        self.root = Some(dev.clone());
-        Ok(format!("{} on {MNT}, read-only", dev.display()))
-    }
-
-    fn boot(&self) -> String {
-        if kexec::locked_down() {
-            return "Secure Boot: only the menu's entries boot".into();
-        }
-        let Some((kernel, options)) = self.linux.clone() else { return "no linux yet".into() };
-        let initrd = match &self.initrd {
-            Some(i) => i.clone(),
-            // kexec takes an empty cpio for none.
-            None => {
-                let none = PathBuf::from("/tmp/psboot-no-initrd");
-                if let Err(e) = fs::write(&none, cpio::EMPTY) {
-                    return format!("{}: {e}", none.display());
-                }
-                none
-            }
-        };
-        let dev = self.root.clone().unwrap_or_default();
-        let spec = dev.display().to_string();
-        let title = format!("{} (typed)", kernel.display());
-        let file = kernel.clone();
-        launch(Boot { dev, spec, id: String::new(), title, kernel, initrd, options, extra: vec![], file })
-    }
-}
 
 pub struct Commands;
 
@@ -118,69 +91,196 @@ impl Plugin for Commands {
     }
 }
 
+/// How a command ended.
+enum Done {
+    /// What it says: nothing when it worked, as in GRUB.
+    Said(String),
+    /// It is not psboot's: sh runs the line.
+    Sh,
+    Exit,
+    Shell,
+    /// A kernel, its initramfs and its arguments.
+    Boot(PathBuf, PathBuf, Vec<String>),
+    /// One of [`Power`]'s items.
+    Power(usize),
+}
+
 /// Commands typed until Esc or `exit`.
 fn run() {
-    let title = title();
-    let mut t = Typed::default();
-    loop {
-        log!("Command?");
-        let Some(cmd) = ui::ask_text(title, "Command", NOTE) else { break };
+    let mut con = ui::Console::open(title());
+    con.print(NOTE);
+    let (mut t, locked) = (Typed::default(), kexec::locked_down());
+    log!("Command?");
+    while let Some(cmd) = con.read(&|before| complete(&t, before)) {
         let cmd = cmd.trim();
-        let (word, rest) = cmd.split_once(' ').map_or((cmd, ""), |(w, r)| (w, r.trim()));
-        let out = match word {
-            "" => continue,
-            "exit" => break,
-            "sh" if rest.is_empty() => fail("shell from the boot menu"),
-            "root" => t.root(rest).unwrap_or_else(|e| e),
-            "linux" => {
-                let mut args = rest.split_whitespace().map(String::from);
-                match args.next().map(|k| t.file(&k)) {
-                    Some(Ok(k)) => {
-                        t.linux = Some((k, args.collect()));
-                        String::new()
-                    }
-                    Some(Err(e)) => e,
-                    None => "linux <kernel> [arguments]".into(),
-                }
-            }
-            "initrd" => match t.file(rest) {
-                Ok(i) => {
-                    t.initrd = Some(i);
-                    String::new()
-                }
-                Err(_) if rest.is_empty() => "initrd <file>".into(),
-                Err(e) => e,
-            },
-            "boot" => t.boot(),
-            "set" => set(rest),
-            "unset" => {
-                let gone: Vec<&str> =
-                    rest.split_whitespace().filter(|k| config::unset(&word_of(k)) || config::unset(k)).collect();
-                format!("{} taken out", if gone.is_empty() { "nothing".into() } else { gone.join(" ") })
-            }
-            "save" => match config::save() {
-                Ok((f, d)) => format!("{} on {}: {}", f.display(), d.display(), config::words().join(" ")),
-                Err(e) => format!("cannot save the config: {e}"),
-            },
-            "help" => HELP.into(),
-            "cd" => std::env::set_current_dir(if rest.is_empty() { "/" } else { rest })
-                .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default(),
-            _ => {
-                let _b = ui::busy(title, &format!("$ {cmd}"), "");
-                command(cmd)
-            }
-        };
-        log!("$ {cmd}");
-        // Quiet when it worked, as in GRUB.
-        if !out.is_empty() {
-            ui::show(title, &format!("$ {cmd}"), &out);
+        if cmd.is_empty() {
+            continue;
         }
+        match exec(&mut t, cmd, locked) {
+            Done::Said(s) if s.is_empty() => {}
+            Done::Said(s) => con.print(&s),
+            Done::Sh => con.print(&command(cmd)),
+            Done::Exit => break,
+            // What follows shows on the screen the console had.
+            Done::Shell => {
+                drop(con);
+                fail("shell from the boot menu")
+            }
+            Done::Boot(kernel, initrd, options) => {
+                drop(con);
+                let dev = t.root.clone().unwrap_or_default();
+                let spec = dev.display().to_string();
+                let title = format!("{} (typed)", kernel.display());
+                let file = kernel.clone();
+                launch(Boot { dev, spec, id: String::new(), title, kernel, initrd, options, extra: vec![], file })
+            }
+            Done::Power(n) => {
+                drop(con);
+                Power.picked(Place::Power, n);
+                return;
+            }
+        }
+        log!("$ {cmd}");
     }
     if t.root.is_some() {
         disk::umount(c"/mnt");
     }
+}
+
+/// Does `cmd` when it is one of psboot's. `locked`: under Secure Boot, when what boots what is typed, loads
+/// code or adds kernel arguments is refused.
+fn exec(t: &mut Typed, cmd: &str, locked: bool) -> Done {
+    let (word, rest) = cmd.split_once(char::is_whitespace).map_or((cmd, ""), |(w, r)| (w, r.trim()));
+    let said = |r: Result<String, String>| Done::Said(r.unwrap_or_else(|e| e));
+    if let Some(r) = t.command(word, rest, locked) {
+        return said(r.map(|()| String::new()));
+    }
+    match (word, rest) {
+        ("ls", "") => Done::Said(disks().iter().map(|d| listed(d, t)).collect::<Vec<_>>().join("\n")),
+        ("root", _) => said(root(t, rest)),
+        ("search", _) => said(search(t, rest)),
+        ("boot", "") => match t.files(locked) {
+            Ok((kernel, initrd, options)) => Done::Boot(kernel, initrd, options),
+            Err(e) => Done::Said(e),
+        },
+        ("set", _) => Done::Said(set(rest, locked)),
+        ("unset", _) => {
+            let gone: Vec<&str> =
+                rest.split_whitespace().filter(|k| config::unset(&word_of(k)) || config::unset(k)).collect();
+            Done::Said(format!("{} taken out", if gone.is_empty() { "nothing".into() } else { gone.join(" ") }))
+        }
+        ("save", "") => Done::Said(match config::save() {
+            Ok((f, d)) => format!("{} on {}: {}", f.display(), d.display(), config::words().join(" ")),
+            Err(e) => format!("cannot save the config: {e}"),
+        }),
+        ("lsmod", "") => said(lsmod()),
+        ("insmod", _) => said(insmod(rest, locked)),
+        ("cd", _) => said(
+            std::env::set_current_dir(if rest.is_empty() { "/" } else { rest })
+                .map(|()| String::new())
+                .map_err(|e| format!("{rest}: {e}")),
+        ),
+        ("sh", "") => Done::Shell,
+        ("reboot", "") => Done::Power(0),
+        ("halt", "") => Done::Power(1),
+        ("help", _) => Done::Said(help(rest)),
+        ("exit" | "normal", "") => Done::Exit,
+        _ => Done::Sh,
+    }
+}
+
+fn help(about: &str) -> String {
+    let line = |c: &(&str, &str, &str)| format!("{}: {}.", [c.0, c.1].join(" ").trim_end(), c.2);
+    if about.is_empty() {
+        return format!("{HELP}\n\n{}\n\n{KEYS}", COMMANDS.iter().map(line).collect::<Vec<_>>().join("\n"));
+    }
+    COMMANDS.iter().find(|c| c.0 == about).map_or_else(|| format!("{about} is not psboot's: sh runs it"), line)
+}
+
+/// The file systems on the disks: the node, the kind, and the names `root` takes for it.
+fn disks() -> Vec<(PathBuf, &'static str, Vec<String>)> {
+    let parts = Sysfs.partitions();
+    let found = |dev: PathBuf| {
+        let f = probe(&dev)?;
+        let part = parts.iter().find(|p| p.dev == dev).map_or("", |p| p.entry.uuid.as_str());
+        let names = [("LABEL", f.label.as_str()), ("UUID", f.uuid.as_str()), ("PARTUUID", part)];
+        let names = names.iter().filter(|n| !n.1.is_empty()).map(|(k, v)| format!("{k}={v}")).collect();
+        Some((dev, f.kind, names))
+    };
+    Sysfs.devices().into_iter().filter_map(found).collect()
+}
+
+/// A file system as `ls` shows it.
+fn listed((dev, kind, names): &(PathBuf, &str, Vec<String>), t: &Typed) -> String {
+    let root = if t.root.as_ref() == Some(dev) { format!(" (the root, on {MNT})") } else { String::new() };
+    format!("{}: {kind} {}{root}", dev.display(), names.join(" "))
+}
+
+fn root(t: &mut Typed, spec: &str) -> Result<String, String> {
+    if spec.is_empty() {
+        return Ok(t.root.as_ref().map_or("no root".into(), |d| d.display().to_string()));
+    }
+    let dev = disk::node(spec).or_else(|| Some(PathBuf::from(spec)).filter(|p| p.exists()));
+    let dev = dev.ok_or_else(|| format!("{spec}: not found"))?;
+    if t.root.take().is_some() {
+        disk::umount(c"/mnt");
+    }
+    mount(&dev).map_err(|e| format!("cannot mount {}: {e}", dev.display()))?;
+    t.root = Some(dev.clone());
+    Ok(format!("{} on {MNT}, read-only", dev.display()))
+}
+
+/// GRUB's search, as with its --set=root: the first file system with a file, a label or a UUID is the root.
+fn search(t: &mut Typed, rest: &str) -> Result<String, String> {
+    let (mut by, mut name) = ("--file", None);
+    let mut words = rest.split_whitespace().peekable();
+    while let Some(w) = words.next() {
+        match w {
+            "--file" | "-f" | "--label" | "-l" | "--fs-uuid" | "-u" => by = w,
+            // The variable to set: the root is all there is.
+            "--set" | "-s" => drop(words.next_if_eq(&"root")),
+            // --set=root, --no-floppy, hints.
+            w if w.starts_with('-') => {}
+            w => name = Some(w),
+        }
+    }
+    let name = name.ok_or("search [--file|--label|--fs-uuid] <name>")?;
+    let spec = match by {
+        "--label" | "-l" => format!("LABEL={name}"),
+        "--fs-uuid" | "-u" => format!("UUID={name}"),
+        _ => with_file(name).ok_or_else(|| format!("{name}: on no file system"))?.display().to_string(),
+    };
+    root(t, &spec)
+}
+
+/// The first file system with `file` on it; each is looked at as the menu looks at them, replaying no journal.
+fn with_file(file: &str) -> Option<PathBuf> {
+    disks().into_iter().map(|d| d.0).find(|dev| {
+        if disk::peek(dev).is_err() {
+            return false;
+        }
+        let there = Path::new(MNT).join(file.trim_start_matches('/')).exists();
+        disk::umount(c"/mnt");
+        there
+    })
+}
+
+/// Each module's name, its size, how many use it and which.
+fn lsmod() -> Result<String, String> {
+    let all = fs::read_to_string("/proc/modules").map_err(|e| format!("/proc/modules: {e}"))?;
+    Ok(all.lines().map(|l| l.split(' ').take(4).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n"))
+}
+
+fn insmod(rest: &str, locked: bool) -> Result<String, String> {
+    if locked {
+        return Err("Secure Boot: no modules loaded by hand".into());
+    }
+    if rest.is_empty() {
+        return Err("insmod <module> [<parameter>...]".into());
+    }
+    let run = Command::new("modprobe").args(rest.split_whitespace()).stdin(Stdio::null()).output();
+    let out = run.map_err(|e| format!("modprobe: {e}"))?;
+    Ok(String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).trim_end().to_string())
 }
 
 /// `w` with `psboot.` when it is one of psboot's options.
@@ -189,9 +289,9 @@ fn word_of(w: &str) -> String {
     if OPTIONS.contains(&k) { format!("psboot.{w}") } else { w.into() }
 }
 
-fn set(words: &str) -> String {
+fn set(words: &str, locked: bool) -> String {
     for w in words.split_whitespace().map(word_of) {
-        if kexec::locked_down() && !w.starts_with("psboot.") {
+        if locked && !w.starts_with("psboot.") {
             return format!("{w}: Secure Boot: no kernel arguments");
         }
         if let Err(e) = config::set(&w) {
@@ -200,6 +300,41 @@ fn set(words: &str) -> String {
     }
     let now = config::words();
     if now.is_empty() { "the config is empty".into() } else { now.join("\n") }
+}
+
+/// Tab: for the first word psboot's commands and the programs sh finds; after `root` the disks, after `linux`,
+/// `initrd` and `uki` files on the root; after sh's commands files as sh sees them.
+fn complete(t: &Typed, before: &str) -> Vec<String> {
+    let starts = |all: Vec<String>, word: &str| {
+        let mut found: Vec<String> = all.into_iter().filter(|c| c.starts_with(word)).collect();
+        found.sort();
+        found.dedup();
+        found
+    };
+    let commands = || COMMANDS.iter().map(|c| c.0.to_string());
+    let Some((word, rest)) = before.split_once(char::is_whitespace) else {
+        // sh's own, when none is set.
+        let path = std::env::var("PATH").unwrap_or_else(|_| "/sbin:/usr/sbin:/bin:/usr/bin".into());
+        let programs = path.split(':').flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten());
+        return starts(
+            commands().chain(programs.map(|e| e.file_name().to_string_lossy().into_owned())).collect(),
+            before,
+        );
+    };
+    let last = rest.rsplit(char::is_whitespace).next().unwrap_or_default();
+    match word {
+        "linux" | "initrd" | "uki" => typed::complete(before, Path::new(if t.root.is_some() { MNT } else { "/" })),
+        "root" => {
+            starts(disks().into_iter().flat_map(|d| [vec![d.0.display().to_string()], d.2].concat()).collect(), last)
+        }
+        "help" => starts(commands().collect(), last),
+        "set" => starts(OPTIONS.iter().map(|o| format!("{o}=")).collect(), last),
+        "unset" => {
+            starts(config::words().iter().map(|w| w.split('=').next().unwrap_or_default().to_string()).collect(), last)
+        }
+        "search" | "insmod" => vec![],
+        _ => typed::files(Path::new("/"), &std::env::current_dir().unwrap_or_default(), last),
+    }
 }
 
 /// What `cmd` writes, and how it ended if not well; stopped after 30 s.
@@ -247,6 +382,63 @@ fn command(cmd: &str) -> String {
         }
     }
     let out = String::from_utf8_lossy(&out[out.len().saturating_sub(256 << 10)..]).into_owned();
-    let out = [out.trim_end(), &how].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
-    if out.is_empty() { "(no output)".into() } else { out }
+    [out.trim_end(), &how].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn said(d: Done) -> String {
+        match d {
+            Done::Said(s) => s,
+            _ => panic!("not psboot's, or it did something"),
+        }
+    }
+
+    #[test]
+    fn secure_boot_refuses() {
+        let mut t = Typed::default();
+        for cmd in ["linux /proc/self/exe quiet", "initrd /proc/self/exe", "uki /proc/self/exe", "boot", "insmod loop"]
+        {
+            assert!(said(exec(&mut t, cmd, true)).starts_with("Secure Boot: "), "{cmd}");
+        }
+        // Nothing of it was taken.
+        assert_eq!(said(exec(&mut t, "boot", false)), "no linux yet");
+        assert_eq!(set("quiet menu=3", true), "quiet: Secure Boot: no kernel arguments");
+        assert!(!set("menu=3", true).contains("Secure Boot"));
+        // The rest is as without it.
+        assert!(matches!(exec(&mut t, "exit", true), Done::Exit));
+        assert!(matches!(exec(&mut t, "halt", true), Done::Power(1)));
+        assert!(said(exec(&mut t, "help insmod", true)).starts_with("insmod <module>"));
+    }
+
+    #[test]
+    fn whose_command() {
+        let mut t = Typed::default();
+        for sh in ["ls /mnt/boot", "ls -l", "cat /proc/cmdline", "echo 1 > /proc/sysrq-trigger", "reboot -f", "uname"] {
+            assert!(matches!(exec(&mut t, sh, false), Done::Sh), "{sh}");
+        }
+        assert!(matches!(exec(&mut t, "normal", false), Done::Exit));
+        assert!(matches!(exec(&mut t, "sh", false), Done::Shell));
+        assert!(matches!(exec(&mut t, "reboot", false), Done::Power(0)));
+        assert_eq!(said(exec(&mut t, "linux", false)), "linux <file> [<argument>...]");
+        assert_eq!(said(exec(&mut t, "search --label", false)), "search [--file|--label|--fs-uuid] <name>");
+        assert_eq!(said(exec(&mut t, "help uname", false)), "uname is not psboot's: sh runs it");
+        let all = help("");
+        assert!(COMMANDS.iter().all(|c| all.contains(&format!("\n{}", c.0))) && all.contains("cat and echo"));
+    }
+
+    #[test]
+    fn completes() {
+        let t = Typed::default();
+        assert!(complete(&t, "he").contains(&"help".to_string()));
+        assert_eq!(complete(&t, "help li"), ["linux"]);
+        assert_eq!(complete(&t, "help s"), ["save", "search", "set", "sh"]);
+        assert_eq!(complete(&t, "set me"), ["menu="]);
+        assert_eq!(complete(&t, "search --file /pro"), Vec::<String>::new());
+        assert_eq!(complete(&t, "cat /proc/cmdl"), ["/proc/cmdline"]);
+        assert_eq!(complete(&t, "linux /proc/cmdl"), ["/proc/cmdline"]);
+        assert_eq!(complete(&t, "linux /proc/cmdline /pro"), Vec::<String>::new());
+    }
 }

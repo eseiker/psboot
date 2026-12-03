@@ -14,6 +14,8 @@ mod network;
 mod plugins;
 #[cfg(feature = "plugins")]
 mod so;
+#[cfg(feature = "commands")]
+mod typed;
 #[cfg(feature = "uefi")]
 mod uefi;
 #[cfg(any(feature = "luks", feature = "lvm"))]

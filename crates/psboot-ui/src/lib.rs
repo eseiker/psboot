@@ -27,7 +27,7 @@ mod pointer;
 pub mod theme;
 mod typing;
 
-pub use typing::{ask, ask_text, edit};
+pub use typing::{Console, ask, ask_text, edit};
 
 const TTY: &str = "/dev/tty0";
 const KDFONTOP: libc::Ioctl = 0x4b72;
@@ -585,14 +585,62 @@ impl Out {
             }
             None => {
                 let (t, at) = typed.unwrap_or_default();
-                let (a, b) = t.split_at(byte(t, at));
-                let s = format!(
-                    "\x1b[H\x1b[J\n  {title}\n\n  {label}\n\n  {a}\x1b[7m{}\x1b[0m{}\n\n  {note}\n",
-                    b.chars().next().unwrap_or(' '),
-                    b.chars().skip(1).collect::<String>()
-                )
-                .replace('•', "*");
+                let typed = caret(t, at, size(&self.tty).1.saturating_sub(4));
+                let s = format!("\x1b[H\x1b[J\n  {title}\n\n  {label}\n\n  {typed}\n\n  {note}\n").replace('•', "*");
                 let _ = self.tty.write_all(s.as_bytes());
+            }
+        }
+    }
+
+    /// `text` in rows as wide as the console's.
+    fn rows(&mut self, text: &str) -> Vec<String> {
+        match &mut self.pic {
+            Some(p) => look::rows(&p.base, &mut p.f, text),
+            None => {
+                let w = size(&self.tty).1.saturating_sub(4).max(20);
+                let row = |l: &str| -> Vec<String> {
+                    let cs: Vec<char> = l.replace('\t', "    ").chars().filter(|c| !c.is_control()).collect();
+                    if cs.is_empty() { vec![String::new()] } else { cs.chunks(w).map(|c| c.iter().collect()).collect() }
+                };
+                text.lines().flat_map(row).collect()
+            }
+        }
+    }
+
+    /// The command line: `rows`, the last one shown `back` rows from the end, and under them the line being
+    /// typed (its prompt, the text, the caret), none while a command runs. Returns the rows a page holds.
+    fn console(
+        &mut self,
+        title: &str,
+        rows: &[String],
+        back: usize,
+        typed: Option<(&str, &str, usize)>,
+        osk: Option<&Osk>,
+        cur: &Cursor,
+    ) -> usize {
+        match &mut self.pic {
+            Some(p) => {
+                let (c, f, cache, t) = (&mut p.base, &mut p.f, &mut p.cache, &p.theme);
+                let (per, keys) = look::console(c, f, cache, t, title, rows, back, typed, osk, look::CONSOLE);
+                p.keys = keys;
+                self.point(cur);
+                per
+            }
+            None => {
+                let (n, cols) = size(&self.tty);
+                let per = n.saturating_sub(6).max(1);
+                let back = back.min(rows.len().saturating_sub(per));
+                let mut s = format!("\x1b[H\x1b[?25l\n  {title}\x1b[K\n\x1b[K\n");
+                for r in &rows[rows.len().saturating_sub(back + per)..rows.len() - back] {
+                    s += &format!("  {r}\x1b[K\n");
+                }
+                if let Some((prompt, text, at)) = typed {
+                    let room = cols.saturating_sub(4 + prompt.chars().count());
+                    s += &format!("  {prompt}{}\x1b[K\n", caret(text, at, room));
+                }
+                s += "\x1b[J";
+                let _ = self.tty.write_all(s.as_bytes());
+                per
             }
         }
     }
@@ -722,6 +770,14 @@ pub fn again() -> Vec<Item> {
 /// The byte offset of char `at`.
 fn byte(s: &str, at: usize) -> usize {
     s.char_indices().nth(at).map_or(s.len(), |(b, _)| b)
+}
+
+/// A line being typed, for a terminal: as much as `width` columns hold, the char at the caret in reverse.
+fn caret(text: &str, at: usize, width: usize) -> String {
+    let (shown, at) = line::window(text, at, width);
+    let (before, after) = shown.split_at(byte(&shown, at));
+    let mut after = after.chars();
+    format!("{before}\x1b[7m{}\x1b[0m{}", after.next().unwrap_or(' '), after.as_str())
 }
 
 /// A message on the screen, or the console, while something takes a while; gone when dropped.

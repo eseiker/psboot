@@ -381,6 +381,15 @@ pub const EDITING: &[Hint] =
 pub const READING: &[Hint] = &[("dpad", "↑ ↓", "scroll"), ("l1 r1", "", "page"), ("south", "Enter", "OK")];
 /// A message to read.
 pub const TELL: &[Hint] = &[("south", "Enter", "OK"), ("east", "Esc", "back")];
+/// The command line.
+pub const CONSOLE: &[Hint] = &[
+    ("south", "", "type"),
+    ("select", "Tab", "complete"),
+    ("", "↑ ↓", "earlier"),
+    ("l1 r1", "PgUp PgDn", "scroll"),
+    ("r2|start", "Enter", "run"),
+    ("east", "Esc", "menu"),
+];
 
 /// `text` in rows of `max` wide.
 fn wrap(f: &mut Fonts, size: f32, text: &str, max: f32) -> Vec<String> {
@@ -457,6 +466,79 @@ fn window(f: &mut Fonts, size: f32, s: &str, at: usize, max: f32) -> (String, us
     (shown, at - a + usize::from(a > 0))
 }
 
+/// A field with the line being typed in it, `text` in bold after `label`, a caret at char `at`.
+fn field(c: &mut Canvas, f: &mut Fonts, t: &Theme, x: f32, y: f32, w: f32, h: f32, label: &str, text: &str, at: usize) {
+    let s = c.h as f32 / 1080.0;
+    // In parts of its height, 72 at 1080 lines when it is the one thing asked.
+    let (u, mid) = (h / 72.0, y + h / 2.0);
+    let (size, base) = (34.0 * u, mid + 12.0 * u);
+    c.rounded(x, y, w, h, h / 2.0, t.selection, t.selection_alpha);
+    c.outline(x, y, w, h, h / 2.0, 2.0 * s, t.selection, (t.selection_alpha * 2.5).min(1.0));
+    let lw = f.text(c, false, size, x + 32.0 * u, base, t.dim, label);
+    let x = x + 32.0 * u + lw;
+    let (shown, at) = window(f, size, text, at, w - 60.0 * u - lw);
+    f.text(c, true, size, x, base, t.text, &shown);
+    let before: String = shown.chars().take(at).collect();
+    c.rounded(x + f.width(true, size, &before), mid - 22.0 * u, 3.0 * s, 44.0 * u, 0.0, t.text, 0.8);
+}
+
+/// The size of the console's text, and how wide its rows are.
+fn console_text(c: &Canvas) -> (f32, f32) {
+    let s = c.h as f32 / 1080.0;
+    (24.0 * s, (1600.0 * s).min(c.w as f32 * 0.9))
+}
+
+/// `text` in rows as wide as the console's.
+pub fn rows(c: &Canvas, f: &mut Fonts, text: &str) -> Vec<String> {
+    let (size, bw) = console_text(c);
+    wrap(f, size, text, bw)
+}
+
+/// The command line: as many of `rows` as fit, the last one `back` rows from the end; under them the line
+/// being typed (its prompt, the text, the caret), none while a command runs; and the keyboard on the screen
+/// with `osk`. Returns the rows a page holds and the keyboard's keys' boxes.
+pub fn console(
+    c: &mut Canvas,
+    f: &mut Fonts,
+    cache: &mut Cache,
+    t: &Theme,
+    title: &str,
+    rows: &[String],
+    back: usize,
+    typed: Option<(&str, &str, usize)>,
+    osk: Option<&Osk>,
+    keys: &[Hint],
+) -> (usize, Vec<(f32, f32, f32, f32)>) {
+    let s = c.h as f32 / 1080.0;
+    let mid = c.w as f32 / 2.0;
+    let (size, bw) = console_text(c);
+    let x = mid - bw / 2.0;
+    cache.background(c, t);
+    centre(c, f, true, 30.0 * s, mid, 70.0 * s, t.text, title, bw);
+    let foot = c.h as f32 - 48.0 * s;
+    hints(c, f, t, cache.pad.as_ref(), mid, foot, s, keys);
+    // From the bottom: the keyboard, the field over it, the rows in what is left.
+    let unit = (bw / osk::WIDTH).min(64.0 * s);
+    let keys_top = foot - 56.0 * s - if osk.is_some() { osk::HEIGHT as f32 * unit } else { 0.0 };
+    let (h, line, top) = (56.0 * s, 34.0 * s, 130.0 * s);
+    let y = keys_top - 20.0 * s - h;
+    let per = (((y - 20.0 * s - top) / line) as usize + 1).max(1);
+    let back = back.min(rows.len().saturating_sub(per));
+    let shown = &rows[rows.len().saturating_sub(back + per)..rows.len() - back];
+    for (i, r) in shown.iter().enumerate() {
+        f.text(c, false, size, x, top + line * i as f32, t.text, r);
+    }
+    if back > 0 {
+        let more = format!("↓ {back}");
+        let mw = f.width(false, size, &more);
+        f.text(c, false, size, x + bw - mw, 70.0 * s, t.dim, &more);
+    }
+    if let Some((prompt, text, at)) = typed {
+        field(c, f, t, x, y, bw, h, prompt, text, at);
+    }
+    (per, osk.map(|o| keyboard(c, f, cache, t, o, keys_top, unit)).unwrap_or_default())
+}
+
 /// What is being typed (a passphrase as dots), and a keyboard on the screen
 /// with `osk`; with `typed` None, `label` and `note` alone. `keys`
 /// along the bottom. Returns the keyboard's keys' boxes.
@@ -487,18 +569,25 @@ pub fn prompt(
         }
         return vec![];
     };
-    let (x, y, h) = (mid - bw / 2.0, top + 110.0 * s, 72.0 * s);
-    c.rounded(x, y, bw, h, h / 2.0, t.selection, t.selection_alpha);
-    c.outline(x, y, bw, h, h / 2.0, 2.0 * s, t.selection, (t.selection_alpha * 2.5).min(1.0));
-    let (shown, at) = window(f, 34.0 * s, typed, at, bw - 60.0 * s);
-    f.text(c, true, 34.0 * s, x + 32.0 * s, y + h / 2.0 + 12.0 * s, t.text, &shown);
-    let before: String = shown.chars().take(at).collect();
-    let cx = x + 32.0 * s + f.width(true, 34.0 * s, &before);
-    c.rounded(cx, y + h / 2.0 - 22.0 * s, 3.0 * s, 44.0 * s, 0.0, t.text, 0.8);
+    let (y, h) = (top + 110.0 * s, 72.0 * s);
+    field(c, f, t, mid - bw / 2.0, y, bw, h, "", typed, at);
     centre(c, f, false, 24.0 * s, mid, y + h + 68.0 * s, t.dim, note, bw);
     let Some(osk) = osk else { return vec![] };
-    let unit = (bw / osk::WIDTH).min(80.0 * s);
-    let (x0, y0, kh, gap) = (mid - unit * osk::WIDTH / 2.0, y + h + 120.0 * s, unit * 0.86, unit * 0.12);
+    keyboard(c, f, cache, t, osk, y + h + 120.0 * s, (bw / osk::WIDTH).min(80.0 * s))
+}
+
+/// The keyboard on the screen, its top at `y0`, a key `unit` wide. Returns its keys' boxes.
+fn keyboard(
+    c: &mut Canvas,
+    f: &mut Fonts,
+    cache: &Cache,
+    t: &Theme,
+    osk: &Osk,
+    y0: f32,
+    unit: f32,
+) -> Vec<(f32, f32, f32, f32)> {
+    let s = c.h as f32 / 1080.0;
+    let (x0, kh, gap) = (c.w as f32 / 2.0 - unit * osk::WIDTH / 2.0, unit * 0.86, unit * 0.12);
     let here = osk.at();
     osk.caps()
         .iter()
@@ -562,7 +651,52 @@ mod tests {
         }
     }
 
-    /// PSBOOT_UI_PPM=<file> keeps the picture, to look at; PSBOOT_UI_THEME=<dir> draws it in that theme.
+    /// PSBOOT_UI_PPM=<file> keeps the menu's picture, to look at, and the others' beside it (<file>.console);
+    /// PSBOOT_UI_THEME=<dir> draws them in that theme.
+    fn keep(c: &Canvas, name: &str) {
+        if let Some(mut p) = std::env::var_os("PSBOOT_UI_PPM") {
+            p.push(name);
+            let mut out = std::fs::File::create(p).unwrap();
+            writeln!(out, "P6 {} {} 255", c.w, c.h).unwrap();
+            let rgb: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+            out.write_all(&rgb).unwrap();
+        }
+    }
+
+    fn theme() -> Theme {
+        match std::env::var_os("PSBOOT_UI_THEME").filter(|d| !d.is_empty()) {
+            Some(d) => {
+                let d = std::path::Path::new(&d);
+                Theme::from_dir(&std::fs::read_to_string(d.join("theme.toml")).unwrap(), d)
+            }
+            None => Theme::default(),
+        }
+    }
+
+    #[test]
+    fn console_picture() {
+        let (mut c, mut f, mut cache, t) = (Canvas::new(1920, 1080), Fonts::new(), Cache::default(), theme());
+        let mut said = super::rows(
+            &c,
+            &mut f,
+            "psboot> ls\n/dev/vda1: ext4 LABEL=kroot UUID=11111111-2222-3333-4444-555555555555\n",
+        );
+        said.extend(super::rows(&c, &mut f, &"a long line of what a command wrote, to wrap; ".repeat(8)));
+        let (_, width) = console_text(&c);
+        assert!(said.len() > 3 && said.iter().all(|r| f.width(false, 24.0, r) <= width));
+        said.extend((0..40).map(|i| format!("row {i}")));
+        let typed = Some(("psboot> ", "linux /boot/vmlinuz-6.17 root=UUID=1234 rw", 12));
+        let osk = Osk::default();
+        // Fewer rows over the keyboard, each of its keys a box; the last rows unless it is scrolled back.
+        let (all, none) = console(&mut c, &mut f, &mut cache, &t, "psboot", &said, 0, typed, None, CONSOLE);
+        let (per, keys) = console(&mut c, &mut f, &mut cache, &t, "psboot", &said, 7, typed, Some(&osk), CONSOLE);
+        assert!(per > 3 && per < all && none.is_empty());
+        assert_eq!(keys.len(), osk.caps().len());
+        keep(&c, ".console");
+        // More rows back than there are.
+        console(&mut c, &mut f, &mut cache, &t, "psboot", &said[..2], 9, None, None, CONSOLE);
+    }
+
     #[test]
     fn picture() {
         let mut c = Canvas::new(1920, 1080);
@@ -596,25 +730,13 @@ mod tests {
         .collect();
         let notes =
             ["Bluetooth: connected to DualSense Wireless Controller".to_string(), "Network: eth0: 192.168.7.20".into()];
-        let t = match std::env::var_os("PSBOOT_UI_THEME").filter(|d| !d.is_empty()) {
-            Some(d) => {
-                let d = std::path::Path::new(&d);
-                Theme::from_dir(&std::fs::read_to_string(d.join("theme.toml")).unwrap(), d)
-            }
-            None => Theme::default(),
-        };
-        let mut cache = Cache::default();
+        let (t, mut cache) = (theme(), Cache::default());
         let l = frame(&mut c, &mut f, &mut cache, &t, "ps5-bootc", &items, 1, Some((5, 8)), &notes, false);
         let (x, y, w, h) = l.cells[1].unwrap();
         assert_eq!(l.hit(x + w / 2.0, y + h / 2.0), Some(1));
         assert_eq!(l.hit(1.0, 1.0), None);
         assert_eq!((l.step(1, true), l.step(1, false)), (2, 5));
         c.arrow(x + w / 2.0, y + h / 2.0, 1.6);
-        if let Some(p) = std::env::var_os("PSBOOT_UI_PPM") {
-            let mut out = std::fs::File::create(p).unwrap();
-            writeln!(out, "P6 {} {} 255", c.w, c.h).unwrap();
-            let rgb: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
-            out.write_all(&rgb).unwrap();
-        }
+        keep(&c, "");
     }
 }
