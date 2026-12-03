@@ -106,6 +106,48 @@ pub fn split(path: &Path, dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
     Ok((kernel, initrd))
 }
 
+/// A UKI: `stub` (a PE32+ EFI application, unsigned) with `parts` as sections after its own, as ukify lays them out.
+pub fn build(stub: &[u8], parts: &[(&str, &[u8])]) -> io::Result<Vec<u8>> {
+    let field = |i: usize| stub.get(i..i + 4).map(|_| u32_at(stub, i) as usize).ok_or_else(|| bad("short stub"));
+    let pe = field(0x3c)?;
+    if stub.get(pe..pe + 4) != Some(b"PE\0\0") || stub.get(pe + 24..pe + 26) != Some(&[0x0b, 2]) {
+        return Err(bad("stub is not a PE32+ file"));
+    }
+    let (count, opt) = (u16_at(stub, pe + 6) as usize, pe + 24);
+    let table = opt + u16_at(stub, pe + 20) as usize;
+    let (salign, falign, headers) = (field(opt + 32)?, field(opt + 36)?, field(opt + 60)?);
+    if table + (count + parts.len()) * 40 > headers || field(opt + 144)? != 0 {
+        return Err(bad("no room in the stub's headers, or the stub is signed"));
+    }
+    let mut out = stub.to_vec();
+    let (mut va, mut raw) = (0, 0);
+    for s in (0..count).map(|i| table + i * 40) {
+        va = va.max(field(s + 12)? + field(s + 8)?);
+        raw = raw.max(field(s + 20)? + field(s + 16)?);
+    }
+    out.truncate(raw.max(headers));
+    for (i, (name, data)) in parts.iter().enumerate() {
+        let s = table + (count + i) * 40;
+        va = va.next_multiple_of(salign);
+        let at = out.len().next_multiple_of(falign);
+        let size = data.len().next_multiple_of(falign);
+        out[s..s + 40].fill(0);
+        out[s..s + name.len().min(8)].copy_from_slice(&name.as_bytes()[..name.len().min(8)]);
+        for (o, v) in [(8, data.len()), (12, va), (16, size), (20, at), (36, 0x4000_0040)] {
+            out[s + o..s + o + 4].copy_from_slice(&u32::try_from(v).map_err(|_| bad("too big"))?.to_le_bytes());
+        }
+        out.resize(at, 0);
+        out.extend_from_slice(data);
+        out.resize(at + size, 0);
+        va += data.len();
+    }
+    out[pe + 6..pe + 8].copy_from_slice(&((count + parts.len()) as u16).to_le_bytes());
+    let image = u32::try_from(va.next_multiple_of(salign)).map_err(|_| bad("too big"))?;
+    out[opt + 56..opt + 60].copy_from_slice(&image.to_le_bytes());
+    out[opt + 64..opt + 68].fill(0);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,6 +181,39 @@ mod tests {
         let p = dir.join("test.efi");
         fs::write(&p, pe).unwrap();
         p
+    }
+
+    #[test]
+    fn build_on_a_stub() {
+        // A PE32+ with one section and headers with room for three more.
+        let mut stub = vec![0u8; 0x400];
+        stub[..2].copy_from_slice(b"MZ");
+        stub[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        stub[0x40..0x44].copy_from_slice(b"PE\0\0");
+        stub[0x46] = 1;
+        stub[0x54] = 0xf0;
+        stub[0x58..0x5a].copy_from_slice(&[0x0b, 2]);
+        for (o, v) in [(32, 0x1000u32), (36, 0x200), (56, 0x2000), (60, 0x200)] {
+            stub[0x58 + o..0x5c + o].copy_from_slice(&v.to_le_bytes());
+        }
+        let s = 0x58 + 0xf0;
+        stub[s..s + 5].copy_from_slice(b".text");
+        for (o, v) in [(8, 0x10u32), (12, 0x1000), (16, 0x200), (20, 0x400)] {
+            stub[s + o..s + o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        stub.resize(0x600, 0xcc);
+        let parts: [(&str, &[u8]); 3] = [(".cmdline", b"quiet\0"), (".initrd", b"CPIO"), (".linux", b"KERNEL")];
+        let uki = build(&stub, &parts).unwrap();
+        assert_eq!((&uki[0x400..0x600], u16_at(&uki, 0x46)), (&stub[0x400..0x600], 4));
+        assert_eq!(u32_at(&uki, 0x58 + 56), 0x5000);
+        let dir = std::env::temp_dir().join(format!("psboot-uki-build-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("u.efi"), &uki).unwrap();
+        assert_eq!(info(&dir.join("u.efi")).unwrap().cmdline, "quiet");
+        let (k, r) = split(&dir.join("u.efi"), &dir.join("out")).unwrap();
+        assert_eq!((fs::read(k).unwrap(), fs::read(r).unwrap()), (b"KERNEL".to_vec(), b"CPIO".to_vec()));
+        assert!(build(&uki, &parts).is_err(), "no room for three more");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
