@@ -20,7 +20,9 @@ find the boot entries on every disk, show a menu, and kexec the one picked.
   signed by a key it trusts (built in, the firmware's db, shim's MOK list).
   As `grubx64.efi` next to a distribution's shim, signed with a key enrolled
   with `mokutil`, it boots that distribution's kernels. Kernel arguments
-  then come only from the entry and psboot's own command line.
+  then come only from the entry and psboot's own command line. A UKI boots
+  only when a key in db or the MOK list (and not in dbx or MokListX) signed
+  all of it, as the firmware would ask, and with its own command line.
 
 ## Use it
 

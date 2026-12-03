@@ -10,7 +10,7 @@ publish.workspace = true
 [features]
 default = ["addons", "bt", "commands", "handoff", "luks", "lvm", "net", "plugins", "svg", "uefi", "wifi"]
 # .psb addons from the disks, and features turned on by etc/psboot/features.
-addons = ["dep:psboot-addon"]
+addons = []
 # A Bluetooth game pad in the menu.
 bt = ["dep:psboot-bt", "dep:psboot-json"]
 # Wired networking: entries from an HTTP server (<prefix>.url=).
@@ -32,7 +32,7 @@ plugins = ["dep:psboot-plugin"]
 uefi = ["dep:psboot-efi"]
 
 [dependencies]
-psboot-addon = { workspace = true, optional = true }
+psboot-addon.workspace = true
 psboot-bt = { workspace = true, optional = true }
 psboot-dm = { workspace = true, optional = true }
 psboot-efi = { workspace = true, optional = true }
