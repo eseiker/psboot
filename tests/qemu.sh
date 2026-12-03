@@ -457,7 +457,7 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
     elif [ "$ui" = serial ]; then
         local sk
         IFS='|' read -ra sk <<<"${SERIAL_KEYS:-\x1b[B\r}"
-        t serial-keys "$W/console" "${sk[@]}" || ok=$?
+        t serial-keys "$W/console" "${sk[@]}" || { ok=$?; kill "$(cat "$W/pid")"; }
     else
         TYPE="${TYPE:-}" POINT="${POINT:-}" STEPS="${STEPS:-}" t qemu-shots "$W/qmp" "$W/serial" "$OUT/$name" $keys || ok=$?
     fi
