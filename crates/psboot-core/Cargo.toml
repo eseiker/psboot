@@ -7,11 +7,9 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-default = ["luks", "lvm", "handoff"]
+default = ["luks", "lvm"]
 luks = ["dep:aes", "dep:argon2", "dep:base64ct", "dep:pbkdf2", "dep:serde_json", "dep:sha1"]
 lvm = []
-# The entry goes to a host over vsock instead of kexec (psboot in a browser).
-handoff = []
 
 [dependencies]
 aes = { version = "0.9", optional = true }
@@ -23,7 +21,6 @@ flate2 = { version = "1.1.11", default-features = false, features = ["rust_backe
 libc.workspace = true
 pbkdf2 = { version = "0.13", optional = true }
 psboot-blk.workspace = true
-psboot-json.workspace = true
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 serde_json = { workspace = true, optional = true }
 sha1 = { version = "0.11", optional = true }

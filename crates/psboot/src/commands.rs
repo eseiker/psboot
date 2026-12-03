@@ -1,5 +1,5 @@
 //! The menu's command line (C): psboot's commands ([`HELP`]), else sh's.
-use crate::{Boot, Opts, Platform, disk, fail, launch, log, mount, ui};
+use crate::{Boot, Picked, Place, Plugin, disk, fail, launch, log, mount, title, ui};
 use psboot_core::{MNT, config, cpio, kexec};
 use std::fs;
 use std::io::Read;
@@ -34,7 +34,7 @@ help: this.
 exit, or Esc: back to the menu.";
 
 /// psboot's options, which `set` gives `psboot.`.
-const OPTIONS: &[&str] = &["root", "entry", "menu", "wait", "shell", "url", "uefi", "theme", "ui"];
+const OPTIONS: &[&str] = &["root", "entry", "menu", "wait", "shell", "url", "uefi", "handoff", "theme", "ui"];
 
 /// What `root`, `linux` and `initrd` set.
 #[derive(Default)]
@@ -68,7 +68,7 @@ impl Typed {
         Ok(format!("{} on {MNT}, read-only", dev.display()))
     }
 
-    fn boot(&self, p: &dyn Platform, o: &Opts) -> String {
+    fn boot(&self) -> String {
         if kexec::locked_down() {
             return "Secure Boot: only the menu's entries boot".into();
         }
@@ -78,7 +78,7 @@ impl Typed {
             // kexec takes an empty cpio for none.
             None => {
                 let none = PathBuf::from("/tmp/psboot-no-initrd");
-                if let Err(e) = fs::write(&none, cpio::write([])) {
+                if let Err(e) = fs::write(&none, cpio::EMPTY) {
                     return format!("{}: {e}", none.display());
                 }
                 none
@@ -87,14 +87,40 @@ impl Typed {
         let dev = self.root.clone().unwrap_or_default();
         let spec = dev.display().to_string();
         let title = format!("{} (typed)", kernel.display());
-        let b = Boot { dev, spec, id: String::new(), title, kernel: kernel.clone(), initrd, options, extra: vec![] };
-        launch(p, o, b, &kernel)
+        let file = kernel.clone();
+        launch(Boot { dev, spec, id: String::new(), title, kernel, initrd, options, extra: vec![], file })
+    }
+}
+
+pub struct Commands;
+
+impl Plugin for Commands {
+    fn name(&self) -> &'static str {
+        "commands"
+    }
+
+    fn items(&self, place: Place) -> Vec<ui::Item> {
+        if place != Place::Advanced {
+            return vec![];
+        }
+        let look = ui::Look::system("terminal", "Command line", 0x6b7280);
+        vec![ui::Item {
+            title: "Command line".into(),
+            root: "psboot's commands and sh".into(),
+            look,
+            ..Default::default()
+        }]
+    }
+
+    fn picked(&self, _place: Place, _n: usize) -> Picked {
+        run();
+        Picked::Nothing
     }
 }
 
 /// Commands typed until Esc or `exit`.
-pub fn run(p: &'static dyn Platform, o: &Opts) {
-    let title = p.title();
+fn run() {
+    let title = title();
     let mut t = Typed::default();
     loop {
         log!("Command?");
@@ -125,7 +151,7 @@ pub fn run(p: &'static dyn Platform, o: &Opts) {
                 Err(_) if rest.is_empty() => "initrd <file>".into(),
                 Err(e) => e,
             },
-            "boot" => t.boot(p, o),
+            "boot" => t.boot(),
             "set" => set(rest),
             "unset" => {
                 let gone: Vec<&str> =

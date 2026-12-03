@@ -1,11 +1,10 @@
 //! A Bluetooth game pad in the menu. psboot reads no OS's pairings and makes none: it takes the ones the
 //! platform or a payload hands over in memory (/psboot/connection.json), and ones exported from an OS by
 //! hand to `psboot/connection.json` on a disk.
-use crate::{Feature, Platform, bt, ui};
-use psboot_core::disk::Root;
-use psboot_core::json::Json;
-use psboot_core::{CONNECTION, HANDOFF};
-use std::fs;
+use crate::connection::{HANDOFF, texts};
+use crate::{Picked, Place, Plugin, has_modules, load_modules, title, ui};
+use psboot_bt as bt;
+use psboot_json::Json;
 use std::sync::Mutex;
 
 const COLOR: u32 = 0x2463b5;
@@ -39,28 +38,29 @@ impl Bluetooth {
     }
 }
 
-impl Feature for Bluetooth {
+impl Plugin for Bluetooth {
     fn name(&self) -> &'static str {
         "bt"
     }
 
-    fn start(&self, p: &'static dyn Platform) {
-        if !p.has_modules("bt") {
+    fn start(&self) {
+        if !has_modules("bt") {
             return;
         }
-        let mut all = p.bt_keys();
-        let read = |f: &str| keys(&fs::read_to_string(f).unwrap_or_default());
-        for k in read(HANDOFF).into_iter().chain(read(&format!("/etc/{CONNECTION}"))) {
+        let mut all: Vec<bt::Key> = vec![];
+        for k in texts().iter().flat_map(|t| keys(t)) {
             if !all.iter().any(|x| x.peer == k.peer) {
                 all.push(k);
             }
         }
         *self.kmsg.lock().unwrap() = Some(bt::Kmsg::open());
-        bt::start(all, move || p.load_modules("bt"));
+        bt::start(all, || load_modules("bt"));
     }
 
-    fn item(&self) -> Option<ui::Item> {
-        self.kmsg.lock().unwrap().as_ref()?;
+    fn items(&self, place: Place) -> Vec<ui::Item> {
+        if place != Place::Corner || self.kmsg.lock().unwrap().is_none() {
+            return vec![];
+        }
         let s = bt::status();
         let (root, off) = if bt::pads() > 0 {
             ("Connected", false)
@@ -72,16 +72,16 @@ impl Feature for Bluetooth {
             ("Waiting for a pad", true)
         };
         let look = ui::Look::system("bluetooth", "Bluetooth", COLOR);
-        Some(ui::Item { title: "Bluetooth".into(), root: root.into(), look, tool: true, off, ..Default::default() })
+        vec![ui::Item { title: "Bluetooth".into(), root: root.into(), look, tool: true, off, ..Default::default() }]
     }
 
     /// What it is doing, and where pairings come from.
-    fn picked(&self, _p: &'static dyn Platform, title: &str) -> Vec<Root> {
+    fn picked(&self, _place: Place, _n: usize) -> Picked {
         let lines = self.notes();
         let (first, rest) = lines.split_first().map_or(("Bluetooth", &[][..]), |(f, r)| (f.as_str(), r));
         let rest = [rest.join("\n"), format!("Pairings come from psboot/connection.json, or {HANDOFF} in memory.")];
-        ui::tell(title, first, rest.join("\n").trim_start());
-        vec![]
+        ui::tell(title(), first, rest.join("\n").trim_start());
+        Picked::Nothing
     }
 
     fn stop(&self) {

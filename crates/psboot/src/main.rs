@@ -1,4 +1,4 @@
 fn main() {
     psboot::modules::autoload();
-    psboot::run(&psboot::Generic)
+    psboot::run("psboot", psboot::builtin())
 }

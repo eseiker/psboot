@@ -2,10 +2,9 @@
 //! wireless interface, with the networks a payload handed over in memory or
 //! a psboot/connection.json on a disk holds, or one picked in the menu, which
 //! is not kept. DHCP and the rest are the network's.
-use crate::{Feature, Platform, log, network, ui};
-use psboot_core::disk::Root;
-use psboot_core::json::Json;
-use psboot_core::{CONNECTION, HANDOFF};
+use crate::connection::texts;
+use crate::{Picked, Place, Plugin, Root, has_modules, log, network, title, ui};
+use psboot_json::Json;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -339,21 +338,21 @@ fn hidden(title: &str) -> Option<Seen> {
     })
 }
 
-impl Feature for Wifi {
+impl Plugin for Wifi {
     fn name(&self) -> &'static str {
         "wifi"
     }
 
-    fn scanned(&self, p: &'static dyn Platform) {
-        if !p.has_modules("wifi") {
+    fn scanned(&self, _roots: &[Root]) {
+        if self.running() || !has_modules("wifi") {
             return;
         }
         if !Path::new(SUPPLICANT).exists() {
             log!("Wi-Fi: no wpa_supplicant");
             return;
         }
-        let mut known = known(&fs::read_to_string(HANDOFF).unwrap_or_default());
-        for k in self::known(&fs::read_to_string(format!("/etc/{CONNECTION}")).unwrap_or_default()) {
+        let mut known: Vec<Known> = vec![];
+        for k in texts().iter().flat_map(|t| self::known(t)) {
             if !known.iter().any(|x| x.ssid == k.ssid) {
                 known.push(k);
             }
@@ -392,33 +391,33 @@ impl Feature for Wifi {
             }
         }
         if !known.is_empty() && !self.running.lock().unwrap().is_empty() {
-            network::NET.bring_up(p);
+            network::NET.bring_up();
         }
     }
 
     /// Only while no cable is in: the wired network's icon is there then.
-    fn item(&self) -> Option<ui::Item> {
-        if psboot_net::wired().is_some() {
-            return None;
-        }
-        let i = self.first()?;
+    fn items(&self, place: Place) -> Vec<ui::Item> {
+        let Some(i) = self.first().filter(|_| place == Place::Corner && psboot_net::wired().is_none()) else {
+            return vec![];
+        };
         let on = Ctrl::open(&i).ok().and_then(|c| c.connected());
-        Some(ui::Item {
+        vec![ui::Item {
             title: "Wi-Fi".into(),
             root: on.as_deref().map_or_else(|| "Not connected".into(), name),
             look: ui::Look::system("wifi", "Wi-Fi", COLOR),
             tool: true,
             off: on.is_none(),
             ..Default::default()
-        })
+        }]
     }
 
     /// The networks around, until one is joined or Esc; then the network's entries.
-    fn picked(&self, p: &'static dyn Platform, title: &str) -> Vec<Root> {
-        let Some(i) = self.first() else { return vec![] };
+    fn picked(&self, _place: Place, _n: usize) -> Picked {
+        let title = title();
+        let Some(i) = self.first() else { return Picked::Nothing };
         let (Ok(c), Ok(ev)) = (Ctrl::open(&i), Ctrl::open(&i)) else {
             log!("Wi-Fi: no control socket for {i}");
-            return vec![];
+            return Picked::Nothing;
         };
         ev.ask("ATTACH");
         let notes = || ["Choose a Wi-Fi network".to_string()].into_iter().chain(self.notes()).collect();
@@ -455,10 +454,10 @@ impl Feature for Wifi {
                     if self.join(&c, &ev, &s, title) {
                         let _b =
                             ui::busy(title, &format!("Connected to {}; looking for boot entries…", name(&s.ssid)), "");
-                        return network::NET.retry(p);
+                        return Picked::Roots(network::NET.retry());
                     }
                 }
-                _ => return vec![],
+                _ => return Picked::Nothing,
             }
         }
     }

@@ -6,16 +6,14 @@
 //! variable back to DIR/ubootefi.var at shutdown: the uefi addon's EFIVARS,
 //! added to the initrd, has systemd do that. A root's own DIR/init is used
 //! instead, as init=, when it has one (an initrd without systemd).
-use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::cpio::{self, Entry};
 
 /// Where a root keeps ubootefi.var, init and maybe its own uboot-shim.
-pub const DIR: &str = "boot/psboot";
+pub use crate::config::DIR;
 /// The uefi addon's shim, for kernels that no UEFI (or only U-Boot's) started.
 pub const BUILTIN: &str = "/usr/lib/psboot/uboot-shim";
 /// The uefi addon's script that saves the variables (psboot-build's efivars.sh).
@@ -238,20 +236,6 @@ fn set_var(path: &Path, value: &[u8]) -> io::Result<()> {
     }
 }
 
-/// DIR/once: arguments for one boot only, which the booted system can write
-/// when the boot loader's command line is out of its reach. Removed (and
-/// synced) before they are used, so a boot they break is not tried again.
-pub fn once(root: &Path) -> Option<String> {
-    let path = root.join(DIR).join("once");
-    let args = crate::read_text(&path, 64 << 10).ok()?;
-    if let Err(e) = writable(root, || fs::remove_file(&path)) {
-        crate::log!("cannot remove {} ({e}); not using it", path.display());
-        return None;
-    }
-    unsafe { libc::sync() };
-    Some(args.split_whitespace().collect::<Vec<_>>().join(" "))
-}
-
 /// `cmdline` with `seen`/init as its init=, the entry's own init= kept as
 /// psboot.init=.
 fn with_init(cmdline: &str, seen: &str) -> String {
@@ -262,28 +246,6 @@ fn with_init(cmdline: &str, seen: &str) -> String {
     let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
     args.insert(at, format!("init={seen}/init"));
     args.join(" ")
-}
-
-/// Runs `f` with `root` mounted read-write, when it is mounted read-only.
-fn writable(root: &Path, f: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-    let at = CString::new(root.as_os_str().as_bytes())?;
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(at.as_ptr(), &mut st) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if st.f_flag & libc::ST_RDONLY == 0 {
-        return f();
-    }
-    // A remount without them would take them off.
-    const KEPT: libc::c_ulong = libc::MS_REMOUNT | libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC;
-    let remount = |flags| {
-        let r = unsafe { libc::mount(std::ptr::null(), at.as_ptr(), std::ptr::null(), KEPT | flags, std::ptr::null()) };
-        if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
-    };
-    remount(0)?;
-    let r = f();
-    remount(libc::MS_RDONLY)?;
-    r
 }
 
 /// An MBR disk image with one ESP (type 0xef, which U-Boot takes as the
@@ -380,16 +342,6 @@ mod tests {
         fat.root_dir().open_file("initrd.img").unwrap().read_to_end(&mut got).unwrap();
         assert_eq!(got, b"initrd+more");
         assert_eq!(fat.root_dir().open_file("vmlinuz").unwrap().seek(SeekFrom::End(0)).unwrap(), 3 << 20);
-        fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn once_is_used_once() {
-        let d = std::env::temp_dir().join(format!("psboot-once-{}", std::process::id()));
-        fs::create_dir_all(d.join(DIR)).unwrap();
-        fs::write(d.join(DIR).join("once"), "ps5boot.uefi=1\n uboot.stop=efi\n").unwrap();
-        assert_eq!(once(&d).as_deref(), Some("ps5boot.uefi=1 uboot.stop=efi"));
-        assert_eq!(once(&d), None);
         fs::remove_dir_all(&d).unwrap();
     }
 
