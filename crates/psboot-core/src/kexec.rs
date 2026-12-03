@@ -1,7 +1,7 @@
 //! kexec_file_load; PSBOOT_KEXEC names a kexec-tools stand-in for tests.
 use std::ffi::CString;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::Command;
@@ -12,12 +12,6 @@ const SYS_KEXEC_FILE_LOAD: libc::c_long = 294;
 #[cfg(not(target_arch = "aarch64"))]
 const SYS_KEXEC_FILE_LOAD: libc::c_long = libc::SYS_kexec_file_load;
 
-/// A WebAssembly module: a kernel only a host such as unkernel's boots.
-pub fn is_wasm(kernel: &Path) -> bool {
-    let mut magic = [0u8; 4];
-    File::open(kernel).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && magic == *b"\0asm"
-}
-
 pub fn load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
     if let Ok(k) = std::env::var("PSBOOT_KEXEC") {
         let st = Command::new(&k)
@@ -27,9 +21,6 @@ pub fn load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
             .arg(format!("--command-line={cmdline}"))
             .status()?;
         return if st.success() { Ok(()) } else { Err(io::Error::other("kexec -l failed")) };
-    }
-    if is_wasm(kernel) {
-        return Err(io::Error::other("a WebAssembly kernel: it boots in a browser, through <prefix>.handoff="));
     }
     let kernel = crate::image::plain(kernel, Path::new("/tmp/psboot"))?;
     let (k, i) = (File::open(kernel)?, File::open(initrd)?);

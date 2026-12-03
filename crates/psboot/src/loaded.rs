@@ -1,6 +1,6 @@
-//! Plugins ([`psboot_plugin`]): shared objects loaded into psboot as the menu comes up, their items in the Advanced
-//! menu; psboot shows what they ask for once one is picked, and boots what they hand it.
-use crate::{Boot, Opts, Platform, launch, log, ui};
+//! Loaded plugins ([`psboot_plugin`]): shared objects loaded into psboot as the menu comes up, their items in the
+//! Advanced menu; psboot shows what they ask for once one is picked, and boots what they hand it.
+use crate::{Boot, Picked, Place, launch, log, title, ui};
 use psboot_blk::probe::probe;
 use psboot_blk::root::{Disks, Sysfs};
 use psboot_core::{cpio, disk, kexec, so, uki};
@@ -19,20 +19,20 @@ const MOUNTS: &str = "/run/psboot-plugins";
 type Start = unsafe extern "C" fn(*const Host) -> u32;
 type Pick = unsafe extern "C" fn(*const u8, usize);
 
-struct Plugin {
+struct Object {
     name: String,
     pick: Pick,
     items: Vec<Item>,
 }
 
-static PLUGINS: Mutex<Vec<Plugin>> = Mutex::new(vec![]);
+static PLUGINS: Mutex<Vec<Object>> = Mutex::new(vec![]);
 static MOUNTED: Mutex<Vec<String>> = Mutex::new(vec![]);
 static HOST: Host = Host { version: VERSION, alloc: host_alloc, free: host_free, call: host_call };
 
-/// The plugin psboot is in, and what a boot it asks for needs.
+/// The plugin psboot is in, and whether one of its items was picked.
 struct In {
     k: usize,
-    boot: Option<(&'static dyn Platform, *const Opts)>,
+    picked: bool,
     busy: Option<ui::Busy>,
 }
 
@@ -84,8 +84,44 @@ fn export(name: &str) -> Option<usize> {
     })
 }
 
+pub struct Loaded;
+
+impl crate::Plugin for Loaded {
+    fn name(&self) -> &'static str {
+        "plugins"
+    }
+
+    fn start(&self) {
+        start();
+    }
+
+    fn items(&self, place: Place) -> Vec<ui::Item> {
+        if place == Place::Advanced { items().iter().map(|(_, i)| ui_item(i)).collect() } else { vec![] }
+    }
+
+    /// Shows what the plugin asks for until it returns, boots what it hands over.
+    fn picked(&self, _place: Place, n: usize) -> Picked {
+        if let Some((k, item)) = items().get(n)
+            && let Some(f) = PLUGINS.lock().unwrap().get(*k).map(|p| p.pick)
+        {
+            inside(*k, true, || unsafe { f(item.id.as_ptr(), item.id.len()) });
+        }
+        Picked::Nothing
+    }
+
+    /// Unmounts what plugins mounted.
+    fn stop(&self) {
+        let Ok(mut mounted) = MOUNTED.lock() else { return };
+        for at in mounted.drain(..).rev() {
+            if let Ok(c) = CString::new(at) {
+                disk::umount(&c);
+            }
+        }
+    }
+}
+
 /// Loads the plugins in DIR that are not loaded yet.
-pub fn start() {
+fn start() {
     let mut files: Vec<PathBuf> =
         fs::read_dir(Path::new("/").join(DIR)).into_iter().flatten().flatten().map(|e| e.path()).collect();
     files.sort();
@@ -111,10 +147,10 @@ pub fn start() {
         };
         let k = {
             let mut list = PLUGINS.lock().unwrap();
-            list.push(Plugin { name: name.clone(), pick, items: vec![] });
+            list.push(Object { name: name.clone(), pick, items: vec![] });
             list.len() - 1
         };
-        let v = inside(k, None, || unsafe { start(&HOST) });
+        let v = inside(k, false, || unsafe { start(&HOST) });
         if v != VERSION {
             log!("plugin {name}: made for psboot's plugin version {v}, not {VERSION}");
             PLUGINS.lock().unwrap()[k].items.clear();
@@ -125,21 +161,21 @@ pub fn start() {
 }
 
 /// Runs `f` as plugin `k`.
-fn inside<T>(k: usize, boot: Option<(&'static dyn Platform, *const Opts)>, f: impl FnOnce() -> T) -> T {
-    IN.with(|i| *i.borrow_mut() = Some(In { k, boot, busy: None }));
+fn inside<T>(k: usize, picked: bool, f: impl FnOnce() -> T) -> T {
+    IN.with(|i| *i.borrow_mut() = Some(In { k, picked, busy: None }));
     let r = f();
     IN.with(|i| *i.borrow_mut() = None);
     r
 }
 
-/// The plugins' items for `place`, by plugin.
-pub fn items(place: &str) -> Vec<(usize, Item)> {
+/// The plugins' items for the Advanced menu, by plugin.
+fn items() -> Vec<(usize, Item)> {
     let list = PLUGINS.lock().unwrap();
     let all = list.iter().enumerate().flat_map(|(k, p)| p.items.iter().map(move |i| (k, i)));
-    all.filter(|(_, i)| i.place == place).map(|(k, i)| (k, i.clone())).collect()
+    all.filter(|(_, i)| i.place == "advanced").map(|(k, i)| (k, i.clone())).collect()
 }
 
-pub fn ui_item(i: &Item) -> ui::Item {
+fn ui_item(i: &Item) -> ui::Item {
     let icon = if i.icon.is_empty() { "file" } else { &i.icon };
     ui::Item {
         title: i.title.clone(),
@@ -150,23 +186,17 @@ pub fn ui_item(i: &Item) -> ui::Item {
     }
 }
 
-/// Item `id` of plugin `k` was picked: shows what it asks for until it returns, boots what it hands over.
-pub fn pick(p: &'static dyn Platform, o: &Opts, k: usize, id: &str) {
-    let Some(f) = PLUGINS.lock().unwrap().get(k).map(|p| p.pick) else { return };
-    inside(k, Some((p, o)), || unsafe { f(id.as_ptr(), id.len()) });
-}
-
 fn answer(m: FromPlugin) -> ToPlugin {
     let busy = matches!(m, FromPlugin::Busy { .. });
-    let (k, booting) = IN.with(|i| {
+    let (k, picked) = IN.with(|i| {
         let mut i = i.borrow_mut();
         let i = i.as_mut().expect("a plugin called outside of psboot's calls");
         if !busy && !matches!(m, FromPlugin::Log(_) | FromPlugin::Item(_)) {
             i.busy = None;
         }
-        (i.k, i.boot)
+        (i.k, i.picked)
     });
-    let Some((p, o)) = booting else {
+    if !picked {
         // Loading: only its items.
         return match m {
             FromPlugin::Item(i) => {
@@ -179,8 +209,8 @@ fn answer(m: FromPlugin) -> ToPlugin {
             }
             _ => ToPlugin::Error("not while psboot loads plugins".into()),
         };
-    };
-    let title = p.title();
+    }
+    let title = title();
     match m {
         FromPlugin::Item(i) => {
             note(k, i);
@@ -235,7 +265,7 @@ fn answer(m: FromPlugin) -> ToPlugin {
             Err(e) => ToPlugin::Error(e.to_string()),
         },
         FromPlugin::Boot { title: what, kernel, initrd, cmdline, root } => {
-            ToPlugin::Error(boot(p, unsafe { &*o }, what, &kernel, &initrd, &cmdline, &root))
+            ToPlugin::Error(boot(what, &kernel, &initrd, &cmdline, &root))
         }
     }
 }
@@ -271,15 +301,7 @@ fn mount(dev: &str) -> Result<String, String> {
 }
 
 /// Kexecs what a plugin handed over; returns why not.
-fn boot(
-    p: &'static dyn Platform,
-    o: &Opts,
-    title: String,
-    kernel: &str,
-    initrd: &str,
-    cmdline: &str,
-    root: &str,
-) -> String {
+fn boot(title: String, kernel: &str, initrd: &str, cmdline: &str, root: &str) -> String {
     if kexec::locked_down() {
         return "Secure Boot: only the menu's entries boot".into();
     }
@@ -292,7 +314,7 @@ fn boot(
     } else if initrd.is_empty() {
         // kexec takes an empty cpio for none.
         let none = PathBuf::from("/tmp/psboot-no-initrd");
-        fs::write(&none, cpio::write([])).map(|_| (given.clone(), none)).map_err(|e| e.to_string())
+        fs::write(&none, cpio::EMPTY).map(|_| (given.clone(), none)).map_err(|e| e.to_string())
     } else {
         Ok((given.clone(), PathBuf::from(initrd)))
     };
@@ -301,17 +323,6 @@ fn boot(
         Err(e) => return e,
     };
     let options = cmdline.split_whitespace().map(String::from).collect();
-    let b =
-        Boot { dev: root.into(), spec: root.into(), id: String::new(), title, kernel, initrd, options, extra: vec![] };
-    launch(p, o, b, &given)
-}
-
-/// Unmounts what plugins mounted.
-pub fn stop() {
-    let Ok(mut mounted) = MOUNTED.lock() else { return };
-    for at in mounted.drain(..).rev() {
-        if let Ok(c) = CString::new(at) {
-            disk::umount(&c);
-        }
-    }
+    let (dev, spec) = (root.into(), root.into());
+    launch(Boot { dev, spec, id: String::new(), title, kernel, initrd, options, extra: vec![], file: given })
 }

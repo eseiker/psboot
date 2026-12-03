@@ -1,18 +1,27 @@
-//! A kexec boot loader: finds the roots and their BLS entries, shows a menu
-//! when there is a screen, kexecs into the entry picked. What a machine
-//! needs on top is its [`Platform`].
+//! A kexec boot loader: finds the roots and their BLS entries, shows a menu when there is a screen, kexecs
+//! into the entry picked. Everything else, a machine's needs too, is a [`Plugin`].
+#[cfg(feature = "addons")]
+mod addons;
 #[cfg(feature = "bt")]
 mod bluetooth;
+#[cfg(feature = "commands")]
 mod commands;
+#[cfg(any(feature = "bt", feature = "wifi"))]
+mod connection;
+#[cfg(feature = "handoff")]
+mod handoff;
+#[cfg(feature = "plugins")]
+mod loaded;
 #[cfg(feature = "net")]
 mod network;
-mod plugins;
+#[cfg(feature = "uefi")]
+mod uefi;
+#[cfg(any(feature = "luks", feature = "lvm"))]
+mod volumes;
 #[cfg(feature = "wifi")]
 mod wifi;
 
-#[cfg(feature = "bt")]
-pub use psboot_bt as bt;
-pub use psboot_core::{MNT, addon, bls, cmdline, disk, efi, kexec, log, luks, lvm, modules, name, set_name};
+pub use psboot_core::{MNT, bls, cmdline, disk, kexec, log, modules, name, set_name};
 pub use psboot_ui as ui;
 
 use disk::Root;
@@ -20,6 +29,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::exit;
+use std::sync::OnceLock;
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -33,25 +43,11 @@ pub fn fail(msg: impl std::fmt::Display) -> ! {
 
 /// Marks that the menu was shown before, by this initramfs.
 const AGAIN: &str = "/tmp/psboot-again";
+const GRAY: u32 = 0x6b7280;
 
-/// root= by its node, for a host that boots the entry on this kernel and
-/// these disks: udev names unkernel's (wd*) by neither UUID nor label.
-fn by_node(options: &mut [String]) {
-    for a in options.iter_mut() {
-        let Some(spec) = a.strip_prefix("root=").filter(|s| !s.starts_with("/dev/") || s.starts_with("/dev/disk/"))
-        else {
-            continue;
-        };
-        if let Some(n) = disk::node(spec) {
-            log!("root={spec} is {}", n.display());
-            *a = format!("root={}", n.display());
-        }
-    }
-}
-
-/// What the kernel command line asks of the boot loader: <prefix>.root=,
-/// .entry=, .menu=, .wait=, .shell, .handoff=vsock:<port>, .url=, .uefi=0; `pass`
-/// is for the entry's kernel.
+/// What the kernel command line asks of the boot loader: psboot.root=, .entry=, .menu=, .wait=, .shell
+/// (or with [`name`] for psboot); a plugin reads its own with [`psboot_core::option`]. `pass` is for the
+/// entry's kernel.
 pub struct Opts {
     pub root: Option<String>,
     pub entry: Option<String>,
@@ -59,61 +55,44 @@ pub struct Opts {
     pub menu: u64,
     pub wait: Option<u64>,
     pub shell: bool,
-    /// The host's vsock port that boots the entry instead of kexec ([`psboot_core::handoff::boot`]).
-    pub handoff: Option<u32>,
-    /// A list of BLS entries on an HTTP server; `<prefix>.root=net` boots one without waiting for disks.
-    pub url: Option<String>,
-    /// Booting through U-Boot's UEFI (psboot_core::efi) is allowed.
-    pub uefi: bool,
     pub pass: Vec<String>,
 }
 
-pub fn opts(prefix: &str) -> Opts {
-    let mut o = Opts {
-        root: None,
-        entry: None,
-        menu: 8,
-        wait: None,
-        shell: false,
-        handoff: None,
-        url: None,
-        uefi: true,
-        pass: vec![],
-    };
+pub fn opts() -> Opts {
+    let mut o = Opts { root: None, entry: None, menu: 8, wait: None, shell: false, pass: vec![] };
     // Locked down, a file on a disk adds no kernel arguments: only psboot's options.
     let given =
         if kexec::locked_down() { psboot_core::kernel_cmdline().split_whitespace().count() } else { usize::MAX };
     for (n, arg) in cmdline().split_whitespace().enumerate() {
         let (k, v) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
-        let own = k.strip_prefix(prefix).and_then(|k| k.strip_prefix('.'));
-        match (own.or_else(|| k.strip_prefix("psboot.")), v) {
+        match (own(k), v) {
             (Some("root"), Some(v)) => o.root = Some(v.into()),
             (Some("entry"), Some(v)) => o.entry = Some(v.into()),
             (Some("menu"), Some(v)) => o.menu = v.parse().unwrap_or(o.menu),
             (Some("wait"), Some(v)) => o.wait = v.parse().ok(),
             (Some("shell"), None) => o.shell = true,
-            (Some("handoff"), Some(v)) => o.handoff = v.strip_prefix("vsock:").and_then(|p| p.parse().ok()),
-            (Some("url"), Some(v)) => o.url = Some(v.into()),
-            (Some("uefi"), Some(v)) => o.uefi = v != "0",
-            _ => match (k, v) {
-                // "--" would hand the rest to systemd.
-                ("--" | "rw" | "ro" | "rootwait", None) => {}
-                (
-                    "root" | "rootflags" | "rootfstype" | "ostree" | "init" | "rdinit" | "initrd" | "BOOT_IMAGE",
-                    Some(_),
-                ) => {}
-                _ if n < given => o.pass.push(arg.into()),
-                _ => {}
-            },
+            (Some(_), _) => {}
+            // "--" would hand the rest to systemd.
+            (None, None) if ["--", "rw", "ro", "rootwait"].contains(&k) => {}
+            (None, Some(_))
+                if ["root", "rootflags", "rootfstype", "ostree", "init", "rdinit", "initrd", "BOOT_IMAGE"]
+                    .contains(&k) => {}
+            (None, _) if n < given => o.pass.push(arg.into()),
+            (None, _) => {}
         }
     }
     o
 }
 
+/// `key` without psboot. or [`name`] and a dot: one of psboot's own.
+fn own(key: &str) -> Option<&str> {
+    [name(), "psboot"].iter().find_map(|p| key.strip_prefix(p)?.strip_prefix('.'))
+}
+
 /// The entry picked, about to be kexec'd.
 pub struct Boot {
     pub dev: PathBuf,
-    /// How <prefix>.root= names the root.
+    /// How psboot.root= names the root.
     pub spec: String,
     pub id: String,
     pub title: String,
@@ -121,93 +100,96 @@ pub struct Boot {
     pub initrd: PathBuf,
     /// The entry's own, then `extra`; or as edited in the menu.
     pub options: Vec<String>,
-    /// Kernel arguments from the boot loader's command line and the platform.
+    /// Kernel arguments from the boot loader's command line and the plugins.
     pub extra: Vec<String>,
+    /// Named in errors: the entry's file.
+    pub file: PathBuf,
 }
 
-/// What a machine adds. Every hook has a default that does nothing.
-pub trait Platform: Sync {
-    /// Kernel arguments are <prefix>.root= and so on.
-    fn prefix(&self) -> &'static str {
-        "psboot"
-    }
+/// Where in the menu a plugin's items go.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Place {
+    /// After the entries.
+    Entries,
+    /// In the Advanced menu.
+    Advanced,
+    /// Small icons in the corner; asked again each second.
+    Corner,
+    /// Behind the power icon.
+    Power,
+}
 
-    /// Over the menu.
-    fn title(&self) -> &str {
-        "psboot"
-    }
+/// What picking an item brought.
+pub enum Picked {
+    Nothing,
+    Roots(Vec<Root>),
+    /// The disks changed: scan them again.
+    Rescan,
+}
+
+/// A part of psboot: what a feature or a machine adds. Every hook has a default that does nothing; they run
+/// in the order the plugins were given to [`run`].
+pub trait Plugin: Sync {
+    fn name(&self) -> &'static str;
 
     /// No menu this time, whatever the command line says.
     fn no_menu(&self) -> bool {
         false
     }
 
-    /// Whether this initramfs has drivers for `group`: "menu" (screen and
-    /// input), "bt" (Bluetooth adapters), "net" or "wifi".
+    /// Whether it has drivers for `group`: "bt" (Bluetooth adapters), "net", "wifi".
     fn has_modules(&self, _group: &str) -> bool {
-        true
+        false
     }
 
-    /// Loads them; returns the ones that failed.
+    /// Loads its drivers for `group` ("menu": screen and input, too); returns the ones that failed.
     fn load_modules(&self, _group: &str) -> Vec<String> {
         vec![]
     }
 
-    /// Pairings besides those in a connection.json.
-    #[cfg(feature = "bt")]
-    fn bt_keys(&self) -> Vec<bt::Key> {
-        vec![]
-    }
-
-    /// The root to boot when nothing is picked in the menu.
-    fn find_root(&self, o: &Opts) -> PathBuf {
-        find_root(o)
-    }
-
-    /// Every root found; returns kernel arguments for the entry, unless the
-    /// command line has them already.
-    fn scanned(&self, _roots: &[Root]) -> Vec<String> {
-        vec![]
-    }
-
-    /// The root is mounted on /mnt: change the entry, keep files there.
-    fn prepare(&self, _b: &mut Boot) {}
-
-    /// Last chance to boot it another way; returns when it does not.
-    fn before_kexec(&self, _b: &Boot) {}
-
-    /// What the power icon in the menu's corner offers.
-    fn menu_items(&self) -> Vec<String> {
-        vec!["Restart".into(), "Shut down".into()]
-    }
-
-    /// Item `i` of [`Platform::menu_items`] was picked.
-    fn menu_item(&self, i: usize) -> ! {
-        stop();
-        unsafe { libc::sync() };
-        unsafe { libc::reboot(if i == 0 { libc::RB_AUTOBOOT } else { libc::RB_POWER_OFF }) };
-        fail(format!("cannot restart or shut down: {}", std::io::Error::last_os_error()))
-    }
-}
-
-/// An optional part, in the binary by its cargo feature; most also need
-/// their modules, which the initramfs or an addon has ([`addon`]).
-pub trait Feature: Sync {
-    /// Its cargo feature and its file in etc/psboot/features.
-    fn name(&self) -> &'static str;
-
     /// First thing, before the disks are looked for.
-    fn early(&self, _p: &'static dyn Platform, _o: &Opts) {}
+    fn early(&self, _o: &Opts) {}
 
-    /// Each root while they are scanned, mounted on /mnt.
-    fn scanning(&self, _root: &Path) {}
+    /// Makes the block devices it knows of (logical volumes), before each look at the disks.
+    fn devices(&self) {}
+
+    /// No root is found: None when it hides none, else whether it showed more (asked a passphrase, say).
+    fn unlock(&self) -> Option<bool> {
+        None
+    }
+
+    /// The root to boot when nothing is picked in the menu; else psboot's [`find_root`].
+    fn find_root(&self, _o: &Opts) -> Option<PathBuf> {
+        None
+    }
+
+    /// Each file system while the disks are scanned: `dev` mounted on `root`.
+    fn scanning(&self, _dev: &Path, _root: &Path) {}
 
     /// The disks are scanned.
-    fn scanned(&self, _p: &'static dyn Platform) {}
+    fn scanned(&self, _roots: &[Root]) {}
 
     /// Roots besides the disks', after the scan.
     fn roots(&self) -> Vec<Root> {
         vec![]
+    }
+
+    /// Every root found; returns kernel arguments for the entry, unless the command line has them already.
+    fn arguments(&self, _roots: &[Root]) -> Vec<String> {
+        vec![]
+    }
+
+    /// The roots are scanned and the menu is up.
+    fn start(&self) {}
+
+    /// Its items in a part of the menu, now.
+    fn items(&self, _place: Place) -> Vec<ui::Item> {
+        vec![]
+    }
+
+    /// Item `n` of [`Plugin::items`] for `place` was picked.
+    fn picked(&self, _place: Place, _n: usize) -> Picked {
+        Picked::Nothing
     }
 
     /// The entry's files on `root` (as the entry names them), before they are read.
@@ -215,66 +197,100 @@ pub trait Feature: Sync {
         Ok(())
     }
 
-    /// The roots are scanned and the menu is up.
-    fn start(&self, _p: &'static dyn Platform) {}
+    /// The root is mounted on /mnt: change the entry, keep files there.
+    fn prepare(&self, _b: &mut Boot) {}
 
-    /// A small icon in the menu's corner, while it has something to offer; asked again each second.
-    fn item(&self) -> Option<ui::Item> {
-        None
-    }
-
-    /// Its item was picked, in the menu titled `title`; the roots it brought.
-    fn picked(&self, _p: &'static dyn Platform, _title: &str) -> Vec<Root> {
-        vec![]
-    }
+    /// Boots it another way; returns when it does not.
+    fn boot(&self, _b: &Boot) {}
 
     /// The entry's kernel is loaded; the kexec is next.
     fn stop(&self) {}
 }
 
-/// The features built in.
-static FEATURES: &[&dyn Feature] = &[
-    #[cfg(feature = "bt")]
-    &bluetooth::BT,
-    #[cfg(feature = "net")]
-    &network::NET,
-    #[cfg(feature = "wifi")]
-    &wifi::WIFI,
-];
+static SETUP: OnceLock<(&'static str, Vec<&'static dyn Plugin>)> = OnceLock::new();
 
-pub fn features() -> &'static [&'static dyn Feature] {
-    FEATURES
+/// Over the menu.
+pub fn title() -> &'static str {
+    SETUP.get().map_or("psboot", |s| s.0)
 }
 
-/// Stops every feature, before a kexec.
+pub fn plugins() -> &'static [&'static dyn Plugin] {
+    SETUP.get().map_or(&[], |s| &s.1)
+}
+
+fn each(mut f: impl FnMut(&'static dyn Plugin)) {
+    plugins().iter().for_each(|p| f(*p));
+}
+
+pub fn has_modules(group: &str) -> bool {
+    plugins().iter().any(|p| p.has_modules(group))
+}
+
+pub fn load_modules(group: &str) -> Vec<String> {
+    plugins().iter().flat_map(|p| p.load_modules(group)).collect()
+}
+
+/// Stops every plugin, before a kexec.
 pub fn stop() {
-    features().iter().for_each(|f| f.stop());
-    plugins::stop();
+    each(|p| p.stop());
 }
 
-/// No platform: drivers built in, or modules for [`modules::autoload`];
-/// a feature is there when the initramfs or an addon names it.
-pub struct Generic;
+/// Restart and Shut down behind the power icon.
+pub struct Power;
 
-impl Platform for Generic {
-    fn has_modules(&self, group: &str) -> bool {
-        group == "menu" || addon::has(group)
+impl Plugin for Power {
+    fn name(&self) -> &'static str {
+        "power"
     }
 
-    /// The ones no device asks for, such as Bluetooth HID.
-    fn load_modules(&self, group: &str) -> Vec<String> {
-        modules::modprobe(&addon::modules(group));
-        vec![]
+    fn items(&self, place: Place) -> Vec<ui::Item> {
+        let item = |icon, title: &str| ui::Item {
+            title: title.into(),
+            look: ui::Look::system(icon, title, GRAY),
+            ..Default::default()
+        };
+        if place == Place::Power { vec![item("restart", "Restart"), item("power", "Shut down")] } else { vec![] }
+    }
+
+    fn picked(&self, _place: Place, n: usize) -> Picked {
+        stop();
+        unsafe { libc::sync() };
+        unsafe { libc::reboot(if n == 0 { libc::RB_AUTOBOOT } else { libc::RB_POWER_OFF }) };
+        fail(format!("cannot restart or shut down: {}", io::Error::last_os_error()))
     }
 }
 
-/// <prefix>.root= when given, else the first root by its partition type;
-/// it may be on LVM, or in an encrypted volume it asks the passphrase of.
+/// The plugins built in, by their cargo features. A feature's drivers are in the initramfs or come in an addon.
+pub fn builtin() -> Vec<&'static dyn Plugin> {
+    vec![
+        #[cfg(feature = "addons")]
+        &addons::ADDONS,
+        #[cfg(any(feature = "luks", feature = "lvm"))]
+        &volumes::Volumes,
+        #[cfg(feature = "bt")]
+        &bluetooth::BT,
+        #[cfg(feature = "net")]
+        &network::NET,
+        #[cfg(feature = "wifi")]
+        &wifi::WIFI,
+        #[cfg(feature = "plugins")]
+        &loaded::Loaded,
+        #[cfg(feature = "commands")]
+        &commands::Commands,
+        #[cfg(feature = "handoff")]
+        &handoff::Handoff,
+        #[cfg(feature = "uefi")]
+        &uefi::Uefi,
+        &Power,
+    ]
+}
+
+/// psboot.root= when given, else the first root by its partition type.
 pub fn find_root(o: &Opts) -> PathBuf {
     let wait = o.wait.unwrap_or(30);
     let mut asked = false;
     for _ in 0..wait {
-        lvm::activate();
+        each(|p| p.devices());
         let dev = match &o.root {
             Some(r) => disk::find(r),
             None => disk::by_type(),
@@ -282,9 +298,9 @@ pub fn find_root(o: &Opts) -> PathBuf {
         if let Some(d) = dev {
             return d;
         }
-        if !asked && !luks::locked().is_empty() {
+        if !asked && let Some(more) = plugins().iter().find_map(|p| p.unlock()) {
             asked = true;
-            if unlock(name()) {
+            if more {
                 continue;
             }
         }
@@ -299,59 +315,55 @@ pub fn find_root(o: &Opts) -> PathBuf {
     fail(format!("no root found after {wait}s"))
 }
 
-/// Asks for a passphrase until a locked LUKS volume opens with it, then
-/// makes the logical volumes on what opened; false when none did.
-pub fn unlock(title: &str) -> bool {
-    let mut note = String::new();
-    for _ in 0..3 {
-        let locked = luks::locked();
-        if locked.is_empty() {
-            return false;
-        }
-        let names: Vec<String> = locked
-            .iter()
-            .map(|v| if v.label.is_empty() { v.dev.display().to_string() } else { v.label.clone() })
-            .collect();
-        let label = format!("Passphrase for {}", names.join(", "));
-        log!("{label}?");
-        let Some(pass) = ui::ask(title, &label, &note) else { return false };
-        let mut opened = false;
-        for v in &locked {
-            match v.open(pass.as_bytes()) {
-                Ok(o) => opened |= o,
-                Err(e) => log!("{}: {e}", v.dev.display()),
-            }
-        }
-        if opened {
-            lvm::activate();
-            return true;
-        }
-        log!("wrong passphrase");
-        note = "Wrong passphrase".into();
-    }
-    false
+/// Every root on the disks, the plugins looking on.
+fn scan() -> Vec<Root> {
+    each(|p| p.devices());
+    let roots = disk::scan(&mut |dev, root| each(|p| p.scanning(dev, root)));
+    each(|p| p.scanned(&roots));
+    roots
 }
 
 enum Pick {
     Entry(PathBuf, String),
     /// The same, its kernel arguments to change first.
     Edit(PathBuf, String),
-    Unlock,
-    Advanced,
-    Commands,
-    Feature(&'static dyn Feature),
+    Item(&'static dyn Plugin, Place, usize),
     Again,
 }
 
-/// The boot menu: the root and entry number picked; `secs` None for no countdown.
-fn menu(p: &dyn Platform, roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick {
-    let mut items = vec![];
+/// The plugins' items for `place`, each with its plugin and number.
+fn items(place: Place) -> Vec<(&'static dyn Plugin, usize, ui::Item)> {
+    plugins().iter().flat_map(|p| p.items(place).into_iter().enumerate().map(|(n, i)| (*p, n, i))).collect()
+}
+
+/// A menu of the plugins' items for `place`.
+fn submenu(place: Place) -> Pick {
+    let found = items(place);
+    if found.is_empty() {
+        return Pick::Again;
+    }
+    let shown: Vec<ui::Item> = found.iter().map(|f| f.2.clone()).collect();
+    match ui::choose(title(), &shown, &Vec::new, 0, None, &Vec::new, true) {
+        ui::Choice::Boot(i) => Pick::Item(found[i].0, place, found[i].1),
+        ui::Choice::Shell => shell(),
+        _ => Pick::Again,
+    }
+}
+
+/// The command line, when it is built in.
+fn shell() -> Pick {
+    plugins().iter().find(|p| p.name() == "commands").map_or(Pick::Again, |p| Pick::Item(*p, Place::Advanced, 0))
+}
+
+/// The boot menu; `secs` None for no countdown.
+fn menu(roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick {
+    let mut shown = vec![];
     let mut at = vec![];
     // Locked down, the kernel's arguments stay as signed.
     let edit = !kexec::locked_down();
     for r in roots {
         for (n, e) in r.entries.iter().enumerate() {
-            items.push(ui::Item {
+            shown.push(ui::Item {
                 title: e.title.clone(),
                 root: r.name.clone(),
                 look: e.look.clone(),
@@ -361,178 +373,124 @@ fn menu(p: &dyn Platform, roots: &[Root], dev: &Path, secs: Option<u64>) -> Pick
             at.push((r.dev.clone(), (n + 1).to_string()));
         }
     }
-    let entries = items.len();
-    if !luks::locked().is_empty() {
-        let look = ui::Look::system("locked", "Locked", 0x6b7280);
-        items.push(ui::Item { title: "Unlock encrypted volumes".into(), look, ..Default::default() });
+    let entries = shown.len();
+    let more = items(Place::Entries);
+    shown.extend(more.iter().map(|m| m.2.clone()));
+    if !items(Place::Advanced).is_empty() {
+        let look = ui::Look::system("advanced", "Advanced", GRAY);
+        shown.push(ui::Item {
+            title: "Advanced".into(),
+            root: "Other ways to boot".into(),
+            look,
+            ..Default::default()
+        });
     }
-    let unlock = items.len() > entries;
-    let look = ui::Look::system("advanced", "Advanced", 0x6b7280);
-    items.push(ui::Item { title: "Advanced".into(), root: "Other ways to boot".into(), look, ..Default::default() });
-    let power = !p.menu_items().is_empty();
     let tools = || {
-        let look = ui::Look::system("power", "Power", 0x6b7280);
-        let off = power.then(|| ui::Item { title: "Restart or shut down".into(), look, ..Default::default() });
-        features().iter().filter_map(|f| f.item()).chain(off).collect()
+        let look = ui::Look::system("power", "Power", GRAY);
+        let power = ui::Item { title: "Restart or shut down".into(), look, ..Default::default() };
+        let off = (!items(Place::Power).is_empty()).then_some(power);
+        items(Place::Corner).into_iter().map(|c| c.2).chain(off).collect()
     };
     let default = roots.iter().take_while(|r| r.dev != dev).map(|r| r.entries.len()).sum::<usize>();
     let lockdown = kexec::locked_down().then(|| "Secure Boot: only signed kernels boot".to_string());
     let notes = || lockdown.clone().into_iter().collect();
     // Nothing to count down to.
     let secs = secs.filter(|_| entries > 0);
-    match ui::choose(p.title(), &items, &tools, default.min(entries.saturating_sub(1)), secs, &notes, false) {
-        ui::Choice::Tool(k) => {
-            // The same features as when it was picked, the icons a second ago.
-            match features().iter().filter(|f| f.item().is_some()).nth(k) {
-                Some(f) => Pick::Feature(*f),
-                None if power => power_menu(p),
-                None => Pick::Again,
+    match ui::choose(title(), &shown, &tools, default.min(entries.saturating_sub(1)), secs, &notes, false) {
+        // The icons of a second ago.
+        ui::Choice::Tool(k) => match items(Place::Corner).get(k) {
+            Some(c) => Pick::Item(c.0, Place::Corner, c.1),
+            None => submenu(Place::Power),
+        },
+        ui::Choice::Boot(i) if i < entries => Pick::Entry(at[i].0.clone(), at[i].1.clone()),
+        ui::Choice::Boot(i) => match more.get(i - entries) {
+            Some(m) => Pick::Item(m.0, Place::Entries, m.1),
+            None => {
+                log!("Advanced");
+                submenu(Place::Advanced)
             }
-        }
-        ui::Choice::Boot(i) if i == entries && unlock => Pick::Unlock,
-        ui::Choice::Boot(i) if i >= entries => Pick::Advanced,
-        ui::Choice::Boot(i) => {
-            let (d, n) = at[i].clone();
-            Pick::Entry(d, n)
-        }
-        ui::Choice::Edit(i) => {
-            let (d, n) = at[i].clone();
-            Pick::Edit(d, n)
-        }
-        ui::Choice::Shell => Pick::Commands,
+        },
+        ui::Choice::Edit(i) => Pick::Edit(at[i].0.clone(), at[i].1.clone()),
+        ui::Choice::Shell => shell(),
         ui::Choice::Back => Pick::Again,
     }
 }
 
-/// The Advanced menu: the plugins' items, then the command line.
-fn advanced(p: &'static dyn Platform, o: &Opts) -> Pick {
-    let found = plugins::items("advanced");
-    let mut items: Vec<ui::Item> = found.iter().map(|(_, i)| plugins::ui_item(i)).collect();
-    let look = ui::Look::system("terminal", "Command line", 0x6b7280);
-    items.push(ui::Item {
-        title: "Command line".into(),
-        root: "psboot's commands and sh".into(),
-        look,
-        ..Default::default()
-    });
-    log!("Advanced");
-    match ui::choose(p.title(), &items, &Vec::new, 0, None, &Vec::new, true) {
-        ui::Choice::Boot(i) if i < found.len() => {
-            let (k, item) = &found[i];
-            plugins::pick(p, o, *k, &item.id);
-            Pick::Again
-        }
-        ui::Choice::Boot(_) | ui::Choice::Shell => Pick::Commands,
-        _ => Pick::Again,
-    }
-}
-
-/// The power icon's choices: the platform's ([`Platform::menu_items`]).
-fn power_menu(p: &dyn Platform) -> Pick {
-    let items: Vec<ui::Item> = p
-        .menu_items()
-        .into_iter()
-        .enumerate()
-        .map(|(i, title)| {
-            let look = ui::Look::system(if i == 0 { "restart" } else { "power" }, &title, 0x6b7280);
-            ui::Item { title, look, ..Default::default() }
-        })
-        .collect();
-    match ui::choose(p.title(), &items, &Vec::new, 0, None, &Vec::new, true) {
-        ui::Choice::Boot(i) => p.menu_item(i),
-        _ => Pick::Again,
-    }
-}
-
-/// Boots. Returns only by exiting, for the init to drop to a shell.
-pub fn run(p: &'static dyn Platform) -> ! {
-    let mut o = opts(p.prefix());
+/// Boots, `title` over the menu, with `plugins` (the [`builtin`] ones, and a machine's own). Returns only by
+/// exiting, for the init to drop to a shell.
+pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
+    let _ = SETUP.set((title, plugins));
+    let mut o = opts();
     if kexec::locked_down() {
         log!("locked down (Secure Boot): kexec boots only signed kernels");
     }
-    let screen = (o.menu > 0 && o.entry.is_none() && !o.shell && !p.no_menu() && p.has_modules("menu"))
-        .then(|| ui::start(move || p.load_modules("menu")));
-    features().iter().for_each(|f| f.early(p, &o));
-    let net = o.root.as_deref() == Some("net");
-    let mut dev = if net { PathBuf::new() } else { p.find_root(&o) };
+    let menu_off = o.menu == 0 || o.entry.is_some() || o.shell || self::plugins().iter().any(|p| p.no_menu());
+    let screen = (!menu_off).then(|| ui::start(|| load_modules("menu")));
+    each(|p| p.early(&o));
+    let mut dev = self::plugins().iter().find_map(|p| p.find_root(&o)).unwrap_or_else(|| find_root(&o));
     fs::create_dir_all(MNT).ok();
-    lvm::activate();
-    let mut roots = disk::scan(&mut |m| features().iter().for_each(|f| f.scanning(m)));
+    let mut roots = scan();
     // With psboot/config, found on the way.
-    o = opts(p.prefix());
-    features().iter().for_each(|f| f.scanned(p));
-    roots.extend(features().iter().flat_map(|f| f.roots()));
-    if net {
-        dev = roots
-            .iter()
-            .find(|r| r.spec == "net")
-            .map(|r| r.dev.clone())
-            .unwrap_or_else(|| fail("no entries from the network"));
+    o = opts();
+    roots.extend(self::plugins().iter().flat_map(|p| p.roots()));
+    // A plugin's root that it then did not bring.
+    if (dev.is_dir() || !dev.exists()) && !roots.iter().any(|r| r.dev == dev) {
+        fail(format!("no entries from {}", o.root.as_deref().unwrap_or("the root")));
     }
-    let args = p.scanned(&roots);
+    let args: Vec<String> = self::plugins().iter().flat_map(|p| p.arguments(&roots)).collect();
     let mut want = o.entry.clone().unwrap_or_else(|| "1".into());
     let mut edited = None;
     if let Some(mut s) = screen {
         let mut devs: Vec<PathBuf> = vec![dev.clone()];
         devs.extend(roots.iter().map(|r| r.dev.clone()).filter(|d| *d != dev));
         psboot_core::firmware::from(&devs);
-        features().iter().for_each(|f| f.start(p));
+        each(|p| p.start());
         // Back from the shell: no countdown.
         let again = Path::new(AGAIN).exists();
         fs::write(AGAIN, "").ok();
         let mut secs = (!again).then_some(o.menu);
-        plugins::start();
         while s.up() {
-            let pick = match menu(p, &roots, &dev, secs) {
-                Pick::Advanced => advanced(p, &o),
-                pick => pick,
-            };
-            match pick {
+            match menu(&roots, &dev, secs) {
                 Pick::Entry(d, n) => {
                     (dev, want) = (d, n);
                     break;
                 }
                 Pick::Edit(d, n) => {
-                    edited = edit(p, &o, &args, &d, &n);
+                    edited = edit(&o, &args, &d, &n);
                     if edited.is_some() {
                         (dev, want) = (d, n);
                         break;
                     }
-                    secs = None;
                 }
-                Pick::Unlock => {
-                    if unlock(p.title()) {
-                        let others: Vec<_> = roots.into_iter().filter(|r| r.dev.is_dir()).collect();
-                        roots = disk::scan(&mut |_| {});
-                        roots.extend(others);
+                Pick::Item(p, place, n) => {
+                    match p.picked(place, n) {
+                        Picked::Roots(r) => roots.extend(r),
+                        Picked::Rescan => {
+                            let others: Vec<_> = roots.into_iter().filter(|r| r.dev.is_dir()).collect();
+                            roots = scan();
+                            roots.extend(others);
+                        }
+                        Picked::Nothing => {}
                     }
-                    secs = None;
-                }
-                Pick::Feature(f) => {
-                    roots.extend(f.picked(p, p.title()));
-                    secs = None;
-                }
-                Pick::Commands => {
-                    commands::run(p, &o);
-                    // What `set` changed.
-                    o = opts(p.prefix());
+                    // What the command line's `set` changed.
+                    o = opts();
                     want = o.entry.clone().unwrap_or_else(|| "1".into());
-                    secs = None;
                 }
-                Pick::Again | Pick::Advanced => secs = None,
+                Pick::Again => {}
             }
+            secs = None;
         }
     }
     psboot_core::firmware::release();
     mount(&dev).unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
     if o.shell {
-        fail(format!("{}.shell is set; root is mounted on /mnt", p.prefix()));
+        fail(format!("{}.shell is set; root is mounted on /mnt", name()));
     }
 
     let list = bls::entries();
     let (conf, e) = bls::pick(&list, &want).unwrap_or_else(|e| fail(format!("{e} on {}", dev.display())));
-    for f in features() {
-        f.fetch(&dev, &bls::entry_files(e)).unwrap_or_else(|e| fail(e));
+    for p in self::plugins() {
+        p.fetch(&dev, &bls::entry_files(e)).unwrap_or_else(|e| fail(e));
     }
     let (kernel, initrd) = bls::boot_files(conf, e).unwrap_or_else(|e| fail(e));
     let (options, extra) = match edited {
@@ -543,41 +501,27 @@ pub fn run(p: &'static dyn Platform) -> ! {
         None => arguments(&o, &args, &dev, bls::options(e)),
     };
     let spec = roots.iter().find(|r| r.dev == dev).map_or_else(|| dev.display().to_string(), |r| r.spec.clone());
-    let b = Boot { spec, id: bls::entry_id(conf, e), title: bls::title(conf, e), dev, kernel, initrd, options, extra };
-    launch(p, &o, b, conf)
+    let (id, title) = (bls::entry_id(conf, e), bls::title(conf, e));
+    launch(Boot { spec, id, title, dev, kernel, initrd, options, extra, file: conf.clone() })
 }
 
-/// Kexecs `b`, `what` named in errors: an entry's file.
-fn launch(p: &dyn Platform, o: &Opts, mut b: Boot, what: &Path) -> ! {
-    p.prepare(&mut b);
-    let (uefi, mut more) = once(p.prefix(), o.uefi, efi::once(Path::new(MNT)).as_deref().unwrap_or(""));
-    // Locked down, a file on a disk adds no kernel arguments.
-    if kexec::locked_down() && !more.is_empty() {
-        log!("Secure Boot: {} left out", more.join(" "));
-        more.clear();
-    }
-    p.before_kexec(&b);
+/// Boots `b`: the plugins change it, one may boot it its own way, else it is kexec'd.
+pub fn launch(mut b: Boot) -> ! {
+    each(|p| p.prepare(&mut b));
+    let more = once(&psboot_core::config::take_once(Path::new(MNT)).unwrap_or_default());
+    let at = b.options.iter().position(|a| a == "--").unwrap_or(b.options.len());
+    b.options.splice(at..at, more);
     log!("booting {}", b.title);
     if !b.extra.is_empty() {
         log!("extra kernel arguments: {}", b.extra.join(" "));
     }
-    let initrd =
-        luks::with_keys(&b.initrd, &b.dev).unwrap_or_else(|e| fail(format!("cannot add the passphrases: {e}")));
-    if o.handoff.is_some() {
-        by_node(&mut b.options);
-    }
-    let cmdline = b.options.join(" ");
-    if let Some(port) = o.handoff {
-        #[cfg(feature = "handoff")]
-        let err = psboot_core::handoff::boot(port, &b.kernel, &initrd, &cmdline, &stop).unwrap_err();
-        #[cfg(not(feature = "handoff"))]
-        let err = format!("built without handoff, for port {port}");
-        fail(format!("cannot hand {} to the host: {err}", what.display()))
-    }
-    let cmdline = before_dashes(&cmdline, &more);
-    let (kernel, initrd, cmdline) =
-        if uefi { through_uefi(&b.kernel, initrd, cmdline) } else { (b.kernel.clone(), initrd, cmdline) };
-    let err = kexec::exec(&kernel, &initrd, &cmdline, &stop).unwrap_err();
+    each(|p| p.boot(&b));
+    kexec(&b, &b.kernel, &b.initrd, &b.options.join(" "))
+}
+
+/// Kexecs `b` as these files, which a plugin may have made of its own.
+pub fn kexec(b: &Boot, kernel: &Path, initrd: &Path, cmdline: &str) -> ! {
+    let err = kexec::exec(kernel, initrd, cmdline, &stop).unwrap_err();
     let unsigned = matches!(
         err.raw_os_error(),
         Some(libc::EPERM | libc::EKEYREJECTED | libc::ENOKEY | libc::EBADMSG | libc::ENODATA)
@@ -586,10 +530,10 @@ fn launch(p: &dyn Platform, o: &Opts, mut b: Boot, what: &Path) -> ! {
         fail(format!(
             "kexec refused {} ({err}): the kernel is locked down (Secure Boot) and loads only kernels signed by \
              a key it trusts: built in, in the firmware's db, or in shim's MOK list",
-            b.kernel.display()
+            kernel.display()
         ));
     }
-    fail(format!("kexec failed for {}: {err}", what.display()))
+    fail(format!("kexec failed for {}: {err}", b.file.display()))
 }
 
 /// A read-only device (LVM, LUKS) cannot replay a journal.
@@ -598,7 +542,7 @@ pub(crate) fn mount(dev: &Path) -> io::Result<()> {
 }
 
 /// The entry's kernel arguments, and after them the extra ones: from the boot
-/// loader's command line, the platform's `args`, and root= if none.
+/// loader's command line, the plugins' `args`, and root= if none.
 fn arguments(o: &Opts, args: &[String], dev: &Path, mut options: Vec<String>) -> (Vec<String>, Vec<String>) {
     let key = |a: &str| a.split_once('=').map_or(a, |(k, _)| k).to_string();
     let given = |a: &String| o.pass.iter().any(|x| key(x) == key(a));
@@ -616,7 +560,7 @@ fn arguments(o: &Opts, args: &[String], dev: &Path, mut options: Vec<String>) ->
 }
 
 /// The kernel arguments entry `want` on `dev` would boot with, as changed on the screen; None to go back.
-fn edit(p: &dyn Platform, o: &Opts, args: &[String], dev: &Path, want: &str) -> Option<Vec<String>> {
+fn edit(o: &Opts, args: &[String], dev: &Path, want: &str) -> Option<Vec<String>> {
     if let Err(e) = mount(dev) {
         log!("cannot mount {}: {e}", dev.display());
         return None;
@@ -629,57 +573,25 @@ fn edit(p: &dyn Platform, o: &Opts, args: &[String], dev: &Path, want: &str) -> 
     let (title, now) = now?;
     log!("editing the kernel arguments of {title}");
     let label = format!("Kernel arguments for {title}");
-    let typed = ui::edit(p.title(), &label, "For this boot only", &now)?;
+    let typed = ui::edit(self::title(), &label, "For this boot only", &now)?;
     Some(typed.split_whitespace().map(String::from).collect())
 }
 
-/// The root's DIR/once (see psboot_core::efi::once): all its words join the
-/// command line for this boot (psboot_core::cmdline), so the platform's
-/// before_kexec and a psboot it boots through see them; <prefix>.uefi= decides
-/// UEFI; the words that are not psboot's are for the kernel.
-fn once(prefix: &str, mut uefi: bool, args: &str) -> (bool, Vec<String>) {
+/// The root's psboot/once ([`psboot_core::config::take_once`]): all its words join the command line for this
+/// boot, so the plugins and a psboot it boots through see them; returns the ones for the kernel, which are not
+/// psboot's and, locked down, none.
+fn once(args: &str) -> Vec<String> {
     if !args.is_empty() {
-        log!("{}/once for this boot: {args}", efi::DIR);
+        log!("{}/once for this boot: {args}", psboot_core::config::DIR);
     }
-    let mut more = vec![];
-    for a in args.split_whitespace() {
-        psboot_core::config::once(a);
-        match [prefix, "psboot"].iter().find_map(|x| a.strip_prefix(x)?.strip_prefix('.')) {
-            Some(own) => {
-                if let Some(v) = own.strip_prefix("uefi=") {
-                    uefi = v != "0";
-                }
-            }
-            None => more.push(a.to_string()),
-        }
+    args.split_whitespace().for_each(psboot_core::config::once);
+    let key = |a: &str| a.split_once('=').map_or(a, |(k, _)| k).to_string();
+    let more: Vec<String> = args.split_whitespace().filter(|a| own(&key(a)).is_none()).map(String::from).collect();
+    if kexec::locked_down() && !more.is_empty() {
+        log!("Secure Boot: {} left out", more.join(" "));
+        return vec![];
     }
-    (uefi, more)
-}
-
-/// `cmdline` with `more` before its "--", if any.
-fn before_dashes(cmdline: &str, more: &[String]) -> String {
-    let mut out: Vec<&str> = cmdline.split_whitespace().collect();
-    let at = out.iter().position(|a| *a == "--").unwrap_or(out.len());
-    out.splice(at..at, more.iter().map(String::as_str));
-    out.join(" ")
-}
-
-/// The U-Boot shim and an ESP image with the entry in it, when there is a
-/// shim (see psboot_core::efi); else the entry's own kernel and initrd.
-fn through_uefi(kernel: &Path, initrd: PathBuf, cmdline: String) -> (PathBuf, PathBuf, String) {
-    match efi::wrap(Path::new(MNT), kernel, &initrd, &cmdline, Path::new("/tmp/psboot-efi")) {
-        Ok(Some(b)) => {
-            if b.shim {
-                log!("booting through UEFI: {} with the entry on an ESP", b.kernel.display());
-            }
-            (b.kernel, b.initrd, b.cmdline)
-        }
-        Ok(None) => (kernel.to_path_buf(), initrd, cmdline),
-        Err(e) => {
-            log!("cannot make the ESP image ({e}); booting without UEFI");
-            (kernel.to_path_buf(), initrd, cmdline)
-        }
-    }
+    more
 }
 
 #[cfg(test)]
@@ -688,13 +600,13 @@ mod tests {
 
     #[test]
     fn once_words() {
-        let (uefi, more) = once("ps5boot", true, "ps5boot.hop=0 psboot.uefi=0 quiet loglevel=7");
-        assert!(!uefi);
-        assert_eq!(more, ["quiet", "loglevel=7"]);
+        let more = once("psboot.hop=0 psboot.uefi=0 quiet loglevel=7");
+        if !kexec::locked_down() {
+            assert_eq!(more, ["quiet", "loglevel=7"]);
+        }
         let line = psboot_core::config::once_words().join(" ");
-        assert_eq!(line, "ps5boot.hop=0 psboot.uefi=0 quiet loglevel=7");
+        assert_eq!(line, "psboot.hop=0 psboot.uefi=0 quiet loglevel=7");
         assert!(cmdline().ends_with(&line));
-        assert_eq!(before_dashes("root=x rw -- 3", &more), "root=x rw quiet loglevel=7 -- 3");
-        assert_eq!(before_dashes("root=x", &[]), "root=x");
+        assert_eq!(psboot_core::option("uefi").as_deref(), Some("0"));
     }
 }

@@ -1,5 +1,5 @@
 //! Roots: finding, mounting and listing them.
-use crate::{MNT, addon, bls, dm, icon, log, modules};
+use crate::{MNT, bls, dm, icon, log};
 use boot_loader_spec::BLSEntry;
 use psboot_blk::gpt;
 use psboot_blk::probe::{Fs, probe};
@@ -196,18 +196,16 @@ pub fn dir_root(dir: &Path, name: &str, look: &icon::Look) -> Option<Root> {
     (!entries.is_empty()).then(|| Root { dev: dir.into(), spec, name: name.into(), entries })
 }
 
-/// Every root with BLS entries; `each` sees each one mounted on /mnt.
-/// Addons on any file system are unpacked on the way.
-pub fn scan(each: &mut dyn FnMut(&Path)) -> Vec<Root> {
+/// Every root with BLS entries; `each` sees every file system, mounted on /mnt.
+pub fn scan(each: &mut dyn FnMut(&Path, &Path)) -> Vec<Root> {
     let parts = Sysfs.partitions();
     let mut roots = vec![];
-    let mut addons = false;
     for dev in Sysfs.devices() {
         let Some(f) = probe(&dev) else { continue };
         if peek(&dev).is_err() {
             continue;
         }
-        addons |= !addon::load(Path::new(MNT)).is_empty();
+        each(&dev, Path::new(MNT));
         crate::config::found(&dev, Path::new(MNT));
         let list = bls::entries();
         if !list.is_empty() {
@@ -222,14 +220,8 @@ pub fn scan(each: &mut dyn FnMut(&Path)) -> Vec<Root> {
                 .map(|(c, e)| Entry { id: bls::entry_id(c, e), title: bls::title(c, e), look: look(e, &dev) })
                 .collect();
             roots.push(Root { dev: dev.clone(), spec, name, entries });
-            each(Path::new(MNT));
         }
         umount(c"/mnt");
-    }
-    if addons {
-        // Drivers from addons (Wi-Fi's) ask for their firmware as they load.
-        crate::firmware::from(&roots.iter().map(|r| r.dev.clone()).collect::<Vec<_>>());
-        modules::coldplug();
     }
     roots
 }

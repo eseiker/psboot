@@ -1,0 +1,29 @@
+//! The entry booted with UEFI ([`psboot_core::efi`]), unless psboot.uefi=0: through U-Boot behind a shim, the
+//! entry on an ESP image.
+use crate::{Boot, MNT, Plugin, kexec, log};
+use psboot_core::efi;
+use std::path::Path;
+
+pub struct Uefi;
+
+impl Plugin for Uefi {
+    fn name(&self) -> &'static str {
+        "uefi"
+    }
+
+    fn boot(&self, b: &Boot) {
+        if psboot_core::option("uefi").as_deref() == Some("0") {
+            return;
+        }
+        match efi::wrap(Path::new(MNT), &b.kernel, &b.initrd, &b.options.join(" "), Path::new("/tmp/psboot-efi")) {
+            Ok(Some(w)) => {
+                if w.shim {
+                    log!("booting through UEFI: {} with the entry on an ESP", w.kernel.display());
+                }
+                kexec(b, &w.kernel, &w.initrd, &w.cmdline)
+            }
+            Ok(None) => {}
+            Err(e) => log!("cannot make the ESP image ({e}); booting without UEFI"),
+        }
+    }
+}
