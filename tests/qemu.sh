@@ -453,8 +453,7 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
     grep -aE "efi: EFI v.* by Das U-Boot" "$OUT/uboot.log" || { echo "uboot: no UEFI from U-Boot"; exit 1; }
     # U-Boot first, psboot as its EFI application, given as the shim's initrd (as a
     # loader with no UEFI would start them): psboot boots the entry itself, which
-    # keeps U-Boot's UEFI. The kernel with its initramfs after it, then a UKI with
-    # the uefi addon after it, which systemd-stub adds to its own.
+    # keeps U-Boot's UEFI. The kernel with its initramfs after it, then a UKI.
     wrap() { # <name> <initrd>
         KERNEL="$UBOOT_SHIM" INITRD="$2" run "$1" "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
         [ "$(grep -acE "efi: EFI v.* by Das U-Boot" "$OUT/$1.log")" -ge 2 ] && ! grep -aq "booting through UEFI" "$OUT/$1.log" &&
@@ -462,9 +461,8 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
     }
     cat "$KERNEL" "$W/psboot-uefi.img" > "$W/wrap.rd"
     wrap wrap "$W/wrap.rd"
-    ukify build --efi-arch $EFI --linux "$PE" --initrd "$W/psboot.img" --output "$W/wrap.efi" > /dev/null
-    cat "$W/wrap.efi" "$W/uefi.cpio" > "$W/wrap-uki.rd"
-    wrap wrap-uki "$W/wrap-uki.rd"
+    ukify build --efi-arch $EFI --linux "$PE" --initrd "$W/psboot-uefi.img" --output "$W/wrap.efi" > /dev/null
+    wrap wrap-uki "$W/wrap.efi"
 fi
 if [ -n "${CRYPT:-}" ]; then
     # The root is in the LUKS volume: psboot asks for its passphrase, opens

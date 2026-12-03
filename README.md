@@ -200,8 +200,9 @@ stub with the same arguments. `psboot.uefi=0` boots without
 it; a root's own `boot/psboot/uboot-shim` goes first (to try another U-Boot).
 The shim can also start psboot itself, as a loader would start a kernel,
 with psboot as the initrd: its UKI, or its kernel (EFI stub) with its
-initrd after it. What follows the PE file is its initrd (systemd-stub adds
-it to its own), so a loader's appended cpio reaches psboot too. psboot then
+initrd after it. What follows the PE file is its initrd, so a loader's
+appended cpio reaches psboot too (not a UKI: systemd-stub keeps to its own
+initrd). psboot then
 runs on U-Boot's UEFI and boots entries with kexec, which keeps it, and
 puts the root's saved variables back through efivarfs first. So everywhere
 the same psboot starts as an EFI application; only what is under it
