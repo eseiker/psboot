@@ -1,13 +1,14 @@
 //! Plugins in `.psb` files ([`psboot_psb`]): unpacked from psboot's own directories ([`home`]) when the scan of the
 //! disks comes to them; the drivers of a feature are there when the initramfs or one of them names it. Their shared
-//! objects ([`psboot_plugin`]) are loaded into psboot as the menu comes up, their items in the Advanced menu; psboot
-//! shows what they ask for once one is picked, and boots what they hand it.
+//! objects ([`psboot_plugin`]) are loaded into psboot, the initramfs' first and a .psb's once the disks are scanned,
+//! and get the hooks of psboot's own plugins from then on; psboot shows what they ask for once one of their items is
+//! picked, and boots what they hand it.
 use crate::so;
 use crate::{Boot, Picked, Place, Root, launch, log, title, ui};
 use psboot_blk::probe::probe;
 use psboot_blk::root::{Disks, Sysfs};
 use psboot_core::{cpio, disk, firmware, home, kexec, modules, uki};
-use psboot_plugin::{DIR, Disk, FromPlugin, Host, Item, ToPlugin, VERSION};
+use psboot_plugin::{self as abi, Answer, DIR, Disk, FromPlugin, Hook, Host, Item, ToPlugin, VERSION};
 use std::alloc::{Layout, alloc, dealloc};
 use std::cell::RefCell;
 use std::ffi::CString;
@@ -21,15 +22,16 @@ const COLOR: u32 = 0x2463b5;
 const MOUNTS: &str = "/run/psboot-plugins";
 
 type Start = unsafe extern "C" fn(*const Host) -> u32;
-type Pick = unsafe extern "C" fn(*const u8, usize);
+type HookFn = unsafe extern "C" fn(*const u8, usize, *mut usize) -> *mut u8;
 
 struct Object {
     name: String,
-    pick: Pick,
-    items: Vec<Item>,
+    hook: HookFn,
 }
 
 static PLUGINS: Mutex<Vec<Object>> = Mutex::new(vec![]);
+/// The items shown last, by place: their plugin and id.
+static SHOWN: Mutex<Vec<(Place, usize, String)>> = Mutex::new(vec![]);
 static MOUNTED: Mutex<Vec<String>> = Mutex::new(vec![]);
 static HOST: Host = Host { version: VERSION, alloc: host_alloc, free: host_free, call: host_call };
 
@@ -109,11 +111,17 @@ impl crate::Plugin for Files {
         vec![]
     }
 
+    fn early(&self, _o: &crate::Opts) {
+        load();
+    }
+
     fn scanning(&self, dev: &Path, root: &Path) {
         let dirs: Vec<PathBuf> = home::on(dev, root).iter().map(|d| root.join(d)).collect();
         if !psboot_psb::load(&dirs).is_empty() {
             self.new.store(true, Ordering::Relaxed);
         }
+        let (dev, root) = (dev.display().to_string(), root.display().to_string());
+        all(|| Hook::Scanning { dev: dev.clone(), root: root.clone() });
     }
 
     fn scanned(&self, roots: &[Root]) {
@@ -121,29 +129,71 @@ impl crate::Plugin for Files {
             // Drivers from a .psb (Wi-Fi's) ask for their firmware as they load.
             firmware::from(&roots.iter().map(|r| r.dev.clone()).collect::<Vec<_>>());
             modules::coldplug();
+            load();
         }
+        all(|| Hook::Scanned(roots.iter().map(info).collect()));
+    }
+
+    fn roots(&self) -> Vec<Root> {
+        all(|| Hook::Roots).into_iter().flat_map(|(_, a)| roots(a)).collect()
+    }
+
+    fn arguments(&self, roots: &[Root]) -> Vec<String> {
+        let words = all(|| Hook::Arguments(roots.iter().map(info).collect())).into_iter();
+        words.flat_map(|(_, a)| if let Answer::Words(w) = a { w } else { vec![] }).collect()
     }
 
     fn start(&self) {
-        start();
+        all(|| Hook::Start);
     }
 
     fn items(&self, place: Place) -> Vec<ui::Item> {
-        if place == Place::Advanced { items().iter().map(|(_, i)| ui_item(i)).collect() } else { vec![] }
+        let mut shown = SHOWN.lock().unwrap();
+        shown.retain(|s| s.0 != place);
+        let mut list = vec![];
+        for (k, a) in all(|| Hook::Items(abi_place(place))) {
+            for i in if let Answer::Items(i) = a { i } else { vec![] } {
+                list.push(ui_item(&i));
+                shown.push((place, k, i.id));
+            }
+        }
+        list
     }
 
     /// Shows what the plugin asks for until it returns, boots what it hands over.
-    fn picked(&self, _place: Place, n: usize) -> Picked {
-        if let Some((k, item)) = items().get(n)
-            && let Some(f) = PLUGINS.lock().unwrap().get(*k).map(|p| p.pick)
-        {
-            inside(*k, true, || unsafe { f(item.id.as_ptr(), item.id.len()) });
+    fn picked(&self, place: Place, n: usize) -> Picked {
+        let Some((_, k, id)) = SHOWN.lock().unwrap().iter().filter(|s| s.0 == place).nth(n).cloned() else {
+            return Picked::Nothing;
+        };
+        match call(k, true, Hook::Picked(abi_place(place), id)) {
+            Answer::Roots(r) => Picked::Roots(roots(Answer::Roots(r))),
+            Answer::Rescan => Picked::Rescan,
+            _ => Picked::Nothing,
         }
-        Picked::Nothing
+    }
+
+    fn prepare(&self, b: &mut Boot) {
+        let n = PLUGINS.lock().unwrap().len();
+        for k in 0..n {
+            let given = abi::Boot {
+                dev: b.dev.display().to_string(),
+                spec: b.spec.clone(),
+                id: b.id.clone(),
+                title: b.title.clone(),
+                kernel: b.kernel.display().to_string(),
+                initrd: b.initrd.display().to_string(),
+                options: b.options.clone(),
+                extra: b.extra.clone(),
+            };
+            if let Answer::Boot(c) = call(k, false, Hook::Prepare(given)) {
+                (b.kernel, b.initrd, b.options, b.extra) = (c.kernel.into(), c.initrd.into(), c.options, c.extra);
+            }
+        }
     }
 
     /// Unmounts what plugins mounted.
     fn stop(&self) {
+        all(|| Hook::Stop);
         let Ok(mut mounted) = MOUNTED.lock() else { return };
         for at in mounted.drain(..).rev() {
             if let Ok(c) = CString::new(at) {
@@ -154,7 +204,7 @@ impl crate::Plugin for Files {
 }
 
 /// Loads the shared objects in DIR that are not loaded yet.
-fn start() {
+fn load() {
     let mut files: Vec<PathBuf> =
         fs::read_dir(Path::new("/").join(DIR)).into_iter().flatten().flatten().map(|e| e.path()).collect();
     files.sort();
@@ -164,13 +214,13 @@ fn start() {
             continue;
         }
         let loaded = fs::read(&f).and_then(|b| so::load(&b, &export));
-        let found = loaded.map(|o| (o.symbol("psboot_plugin_start"), o.symbol("psboot_plugin_pick")));
-        let (start, pick) = match found {
-            Ok((Some(s), Some(p))) => unsafe {
-                (std::mem::transmute::<usize, Start>(s), std::mem::transmute::<usize, Pick>(p))
+        let found = loaded.map(|o| (o.symbol("psboot_plugin_start"), o.symbol("psboot_plugin_hook")));
+        let (start, hook) = match found {
+            Ok((Some(s), Some(h))) => unsafe {
+                (std::mem::transmute::<usize, Start>(s), std::mem::transmute::<usize, HookFn>(h))
             },
             Ok(_) => {
-                log!("plugin {name}.so: not a psboot plugin");
+                log!("plugin {name}.so: not a psboot plugin of version {VERSION}");
                 continue;
             }
             Err(e) => {
@@ -178,34 +228,70 @@ fn start() {
                 continue;
             }
         };
-        let k = {
-            let mut list = PLUGINS.lock().unwrap();
-            list.push(Object { name: name.clone(), pick, items: vec![] });
-            list.len() - 1
-        };
+        let k = PLUGINS.lock().unwrap().len();
         let v = inside(k, false, || unsafe { start(&HOST) });
         if v != VERSION {
             log!("plugin {name}.so: made for psboot's plugin version {v}, not {VERSION}");
-            PLUGINS.lock().unwrap()[k].items.clear();
             continue;
         }
+        PLUGINS.lock().unwrap().push(Object { name: name.clone(), hook });
         log!("plugin {name}.so");
+        call(k, false, Hook::Early);
     }
+}
+
+/// Calls the hook of plugin `k`; `picked`: it may show things.
+fn call(k: usize, picked: bool, h: Hook) -> Answer {
+    let Some(f) = PLUGINS.lock().unwrap().get(k).map(|p| p.hook) else { return Answer::Done };
+    let line = h.line();
+    inside(k, picked, || {
+        let mut n = 0;
+        let p = unsafe { f(line.as_ptr(), line.len(), &mut n) };
+        if p.is_null() {
+            return Answer::Done;
+        }
+        let a = std::str::from_utf8(unsafe { std::slice::from_raw_parts(p, n) }).ok().and_then(Answer::parse);
+        unsafe { host_free(p, n, 1) };
+        a.unwrap_or(Answer::Done)
+    })
+}
+
+/// Calls the hook of every plugin, in the order they loaded.
+fn all(h: impl Fn() -> Hook) -> Vec<(usize, Answer)> {
+    let n = PLUGINS.lock().unwrap().len();
+    (0..n).map(|k| (k, call(k, false, h()))).collect()
+}
+
+fn abi_place(p: Place) -> abi::Place {
+    match p {
+        Place::Entries => abi::Place::Entries,
+        Place::Advanced => abi::Place::Advanced,
+        Place::Corner => abi::Place::Corner,
+        Place::Power => abi::Place::Power,
+    }
+}
+
+fn info(r: &Root) -> abi::Root {
+    abi::Root { dev: r.dev.display().to_string(), spec: r.spec.clone(), name: r.name.clone(), icon: String::new() }
+}
+
+/// The roots a plugin added: directories of BLS entries.
+fn roots(a: Answer) -> Vec<Root> {
+    let Answer::Roots(list) = a else { return vec![] };
+    let root = |r: abi::Root| {
+        let icon = if r.icon.is_empty() { "disk" } else { &r.icon };
+        let found = disk::dir_root(Path::new(&r.dev), &r.name, &ui::Look::system(icon, &r.name, COLOR));
+        found.map(|f| if r.spec.is_empty() { f } else { Root { spec: r.spec.clone(), ..f } })
+    };
+    list.into_iter().filter_map(root).collect()
 }
 
 /// Runs `f` as plugin `k`.
 fn inside<T>(k: usize, picked: bool, f: impl FnOnce() -> T) -> T {
-    IN.with(|i| *i.borrow_mut() = Some(In { k, picked, busy: None }));
+    let outer = IN.with(|i| i.borrow_mut().replace(In { k, picked, busy: None }));
     let r = f();
-    IN.with(|i| *i.borrow_mut() = None);
+    IN.with(|i| *i.borrow_mut() = outer);
     r
-}
-
-/// The plugins' items for the Advanced menu, by plugin.
-fn items() -> Vec<(usize, Item)> {
-    let list = PLUGINS.lock().unwrap();
-    let all = list.iter().enumerate().flat_map(|(k, p)| p.items.iter().map(move |i| (k, i)));
-    all.filter(|(_, i)| i.place == "advanced").map(|(k, i)| (k, i.clone())).collect()
 }
 
 fn ui_item(i: &Item) -> ui::Item {
@@ -221,32 +307,32 @@ fn ui_item(i: &Item) -> ui::Item {
 
 fn answer(m: FromPlugin) -> ToPlugin {
     let busy = matches!(m, FromPlugin::Busy { .. });
-    let (k, picked) = IN.with(|i| {
+    let Some((k, picked)) = IN.with(|i| {
         let mut i = i.borrow_mut();
-        let i = i.as_mut().expect("a plugin called outside of psboot's calls");
-        if !busy && !matches!(m, FromPlugin::Log(_) | FromPlugin::Item(_)) {
+        let i = i.as_mut()?;
+        if !busy && !matches!(m, FromPlugin::Log(_)) {
             i.busy = None;
         }
-        (i.k, i.picked)
-    });
-    if !picked {
-        // Loading: only its items.
-        return match m {
-            FromPlugin::Item(i) => {
-                note(k, i);
-                ToPlugin::Ok
-            }
-            FromPlugin::Log(t) => {
-                log!("{t}");
-                ToPlugin::Ok
-            }
-            _ => ToPlugin::Error("not while psboot loads plugins".into()),
-        };
+        Some((i.k, i.picked))
+    }) else {
+        return ToPlugin::Error("not from a thread psboot did not start".into());
+    };
+    let shows = matches!(
+        m,
+        FromPlugin::Choose { .. }
+            | FromPlugin::Ask { .. }
+            | FromPlugin::Busy { .. }
+            | FromPlugin::Tell { .. }
+            | FromPlugin::Show { .. }
+            | FromPlugin::Boot { .. }
+    );
+    if shows && !picked {
+        return ToPlugin::Error("only once one of its items is picked".into());
     }
     let title = title();
     match m {
-        FromPlugin::Item(i) => {
-            note(k, i);
+        FromPlugin::Spawn(id) => {
+            std::thread::spawn(move || call(k, false, Hook::Thread(id)));
             ToPlugin::Ok
         }
         FromPlugin::Log(t) => {
@@ -299,15 +385,6 @@ fn answer(m: FromPlugin) -> ToPlugin {
         },
         FromPlugin::Boot { title: what, kernel, initrd, cmdline, root } => {
             ToPlugin::Error(boot(what, &kernel, &initrd, &cmdline, &root))
-        }
-    }
-}
-
-fn note(k: usize, i: Item) {
-    if let Some(p) = PLUGINS.lock().unwrap().get_mut(k) {
-        match p.items.iter_mut().find(|x| x.id == i.id) {
-            Some(x) => *x = i,
-            None => p.items.push(i),
         }
     }
 }
