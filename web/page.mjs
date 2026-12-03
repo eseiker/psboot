@@ -185,6 +185,8 @@ $("form").addEventListener("submit", async (e) => {
         vm = v;
         term.reset();
         screen.hidden = true;
+        // The screen had the focus, and keys reach the console only through the terminal's.
+        term.focus();
         status(what === "psboot" ? "psboot: pick an entry" : `Booted with ${what}; rebooting goes back to psboot`);
         v.onOutput((b) => term.write(b));
       },

@@ -63,14 +63,27 @@ function early(url, { signal, got, taken, end }) {
   let error = null;
   let wake = () => {};
   (async () => {
-    const res = await fetch(url, { signal });
-    if (!res.ok) throw new Error(`the registry answered ${res.status}`);
-    for (const r = res.body.getReader(); ; ) {
-      const { done, value } = await r.read();
-      if (done) break;
-      got(value.length);
-      chunks.push(value);
-      wake();
+    // A connection cut halfway is picked up where it stopped, a few times.
+    for (let have = 0, tries = 0; ; tries++) {
+      try {
+        const res = await fetch(url, { signal, headers: have ? { range: `bytes=${have}-` } : {} });
+        if (!res.ok) throw new Error(`the registry answered ${res.status}`);
+        let skip = res.status === 206 ? 0 : have;
+        for (const r = res.body.getReader(); ; ) {
+          const { done, value } = await r.read();
+          if (done) return;
+          const v = value.subarray(Math.min(skip, value.length));
+          skip -= value.length - v.length;
+          if (!v.length) continue;
+          have += v.length;
+          got(v.length);
+          chunks.push(v);
+          wake();
+        }
+      } catch (e) {
+        if (signal.aborted || tries === 3) throw e;
+        await new Promise((r) => setTimeout(r, 1000 * (tries + 1)));
+      }
     }
   })()
     .catch((e) => (error = e))
