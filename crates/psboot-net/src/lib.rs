@@ -1,10 +1,11 @@
 //! Networking for a boot loader: links up, an address by DHCP, files by
-//! HTTP. Wired links, and wireless ones once something (wpa_supplicant)
-//! has associated them. Plain HTTP for now; the entries' kernels are checked by
+//! HTTP or TFTP. Wired links, and wireless ones once something (wpa_supplicant)
+//! has associated them. HTTPS comes from a plugin; the entries' kernels are checked by
 //! kexec's signature check under Secure Boot, not by the transport.
 pub mod dhcp;
 pub mod dns;
 pub mod http;
+pub mod tftp;
 
 pub use dhcp::Lease;
 
@@ -126,7 +127,8 @@ fn index(i: &str) -> io::Result<i32> {
     fs::read_to_string(format!("/sys/class/net/{i}/ifindex"))?.trim().parse().map_err(io::Error::other)
 }
 
-fn mac(i: &str) -> io::Result<[u8; 6]> {
+/// The MAC address of `i`.
+pub fn mac(i: &str) -> io::Result<[u8; 6]> {
     let s = fs::read_to_string(format!("/sys/class/net/{i}/address"))?;
     let b: Vec<u8> = s.trim().split(':').filter_map(|x| u8::from_str_radix(x, 16).ok()).collect();
     b.try_into().map_err(|_| io::Error::other(format!("{i}: no MAC address")))

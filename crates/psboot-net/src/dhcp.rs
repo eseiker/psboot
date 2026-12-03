@@ -14,9 +14,12 @@ pub struct Lease {
     pub server: Option<Ipv4Addr>,
     /// Option 67, or the BOOTP file field.
     pub bootfile: Option<String>,
+    /// Where the boot file is (PXE's TFTP server): option 66, or the BOOTP next-server field.
+    pub next: Option<String>,
 }
 
 const COOKIE: [u8; 4] = [99, 130, 83, 99];
+const ARCH: u8 = if cfg!(target_arch = "aarch64") { 11 } else { 0 };
 
 /// A BOOTP request: `kind` 1 discover, 3 request (of `want` from `server`).
 pub fn request(xid: u32, mac: [u8; 6], kind: u8, want: Option<(Ipv4Addr, Ipv4Addr)>) -> Vec<u8> {
@@ -33,8 +36,12 @@ pub fn request(xid: u32, mac: [u8; 6], kind: u8, want: Option<(Ipv4Addr, Ipv4Add
         b.extend([54, 4]);
         b.extend(server.octets());
     }
-    // Asks for mask, router, DNS, boot file name; says it is psboot.
-    b.extend([55, 4, 1, 3, 6, 67, 60, 6]);
+    // Asks for mask, router, DNS, boot server and file name. Says it is a PXE client of psboot's architecture
+    // (client architecture 0, BIOS x86, or 11, ARM64 UEFI: pxelinux's and GRUB's), its user class psboot,
+    // so that a server may give it a list of entries instead.
+    b.extend([55, 5, 1, 3, 6, 66, 67, 93, 2, 0, ARCH, 60, 32]);
+    b.extend(format!("PXEClient:Arch:{ARCH:05}:UNDI:003016").as_bytes());
+    b.extend([77, 6]);
     b.extend(b"psboot");
     b.push(255);
     b
@@ -53,6 +60,7 @@ pub fn reply(b: &[u8], xid: u32) -> Option<(u8, Lease)> {
         dns: vec![],
         server: None,
         bootfile: None,
+        next: ip4(&b[20..24]).filter(|n| !n.is_unspecified()).map(|n| n.to_string()),
     };
     let file = String::from_utf8_lossy(b[108..236].split(|&c| c == 0).next().unwrap_or_default()).into_owned();
     l.bootfile = Some(file).filter(|f| !f.is_empty());
@@ -71,6 +79,7 @@ pub fn reply(b: &[u8], xid: u32) -> Option<(u8, Lease)> {
                     6 => l.dns = v.chunks_exact(4).filter_map(ip4).collect(),
                     53 => kind = *v.first()?,
                     54 => l.server = ip4(v),
+                    66 => l.next = Some(String::from_utf8_lossy(v).trim_end_matches('\0').to_string()),
                     67 => l.bootfile = Some(String::from_utf8_lossy(v).trim_end_matches('\0').to_string()),
                     _ => {}
                 }
@@ -208,6 +217,7 @@ mod tests {
         let mut a = r.clone();
         a[0] = 2;
         a[16..20].copy_from_slice(&[10, 0, 2, 15]);
+        a[20..24].copy_from_slice(&[10, 0, 2, 2]);
         a[108..120].copy_from_slice(b"pxe/boot.efi");
         a.truncate(240);
         a.extend([53, 1, 5, 1, 4, 255, 255, 255, 0, 3, 4, 10, 0, 2, 2, 6, 8, 10, 0, 2, 3, 1, 1, 1, 1, 0, 255]);
@@ -220,6 +230,7 @@ mod tests {
         assert_eq!(l.router, Some(Ipv4Addr::new(10, 0, 2, 2)));
         assert_eq!(l.dns, [Ipv4Addr::new(10, 0, 2, 3), Ipv4Addr::new(1, 1, 1, 1)]);
         assert_eq!(l.bootfile.as_deref(), Some("pxe/boot.efi"));
+        assert_eq!(l.next.as_deref(), Some("10.0.2.2"));
         assert!(reply(&a, 8).is_none());
     }
 }

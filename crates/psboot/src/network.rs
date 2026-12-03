@@ -1,13 +1,16 @@
-//! Network boot: a wired link up by DHCP, BLS entries from an HTTP server.
+//! Network boot: a wired link up by DHCP, BLS entries from a server.
 //! `psboot.url=` (or a DHCP boot file that is a URL) names a list
 //! of entry files, one a line, relative to it; the files the entries name
-//! are relative to it too, and are fetched when one boots. A plugin takes
-//! URLs other than http:// (https://).
+//! are relative to it too, and are fetched when one boots. Without one, PXE:
+//! PXELINUX's configuration beside the DHCP boot file, by TFTP from the boot
+//! server, its Linux entries made BLS entries. http:// and tftp:// are psboot's
+//! own; a plugin takes other URLs (https://).
 use crate::{Opts, Picked, Place, Plugin, Root, has_modules, load_modules, log, title, ui};
 use psboot_core::cpio;
 use psboot_core::disk;
 use psboot_core::icon::Look;
-use psboot_net::{self as net, http};
+use psboot_core::syslinux;
+use psboot_net::{self as net, http, tftp};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, channel};
@@ -21,8 +24,8 @@ struct State {
     url: Option<String>,
     /// How long the roots wait for it: longer when it is asked for.
     wait: Duration,
-    /// The list's URL once the entries are fetched, or why not.
-    done: Option<Receiver<Result<String, String>>>,
+    /// Where the entries came from and the URL their files are relative to, once fetched, or why not.
+    done: Option<Receiver<Result<(String, String), String>>>,
     started: bool,
     base: Option<String>,
 }
@@ -77,22 +80,78 @@ fn local(f: &str) -> Result<(&str, PathBuf), String> {
     Ok((f, to))
 }
 
-/// Brings the network up and fetches the list's entries into DIR.
-fn entries(url: Option<String>) -> Result<String, String> {
-    let (_, lease) = net::up(Duration::from_secs(30)).ok_or("no network")?;
-    let url = url.or(lease.bootfile.filter(|b| b.contains("://"))).ok_or("no psboot.url and no boot file")?;
+/// Brings the network up and fetches the entries into DIR: where they came from, and the URL their files are
+/// relative to.
+fn entries(url: Option<String>) -> Result<(String, String), String> {
+    let (i, lease) = net::up(Duration::from_secs(30)).ok_or("no network")?;
+    let Some(url) = url.or(lease.bootfile.clone().filter(|b| b.contains("://"))) else { return pxe(&i, &lease) };
     let list = text(&url)?;
     for f in list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let (f, to) = local(f)?;
         file(&http::join(&url, f), &to)?;
     }
-    Ok(url)
+    Ok((url.clone(), url))
+}
+
+/// PXELINUX's configuration from the boot server, in the boot file's directory, as PXELINUX looks for it.
+fn pxe(i: &str, l: &net::Lease) -> Result<(String, String), String> {
+    let (Some(server), Some(boot)) = (&l.next, &l.bootfile) else {
+        return Err("no psboot.url and no boot file".into());
+    };
+    let root = format!("tftp://{server}/");
+    let dir = boot.trim_start_matches('/').rsplit_once('/').map_or(String::new(), |(d, _)| format!("{d}/"));
+    let mac = net::mac(i).map_err(|e| e.to_string())?;
+    let mut found = None;
+    for n in syslinux::pxe_names(mac, l.ip.octets()) {
+        let url = format!("{root}{dir}pxelinux.cfg/{n}");
+        match tftp::text(&url) {
+            Ok(t) => {
+                found = Some((url, t));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(format!("{url}: {e}")),
+            Err(_) => {}
+        }
+    }
+    let (url, cfg) = found.ok_or_else(|| format!("{root}{dir}pxelinux.cfg/: none for this machine"))?;
+    // Relative to the boot file's directory; `/` and `::` start at the server's root.
+    let path = |p: &str| match p.strip_prefix("::").or(p.strip_prefix('/')) {
+        Some(a) => format!("/{a}"),
+        None => format!("/{dir}{p}"),
+    };
+    let mut n = 0;
+    for e in syslinux::entries(&cfg) {
+        if e.kernel.contains("://") || e.initrd.iter().any(|i| i.contains("://")) {
+            log!("network: {}: a URL, not a file on the server", e.label);
+            continue;
+        }
+        let id: String = e.label.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' }).collect();
+        let mut options = e.append.clone();
+        if e.bootif {
+            let m: Vec<String> = mac.iter().map(|b| format!("{b:02x}")).collect();
+            options = format!("{options} BOOTIF=01-{}", m.join("-")).trim().to_string();
+        }
+        let mut conf = format!("title {}\nsort-key pxe-{n:03}\nlinux {}\n", e.title, path(&e.kernel));
+        conf.extend(e.initrd.iter().map(|i| format!("initrd {}\n", path(i))));
+        conf.push_str(&format!("options {options}\n"));
+        let (_, to) = local(&format!("loader/entries/pxe-{id}.conf"))?;
+        std::fs::create_dir_all(to.parent().unwrap_or(Path::new(DIR))).map_err(|e| e.to_string())?;
+        std::fs::write(&to, conf).map_err(|e| e.to_string())?;
+        n += 1;
+    }
+    if n == 0 {
+        return Err(format!("{url}: no Linux entries"));
+    }
+    Ok((url, root))
 }
 
 /// `url` into the file `to`, in memory: by HTTP, else by a plugin.
 fn file(url: &str, to: &Path) -> Result<u64, String> {
     if url.starts_with("http://") {
         return http::file(url, to).map_err(|e| format!("{url}: {e}"));
+    }
+    if url.starts_with("tftp://") {
+        return tftp::file(url, to).map_err(|e| format!("{url}: {e}"));
     }
     if let Some(d) = to.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
@@ -108,6 +167,9 @@ fn file(url: &str, to: &Path) -> Result<u64, String> {
 fn text(url: &str) -> Result<String, String> {
     if url.starts_with("http://") {
         return http::text(url).map_err(|e| format!("{url}: {e}"));
+    }
+    if url.starts_with("tftp://") {
+        return tftp::text(url).map_err(|e| format!("{url}: {e}"));
     }
     let to = Path::new("/run/psboot-list");
     file(url, to)?;
@@ -151,9 +213,9 @@ impl Plugin for Network {
         };
         let Some(rx) = rx else { return vec![] };
         match rx.recv_timeout(wait) {
-            Ok(Ok(url)) => {
-                log!("network: entries from {url}");
-                self.0.lock().unwrap().base = Some(url);
+            Ok(Ok((from, base))) => {
+                log!("network: entries from {from}");
+                self.0.lock().unwrap().base = Some(base);
                 let look = Look::system("network", "Network", COLOR);
                 disk::dir_root(Path::new(DIR), "Network", &look)
                     .map(|r| Root { spec: "net".into(), ..r })
