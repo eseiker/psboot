@@ -13,6 +13,7 @@ publish = false
 
 [workspace.dependencies]
 psboot-plugin = { path = "../crates/psboot-plugin" }
+psboot-bootcfg = { path = "../crates/psboot-bootcfg" }
 
 [profile.release]
 opt-level = "s"

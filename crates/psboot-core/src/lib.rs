@@ -10,7 +10,6 @@ pub mod icon;
 pub mod image;
 pub mod kexec;
 pub mod modules;
-pub mod syslinux;
 pub mod uki;
 
 use std::fs::{self, File};

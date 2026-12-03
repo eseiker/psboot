@@ -403,6 +403,9 @@ fn answer(m: FromPlugin) -> ToPlugin {
             ToPlugin::Ok
         }
         FromPlugin::Tell { label, note } => {
+            if !note.is_empty() {
+                log!("{label}: {note}");
+            }
             ui::tell(title, &label, &note);
             ToPlugin::Ok
         }
@@ -437,13 +440,18 @@ fn resolve(_: &str) -> ToPlugin {
 
 fn disks() -> Vec<Disk> {
     let found = Sysfs.devices().into_iter().filter_map(|d| probe(&d).map(|f| (d, f)));
-    found.map(|(d, f)| Disk { dev: d.display().to_string(), label: f.label, kind: f.kind.into() }).collect()
+    found
+        .map(|(d, f)| Disk { dev: d.display().to_string(), label: f.label, kind: f.kind.into(), uuid: f.uuid })
+        .collect()
 }
 
-/// Mounts `dev` read-only under MOUNTS, once.
+/// Mounts `dev` read-only under MOUNTS, once; or an image file in a file system mounted there, by a loop device.
 fn mount(dev: &str) -> Result<String, String> {
-    let dev = Path::new(dev);
-    if !disks().iter().any(|d| Path::new(&d.dev) == dev) {
+    let image = fs::canonicalize(dev).ok().filter(|p| p.starts_with(MOUNTS) && p.is_file());
+    // Open until mounted.
+    let image = image.map(|i| disk::loop_device(&i).map_err(|e| format!("{dev}: {e}"))).transpose()?;
+    let dev = image.as_ref().map_or(Path::new(dev), |(d, _)| d.as_path());
+    if image.is_none() && !disks().iter().any(|d| Path::new(&d.dev) == dev) {
         return Err(format!("{}: no file system", dev.display()));
     }
     let at = format!("{MOUNTS}/{}", dev.file_name().unwrap_or_default().to_string_lossy());
@@ -454,6 +462,23 @@ fn mount(dev: &str) -> Result<String, String> {
         mounted.push(at.clone());
     }
     Ok(at)
+}
+
+/// Several initrds one after another, each from a 4-byte boundary, as GRUB puts them.
+fn initrds<'a>(files: impl Iterator<Item = &'a str>) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let to = PathBuf::from("/tmp/psboot-plugin-initrd");
+    fs::create_dir_all("/tmp").map_err(|e| e.to_string())?;
+    let mut out = fs::File::create(&to).map(std::io::BufWriter::new).map_err(|e| e.to_string())?;
+    let mut n = 0u64;
+    for f in files {
+        out.write_all(&[0; 3][..((4 - n % 4) % 4) as usize]).map_err(|e| e.to_string())?;
+        n = n.next_multiple_of(4);
+        let mut i = fs::File::open(f).map_err(|e| format!("{f}: {e}"))?;
+        n += std::io::copy(&mut i, &mut out).map_err(|e| format!("{f}: {e}"))?;
+    }
+    out.flush().map_err(|e| e.to_string())?;
+    Ok(to)
 }
 
 /// Kexecs what a plugin handed over; returns why not.
@@ -471,6 +496,8 @@ fn boot(title: String, kernel: &str, initrd: &str, cmdline: &str, root: &str) ->
         // kexec takes an empty cpio for none.
         let none = PathBuf::from("/tmp/psboot-no-initrd");
         fs::write(&none, cpio::EMPTY).map(|_| (given.clone(), none)).map_err(|e| e.to_string())
+    } else if initrd.contains('\n') {
+        initrds(initrd.lines()).map(|i| (given.clone(), i))
     } else {
         Ok((given.clone(), PathBuf::from(initrd)))
     };

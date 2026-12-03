@@ -177,6 +177,7 @@ pub struct Disk {
     pub label: String,
     /// "ext4", "vfat"...
     pub kind: String,
+    pub uuid: String,
 }
 
 /// psboot's answers.
@@ -231,7 +232,8 @@ pub enum FromPlugin {
     },
     /// The disks with a file system.
     Disks,
-    /// Mounts a disk read-only (unmounted as psboot ends); answered by Text or Error.
+    /// Mounts a disk read-only (unmounted as psboot ends), or an image file on a disk it mounted (an ISO);
+    /// answered by Text or Error.
     Mount(String),
     /// A UKI's cmdline; answered by Text or Error.
     Uki(String),
@@ -239,6 +241,7 @@ pub enum FromPlugin {
     Boot {
         title: String,
         kernel: String,
+        /// One a line, put one after another.
         initrd: String,
         cmdline: String,
         root: String,
@@ -454,7 +457,7 @@ impl Answer {
 
 impl Disk {
     fn json(&self) -> String {
-        fields(&[("dev", q(&self.dev)), ("label", q(&self.label)), ("kind", q(&self.kind))])
+        fields(&[("dev", q(&self.dev)), ("label", q(&self.label)), ("kind", q(&self.kind)), ("uuid", q(&self.uuid))])
     }
 }
 
@@ -485,7 +488,12 @@ impl ToPlugin {
         } else if let Some(t) = j.str("text") {
             ToPlugin::Text(t.into())
         } else if j.get("disks").is_some() {
-            let d = |v: &Json| Disk { dev: str_of(v, "dev"), label: str_of(v, "label"), kind: str_of(v, "kind") };
+            let d = |v: &Json| Disk {
+                dev: str_of(v, "dev"),
+                label: str_of(v, "label"),
+                kind: str_of(v, "kind"),
+                uuid: str_of(v, "uuid"),
+            };
             ToPlugin::Disks(j.list("disks").iter().map(d).collect())
         } else if j.get("back").is_some() {
             ToPlugin::Back
@@ -662,7 +670,7 @@ fn text(m: FromPlugin) -> Result<String, String> {
     }
 }
 
-/// Where `dev` is mounted, read-only.
+/// Where `dev` (or an image file on a disk it mounted) is mounted, read-only.
 pub fn mount(dev: &str) -> Result<String, String> {
     text(FromPlugin::Mount(dev.into()))
 }
@@ -798,7 +806,12 @@ mod tests {
             ToPlugin::Back,
             ToPlugin::Ok,
             ToPlugin::Error("no".into()),
-            ToPlugin::Disks(vec![Disk { dev: "/dev/vda".into(), label: "a".into(), kind: "ext4".into() }]),
+            ToPlugin::Disks(vec![Disk {
+                dev: "/dev/vda".into(),
+                label: "a".into(),
+                kind: "ext4".into(),
+                uuid: "u".into(),
+            }]),
             ToPlugin::Text("/run/x".into()),
         ];
         for m in to {

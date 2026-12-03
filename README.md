@@ -94,8 +94,15 @@ through one function (`crates/psboot-plugin`). It adds roots, kernel
 arguments and items to the menu, changes the entry about to boot, runs work
 on a thread of its own, and once its item is picked asks for lists and
 prompts and hands back a kernel, initrd and command line to boot.
-`plugins/files` is one: a read-only file browser that boots a kernel, UKI or
-BLS entry file.
+`plugins/files` is one: a read-only file browser that boots a kernel, UKI,
+BLS entry file or ISO image, with exFAT and ISO 9660. Its ISO images item
+lists every `.iso` up to three folders deep. An image boots by its GRUB
+`boot/grub/loopback.cfg` (Ubuntu, Debian live, Arch and others ship one),
+else by its GRUB or ISOLINUX menu with what tells its initrd where the image
+is: `iso-scan/filename=` for dracut (Fedora) and casper (Ubuntu), `findiso=`
+for live-boot (Debian), `img_dev= img_loop=` for archiso. The image has to be
+on a file system that initrd reads; an image with no menu psboot knows opens
+in the browser.
 
 Under Secure Boot a plugin brings programs and code only when signed with a
 key whose certificate is in db or the MOK list (and not in dbx or MokListX):

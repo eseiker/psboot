@@ -18,7 +18,7 @@ fn uuid(b: &[u8]) -> String {
     format!("{}-{}-{}-{}-{}", h(&b[0..4]), h(&b[4..6]), h(&b[6..8]), h(&b[8..10]), h(&b[10..16]))
 }
 
-/// ext4, btrfs, xfs or vfat from the first [`PROBE`] bytes.
+/// ext4, btrfs, xfs, vfat, exfat or iso9660 from the first [`PROBE`] bytes; exfat's label is elsewhere.
 pub fn fs_in(b: &[u8]) -> Option<Fs> {
     let text =
         |r: &[u8]| String::from_utf8_lossy(r.split(|&c| c == 0).next().unwrap_or_default()).trim_end().to_string();
@@ -34,6 +34,17 @@ pub fn fs_in(b: &[u8]) -> Option<Fs> {
     }
     if &b[..4] == b"XFSB" {
         return Some(Fs { kind: "xfs", label: text(&b[0x6c..0x78]), uuid: uuid(&b[0x20..0x30]) });
+    }
+    if &b[3..11] == b"EXFAT   " {
+        let id = le(b, 0x64, 4);
+        return Some(Fs { kind: "exfat", label: String::new(), uuid: format!("{:04X}-{:04X}", id >> 16, id & 0xffff) });
+    }
+    if &b[0x8000..0x8006] == b"\x01CD001" {
+        let d = &b[0x832d..0x833d];
+        let t = |r: core::ops::Range<usize>| String::from_utf8_lossy(&d[r]).into_owned();
+        let uuid =
+            format!("{}-{}-{}-{}-{}-{}-{}", t(0..4), t(4..6), t(6..8), t(8..10), t(10..12), t(12..14), t(14..16));
+        return Some(Fs { kind: "iso9660", label: text(&b[0x8028..0x8048]), uuid });
     }
     if b[0x1fe..0x200] == [0x55, 0xaa] {
         let at = if &b[0x52..0x57] == b"FAT32" {
@@ -53,8 +64,25 @@ pub fn fs_in(b: &[u8]) -> Option<Fs> {
 
 pub fn probe(dev: &Path) -> Option<Fs> {
     let mut b = vec![0; PROBE];
-    File::open(dev).ok()?.read_exact_at(&mut b, 0).ok()?;
-    fs_in(&b)
+    let f = File::open(dev).ok()?;
+    f.read_exact_at(&mut b, 0).ok()?;
+    let mut fs = fs_in(&b)?;
+    if fs.kind == "exfat" {
+        fs.label = exfat_label(&f, &b).unwrap_or_default();
+    }
+    Some(fs)
+}
+
+/// The volume label entry in the root directory's first cluster.
+fn exfat_label(f: &File, b: &[u8]) -> Option<String> {
+    let (sector, cluster) = (b[0x6c] as u32, b[0x6d] as u32);
+    let at = (le(b, 0x58, 4) + ((le(b, 0x60, 4)).checked_sub(2)? << cluster)) << sector;
+    let mut dir = vec![0; (1usize << (sector + cluster)).min(1 << 16)];
+    f.read_exact_at(&mut dir, at).ok()?;
+    let e = dir.chunks_exact(32).take_while(|e| e[0] != 0).find(|e| e[0] == 0x83)?;
+    let n = (e[1] as usize).min(11);
+    let u: Vec<u16> = e[2..2 + 2 * n].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    Some(String::from_utf16_lossy(&u))
 }
 
 #[cfg(test)]
@@ -75,11 +103,31 @@ mod tests {
                 "11111111-2222-3333-4444-555555555555",
             ),
             ("vfat", &["mkfs.vfat", "-n", "BOOT", "-i", "1234ABCD", "-C"][..], "8192", "BOOT", "1234-ABCD"),
+            // Its serial is random.
+            ("exfat", &["mkfs.exfat", "-L", "Sticks"][..], "", "Sticks", ""),
+            (
+                "iso9660",
+                &["xorriso", "-volid", "LIVE", "-volume_date", "c", "2024042312345600", "-outdev"][..],
+                "",
+                "LIVE",
+                "2024-04-23-12-34-56-00",
+            ),
         ] {
             let f = dir.join(kind);
-            assert!(Command::new(mkfs[0]).args(&mkfs[1..]).arg(&f).arg(size).status().unwrap().success());
+            if kind == "exfat" {
+                std::fs::File::create(&f).unwrap().set_len(8 << 20).unwrap();
+            }
+            let size = if size.is_empty() { None } else { Some(size) };
+            let mut c = Command::new(mkfs[0]);
+            c.args(&mkfs[1..]).arg(&f).args(size).stderr(std::process::Stdio::null());
+            if kind == "iso9660" {
+                c.args(["-map", env!("CARGO_MANIFEST_DIR"), "/"]);
+            }
+            assert!(c.stdout(std::process::Stdio::null()).status().unwrap().success(), "{kind}");
             let fs = probe(&f).unwrap();
-            assert_eq!((fs.kind, fs.label.as_str(), fs.uuid.as_str()), (kind, label, uuid));
+            let got = if uuid.is_empty() { "" } else { fs.uuid.as_str() };
+            assert_eq!((fs.kind, fs.label.as_str(), got), (kind, label, uuid));
+            assert_eq!(fs.uuid.len(), if kind == "exfat" { 9 } else { uuid.len() });
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,12 +1,15 @@
-//! A psboot plugin: every file system read-only, to boot a kernel, a UKI or a BLS entry file found on one.
+//! A psboot plugin: every file system read-only, to boot a kernel, a UKI, a BLS entry file or an ISO image found
+//! on one.
 #![cfg_attr(not(test), no_std)]
 extern crate alloc;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use psboot_plugin::{self as host, Item, Picked, Place};
+use psboot_plugin::{self as host, Disk, Item, Picked, Place};
 use rustix::fs::{self as fs, FileType, Mode, OFlags};
+
+mod iso;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -14,6 +17,7 @@ enum Kind {
     Kernel,
     Uki,
     Entry,
+    Iso,
     Other,
 }
 
@@ -27,11 +31,17 @@ impl host::Plugin for Files {
             return vec![];
         }
         let sub = "A kernel or an entry on any disk".into();
-        vec![Item { id: "browse".into(), title: "Browse files".into(), sub, icon: "folder".into(), off: false }]
+        let browse = Item { id: "browse".into(), title: "Browse files".into(), sub, icon: "folder".into(), off: false };
+        let sub = "Every .iso on the disks".into();
+        vec![browse, Item { id: "iso".into(), title: "ISO images".into(), sub, icon: "disk".into(), off: false }]
     }
 
-    fn picked(&self, _place: Place, _id: &str) -> Picked {
-        file_systems();
+    fn picked(&self, _place: Place, id: &str) -> Picked {
+        if id == "iso" {
+            iso::images()
+        } else {
+            file_systems()
+        }
         Picked::Nothing
     }
 }
@@ -58,7 +68,7 @@ fn file_systems() {
         let d = &found[n];
         let title = if d.label.is_empty() { name(&d.dev) } else { &d.label };
         match host::mount(&d.dev) {
-            Ok(top) => folder(title, &d.dev, &top, &top),
+            Ok(top) => folder(title, d, &top, &top),
             Err(e) => host::tell(&format!("Cannot mount {}", d.dev), &e),
         }
     }
@@ -156,6 +166,9 @@ fn kind(p: &str) -> Kind {
     if n.ends_with(".conf") && entry(p).is_some() {
         return Kind::Entry;
     }
+    if iso::is_iso(p) {
+        return Kind::Iso;
+    }
     Kind::Other
 }
 
@@ -169,7 +182,8 @@ fn size(n: u64) -> String {
 }
 
 /// The folder `dir` on the file system mounted on `top`, until Esc.
-fn folder(title: &str, dev: &str, top: &str, dir: &str) {
+fn folder(title: &str, d: &Disk, top: &str, dir: &str) {
+    let dev = d.dev.as_str();
     let mut last = 0;
     loop {
         let mut found: Vec<(String, Kind)> = list(dir)
@@ -194,6 +208,7 @@ fn folder(title: &str, dev: &str, top: &str, dir: &str) {
                     Kind::Kernel => ("kernel", format!("Kernel, {}", size(size_of(p)))),
                     Kind::Uki => ("kernel", format!("Unified kernel image, {}", size(size_of(p)))),
                     Kind::Entry => ("file", "Boot entry".into()),
+                    Kind::Iso => ("disk", format!("ISO image, {}", size(size_of(p)))),
                     Kind::Other => ("file", size(size_of(p))),
                 };
                 Item { title: name(p).into(), sub, icon: icon.into(), ..Default::default() }
@@ -205,7 +220,7 @@ fn folder(title: &str, dev: &str, top: &str, dir: &str) {
         let n = name(p);
         let err = match k {
             Kind::Dir => {
-                folder(title, dev, top, p);
+                folder(title, d, top, p);
                 continue;
             }
             Kind::Kernel => kernel(n, dev, p),
@@ -214,8 +229,9 @@ fn folder(title: &str, dev: &str, top: &str, dir: &str) {
                 arguments(n, &given).map(|a| host::boot(n, p, "", &a, dev))
             }
             Kind::Entry => boot_entry(dev, top, p),
+            Kind::Iso => iso::boot(d, top, p),
             Kind::Other => {
-                host::tell(n, "psboot boots kernels, unified kernel images and boot entries");
+                host::tell(n, "psboot boots kernels, unified kernel images, boot entries and ISO images");
                 None
             }
         };

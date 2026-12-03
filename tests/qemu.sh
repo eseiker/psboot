@@ -83,7 +83,7 @@ mods() { # <dir> <module>...: them and what they need, in load order, as <dir>/N
 }
 # vfat and its default iocharset are modules on most distribution kernels.
 # dm-crypt finds its ciphers by name, which needs no modprobe when they are loaded.
-mods "$W/mods" virtio-gpu virtio_input vfat nls_iso8859-1 dm-crypt xts aesni-intel
+mods "$W/mods" virtio-gpu virtio_input vfat nls_iso8859-1 dm-crypt xts aesni-intel loop isofs
 
 # HOSTAP=<dir with static wpa_supplicant and hostapd, from build/hostap.sh>:
 # the wifi run. mac80211_hwsim's two radios: an access point with DHCP and
@@ -149,6 +149,7 @@ for k in /etc/cryptsetup-keys.d/*.key; do
 done
 [ -e /usr/lib/psboot/efivars ] &&
     echo "PSBOOT-QEMU-EFIVARS $(/bin/busybox grep ExecStart= /etc/systemd/system/psboot-efivars-setup.service)"
+[ -e /psboot-test-extra ] && echo PSBOOT-QEMU-EXTRA
 echo "PSBOOT-QEMU-FINAL $(/bin/busybox cat /proc/cmdline)"
 # poweroff -f does not wait for the serial port to send it.
 /bin/busybox sleep 1
@@ -203,7 +204,18 @@ mkdir -p "$W/root/psboot/plugins" "$W/root/psboot/themes/old"
 echo "file etc/psboot-test-old $W/final 644" | t cpio > "$W/root/psboot/plugins/old.psb"
 cp "$HERE/../themes/classic/theme.toml" "$W/root/psboot/themes/old/"
 echo psboot-test.old=1 > "$W/root/psboot/config"
-truncate -s 96M "$W/root.img"
+# An ISO image as a distribution makes one: its GRUB loopback.cfg tells its initrd where the image is; two initrds.
+if [ -n "${PSBOOT_FILES:-}" ]; then
+    mkdir -p "$W/iso/boot/grub" "$W/iso/casper" "$W/root/isos"
+    cp "$VMLINUZ" "$W/iso/casper/vmlinuz"
+    cp "$W/final.img" "$W/iso/casper/initrd"
+    echo "file /psboot-test-extra $W/final 644" | t cpio > "$W/iso/casper/extra"
+    printf '%s\n' 'menuentry "Try psboot test" --class ubuntu {' \
+        "    linux /casper/vmlinuz console=$CON psboot-test=iso iso-scan/filename=\${iso_path} --- quiet" \
+        '    initrd /casper/initrd /casper/extra' '}' > "$W/iso/boot/grub/loopback.cfg"
+    xorriso -as mkisofs -quiet -R -V PSBOOT_TEST -o "$W/root/isos/test.iso" "$W/iso"
+fi
+truncate -s 128M "$W/root.img"
 mkfs.ext4 -q -L kroot -d "$W/root" "$W/root.img"
 
 # The ESP, as bootc's composefs backend fills it for systemd-boot: a type 1
@@ -502,6 +514,10 @@ if [ "$ARCH" != aarch64 ]; then
     if [ -n "${PSBOOT_FILES:-}" ]; then
         KEYS=end,left,ret STEPS="psboot: Advanced:ret;psboot: File systems:ret;psboot: kroot: /:ret;psboot: kroot: /boot:right,right,ret;psboot: Initrd for vmlinuz:ret;psboot: Kernel arguments for vmlinuz?:= psboot-test=files,ret" \
             run files "PSBOOT-QEMU-FINAL console=$CON psboot-test=files" "psboot.root=LABEL=kroot"
+        # Advanced, ISO images, the image, its entry, its arguments.
+        KEYS=end,left,ret STEPS="psboot: Advanced:down,ret;psboot: ISO images:ret;psboot: test.iso:ret;psboot: Kernel arguments for Try psboot test?:ret" \
+            run iso "PSBOOT-QEMU-FINAL console=$CON psboot-test=iso iso-scan/filename=/isos/test.iso --- quiet" "psboot.root=LABEL=kroot"
+        grep -aq PSBOOT-QEMU-EXTRA "$OUT/iso.log" || { echo "iso: not both initrds"; exit 1; }
     fi
 fi
 if [ -n "${HOSTAP:-}" ]; then

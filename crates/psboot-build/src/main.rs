@@ -129,10 +129,10 @@ const FEATURES: &[Set] = &[
         bins: &[("WPA_SUPPLICANT", "usr/sbin/wpa_supplicant")],
         files: &[],
     },
-    // The file browser in the Advanced menu: a plugin (crates/psboot-files).
+    // The file browser in the Advanced menu and ISO boot: a plugin (plugins/files), exFAT and ISO 9660.
     Set {
         name: "files",
-        dirs: &[],
+        dirs: &["fs/exfat", "fs/isofs"],
         always: &[],
         bins: &[("PSBOOT_FILES", "usr/lib/psboot/plugins/files.so")],
         files: &[],

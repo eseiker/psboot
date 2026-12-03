@@ -6,10 +6,10 @@
 //! server, its Linux entries made BLS entries. http:// and tftp:// are psboot's
 //! own; a plugin takes other URLs (https://).
 use crate::{Opts, Picked, Place, Plugin, Root, has_modules, load_modules, log, title, ui};
+use psboot_bootcfg::syslinux;
 use psboot_core::cpio;
 use psboot_core::disk;
 use psboot_core::icon::Look;
-use psboot_core::syslinux;
 use psboot_net::{self as net, http, tftp};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -120,7 +120,8 @@ fn pxe(i: &str, l: &net::Lease) -> Result<(String, String), String> {
         None => format!("/{dir}{p}"),
     };
     let mut n = 0;
-    for e in syslinux::entries(&cfg) {
+    let mut include = |f: &str| tftp::text(&format!("{root}{}", &path(f)[1..])).ok();
+    for e in syslinux::entries(&cfg, &mut include) {
         if e.kernel.contains("://") || e.initrd.iter().any(|i| i.contains("://")) {
             log!("network: {}: a URL, not a file on the server", e.label);
             continue;
