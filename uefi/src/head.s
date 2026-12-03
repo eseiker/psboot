@@ -1,7 +1,7 @@
 /* Protected-mode part of the bzImage.
  * offset 0: 32-bit entry (code32_start; BIOS GRUB linux, our 16-bit setup):
  *   flat segments, paging off, esi = boot_params.
- * offset 0x200: 64-bit entry (kexec_file_load, ps5-linux-loader):
+ * offset 0x200: 64-bit entry (kexec_file_load, a loader in long mode):
  *   rsi = boot_params, paging on, identity map. */
 	.pushsection .text.head, "ax"
 	.code32

@@ -5,14 +5,6 @@ edition = "2024"
 license = "Apache-2.0"
 publish = false
 
-# Built by build.sh for x86_64-unknown-none and linked with shim.ld.
-[lib]
-crate-type = ["staticlib"]
-
-[features]
-# The PS5: U-Boot's preboot for it, a RAM UART, the TSC's rate, power LED progress.
-ps5 = []
-
 [profile.dev]
 panic = "abort"
 
@@ -23,3 +15,4 @@ lto = true
 codegen-units = 1
 
 [workspace]
+members = ["pc"]

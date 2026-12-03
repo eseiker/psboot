@@ -1,7 +1,7 @@
 ENTRY(_start)
 SECTIONS {
   . = 0;
-  .text : { *(.text.head) icc_start = .; *(.text.icc) icc_end = .; *(.text*) }
+  .text : { *(.text.head) hook_start = .; *(.text.hook) hook_end = .; *(.text*) }
   .rodata : { *(.rodata*) }
   .got : { got_start = .; *(.got) got_end = .; *(.got.plt) }
   .data : { *(.data*) }

@@ -1,15 +1,13 @@
 //! U-Boot (coreboot64, UEFI) behind a bzImage header. head.s enters with
-//! boot_params; shim_main turns them into a coreboot table at CB, copies
+//! boot_params; main turns them into a coreboot table at CB, copies
 //! U-Boot to its TEXT_BASE and leaves page tables and a GDT in RESV, which
-//! U-Boot keeps using.
+//! U-Boot keeps using. A final crate (pc/, or a machine's own) has shim!
+//! name its platform.
 #![no_std]
 #![allow(unsafe_op_in_unsafe_fn, clippy::missing_safety_doc)]
 
 use core::arch::{asm, global_asm, x86_64::__cpuid};
 use core::ptr;
-
-#[cfg(feature = "ps5")]
-mod ps5;
 
 /// The block U-Boot keeps using: page tables, GDT, saved e820, stack.
 const RESV: u64 = 0x80_0000;
@@ -18,6 +16,7 @@ const RESV_SIZE: u64 = 0x10_0000;
 const PT_SIZE: u64 = 0x46000;
 /// The GDT's descriptor, then the GDT at +0x10.
 const GDT_DESC: u64 = RESV + PT_SIZE;
+/// Saved: by its magic here psboot-stub knows this shim.
 const MAPSAVE: u64 = GDT_DESC + 0x1000;
 /// "bootargs=" and the loader's command line.
 const CMDBUF: u64 = MAPSAVE + 0x1000;
@@ -25,8 +24,9 @@ const CMDBUF: u64 = MAPSAVE + 0x1000;
 const ONESHOT: u64 = CMDBUF + 0x1000;
 /// A UART in RAM that never has input.
 const NOUART: u64 = ONESHOT + 0x1000;
-/// Free in RESV, for a platform's code that U-Boot runs.
-#[cfg_attr(not(feature = "ps5"), allow(dead_code))]
+/// The platform's environment text, up to a page.
+const ENV: u64 = NOUART + 0x1000;
+/// Free in RESV, for the platform's hook.
 const FREE: u64 = RESV + 0xc0000;
 /// U-Boot's TEXT_BASE, right after RESV.
 const UBOOT: u64 = 0x90_0000;
@@ -34,29 +34,31 @@ const UBOOT: u64 = 0x90_0000;
 const CB: u64 = 0x500;
 
 /// BDA scratch that U-Boot's preboot and bootcmd read (psboot_defconfig).
-mod bda {
+pub mod bda {
     /// LoaderEntryOneShot: address, size.
     pub const ONESHOT: u64 = 0x4c0;
     /// "bootargs=...": address, length.
     pub const CMDLINE: u64 = 0x4d0;
-    /// The address that "go ${led} <n>" calls, or 0.
-    pub const LED: u64 = 0x4e0;
-    /// 1: U-Boot's preboot for the PS5.
-    pub const PS5: u64 = 0x4e8;
+    /// The platform's hook, which "go ${hook} <n>" and psboot-stub call, or 0.
+    pub const HOOK: u64 = 0x4e0;
+    /// The platform's environment text, NUL-terminated, or 0.
+    pub const ENV: u64 = 0x4e8;
+    /// Its length.
+    pub const ENV_LEN: u64 = 0x480;
     /// An EFI application at the start of the initrd: address, size.
     pub const EFI: u64 = 0x4a0;
     /// What follows the ESP image or the EFI application, its initrd: address, size.
     pub const MORE: u64 = 0x4b0;
     /// The ESP image: address, size.
     pub const ESP: u64 = 0x4f0;
-    /// The PS5's Salina doorbell and mailbox, for icc_led (ps5.rs).
-    #[cfg_attr(not(feature = "ps5"), allow(dead_code))]
-    pub const SALINA: u64 = 0x490;
+    /// The platform's own 16 bytes, for what its hook needs.
+    pub const PLATFORM: u64 = 0x490;
 }
 
-// Each of the 16-byte slots above on its own (LED and PS5 share one, 8 bytes each).
+// Each of the 16-byte slots above on its own (HOOK and ENV share one, 8 bytes each).
 const _: () = {
-    let s = [bda::ONESHOT, bda::CMDLINE, bda::LED, bda::EFI, bda::MORE, bda::ESP, bda::SALINA];
+    assert!(MAPSAVE == 0x84_7000, "psboot-stub reads the magic there");
+    let s = [bda::ONESHOT, bda::CMDLINE, bda::HOOK, bda::ENV_LEN, bda::EFI, bda::MORE, bda::ESP, bda::PLATFORM];
     let mut i = 0;
     while i < s.len() {
         let mut j = i + 1;
@@ -79,31 +81,56 @@ global_asm!(
 #[unsafe(link_section = ".rodata.uboot")]
 static UBOOT_BIN: [u8; include_bytes!(env!("UBOOT_BIN")).len()] = *include_bytes!(env!("UBOOT_BIN"));
 
-/// What the machine needs besides a PC's (ps5.rs).
+/// What the machine needs besides a PC's.
 #[derive(Default)]
-struct Platform {
-    /// U-Boot's preboot for the PS5: no USB start, no boot delay, no stdin.
-    ps5: bool,
+pub struct Platform {
+    /// U-Boot environment, "name=value\n" lines, that preboot imports. psboot_defconfig
+    /// reads usb=0 (no "usb start") and stall=1 (stop after a bootefi that failed).
+    pub env: &'static str,
+    /// Called at each step of the boot, by U-Boot's "go" (psboot_defconfig) and by
+    /// psboot-stub; from [`hook`], or 0.
+    pub hook: u64,
     /// No COM1, whatever its LSR reads.
-    ram_uart: bool,
+    pub ram_uart: bool,
     /// The TSC's rate, when U-Boot cannot measure it (no PIT).
-    tsc_khz: u32,
+    pub tsc_khz: u32,
     /// MMIO to map uncached.
-    uncached: [u64; 2],
+    pub uncached: [u64; 2],
 }
 
-#[cfg(feature = "ps5")]
-use ps5::platform;
-#[cfg(not(feature = "ps5"))]
-unsafe fn platform(_bp: u64) -> Platform {
-    Platform::default()
+/// A final crate, a staticlib that build.sh links, names its platform function,
+/// which gets boot_params: `uboot_shim::shim!(platform);`
+#[macro_export]
+macro_rules! shim {
+    ($platform:expr) => {
+        /// Called by head.s with boot_params; returns the CR3 value for U-Boot.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn shim_main(bp: u64) -> u64 {
+            unsafe { $crate::main(bp, $platform) }
+        }
+    };
 }
 
-unsafe fn rd<T: Copy>(a: u64) -> T {
+/// A hook, as U-Boot's "go" calls it: argv[1] is the step, "1" to "7", or "0" when nothing booted.
+pub type Hook = unsafe extern "C" fn(argc: i32, argv: *const *const u8) -> i64;
+
+/// Copies the code in .text.hook (shim.ld), all that f runs, to FREE, where
+/// U-Boot leaves it; f's address there.
+pub unsafe fn hook(f: Hook) -> u64 {
+    unsafe extern "C" {
+        static hook_start: u8;
+        static hook_end: u8;
+    }
+    let (s, e) = (&raw const hook_start, &raw const hook_end);
+    ptr::copy(s, FREE as *mut u8, e as usize - s as usize);
+    FREE + (f as usize - s as usize) as u64
+}
+
+pub unsafe fn rd<T: Copy>(a: u64) -> T {
     ptr::read_unaligned(a as *const T)
 }
 
-unsafe fn wr<T>(a: u64, v: T) {
+pub unsafe fn wr<T>(a: u64, v: T) {
     ptr::write_unaligned(a as *mut T, v)
 }
 
@@ -313,9 +340,8 @@ unsafe fn esp_end(a: u64) -> u64 {
     (rd::<u32>(a + 454) as u64 + rd::<u32>(a + 458) as u64) * 512
 }
 
-/// Called by head.s with boot_params; returns the CR3 value for U-Boot.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn shim_main(bp: u64) -> u64 {
+/// shim!'s: boot_params and the platform function; returns the CR3 value for U-Boot.
+pub unsafe fn main(bp: u64, platform: unsafe fn(u64) -> Platform) -> u64 {
     cmdline(bp);
     ptr::copy(UBOOT_BIN.as_ptr(), UBOOT as *mut u8, UBOOT_BIN.len());
 
@@ -335,8 +361,8 @@ pub unsafe extern "C" fn shim_main(bp: u64) -> u64 {
     let rda = if rdsz == 0 { 0 } else { rd::<u32>(bp + 0x218) as u64 | (rd::<u32>(bp + 0xc0) as u64) << 32 };
     // The initrd is an EFI application (a UKI, or a kernel with its initramfs
     // after it) or an ESP image; what follows either is the application's
-    // initrd or goes after the ESP's initrd.img. The PS5 loader's cpio
-    // (connection.json, the Pro's GPU firmware) is in front: it goes behind.
+    // initrd or goes after the ESP's initrd.img. A cpio the loader put
+    // in front (its files for the OS) goes behind.
     // head.s maps only the first 4 GiB here without 1 GiB pages.
     if rdsz >= 512 && (gib_pages() || rda + rdsz <= 1 << 32) {
         let pre = cpio_len(rda, rdsz);
@@ -357,9 +383,13 @@ pub unsafe extern "C" fn shim_main(bp: u64) -> u64 {
     let more = end != 0 && end < rdsz;
     wr(bda::MORE, if more { rda + end } else { 0 });
     wr(bda::MORE + 8, if more { rdsz - end } else { 0 });
-    wr(bda::LED, 0u64);
     let p = platform(bp);
-    wr(bda::PS5, p.ps5 as u32);
+    wr(bda::HOOK, p.hook);
+    let n = p.env.len().min(0xfff);
+    ptr::copy(p.env.as_ptr(), ENV as *mut u8, n);
+    wr(ENV + n as u64, 0u8);
+    wr(bda::ENV, if n != 0 { ENV } else { 0 });
+    wr(bda::ENV_LEN, n as u64);
     // Out of U-Boot's RAM.
     let (esp, resv) = (((rda & !0xfff), (rda + rdsz + 0xfff) & !0xfff, 2), (RESV, RESV + RESV_SIZE, 16));
     let holes: &[_] = match rdsz {
@@ -383,7 +413,7 @@ pub unsafe extern "C" fn shim_main(bp: u64) -> u64 {
     }
     wr(CB + rec + 4, (t.len - rec) as u32);
     t.n += 1;
-    // No COM1 (never on the PS5): its LSR reads 0xff, which U-Boot takes as a
+    // No COM1: its LSR reads 0xff, which U-Boot takes as a
     // key press that stops autoboot. Give U-Boot a UART in RAM that never has
     // input: LSR (+20) says the transmitter is empty.
     ptr::write_bytes(NOUART as *mut u8, 0, 32);
