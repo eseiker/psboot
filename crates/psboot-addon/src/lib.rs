@@ -9,6 +9,7 @@
 //! `psboot/themes/` and `psboot/icons/`, the theme's name in
 //! `psboot/theme` and pairings and networks in `psboot/connection.json` are
 //! copied to where psboot looks for them, /etc/psboot.
+pub mod pe;
 pub mod sig;
 
 use psboot_core::{SHARE, cpio, kexec, log};
