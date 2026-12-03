@@ -3,12 +3,13 @@
 //! root, or put in the initramfs when it is made. One turns features
 //! on: `etc/psboot/features/<name>` names one and lists modules to load that
 //! no device asks for, `usr/lib/psboot/plugins/<name>.so` is code psboot loads (psboot_plugin); kernel modules,
-//! firmware and other files come along.
+//! firmware and other files come along. Under Secure Boot one that is not signed (sig) has only modules, firmware,
+//! features and themes.
 //! One made for another kernel is left out. Themes and icon packs in
 //! `psboot/themes/` and `psboot/icons/`, the theme's name in
 //! `psboot/theme` and pairings and networks in `psboot/connection.json` are
 //! copied to where psboot looks for them, /etc/psboot.
-use crate::{cpio, log};
+use crate::{cpio, log, sig};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -16,7 +17,6 @@ use std::sync::Mutex;
 
 pub const DIR: &str = "psboot/addons";
 const FEATURES: &str = "etc/psboot/features";
-const PLUGINS: &str = "usr/lib/psboot/plugins";
 /// Where themes and icon packs are, from the initramfs, addons or file systems.
 pub const SHARE: &str = "usr/share/psboot";
 
@@ -76,7 +76,12 @@ fn load_into(top: &Path, root: &Path, kver: &str) -> Vec<String> {
 
 fn unpack(f: &Path, root: &Path, kver: &str) -> io::Result<()> {
     let b = fs::read(f)?;
-    let b = if b.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) { unzstd(&b)? } else { b };
+    let (b, s) = sig::split(&b);
+    let locked = crate::kexec::locked_down();
+    if let (true, Some(s)) = (locked, s) {
+        sig::verify(b, s).map_err(|e| io::Error::other(format!("its signature: {e}")))?;
+    }
+    let b = if b.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) { unzstd(b)? } else { b.to_vec() };
     if !b.starts_with(b"070701") {
         return Err(io::Error::other("not a cpio archive"));
     }
@@ -88,11 +93,18 @@ fn unpack(f: &Path, root: &Path, kver: &str) -> io::Result<()> {
     if let Some(k) = other {
         return Err(io::Error::other(format!("its modules are for {k}, this kernel is {kver}")));
     }
-    // Under Secure Boot, programs run only from the signed image.
-    if crate::kexec::locked_down() && entries.iter().any(|e| e.name.trim_start_matches('/').starts_with(PLUGINS)) {
-        return Err(io::Error::other("it has code, which only loads from psboot's own image under Secure Boot"));
+    // Under Secure Boot, only what a Secure Boot key signed or the kernel checks.
+    if locked && s.is_none() && !entries.iter().all(data) {
+        return Err(io::Error::other("under Secure Boot an unsigned one has only modules, firmware and themes"));
     }
     cpio::unpack(&entries, root).map(|_| ())
+}
+
+/// Directories, and files the kernel checks (modules) or that are no code.
+fn data(e: &cpio::Entry) -> bool {
+    let n = e.name.trim_start_matches('/');
+    let under = ["lib/modules/", "lib/firmware/", "usr/lib/modules/", "usr/lib/firmware/", FEATURES, SHARE];
+    e.mode & 0o170000 == cpio::DIR || (e.mode & 0o170000 == cpio::FILE && under.iter().any(|d| n.starts_with(d)))
 }
 
 /// Files and directories, no links, none over 16 MB.

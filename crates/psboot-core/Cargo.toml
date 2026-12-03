@@ -8,7 +8,7 @@ publish.workspace = true
 
 [features]
 default = ["luks", "lvm", "handoff"]
-luks = ["dep:aes", "dep:argon2", "dep:base64ct", "dep:pbkdf2", "dep:serde_json", "dep:sha1", "dep:sha2"]
+luks = ["dep:aes", "dep:argon2", "dep:base64ct", "dep:pbkdf2", "dep:serde_json", "dep:sha1"]
 lvm = []
 # The entry goes to a host over vsock instead of kexec (psboot in a browser).
 handoff = []
@@ -27,4 +27,4 @@ psboot-json.workspace = true
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 serde_json = { workspace = true, optional = true }
 sha1 = { version = "0.11", optional = true }
-sha2 = { version = "0.11", optional = true }
+sha2 = "0.11"

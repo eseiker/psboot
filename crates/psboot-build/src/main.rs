@@ -11,7 +11,9 @@
 //! else psboot reads it from the disk; UKIFY_ARGS: more ukify arguments (signing); STUB=<stub/'s psboot-stub.efi> for the UKI
 //! in place of systemd-stub (it takes the initrd a loader gives too), without ukify unless signing; WPA_SUPPLICANT=<static
 //! wpa_supplicant> (build/hostap.sh) for the wifi addon; UBOOT_SHIM=<uboot-shim> (uefi/build.sh) for the uefi one;
-//! PSBOOT_FILES=<libpsboot_files.so> for the files one.
+//! PSBOOT_FILES=<libpsboot_files.so> for the files one. With UKIFY_ARGS' --secureboot-private-key the addons are signed
+//! with it: under Secure Boot psboot takes programs only from signed ones.
+//! psboot-build sign <key.pem> <addon.psb>...: signs addons, with a key in db or the MOK list.
 //! psboot-build kernel <vmlinuz> <out>: arm64's plain Image, which U-Boot's booti and QEMU's -kernel take.
 use psboot_core::cpio::{self, Entry};
 use std::collections::{BTreeMap, BTreeSet};
@@ -159,9 +161,10 @@ fn main() -> ExitCode {
         ["kernel", vmlinuz, out] => plain(Path::new(vmlinuz)).and_then(|k| copy(&k, Path::new(out))),
         ["bios", disk, shim] => bios(disk, shim, ""),
         ["bios", disk, shim, cmdline] => bios(disk, shim, cmdline),
+        ["sign", key, ref files @ ..] if !files.is_empty() => files.iter().try_for_each(|f| sign(key, Path::new(f))),
         [psboot, tree, out] => build(psboot, tree, out, ""),
         [psboot, tree, out, cmdline] => build(psboot, tree, out, cmdline),
-        _ => Err("usage: psboot-build <psboot> <tree> <out> [<kernel arguments>] | kernel <vmlinuz> <out> | bios <disk> <uboot-shim> [<kernel arguments>]".into()),
+        _ => Err("usage: psboot-build <psboot> <tree> <out> [<kernel arguments>] | kernel <vmlinuz> <out> | bios <disk> <uboot-shim> [<kernel arguments>] | sign <key.pem> <addon.psb>...".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -362,8 +365,18 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     let name = Some(env("NAME")).filter(|n| !n.is_empty()).unwrap_or(format!("psboot-{arch}"));
     let initrd = out.join(format!("{name}.initrd"));
     pack(&entries, &initrd)?;
+    // Signed with the UKI's key, Secure Boot lets them bring programs.
+    let ukify_args = env("UKIFY_ARGS");
+    let key = ukify_args.split_whitespace().scan(false, |next, a| {
+        let k = if *next { Some(a) } else { a.strip_prefix("--secureboot-private-key=") };
+        *next = a == "--secureboot-private-key";
+        Some(k)
+    });
+    let key = key.flatten().next();
     for (f, list) in &addons {
-        pack(list, &out.join(format!("psboot-{arch}-{f}.psb")))?;
+        let to = out.join(format!("psboot-{arch}-{f}.psb"));
+        pack(list, &to)?;
+        key.map_or(Ok(()), |k| sign(k, &to))?;
     }
     for (what, n) in sizes {
         println!("{what}: {n} modules{}", if with.iter().any(|w| w == what) { ", in the initramfs" } else { "" });
@@ -382,7 +395,6 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     let mut head = [0u8; 8];
     fs::File::open(&vmlinuz).and_then(|mut f| f.read_exact(&mut head)).map_err(|e| e.to_string())?;
     let pe = if &head[4..8] == b"zimg" { vmlinuz } else { linux };
-    let ukify_args = env("UKIFY_ARGS");
     // Under Secure Boot, the stub ignores load options when the UKI has a command line; a signed one needs its own,
     // locked down: psboot's kernel has no distribution's patch that does it under Secure Boot.
     let cmdline = match (ukify_args.contains("--secureboot-"), cmdline) {
@@ -415,6 +427,26 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     u.arg("--os-release").arg(osrel);
     u.args(ukify_args.split_whitespace()).arg("--output").arg(uki);
     run(u.stdout(Stdio::null()))
+}
+
+/// Signs an addon (psboot_core::sig) with an RSA key, in place of a signature it has.
+fn sign(key: &str, f: &Path) -> Result {
+    let b = fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
+    let data = psboot_core::sig::split(&b).0;
+    let mut c = Command::new("openssl")
+        .args(["dgst", "-sha256", "-sign", key])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("openssl: {e}"))?;
+    c.stdin.take().unwrap().write_all(data).map_err(|e| e.to_string())?;
+    let o = c.wait_with_output().map_err(|e| e.to_string())?;
+    if !o.status.success() || o.stdout.is_empty() {
+        return Err(format!("openssl dgst -sign {key}: {}", o.status));
+    }
+    fs::write(f, psboot_core::sig::append(data, &o.stdout)).map_err(|e| format!("{}: {e}", f.display()))?;
+    println!("{}: signed", f.display());
+    Ok(())
 }
 
 fn run_wait(mut c: std::process::Child) -> Result {
