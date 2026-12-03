@@ -7,6 +7,8 @@ use crate::icons::{self, Sprite};
 use crate::osk::{self, Osk};
 use crate::pad::Profile;
 use crate::theme::{Selection, Theme};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Mutex};
 
 /// Where the entries are: a box for each one on the screen.
 #[derive(Default)]
@@ -43,7 +45,7 @@ impl Layout {
 pub struct Cache {
     /// The pad there is, for its buttons in the hints.
     pub pad: Option<Profile>,
-    bg: Option<Canvas>,
+    bg: Option<Arc<Canvas>>,
     /// Each item's icon, by its look's name, its size and whether it is grey.
     got: Vec<Option<Got>>,
 }
@@ -70,15 +72,35 @@ impl Cache {
     /// The theme's background on `c`.
     fn background(&mut self, c: &mut Canvas, t: &Theme) {
         if self.bg.as_ref().is_none_or(|b| (b.w, b.h) != (c.w, c.h)) {
-            let mut b = Canvas::new(c.w, c.h);
-            match t.image.as_deref().and_then(|i| icons::cover(i, c.w, c.h)) {
-                Some(s) => b.sprite(&s, 0, 0),
-                None => b.gradient(t.top, t.bottom, t.vignette),
-            }
-            self.bg = Some(b);
+            self.bg = Some(background(c.w, c.h, t));
         }
         c.px.copy_from_slice(&self.bg.as_ref().unwrap().px);
     }
+}
+
+/// The theme's background at a size. The last one made is kept from screen to screen: at 4K it is most of
+/// what a new screen takes to draw.
+fn background(w: usize, h: usize, t: &Theme) -> Arc<Canvas> {
+    type Of = (usize, usize, u32, u32, u32, Option<u64>);
+    static LAST: Mutex<Option<(Of, Arc<Canvas>)>> = Mutex::new(None);
+    let image = t.image.as_ref().map(|i| {
+        let mut h = DefaultHasher::new();
+        i.hash(&mut h);
+        h.finish()
+    });
+    let of = (w, h, t.top, t.bottom, t.vignette.to_bits(), image);
+    let mut last = LAST.lock().unwrap();
+    if let Some((_, b)) = last.as_ref().filter(|l| l.0 == of) {
+        return b.clone();
+    }
+    let mut b = Canvas::new(w, h);
+    match t.image.as_deref().and_then(|i| icons::cover(i, w, h)) {
+        Some(s) => b.sprite(&s, 0, 0),
+        None => b.gradient(t.top, t.bottom, t.vignette),
+    }
+    let b = Arc::new(b);
+    *last = Some((of, b.clone()));
+    b
 }
 
 /// Grey and a little faded, for what is not connected.
