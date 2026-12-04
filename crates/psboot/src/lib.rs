@@ -716,8 +716,9 @@ fn signed(uki: &Path) -> Result<(PathBuf, PathBuf, Option<Vec<String>>), String>
 
 /// Boots `b`: the plugins change it, one may boot it its own way, else it is kexec'd.
 pub fn launch(mut b: Boot) -> ! {
-    each(|p| p.prepare(&mut b));
+    // First: a plugin's psboot.<key> in once is for this boot too.
     let more = once(&psboot_core::config::take_once(Path::new(MNT)).unwrap_or_default());
+    each(|p| p.prepare(&mut b));
     let at = b.options.iter().position(|a| a == "--").unwrap_or(b.options.len());
     b.options.splice(at..at, more);
     log!("booting {}", b.title);
