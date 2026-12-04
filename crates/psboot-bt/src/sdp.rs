@@ -270,7 +270,7 @@ fn sdp_answer(req: &[u8]) -> Vec<u8> {
 }
 
 pub fn sdp_server() -> io::Result<()> {
-    let l = listen(PSM_SDP, None)?;
+    let l = listen(PSM_SDP)?;
     // Each connection's thread holds a clone: the count is the connections open.
     let open = Arc::new(());
     loop {

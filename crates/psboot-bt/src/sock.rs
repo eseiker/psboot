@@ -8,7 +8,6 @@ const BTPROTO_HCI: libc::c_int = 1;
 pub const HCI_CHANNEL_MONITOR: u16 = 2;
 const HCI_CHANNEL_CONTROL: u16 = 3;
 const BT_SECURITY: libc::c_int = 4;
-pub const BT_SECURITY_MEDIUM: u8 = 2;
 
 pub fn sock(kind: libc::c_int, proto: libc::c_int) -> io::Result<OwnedFd> {
     let fd = unsafe { libc::socket(libc::AF_BLUETOOTH, kind | libc::SOCK_CLOEXEC, proto) };
@@ -101,18 +100,23 @@ pub fn l2cap_addr(psm: u16, peer: [u8; 6]) -> [u8; 14] {
     a
 }
 
-/// Listens on `psm`. With a `level` (BT_SECURITY), a peer gets a channel only once it has authenticated with its
-/// link key and the link is encrypted: its address alone can be anyone's.
-pub fn listen(psm: u16, level: Option<u8>) -> io::Result<OwnedFd> {
+pub fn listen(psm: u16) -> io::Result<OwnedFd> {
     let fd = sock(libc::SOCK_SEQPACKET, BTPROTO_L2CAP)?;
     let a = l2cap_addr(psm, [0; 6]);
     check(unsafe { libc::bind(fd.as_raw_fd(), a.as_ptr().cast(), a.len() as _) })?;
-    if let Some(level) = level {
-        let sec = [level, 0]; // struct bt_security: level, key_size
-        check(unsafe { libc::setsockopt(fd.as_raw_fd(), libc::SOL_BLUETOOTH, BT_SECURITY, sec.as_ptr().cast(), 2) })?;
-    }
     check(unsafe { libc::listen(fd.as_raw_fd(), 4) })?;
     Ok(fd)
+}
+
+/// Whether a connected channel's link is encrypted, which takes the peer's link key: its address alone can be
+/// anyone's. The kernel gives the link's key size, 0 until encryption is on.
+pub fn encrypted(fd: &OwnedFd) -> bool {
+    let mut sec = [0u8; 2]; // struct bt_security: level, key_size
+    let mut len = sec.len() as libc::socklen_t;
+    let r = unsafe {
+        libc::getsockopt(fd.as_raw_fd(), libc::SOL_BLUETOOTH, BT_SECURITY, sec.as_mut_ptr().cast(), &mut len)
+    };
+    r == 0 && sec[1] > 0
 }
 
 /// An L2CAP channel to `peer`.

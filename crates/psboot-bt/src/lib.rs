@@ -16,7 +16,7 @@ pub use trace::trace;
 
 use hid::add;
 use sdp::sdp_server;
-use sock::{BT_SECURITY_MEDIUM, Mgmt, accept, listen, recv};
+use sock::{Mgmt, accept, encrypted, listen, recv};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
@@ -179,8 +179,9 @@ fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
     };
     thread::spawn(|| monitor().map_err(|e| note(format!("no trace: {e}"))));
     thread::spawn(|| sdp_server().map_err(|e| note(format!("no SDP server: {e}"))));
-    let hid = Some(BT_SECURITY_MEDIUM);
-    let (ctrl, intr) = (listen(PSM_CTRL, hid)?, listen(PSM_INTR, hid)?);
+    // The listeners keep the default level, as bluetoothd's input server does; a channel counts only on an
+    // encrypted link.
+    let (ctrl, intr) = (listen(PSM_CTRL)?, listen(PSM_INTR)?);
     let _ = m.cmd(0x000b, index, &[1]); // SSP
     let _ = m.cmd(0x002d, index, &[1]); // Secure Connections
     let mut p = vec![0];
@@ -219,6 +220,7 @@ fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
             match accept(&ctrl) {
                 Err(e) => fail(format!("accepting a pad: {e}")),
                 Ok((_, peer)) if name(peer).is_none() => fail(format!("not paired: {}", show(peer))),
+                Ok((c, peer)) if !encrypted(&c) => fail(format!("{}: the link is not encrypted", show(peer))),
                 Ok((c, peer)) => {
                     set(format!("{} connecting", show(peer)));
                     waiting.retain(|(_, p)| *p != peer);
