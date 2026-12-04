@@ -1,0 +1,345 @@
+//! A psboot plugin: a bootc (OCI) container image pulled from its registry into memory and booted. Its layers,
+//! top first, become one squashfs (LZ4) in an initrd with psboot's live /init, which mounts it under a tmpfs
+//! overlay and starts the image's systemd with the image's kernel. Nothing is written to a disk.
+#![cfg_attr(not(test), no_std)]
+extern crate alloc;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use psboot_plugin::{self as host, Item, Picked, Place};
+
+mod blob;
+mod files;
+mod layer;
+mod login;
+mod lz4;
+mod registry;
+mod squashfs;
+
+/// psboot's live /init, from this plugin's .psb.
+const LIVE: &str = "/usr/lib/psboot/live";
+/// The modules the live /init needs, when the image's kernel has them as modules.
+const MODULES: [&str; 3] = ["/loop.ko", "/squashfs.ko", "/overlay.ko"];
+/// cpio's limit for one file.
+const MAX: u64 = u32::MAX as u64;
+
+#[cfg(target_arch = "x86_64")]
+const ARCH: (&str, &str) = ("amd64", "x86_64");
+#[cfg(target_arch = "aarch64")]
+const ARCH: (&str, &str) = ("arm64", "aarch64");
+
+struct Bootc;
+
+psboot_plugin::plugin!(Bootc);
+
+/// The image asked for last; `picked` runs on psboot's main thread only.
+struct Last(core::cell::UnsafeCell<String>);
+unsafe impl Sync for Last {}
+static LAST: Last = Last(core::cell::UnsafeCell::new(String::new()));
+
+impl host::Plugin for Bootc {
+    fn items(&self, place: Place) -> Vec<Item> {
+        if place != Place::Network {
+            return vec![];
+        }
+        let sub = "A bootc image from its registry, run in memory".into();
+        vec![Item { id: "bootc".into(), title: "Container image…".into(), sub, icon: "net".into(), off: false }]
+    }
+
+    fn picked(&self, _place: Place, _id: &str) -> Picked {
+        loop {
+            let last = unsafe { &mut *LAST.0.get() };
+            let note = "registry/name:tag, e.g. quay.io/fedora/fedora-bootc:42; http:// for a registry without TLS";
+            let Some(r) = host::ask("Container image", note, last) else { return Picked::Nothing };
+            last.clone_from(&r);
+            if run(&r) {
+                return Picked::Nothing;
+            }
+        }
+    }
+
+    /// An image's name typed in the Network menu's Other: docker:// in front, or none.
+    fn address(&self, text: &str) -> Option<Picked> {
+        let r = image(text)?;
+        unsafe { &mut *LAST.0.get() }.clone_from(&r.to_string());
+        run(r);
+        Some(Picked::Nothing)
+    }
+}
+
+/// `text` when it names an image: no URL but docker://, no spaces.
+fn image(text: &str) -> Option<&str> {
+    let r = text.strip_prefix("docker://").unwrap_or(text);
+    (!r.contains("://") && !r.contains(char::is_whitespace) && registry::parse(r).is_ok()).then_some(r)
+}
+
+/// Asks how to log in, pulls `r` and boots it: false when it did not boot (said why) or Esc was pressed there.
+fn run(r: &str) -> bool {
+    let Some(login) = login::ask() else { return false };
+    let e = boot(r, &login);
+    clean();
+    if let Some(e) = &e {
+        host::tell(&format!("Cannot boot {r}"), e);
+    }
+    e.is_none()
+}
+
+fn clean() {
+    for f in ["layer", "initrd", "vmlinuz", "manifest", "config", "token"] {
+        files::remove(&files::tmp(f));
+    }
+}
+
+fn mib(n: u64) -> String {
+    format!("{} MiB", n.div_ceil(1 << 20))
+}
+
+/// What goes aside from the image: kernels, modules.dep, the modules the live /init loads, bootc's kargs.d.
+#[derive(Default)]
+struct Kept {
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+impl layer::Keep for Kept {
+    fn wants(&mut self, p: &str) -> bool {
+        if let Some(rest) = p.strip_prefix("usr/lib/modules/") {
+            let Some((_, f)) = rest.split_once('/') else { return false };
+            return f == "vmlinuz" || f == "modules.dep" || f.starts_with("kernel/lib/") || {
+                let f = format!("/{f}");
+                MODULES.iter().any(|m| f.contains(m))
+            };
+        }
+        p.starts_with("usr/lib/bootc/kargs.d/") && p.ends_with(".toml")
+    }
+
+    fn got(&mut self, p: &str, data: Vec<u8>) {
+        self.files.insert(p.into(), data);
+    }
+}
+
+impl Kept {
+    /// The newest kernel version with a vmlinuz.
+    fn kver(&self) -> Option<String> {
+        let v = self.files.keys().filter_map(|k| k.strip_prefix("usr/lib/modules/")?.strip_suffix("/vmlinuz"));
+        v.max().map(String::from)
+    }
+
+    /// The modules for the live /init, dependencies first, as paths under the kernel's modules folder.
+    fn modules(&self, kver: &str) -> Vec<String> {
+        let dep = self.files.get(&format!("usr/lib/modules/{kver}/modules.dep"));
+        let dep = String::from_utf8_lossy(dep.map_or(&[][..], |d| d));
+        let deps: BTreeMap<&str, Vec<&str>> = dep
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .map(|(m, d)| (m.trim(), d.split_whitespace().collect()))
+            .collect();
+        let mut out = vec![];
+        fn add<'a>(m: &'a str, deps: &BTreeMap<&'a str, Vec<&'a str>>, out: &mut Vec<String>, depth: u32) {
+            if depth > 16 || out.iter().any(|o| o == m) {
+                return;
+            }
+            for d in deps.get(m).into_iter().flatten() {
+                add(d, deps, out, depth + 1);
+            }
+            out.push(m.into());
+        }
+        for m in deps.keys().filter(|m| MODULES.iter().any(|w| format!("/{m}").contains(w))) {
+            add(m, &deps, &mut out, 0);
+        }
+        out
+    }
+
+    /// bootc's kernel arguments: `kargs = [...]` of each kargs.d file that fits this machine.
+    fn kargs(&self) -> Vec<String> {
+        let mut out = vec![];
+        for (k, v) in &self.files {
+            if !k.starts_with("usr/lib/bootc/kargs.d/") {
+                continue;
+            }
+            let t = String::from_utf8_lossy(v);
+            let arches = strings(&t, "match-architectures");
+            if arches.is_empty() || arches.iter().any(|a| a == ARCH.1) {
+                out.extend(strings(&t, "kargs"));
+            }
+        }
+        out
+    }
+}
+
+/// The strings of the TOML array `key = [...]` in `t`.
+fn strings(t: &str, key: &str) -> Vec<String> {
+    let Some(at) = t.lines().position(|l| l.split('=').next().is_some_and(|k| k.trim() == key)) else {
+        return vec![];
+    };
+    let rest: String = t.lines().skip(at).collect::<Vec<_>>().join("\n");
+    let Some(open) = rest.find('[') else { return vec![] };
+    let body = &rest[open + 1..rest[open..].find(']').map_or(rest.len(), |c| open + c)];
+    body.split('"').skip(1).step_by(2).map(String::from).collect()
+}
+
+/// A cpio (newc) header and name, padded.
+fn cpio(name: &str, mode: u32, size: u64) -> Vec<u8> {
+    let f = [0, mode, 0, 0, 1, 0, size as u32, 0, 0, 0, 0, name.len() as u32 + 1, 0];
+    let mut h = String::from("070701");
+    for x in f {
+        h += &format!("{x:08x}");
+    }
+    let mut b = h.into_bytes();
+    b.extend_from_slice(name.as_bytes());
+    b.push(0);
+    b.resize(b.len().next_multiple_of(4), 0);
+    b
+}
+
+/// Pulls `r`, builds its initrd (with `login` for the live /init) and asks psboot to boot it: why it did not, None
+/// for Esc.
+fn boot(r: &str, login: &str) -> Option<String> {
+    let mut c = match registry::parse(r) {
+        Ok(r) => registry::Client::new(r),
+        Err(e) => return Some(e),
+    };
+    host::busy(&format!("Reading {r}"));
+    let layers = match c.layers(ARCH.0) {
+        Ok(l) => l,
+        Err(e) => return Some(e),
+    };
+    let total: u64 = layers.iter().map(|l| l.size).sum();
+    let biggest = layers.iter().map(|l| l.size).max().unwrap_or(0);
+    // The image is about as big as its layers; it is in memory, then copied by kexec, with one layer beside it.
+    let need = total / 5 * 12 + biggest + (256 << 20);
+    let free = files::meminfo("MemAvailable").unwrap_or(0);
+    if need > free {
+        return Some(format!("{} of layers needs about {} of memory; {} is free", mib(total), mib(need), mib(free)));
+    }
+    match build(&mut c, &layers, r, login) {
+        Ok(Some((kernel, initrd, options))) => Some(host::boot(r, &kernel, &initrd, &options, "")),
+        Ok(None) => None,
+        Err(e) => Some(e),
+    }
+}
+
+/// The kernel, initrd and arguments; None for Esc.
+fn build(
+    c: &mut registry::Client,
+    layers: &[registry::Layer],
+    r: &str,
+    login: &str,
+) -> Result<Option<(String, String, String)>, String> {
+    let initrd = files::tmp("initrd");
+    let head = cpio("root.squashfs", 0o100600, 0);
+    let mut out = files::File(files::create(&initrd)?);
+    squashfs::Out::write_at(&mut out, 0, &head)?;
+    let mut w = squashfs::Writer::new(out, head.len() as u64);
+    let mut gone = layer::Gone::default();
+    let mut kept = Kept::default();
+    let n = layers.len();
+    for (i, l) in layers.iter().enumerate().rev() {
+        let what = format!("Layer {} of {n}, {}", n - i, mib(l.size));
+        host::busy(&format!("{r}: {what}, downloading"));
+        let at = files::tmp("layer");
+        c.get(&format!("blobs/{}", l.digest), &at, l.size, None)?;
+        host::busy(&format!("{r}: {what}, unpacking ({} so far)", mib(w.size())));
+        let mut tar = blob::Tar::new(&l.media, blob::Blob::new(files::open(&at)?))?;
+        let later = layer::unpack(&mut tar, &mut w, &mut gone, &mut kept)?;
+        if tar.blob().digest()? != l.digest {
+            return Err(format!("{}: the registry sent something else", l.digest));
+        }
+        if !later.is_empty() {
+            let mut tar = blob::Tar::new(&l.media, blob::Blob::new(files::open(&at)?))?;
+            layer::links(&mut tar, &mut w, &later)?;
+        }
+        files::remove(&at);
+    }
+    let kver = kept.kver().ok_or("no kernel in /usr/lib/modules")?;
+    let (mut out, size) = w.finish(0)?;
+    if size > MAX {
+        return Err(format!("the image is {}: more than one initrd file holds", mib(size)));
+    }
+    // The image's size in its cpio header, then the rest of the initrd.
+    squashfs::Out::write_at(&mut out, 54, format!("{size:08x}").as_bytes())?;
+    let mut end = head.len() as u64 + size;
+    let mut add = |out: &mut files::File, name: &str, mode: u32, data: &[u8]| -> Result<(), String> {
+        let mut b = cpio(name, mode, data.len() as u64);
+        b.extend_from_slice(data);
+        b.resize(b.len().next_multiple_of(4), 0);
+        squashfs::Out::write_at(out, end, &b)?;
+        end += b.len() as u64;
+        Ok(())
+    };
+    add(&mut out, "init", 0o100755, &files::read(LIVE, 16 << 20)?)?;
+    add(&mut out, "lib", 0o40755, &[])?;
+    add(&mut out, "lib/modules", 0o40755, &[])?;
+    let modules = kept.modules(&kver);
+    for m in &modules {
+        let data =
+            kept.files.get(&format!("usr/lib/modules/{kver}/{m}")).ok_or_else(|| format!("{m}: not in the image"))?;
+        let name = m.rsplit('/').next().unwrap_or(m);
+        add(&mut out, &format!("lib/modules/{name}"), 0o100644, data)?;
+    }
+    let order: String = modules.iter().map(|m| format!("{}\n", m.rsplit('/').next().unwrap_or(m))).collect();
+    add(&mut out, "lib/modules/order", 0o100644, order.as_bytes())?;
+    if !login.is_empty() {
+        add(&mut out, "login", 0o100600, login.as_bytes())?;
+    }
+    add(&mut out, "TRAILER!!!", 0, &[])?;
+    let kernel = files::tmp("vmlinuz");
+    files::write(&kernel, &kept.files[&format!("usr/lib/modules/{kver}/vmlinuz")])?;
+    let own = String::from_utf8(files::read("/proc/cmdline", 1 << 16)?).unwrap_or_default();
+    let consoles = own.split_whitespace().filter(|a| a.starts_with("console="));
+    // The image's SELinux labels are kept, but nothing labels what is written in memory.
+    let options: Vec<String> =
+        kept.kargs().into_iter().chain(consoles.map(String::from)).chain(["enforcing=0".to_string()]).collect();
+    let Some(options) = host::ask(&format!("Kernel arguments for {r}"), "Esc goes back", &options.join(" ")) else {
+        return Ok(None);
+    };
+    Ok(Some((kernel, initrd, options)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kargs() {
+        let t = "match-architectures = [\"x86_64\", \"aarch64\"]\nkargs = [\n  \"a=1\",\n  \"b\"\n]\n";
+        assert_eq!(strings(t, "kargs"), ["a=1", "b"]);
+        assert_eq!(strings(t, "match-architectures"), ["x86_64", "aarch64"]);
+        assert!(strings(t, "x").is_empty());
+        let mut k = Kept::default();
+        k.files.insert("usr/lib/modules/6.1/vmlinuz".into(), vec![]);
+        k.files.insert("usr/lib/modules/6.9/vmlinuz".into(), vec![]);
+        assert_eq!(k.kver().unwrap(), "6.9");
+        let dep = "kernel/fs/squashfs/squashfs.ko.xz: kernel/lib/lz4/lz4_decompress.ko.xz\nkernel/lib/lz4/lz4_decompress.ko.xz:\nkernel/fs/overlayfs/overlay.ko.xz:\nkernel/fs/ext4/ext4.ko.xz: kernel/fs/jbd2/jbd2.ko.xz\n";
+        k.files.insert("usr/lib/modules/6.9/modules.dep".into(), dep.into());
+        assert_eq!(
+            k.modules("6.9"),
+            [
+                "kernel/fs/overlayfs/overlay.ko.xz",
+                "kernel/lib/lz4/lz4_decompress.ko.xz",
+                "kernel/fs/squashfs/squashfs.ko.xz"
+            ]
+        );
+        use layer::Keep;
+        assert!(k.wants("usr/lib/modules/6.9/kernel/fs/squashfs/squashfs.ko.xz"));
+        assert!(!k.wants("usr/lib/modules/6.9/kernel/fs/ext4/ext4.ko.xz"));
+        assert!(k.wants("usr/lib/bootc/kargs.d/10-a.toml"));
+    }
+
+    #[test]
+    fn images() {
+        assert_eq!(image("quay.io/fedora/fedora-bootc:42"), Some("quay.io/fedora/fedora-bootc:42"));
+        assert_eq!(image("docker://alpine"), Some("alpine"));
+        assert_eq!(image("ftp://a/b"), None);
+        assert_eq!(image("a b"), None);
+    }
+
+    #[test]
+    fn cpio_header() {
+        let h = cpio("init", 0o100755, 5);
+        assert_eq!(&h[..6], b"070701");
+        assert_eq!(&h[54..62], b"00000005");
+        assert_eq!(h.len() % 4, 0);
+    }
+}

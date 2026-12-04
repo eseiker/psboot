@@ -1,0 +1,4 @@
+# A bootc container image from its registry, booted in memory (plugins/bootc), with the live /init it puts in the
+# image's initrd (crates/psboot-live). Over https:// it needs the https plugin.
+bin PSBOOT_BOOTC usr/lib/psboot/plugins/bootc.so
+bin PSBOOT_LIVE usr/lib/psboot/live

@@ -1,0 +1,178 @@
+//! An image's manifest and layers from its registry (the OCI distribution API): anonymous pulls, a bearer token
+//! when the registry asks for one. A manifest named by a digest is checked against it; layers are checked as they
+//! are read (crate::blob).
+use crate::files;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use psboot_json::Json;
+use psboot_plugin as host;
+
+const MANIFESTS: &str = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, \
+application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json";
+
+#[derive(Debug, PartialEq)]
+pub struct Ref {
+    /// The API's root: https://host/v2/name.
+    pub base: String,
+    /// A tag or a digest.
+    pub reference: String,
+}
+
+/// `[http://]registry/name[:tag][@digest]`, as Docker reads one: alpine is docker.io/library/alpine:latest.
+/// http:// is for a registry without TLS (one on the LAN).
+pub fn parse(s: &str) -> Result<Ref, String> {
+    let s = s.trim();
+    let (scheme, s) = match s.strip_prefix("http://") {
+        Some(rest) => ("http", rest),
+        None => ("https", s.strip_prefix("https://").unwrap_or(s)),
+    };
+    let (name, digest) = s.split_once('@').map_or((s, None), |(n, d)| (n, Some(d)));
+    let mut parts: Vec<&str> = name.split('/').collect();
+    let first = parts[0];
+    let registry = if parts.len() > 1 && (first.contains(['.', ':']) || first == "localhost") {
+        parts.remove(0)
+    } else {
+        "docker.io"
+    };
+    let last = parts.pop().filter(|l| !l.is_empty()).ok_or("no image name")?;
+    let (last, tag) = last.split_once(':').unwrap_or((last, "latest"));
+    let mut repo: Vec<&str> = parts;
+    if registry == "docker.io" && repo.is_empty() {
+        repo.push("library");
+    }
+    repo.push(last);
+    let host = if registry == "docker.io" { "registry-1.docker.io" } else { registry };
+    Ok(Ref { base: format!("{scheme}://{host}/v2/{}", repo.join("/")), reference: digest.unwrap_or(tag).into() })
+}
+
+pub struct Layer {
+    pub digest: String,
+    pub size: u64,
+    pub media: String,
+}
+
+pub struct Client {
+    pub r: Ref,
+    token: Option<String>,
+}
+
+/// The value of `k` in a challenge: `Bearer realm="...",service="...",scope="..."`.
+fn param(c: &str, k: &str) -> Option<String> {
+    let at = c.find(&format!("{k}=\""))? + k.len() + 2;
+    Some(c[at..].split('"').next()?.to_string())
+}
+
+impl Client {
+    pub fn new(r: Ref) -> Self {
+        Client { r, token: None }
+    }
+
+    /// `/v2/name/<path>` into the file `to`, `max` bytes at most.
+    pub fn get(&mut self, path: &str, to: &str, max: u64, accept: Option<&str>) -> Result<u64, String> {
+        let url = format!("{}/{path}", self.r.base);
+        loop {
+            let mut headers = Vec::new();
+            if let Some(a) = accept {
+                headers.push(format!("Accept: {a}"));
+            }
+            if let Some(t) = &self.token {
+                headers.push(format!("Authorization: Bearer {t}"));
+            }
+            match host::get(&url, to, max, &headers) {
+                Err(e) if self.token.is_none() && e.contains("HTTP 401: ") => {
+                    let c = &e[e.find("HTTP 401: ").unwrap_or(0) + 10..];
+                    self.token = Some(self.login(c)?);
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// A token for an anonymous pull, from where the challenge `c` says.
+    fn login(&self, c: &str) -> Result<String, String> {
+        let realm = param(c, "realm").ok_or_else(|| format!("the registry asks for {c}"))?;
+        let mut url = realm.clone();
+        for k in ["service", "scope"] {
+            if let Some(v) = param(c, k) {
+                url += &format!("{}{k}={v}", if url.contains('?') { '&' } else { '?' });
+            }
+        }
+        let to = files::tmp("token");
+        host::get(&url, &to, 1 << 16, &[])?;
+        let j = Json::parse(&files::text(&to)?).ok_or("the registry's token is not JSON")?;
+        files::remove(&to);
+        j.str("token").or(j.str("access_token")).map(String::from).ok_or_else(|| "the registry sent no token".into())
+    }
+
+    fn manifest(&mut self, reference: &str) -> Result<Json, String> {
+        let to = files::tmp("manifest");
+        self.get(&format!("manifests/{reference}"), &to, 4 << 20, Some(MANIFESTS))?;
+        if reference.starts_with("sha256:") && files::digest(&to)? != reference {
+            return Err(format!("{reference}: the registry sent something else"));
+        }
+        let t = files::text(&to)?;
+        files::remove(&to);
+        Json::parse(&t).ok_or_else(|| "the manifest is not JSON".into())
+    }
+
+    /// The layers of the image for `arch` (OCI's name: amd64, arm64), bottom first.
+    pub fn layers(&mut self, arch: &str) -> Result<Vec<Layer>, String> {
+        let reference = self.r.reference.clone();
+        let mut m = self.manifest(&reference)?;
+        if m.get("manifests").is_some() {
+            let fits = |p: &&Json| {
+                p.get("platform").is_some_and(|x| x.str("os") == Some("linux") && x.str("architecture") == Some(arch))
+            };
+            let d = m.list("manifests").iter().find(fits).and_then(|p| p.str("digest")).map(String::from);
+            let d = d.ok_or_else(|| format!("no linux/{arch} image"))?;
+            m = self.manifest(&d)?;
+        } else if let Some(c) = m.get("config").and_then(|c| c.str("digest")).map(String::from) {
+            // Without an index, only its config says what an image is for.
+            let to = files::tmp("config");
+            self.get(&format!("blobs/{c}"), &to, 4 << 20, None)?;
+            if files::digest(&to)? != c {
+                return Err(format!("{c}: the registry sent something else"));
+            }
+            let a = Json::parse(&files::text(&to)?).and_then(|j| j.str("architecture").map(String::from));
+            files::remove(&to);
+            if let Some(a) = a.filter(|a| a != arch) {
+                return Err(format!("an image for {a}, not {arch}"));
+            }
+        }
+        let layers: Vec<Layer> = m
+            .list("layers")
+            .iter()
+            .map(|l| Layer {
+                digest: l.str("digest").unwrap_or_default().into(),
+                size: l.num("size").unwrap_or(0.0) as u64,
+                media: l.str("mediaType").unwrap_or_default().into(),
+            })
+            .collect();
+        if layers.is_empty() || layers.iter().any(|l| !l.digest.starts_with("sha256:")) {
+            return Err("not an image manifest".into());
+        }
+        Ok(layers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refs() {
+        let r = |s| parse(s).unwrap();
+        assert_eq!(r("alpine").base, "https://registry-1.docker.io/v2/library/alpine");
+        assert_eq!(r("alpine").reference, "latest");
+        assert_eq!(r("quay.io/fedora/fedora-bootc:42").base, "https://quay.io/v2/fedora/fedora-bootc");
+        assert_eq!(r("quay.io/fedora/fedora-bootc:42").reference, "42");
+        assert_eq!(r("ghcr.io/a/b@sha256:ab").reference, "sha256:ab");
+        assert_eq!(r("http://10.0.2.2:5000/test").base, "http://10.0.2.2:5000/v2/test");
+        assert_eq!(r("localhost/x:1").base, "https://localhost/v2/x");
+        assert!(parse("ghcr.io/").is_err());
+        let c = r#"Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:a/b:pull""#;
+        assert_eq!(param(c, "realm").unwrap(), "https://ghcr.io/token");
+        assert_eq!(param(c, "scope").unwrap(), "repository:a/b:pull");
+    }
+}

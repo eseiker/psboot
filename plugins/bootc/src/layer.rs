@@ -1,0 +1,423 @@
+//! A layer's tar into the image: read top layer first, an entry is kept only when no upper layer has its path or
+//! whited it out (`.wh.<name>`, `.wh..wh..opq` for the rest of a directory). So nothing is unpacked twice.
+use crate::squashfs::{self, Kind, Meta, Out, Writer};
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+/// Where bytes come from: 0 at the end.
+pub trait Read {
+    fn read(&mut self, b: &mut [u8]) -> Result<usize, String>;
+}
+
+fn exact(r: &mut dyn Read, mut b: &mut [u8]) -> Result<bool, String> {
+    let mut first = true;
+    while !b.is_empty() {
+        let n = r.read(b)?;
+        if n == 0 {
+            return if first { Ok(false) } else { Err("the layer ends inside an entry".into()) };
+        }
+        first = false;
+        b = &mut b[n..];
+    }
+    Ok(true)
+}
+
+/// What upper layers whited out.
+#[derive(Default)]
+pub struct Gone {
+    paths: BTreeSet<String>,
+    opaque: BTreeSet<String>,
+}
+
+impl Gone {
+    /// Whether `p`, or a directory it is in, was whited out.
+    fn hides(&self, p: &str) -> bool {
+        p.match_indices('/').map(|(i, _)| i).chain([p.len()]).any(|i| {
+            let a = &p[..i];
+            self.paths.contains(a) || (i < p.len() && self.opaque.contains(a))
+        })
+    }
+}
+
+fn octal(b: &[u8]) -> u64 {
+    if b.first().is_some_and(|&c| c & 0x80 != 0) {
+        return b[1..].iter().fold((b[0] & 0x7f) as u64, |v, &c| (v << 8) | c as u64);
+    }
+    let s = core::str::from_utf8(b).unwrap_or("");
+    u64::from_str_radix(s.trim_matches(|c: char| c == '\0' || c == ' '), 8).unwrap_or(0)
+}
+
+fn text(b: &[u8]) -> String {
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    String::from_utf8_lossy(&b[..end]).into_owned()
+}
+
+fn norm(p: &str) -> String {
+    p.trim_start_matches("./").trim_start_matches('/').trim_end_matches('/').to_string()
+}
+
+/// What a pax header says.
+#[derive(Default)]
+struct Pax {
+    path: Option<String>,
+    link: Option<String>,
+    size: Option<u64>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    mtime: Option<u32>,
+    xattrs: Vec<(String, Vec<u8>)>,
+}
+
+impl Pax {
+    fn parse(&mut self, mut b: &[u8]) {
+        while let Some(sp) = b.iter().position(|&c| c == b' ') {
+            let Some(n) = core::str::from_utf8(&b[..sp]).ok().and_then(|n| n.parse::<usize>().ok()) else { return };
+            if n <= sp + 1 || n > b.len() {
+                return;
+            }
+            let rec = &b[sp + 1..n - 1];
+            b = &b[n..];
+            let Some(eq) = rec.iter().position(|&c| c == b'=') else { continue };
+            let (k, v) = (String::from_utf8_lossy(&rec[..eq]), &rec[eq + 1..]);
+            let s = || String::from_utf8_lossy(v).into_owned();
+            let num = || s().split('.').next().and_then(|n| n.parse::<u64>().ok());
+            match &*k {
+                "path" => self.path = Some(s()),
+                "linkpath" => self.link = Some(s()),
+                "size" => self.size = num(),
+                "uid" => self.uid = num().map(|n| n as u32),
+                "gid" => self.gid = num().map(|n| n as u32),
+                "mtime" => self.mtime = num().map(|n| n as u32),
+                k => {
+                    if let Some(name) = k.strip_prefix("SCHILY.xattr.") {
+                        self.xattrs.push((name.to_string(), v.to_vec()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Files kept aside as they go into the image too: the kernel, and the modules the live system starts with.
+pub trait Keep {
+    fn wants(&mut self, path: &str) -> bool;
+    fn got(&mut self, path: &str, data: Vec<u8>);
+}
+
+/// A tar entry: its header, its data still to read.
+struct Entry {
+    path: String,
+    kind: u8,
+    link: String,
+    size: u64,
+    m: Meta,
+    dev: [u8; 16],
+}
+
+impl Entry {
+    fn file(&self) -> bool {
+        matches!(self.kind, b'0' | 0 | b'7')
+    }
+}
+
+/// A tar's entries, pax and GNU long names folded in.
+#[derive(Default)]
+struct Entries {
+    pax: Pax,
+    long: Option<String>,
+    long_link: Option<String>,
+}
+
+impl Entries {
+    fn next(&mut self, r: &mut dyn Read) -> Result<Option<Entry>, String> {
+        let mut h = [0u8; 512];
+        loop {
+            if !exact(r, &mut h)? {
+                return Ok(None);
+            }
+            if h.iter().all(|&c| c == 0) {
+                continue;
+            }
+            let size = octal(&h[124..136]);
+            let kind = h[156];
+            if matches!(kind, b'x' | b'g' | b'L' | b'K') {
+                if size > 1 << 20 {
+                    return Err("a tar header too big".into());
+                }
+                let mut d = vec![0u8; size.next_multiple_of(512) as usize];
+                if !exact(r, &mut d)? {
+                    return Err("the layer ends inside an entry".into());
+                }
+                let d = &d[..size as usize];
+                match kind {
+                    b'x' => self.pax.parse(d),
+                    b'L' => self.long = Some(text(d)),
+                    b'K' => self.long_link = Some(text(d)),
+                    _ => {}
+                }
+                continue;
+            }
+            let pax = &mut self.pax;
+            let posix = &h[257..263] == b"ustar\0";
+            let name = self.long.take().or(pax.path.take()).unwrap_or_else(|| {
+                let n = text(&h[..100]);
+                let prefix = if posix { text(&h[345..500]) } else { String::new() };
+                if prefix.is_empty() { n } else { format!("{prefix}/{n}") }
+            });
+            let link = self.long_link.take().or(pax.link.take()).unwrap_or_else(|| text(&h[157..257]));
+            let m = Meta {
+                mode: octal(&h[100..108]) as u32,
+                uid: pax.uid.take().unwrap_or(octal(&h[108..116]) as u32),
+                gid: pax.gid.take().unwrap_or(octal(&h[116..124]) as u32),
+                mtime: pax.mtime.take().unwrap_or(octal(&h[136..148]) as u32),
+                xattrs: core::mem::take(&mut pax.xattrs),
+            };
+            let size = pax.size.take().unwrap_or(size);
+            let e = Entry { path: norm(&name), kind, link, size, m, dev: h[329..345].try_into().unwrap() };
+            return Ok(Some(Entry { size: if e.file() { size } else { 0 }, ..e }));
+        }
+    }
+}
+
+/// The rest of an entry's data, and its padding to the next 512 bytes, to `to`.
+fn data(
+    r: &mut dyn Read,
+    n: u64,
+    buf: &mut [u8],
+    to: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    copy(r, n, buf, to)?;
+    let pad = (n.next_multiple_of(512) - n) as usize;
+    if pad > 0 && !exact(r, &mut buf[..pad])? {
+        return Err("the layer ends inside an entry".into());
+    }
+    Ok(())
+}
+
+/// Hard links of a layer whose file it did not keep (an upper layer has or hid its path): (file, links).
+pub type Links = Vec<(String, Vec<String>)>;
+
+/// One layer from `r` into `w`, under what `gone` holds; then adds its own whiteouts to `gone`. Returns the links
+/// [`links`] reads the layer again for.
+pub fn unpack<O: Out>(
+    r: &mut dyn Read,
+    w: &mut Writer<O>,
+    gone: &mut Gone,
+    keep: &mut dyn Keep,
+) -> Result<Links, String> {
+    let mut own = Gone::default();
+    let mut entries = Entries::default();
+    let mut buf = vec![0u8; 64 << 10];
+    let mut left_out = BTreeSet::new();
+    let mut later: Links = vec![];
+    while let Some(e) = entries.next(r)? {
+        let node = put(w, gone, &mut own, &e)?;
+        match node {
+            Some(Put::Node) if e.file() => {
+                let mut kept = keep.wants(&e.path).then(Vec::new);
+                data(r, e.size, &mut buf, &mut |b| {
+                    if let Some(k) = &mut kept {
+                        k.extend_from_slice(b);
+                    }
+                    w.data(b)
+                })?;
+                if let Some(k) = kept {
+                    keep.got(&e.path, k);
+                }
+                continue;
+            }
+            Some(Put::Link(to)) if left_out.contains(&to) => match later.iter_mut().find(|l| l.0 == to) {
+                Some(l) => l.1.push(e.path),
+                None => later.push((to, vec![e.path])),
+            },
+            Some(Put::Link(to)) => {
+                if let (Some(n), Some((dir, base))) = (w.find(&to), split(w, &e.path)) {
+                    w.link(dir, base, n)?;
+                }
+            }
+            None if e.file() => {
+                left_out.insert(e.path);
+            }
+            _ => {}
+        }
+        data(r, e.size, &mut buf, &mut |_| Ok(()))?;
+    }
+    gone.paths.extend(own.paths);
+    gone.opaque.extend(own.opaque);
+    Ok(later)
+}
+
+/// The files of `later` from the layer `r` again, under their links' paths.
+pub fn links<O: Out>(r: &mut dyn Read, w: &mut Writer<O>, later: &Links) -> Result<(), String> {
+    let mut entries = Entries::default();
+    let mut buf = vec![0u8; 64 << 10];
+    while let Some(e) = entries.next(r)? {
+        let Some((_, paths)) = later.iter().find(|l| e.file() && l.0 == e.path) else {
+            data(r, e.size, &mut buf, &mut |_| Ok(()))?;
+            continue;
+        };
+        let mut first = None;
+        for p in paths {
+            let Some((d, base)) = split(w, p) else { continue };
+            match first {
+                Some(n) => w.link(d, base, n)?,
+                None => first = Some(w.add(d, base, Kind::File { start: 0, size: 0, blocks: vec![] }, &e.m)?),
+            }
+        }
+        // The data after the links: it goes to the file last added.
+        data(r, e.size, &mut buf, &mut |b| if first.is_some() { w.data(b) } else { Ok(()) })?;
+    }
+    Ok(())
+}
+
+fn copy(
+    r: &mut dyn Read,
+    mut n: u64,
+    buf: &mut [u8],
+    to: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    while n > 0 {
+        let m = buf.len().min(n as usize);
+        let k = r.read(&mut buf[..m])?;
+        if k == 0 {
+            return Err("the layer ends inside a file".into());
+        }
+        to(&buf[..k])?;
+        n -= k as u64;
+    }
+    Ok(())
+}
+
+enum Put {
+    Node,
+    /// A hard link, to this path.
+    Link(String),
+}
+
+/// The directory `path` is in, made as needed, and its name.
+fn split<'a, O: Out>(w: &mut Writer<O>, path: &'a str) -> Option<(usize, &'a str)> {
+    let (dir, base) = path.rsplit_once('/').unwrap_or(("", path));
+    Some((w.dir(dir)?, base))
+}
+
+/// Puts the entry in the image if nothing above has it: None when it is left out.
+fn put<O: Out>(w: &mut Writer<O>, gone: &Gone, own: &mut Gone, e: &Entry) -> Result<Option<Put>, String> {
+    let path = e.path.as_str();
+    let (dir, base) = path.rsplit_once('/').unwrap_or(("", path));
+    if base == ".wh..wh..opq" {
+        own.opaque.insert(dir.to_string());
+        return Ok(None);
+    }
+    if let Some(b) = base.strip_prefix(".wh.") {
+        own.paths.insert(if dir.is_empty() { b.to_string() } else { format!("{dir}/{b}") });
+        return Ok(None);
+    }
+    if gone.hides(path) {
+        return Ok(None);
+    }
+    if let Some(n) = w.find(path) {
+        if e.kind == b'5' && w.implied(n) {
+            w.describe(n, &e.m);
+        }
+        return Ok(None);
+    }
+    if e.kind == b'1' {
+        return Ok(Some(Put::Link(norm(&e.link))));
+    }
+    let Some(parent) = w.dir(dir) else { return Ok(None) };
+    let (major, minor) = (octal(&e.dev[..8]) as u32, octal(&e.dev[8..]) as u32);
+    let k = match e.kind {
+        b'0' | 0 | b'7' => Kind::File { start: 0, size: 0, blocks: vec![] },
+        b'2' => Kind::Symlink(e.link.clone()),
+        b'3' => Kind::Char(squashfs::dev(major, minor)),
+        b'4' => Kind::Block(squashfs::dev(major, minor)),
+        b'5' => Kind::Dir(Default::default()),
+        b'6' => Kind::Fifo,
+        _ => return Ok(None),
+    };
+    w.add(parent, base, k, &e.m).map(|_| Some(Put::Node))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blob::{Blob, Tar};
+    use std::process::Command;
+
+    #[derive(Default)]
+    struct Kept(Vec<String>);
+
+    impl Keep for Kept {
+        fn wants(&mut self, p: &str) -> bool {
+            p.ends_with("vmlinuz")
+        }
+        fn got(&mut self, p: &str, data: Vec<u8>) {
+            self.0.push(format!("{p}={}", String::from_utf8_lossy(&data)));
+        }
+    }
+
+    fn sh(dir: &std::path::Path, script: &str) {
+        let r = Command::new("sh").arg("-ec").arg(script).current_dir(dir).output().unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    }
+
+    /// Two layers: the upper one whites out, replaces and hides the lower one's files.
+    #[test]
+    fn layers_top_first() {
+        let dir = std::env::temp_dir().join(format!("psboot-layers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        sh(
+            &dir,
+            "mkdir -p low/usr/lib/modules/6.9 low/etc/d low/opt/o low/var
+            echo old > low/etc/f; echo gone > low/etc/g; echo d > low/etc/d/x; echo o > low/opt/o/a
+            echo kernel > low/usr/lib/modules/6.9/vmlinuz; ln low/etc/f low/etc/hard; ln -s ../etc/f low/var/s
+            chmod 700 low/var
+            # The file before its link, and after it.
+            tar --format=gnu -C low -cf - ./usr ./opt ./var ./etc/d ./etc/g ./etc/f ./etc/hard | gzip > low.tgz
+            tar --format=gnu -C low -cf - ./usr ./opt ./var ./etc/d ./etc/g ./etc/hard ./etc/f | gzip > low2.tgz
+            mkdir -p up/etc up/opt/o up/usr
+            echo new > up/etc/f; touch up/etc/.wh.g up/opt/o/.wh..wh..opq; echo b > up/opt/o/b
+            tar --format=pax -C up -cf - etc opt usr | zstd -q > up.tzst",
+        );
+        for low in ["low.tgz", "low2.tgz"] {
+            check(&dir, low);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn check(dir: &std::path::Path, low: &str) {
+        let mut w = Writer::new(vec![], 0);
+        let mut gone = Gone::default();
+        let mut kept = Kept::default();
+        for (f, media) in [("up.tzst", "application/vnd.oci.image.layer.v1.tar+zstd"), (low, "tar+gzip")] {
+            let open = || Blob::new(crate::files::open(dir.join(f).to_str().unwrap()).unwrap());
+            let mut tar = Tar::new(media, open()).unwrap();
+            let later = unpack(&mut tar, &mut w, &mut gone, &mut kept).unwrap();
+            let sum = Command::new("sha256sum").arg(dir.join(f)).output().unwrap();
+            let sum = String::from_utf8_lossy(&sum.stdout).split_whitespace().next().unwrap().to_string();
+            assert_eq!(tar.blob().digest().unwrap(), format!("sha256:{sum}"));
+            links(&mut Tar::new(media, open()).unwrap(), &mut w, &later).unwrap();
+        }
+        assert_eq!(kept.0, ["usr/lib/modules/6.9/vmlinuz=kernel\n"]);
+        let (out, size) = w.finish(0).unwrap();
+        std::fs::write(dir.join("img"), &out[..size as usize]).unwrap();
+        let x = dir.join(format!("x-{low}"));
+        let r = Command::new("unsquashfs").args(["-no-xattrs", "-d"]).arg(&x).arg(dir.join("img")).output().unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        let read = |p: &str| std::fs::read_to_string(x.join(p)).ok();
+        assert_eq!(read("etc/f").as_deref(), Some("new\n"));
+        assert_eq!(read("etc/g"), None);
+        assert_eq!(read("etc/d/x").as_deref(), Some("d\n"));
+        assert_eq!(read("opt/o/a"), None, "opaque");
+        assert_eq!(read("opt/o/b").as_deref(), Some("b\n"));
+        // As overlayfs has it: the lower layer's link to a path the upper one replaced is the lower file still.
+        assert_eq!(read("etc/hard").as_deref(), Some("old\n"), "{low}");
+        assert_eq!(std::fs::read_link(x.join("var/s")).unwrap().to_str(), Some("../etc/f"));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(x.join("var")).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+}

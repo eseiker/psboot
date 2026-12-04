@@ -644,6 +644,14 @@ name = "psboot-json"
 version = "0.1.0"
 
 [[package]]
+name = "psboot-live"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "psboot-core",
+]
+
+[[package]]
 name = "psboot-net"
 version = "0.1.0"
 dependencies = [
