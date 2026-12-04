@@ -140,9 +140,10 @@ pub trait Plugin: Sync {
     fn stop(&self) {}
     /// On its own thread, from [`spawn`].
     fn thread(&self, _id: &str) {}
-    /// `url` into the file `to`, `max` bytes at most, when it takes URLs like it (an https:// one); its size. May run
-    /// on a thread of psboot's.
-    fn get(&self, _url: &str, _to: &str, _max: u64) -> Option<Result<u64, String>> {
+    /// `url` into the file `to`, `max` bytes at most, asked with `headers` ("Name: value", not sent on to another
+    /// host), when it takes URLs like it (an https:// one); its size. Another answer than 200 is the error
+    /// `HTTP <code>`, `HTTP 401: <WWW-Authenticate>` when the server asks for one. May run on a thread of psboot's.
+    fn get(&self, _url: &str, _to: &str, _max: u64, _headers: &[String]) -> Option<Result<u64, String>> {
         None
     }
     /// An address typed in the Network menu that is no http://, https:// or tftp:// URL (an image's name,
@@ -166,7 +167,7 @@ pub enum Hook {
     Prepare(Boot),
     Stop,
     Thread(String),
-    Get { url: String, to: String, max: u64 },
+    Get { url: String, to: String, max: u64, headers: Vec<String> },
     Address(String),
 }
 
@@ -259,6 +260,14 @@ pub enum FromPlugin {
         cmdline: String,
         root: String,
     },
+    /// [`Plugin::get`] by psboot or the plugin that takes the URL: http://, tftp://, https:// with that plugin.
+    /// Answered by Text (the size) or Error.
+    Get {
+        url: String,
+        to: String,
+        max: u64,
+        headers: Vec<String>,
+    },
     Log(String),
     /// The plugin panicked: psboot ends.
     Panic(String),
@@ -309,6 +318,18 @@ fn list<T>(v: &[T], f: impl Fn(&T) -> String) -> String {
 
 fn words(j: &Json, k: &str) -> Vec<String> {
     j.list(k).iter().filter_map(|w| if let Json::Str(s) = w { Some(s.clone()) } else { None }).collect()
+}
+
+fn get_json(url: &str, to: &str, max: u64, headers: &[String]) -> String {
+    let mut f = vec![("url", q(url)), ("to", q(to)), ("max", max.to_string())];
+    if !headers.is_empty() {
+        f.push(("headers", list(headers, |h| q(h))));
+    }
+    fields(&f)
+}
+
+fn get_from(v: &Json) -> (String, String, u64, Vec<String>) {
+    (str_of(v, "url"), str_of(v, "to"), v.num("max").unwrap_or(0.0) as u64, words(v, "headers"))
 }
 
 impl Root {
@@ -365,9 +386,7 @@ impl Hook {
             Hook::Prepare(b) => fields(&[("prepare", b.json())]),
             Hook::Stop => fields(&[("stop", "true".into())]),
             Hook::Thread(id) => fields(&[("thread", q(id))]),
-            Hook::Get { url, to, max } => {
-                fields(&[("get", fields(&[("url", q(url)), ("to", q(to)), ("max", max.to_string())]))])
-            }
+            Hook::Get { url, to, max, headers } => fields(&[("get", get_json(url, to, *max, headers))]),
             Hook::Address(t) => fields(&[("address", q(t))]),
         }
     }
@@ -393,7 +412,10 @@ impl Hook {
             "prepare" => Hook::Prepare(Boot::from(v)),
             "stop" => Hook::Stop,
             "thread" => Hook::Thread(text()),
-            "get" => Hook::Get { url: str_of(v, "url"), to: str_of(v, "to"), max: v.num("max").unwrap_or(0.0) as u64 },
+            "get" => {
+                let (url, to, max, headers) = get_from(v);
+                Hook::Get { url, to, max, headers }
+            }
             "address" => Hook::Address(text()),
             _ => return None,
         })
@@ -422,8 +444,8 @@ impl Hook {
             }
             Hook::Stop => p.stop(),
             Hook::Thread(id) => p.thread(&id),
-            Hook::Get { url, to, max } => {
-                return match p.get(&url, &to, max) {
+            Hook::Get { url, to, max, headers } => {
+                return match p.get(&url, &to, max, &headers) {
                     None => Answer::Done,
                     Some(Ok(n)) => Answer::Size(n),
                     Some(Err(e)) => Answer::Error(e),
@@ -568,6 +590,7 @@ impl FromPlugin {
                 ]);
                 fields(&[("boot", b)])
             }
+            FromPlugin::Get { url, to, max, headers } => fields(&[("get", get_json(url, to, *max, headers))]),
             FromPlugin::Log(t) => fields(&[("log", q(t))]),
         }
     }
@@ -609,6 +632,10 @@ impl FromPlugin {
                 cmdline: s("cmdline"),
                 root: s("root"),
             },
+            "get" => {
+                let (url, to, max, headers) = get_from(v);
+                FromPlugin::Get { url, to, max, headers }
+            }
             "log" => FromPlugin::Log(text()),
             _ => return None,
         })
@@ -658,7 +685,15 @@ pub fn choose(head: &str, items: Vec<Item>, default: usize) -> Option<usize> {
 
 /// The text typed, starting as `text`; None for Esc.
 pub fn ask(label: &str, note: &str, text: &str) -> Option<String> {
-    let ask = FromPlugin::Ask { label: label.into(), note: note.into(), text: text.into(), secret: false };
+    typed(FromPlugin::Ask { label: label.into(), note: note.into(), text: text.into(), secret: false })
+}
+
+/// A passphrase typed, shown as dots; None for Esc.
+pub fn secret(label: &str, note: &str) -> Option<String> {
+    typed(FromPlugin::Ask { label: label.into(), note: note.into(), text: String::new(), secret: true })
+}
+
+fn typed(ask: FromPlugin) -> Option<String> {
     match call(&ask)? {
         ToPlugin::Typed(t) => Some(t),
         _ => None,
@@ -696,6 +731,12 @@ fn text(m: FromPlugin) -> Result<String, String> {
 /// Where `dev` (or an image file on a disk it mounted) is mounted, read-only.
 pub fn mount(dev: &str) -> Result<String, String> {
     text(FromPlugin::Mount(dev.into()))
+}
+
+/// `url` into the file `to`, `max` bytes at most, asked with `headers`; its size. See [`Plugin::get`].
+pub fn get(url: &str, to: &str, max: u64, headers: &[String]) -> Result<u64, String> {
+    let g = FromPlugin::Get { url: url.into(), to: to.into(), max, headers: headers.to_vec() };
+    text(g)?.parse().map_err(|_| "psboot did not say the size".into())
 }
 
 /// `host`'s IPv4 address.
@@ -818,6 +859,7 @@ mod tests {
                 cmdline: "c=1".into(),
                 root: "/dev/vda".into(),
             },
+            FromPlugin::Get { url: "http://r/v2/".into(), to: "/x".into(), max: 9, headers: vec!["A: b".into()] },
             FromPlugin::Log("hi".into()),
         ];
         for m in from {
@@ -860,7 +902,8 @@ mod tests {
             Hook::Prepare(boot.clone()),
             Hook::Stop,
             Hook::Thread("t".into()),
-            Hook::Get { url: "https://a/b".into(), to: "/run/x".into(), max: 1 << 40 },
+            Hook::Get { url: "https://a/b".into(), to: "/run/x".into(), max: 1 << 40, headers: vec![] },
+            Hook::Get { url: "https://a".into(), to: "/x".into(), max: 1, headers: vec!["Accept: a/b".into()] },
             Hook::Items(Place::Network),
             Hook::Address("quay.io/fedora/fedora-bootc:43".into()),
         ];

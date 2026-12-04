@@ -280,7 +280,7 @@ fn call(k: usize, picked: bool, h: Hook) -> Answer {
 /// `url` into `to` by the plugin that takes it, `max` bytes at most: its size, None when none does. Waits for the
 /// plugins of .psb files first.
 #[cfg_attr(not(feature = "net"), allow(dead_code))]
-pub fn get(url: &str, to: &Path, max: u64) -> Option<Result<u64, String>> {
+pub fn get(url: &str, to: &Path, max: u64, headers: &[String]) -> Option<Result<u64, String>> {
     for _ in 0..600 {
         if SCANNED.load(Ordering::Relaxed) {
             break;
@@ -290,7 +290,7 @@ pub fn get(url: &str, to: &Path, max: u64) -> Option<Result<u64, String>> {
     let n = PLUGINS.lock().unwrap().len();
     (0..n).find_map(|k| {
         let to = to.display().to_string();
-        match call(k, false, Hook::Get { url: url.into(), to, max }) {
+        match call(k, false, Hook::Get { url: url.into(), to, max, headers: headers.to_vec() }) {
             Answer::Size(n) => Some(Ok(n)),
             Answer::Error(e) => Some(Err(e)),
             _ => None,
@@ -349,11 +349,12 @@ fn ui_item(i: &Item) -> ui::Item {
 }
 
 fn answer(m: FromPlugin) -> ToPlugin {
-    let busy = matches!(m, FromPlugin::Busy { .. });
+    // What is shown stays through a log line or a download.
+    let keep = matches!(m, FromPlugin::Busy { .. } | FromPlugin::Get { .. } | FromPlugin::Log(_));
     let Some((k, picked)) = IN.with(|i| {
         let mut i = i.borrow_mut();
         let i = i.as_mut()?;
-        if !busy && !matches!(m, FromPlugin::Log(_)) {
+        if !keep {
             i.busy = None;
         }
         Some((i.k, i.picked))
@@ -379,6 +380,7 @@ fn answer(m: FromPlugin) -> ToPlugin {
             ToPlugin::Ok
         }
         FromPlugin::Resolve(host) => resolve(&host),
+        FromPlugin::Get { url, to, max, headers } => download(&url, &to, max, &headers),
         FromPlugin::Log(t) => {
             log!("{t}");
             ToPlugin::Ok
@@ -446,6 +448,19 @@ fn resolve(host: &str) -> ToPlugin {
 
 #[cfg(not(feature = "net"))]
 fn resolve(_: &str) -> ToPlugin {
+    ToPlugin::Error("psboot has no network".into())
+}
+
+#[cfg(feature = "net")]
+fn download(url: &str, to: &str, max: u64, headers: &[String]) -> ToPlugin {
+    match crate::network::download(url, Path::new(to), max, headers) {
+        Ok(n) => ToPlugin::Text(n.to_string()),
+        Err(e) => ToPlugin::Error(e),
+    }
+}
+
+#[cfg(not(feature = "net"))]
+fn download(_: &str, _: &str, _: u64, _: &[String]) -> ToPlugin {
     ToPlugin::Error("psboot has no network".into())
 }
 
