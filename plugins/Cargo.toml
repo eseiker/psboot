@@ -2,7 +2,7 @@
 # builds psboot static and with std.
 [workspace]
 resolver = "3"
-members = ["files", "https"]
+members = ["bootc", "files", "https"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,6 +14,7 @@ publish = false
 [workspace.dependencies]
 psboot-plugin = { path = "../crates/psboot-plugin" }
 psboot-bootcfg = { path = "../crates/psboot-bootcfg" }
+psboot-json = { path = "../crates/psboot-json" }
 
 [profile.release]
 opt-level = "s"

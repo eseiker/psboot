@@ -15,7 +15,8 @@
 #   PSBOOT_OUT=<psboot-build's out>    its files, a root on btrfs on NVMe, drivers psboot loads itself: "pc" (OVMF starts
 #                                      the UKI, arguments as load options, a USB keyboard), "board" (kernel and minimal
 #                                      initrd without UEFI, on the serial console), "net" (entries, kernel and initrd
-#                                      from an HTTP server named by DHCP's boot file)
+#                                      from an HTTP server named by DHCP's boot file); with its bootc plugin, "bootc"
+#                                      (an image from a registry of files, run in memory)
 #   HOSTAP=<build/hostap.sh's out>     network boot over Wi-Fi (mac80211_hwsim, hostapd, WPA3)
 #   UBOOT_SHIM=<uefi/build.sh's out>   through U-Boot's UEFI; with PSBOOT_OUT, a BIOS PC's disk whose MBR starts the shim
 #   PSBOOT_FILES=<libpsboot_files.so>  boots the root's kernel from the Advanced menu's file browser
@@ -364,6 +365,7 @@ bios_disk() { # <kernel arguments>
 pc_disk() {
     mkdir -p "$W/pc/boot/loader/entries" "$W/pc/psboot/plugins"
     cp "$PSBOOT_OUT/psboot-$ARCH-bt.psb" "$PSBOOT_OUT/psboot-$ARCH-net.psb" "$W/pc/psboot/plugins/"
+    [ ! -e "$PSBOOT_OUT/psboot-$ARCH-bootc.psb" ] || cp "$PSBOOT_OUT/psboot-$ARCH-bootc.psb" "$W/pc/psboot/plugins/"
     # With the https plugin, a certificate of the test's own for its server.
     if [ -e "$PSBOOT_OUT/psboot-$ARCH-https.psb" ]; then
         cp "$PSBOOT_OUT/psboot-$ARCH-https.psb" "$W/pc/psboot/plugins/"
@@ -385,6 +387,67 @@ pc_disk() {
     truncate -s 256M "$W/pc.img"
     printf 'label: gpt\nstart=2048, size=409600, type=%s\n' "$ROOT_TYPE" | sfdisk -q "$W/pc.img"
     dd if="$W/pcroot.img" of="$W/pc.img" bs=512 seek=2048 conv=notrunc status=none
+}
+
+# An image in a registry, as the OCI distribution API serves it (files at <dir>/v2/test/): an index, its manifest, a
+# gzip layer with the kernel, the modules the live /init loads and busybox, and a zstd one over it that removes a
+# file and empties a directory (whiteouts), with bootc's kernel arguments and an init that says what it found (the user
+# psboot was asked for too).
+registry() { # <dir>
+    local r="$1/v2/test" i="$W/image" a=amd64 l=() d m
+    [ "$ARCH" = aarch64 ] && a=arm64
+    mkdir -p "$r/manifests" "$r/blobs" "$i/1/bin" "$i/1/etc/opaque" "$i/1/usr/lib/modules/$KVER" "$i/2/sbin" \
+        "$i/2/etc/opaque" "$i/2/usr/lib/bootc/kargs.d"
+    cp "$BUSYBOX" "$i/1/bin/busybox"
+    ln -s busybox "$i/1/bin/sh"
+    cp "$VMLINUZ" "$i/1/usr/lib/modules/$KVER/vmlinuz"
+    cp "$MODS/lib/modules/$KVER/modules.dep" "$i/1/usr/lib/modules/$KVER/"
+    for m in loop squashfs overlay; do modprobe -S "$KVER" -d "$MODS" --show-depends "$m" 2>/dev/null || true; done |
+        awk '$1 == "insmod" {print $2}' | while read -r m; do
+        d="$i/1/usr/lib/modules/$KVER/${m#*/lib/modules/"$KVER"/}"
+        mkdir -p "${d%/*}"
+        cp "$m" "$d"
+    done
+    touch "$i/1/etc/gone" "$i/1/etc/opaque/old" "$i/2/etc/.wh.gone" "$i/2/etc/opaque/.wh..wh..opq" "$i/2/etc/opaque/new"
+    mkdir -p "$i/1/etc/skel"
+    echo root:x:0:0::/root:/bin/sh > "$i/1/etc/passwd"
+    printf '%s\n' root:x:0: wheel:x:10: > "$i/1/etc/group"
+    echo 'root:!::0:99999:7:::' > "$i/1/etc/shadow"
+    touch "$i/1/etc/skel/.profile"
+    echo 'kargs = ["psboot-test=bootc"]' > "$i/2/usr/lib/bootc/kargs.d/10-test.toml"
+    cat > "$i/2/sbin/init" <<'INIT'
+#!/bin/sh
+echo 1 > /proc/sys/kernel/printk
+w=
+[ -e /etc/gone ] || w=$w-gone
+[ -e /etc/opaque/old ] || w=$w-opaque
+[ -e /etc/opaque/new ] && w=$w-new
+touch /written && w=$w-rw
+grep -q "^psboot:x:1000:1000::/home/psboot:/bin/sh$" /etc/passwd && grep -q "^wheel:x:10:psboot$" /etc/group &&
+    grep -q '^psboot:\$6\$' /etc/shadow && [ "$(stat -c %u /home/psboot/.profile)" = 1000 ] && w=$w-user
+echo "PSBOOT-QEMU-BOOTC $(grep " / " /proc/mounts | cut -d" " -f3) $w $(cat /proc/cmdline)"
+sleep 1
+poweroff -f
+INIT
+    chmod 755 "$i/2/sbin/init"
+    tar -C "$i/1" --owner=0 --group=0 --format=gnu -cf - . | gzip -n > "$W/layer1"
+    tar -C "$i/2" --owner=0 --group=0 --format=pax -cf - . | zstd -q > "$W/layer2"
+    blob() { # <file> <media type>: its descriptor
+        local d
+        d="sha256:$(sha256sum "$1" | cut -d" " -f1)"
+        cp "$1" "$r/blobs/$d"
+        printf '{"mediaType": "%s", "digest": "%s", "size": %s%s}' "$2" "$d" "$(stat -c %s "$1")" "${3:-}"
+    }
+    l+=("$(blob "$W/layer1" application/vnd.oci.image.layer.v1.tar+gzip)")
+    l+=("$(blob "$W/layer2" application/vnd.oci.image.layer.v1.tar+zstd)")
+    echo "{\"architecture\": \"$a\", \"os\": \"linux\"}" > "$W/config"
+    d="$(blob "$W/config" application/vnd.oci.image.config.v1+json)"
+    m=application/vnd.oci.image.manifest.v1+json
+    echo "{\"schemaVersion\": 2, \"mediaType\": \"$m\", \"config\": $d, \"layers\": [${l[0]}, ${l[1]}]}" > "$W/manifest"
+    d="$(blob "$W/manifest" "$m" ", \"platform\": {\"architecture\": \"$a\", \"os\": \"linux\"}")"
+    mv "$r/blobs/$(echo "$d" | grep -o "sha256:[0-9a-f]*")" "$r/manifests/"
+    echo "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.index.v1+json\", \"manifests\": [$d]}" \
+        > "$r/manifests/latest"
 }
 
 # A BIOS PC's disk: the uefi plugin's shim in a BIOS boot partition, which the
@@ -710,6 +773,21 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
         kill $!
         grep -aq "psboot: network: entries from https://10.0.2.2:8443/entries.txt" "$OUT/https.log" ||
             { echo "https: no entries"; grep -a "psboot: \(plugin\|network\|https\)" "$OUT/https.log"; exit 1; }
+    fi
+    # A bootc image from a registry, run in memory: Advanced, Container image, its name, its kernel arguments.
+    if [ -e "$PSBOOT_OUT/psboot-$ARCH-bootc.psb" ]; then
+        # No entries from the network: Network, once it has an address, is the third line of the menu, and the
+        # plugin's item the first in it. A user, with a password.
+        registry "$W/registry"
+        "$BUSYBOX" httpd -f -p 127.0.0.1:8089 -h "$W/registry" &
+        SERIAL_KEYS="\x1b[H|10.0.2.15|\x1b[H\x1b[B\x1b[B\r|Network: 0 entries|\x1b[H\r|Container image?|"
+        SERIAL_KEYS+="http://10.0.2.2:8089/test:latest\r|psboot: Log in|\x1b[B\r|User name?|psboot\r|"
+        SERIAL_KEYS+="Password for psboot?|psboot 42\r|again?|psboot 42\r|Kernel arguments for|\r"
+        NET=http://10.0.2.2:8089/none FW=board run bootc \
+            "PSBOOT-QEMU-BOOTC overlay -gone-opaque-new-rw-user psboot-test=bootc console=$CON enforcing=0" \
+            "psboot.dir=LABEL=pcroot:psboot"
+        unset SERIAL_KEYS
+        kill $!
     fi
 fi
 [ -z "${BOOTC_DISK:-}" ] && exit

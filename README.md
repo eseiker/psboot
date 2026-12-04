@@ -113,6 +113,20 @@ for live-boot (Debian), `img_dev= img_loop=` for archiso. The image has to be
 on a file system that initrd reads (NTFS only with ntfs3 in it); an image
 with no menu psboot knows opens in the browser. Windows images do not boot.
 
+`plugins/bootc` (`PSBOOT_BOOTC=<libpsboot_bootc.so>` and
+`PSBOOT_LIVE=<psboot-live>` for `psboot-build`) runs a bootc container image
+in memory: a name such as `quay.io/fedora/fedora-bootc:42` typed in the
+Network menu's Other or Container image (only there `http://` for a
+registry without TLS); one over https needs the `https` plugin. It pulls the image's layers for this
+machine, checks each against its digest, and makes them one squashfs (LZ4)
+in an initrd with `psboot-live` as its /init, which mounts it under an
+overlay in memory and starts the image's systemd with the image's own
+kernel and bootc's `kargs.d`. Log in leaves the image as it is (its own
+first boot setup), or makes a user (an administrator, in wheel or sudo),
+sets root's password, or logs root in on the consoles without one. Nothing
+is written to a disk, and what changes is gone at the next boot. It needs about 2.4 times the compressed layers' size in memory, and
+an image of at most 4 GiB unpacked.
+
 Under Secure Boot a plugin brings programs and code only when signed with a
 key whose certificate is in db or the MOK list (and not in dbx or MokListX):
 `psboot-build sign <key.pem> <plugin.psb>...`. What its code hands over does
