@@ -595,6 +595,8 @@ fn menu(roots: &[Root], dev: &Path, secs: Option<u64>, picked: Option<usize>, op
 /// exiting, for the init to drop to a shell.
 pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     let _ = SETUP.set((title, plugins));
+    // The root of a boot that failed, when the init starts psboot again: the same one does not mount there twice.
+    disk::umount(psboot_core::MNT_C);
     let mut o = opts();
     if kexec::locked_down() {
         log!("locked down (Secure Boot): kexec boots only signed kernels, and there is no shell");
