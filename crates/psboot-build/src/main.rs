@@ -511,10 +511,18 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 mount -t securityfs securityfs /sys/kernel/security 2>/dev/null
 exec </dev/console >/dev/console 2>&1
-# Leaving the shell goes back to the menu. Locked down (Secure Boot) there is no shell.
+# Leaving the shell goes back to the menu. Locked down (Secure Boot) there is no shell; a kernel without
+# securityfs is locked down by its command line.
+locked() {
+    if [ -e /sys/kernel/security/lockdown ]; then
+        ! grep -q '\[none\]' /sys/kernel/security/lockdown
+    else
+        grep -qE '(^| )lockdown=(integrity|confidentiality)( |$)' /proc/cmdline
+    fi
+}
 while :; do
     psboot
-    if [ -e /sys/kernel/security/lockdown ] && ! grep -q '\[none\]' /sys/kernel/security/lockdown; then
+    if locked; then
         echo "psboot: Secure Boot: no shell; the menu again in 5 s"
         sleep 5
     else

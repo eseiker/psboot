@@ -53,7 +53,15 @@ fn read_lockdown() -> bool {
     if !p.exists() {
         let _ = sys_mount(Some(c"securityfs"), AT, Some(c"securityfs"), 0, None);
     }
-    std::fs::read_to_string(p).is_ok_and(|s| !s.contains("[none]"))
+    match std::fs::read_to_string(p) {
+        Ok(s) => !s.contains("[none]"),
+        // A kernel without securityfs does not say; its command line locked it down, or nothing did.
+        Err(_) => locks(&crate::kernel_cmdline()),
+    }
+}
+
+fn locks(cmdline: &str) -> bool {
+    cmdline.split_whitespace().any(|a| matches!(a, "lockdown=integrity" | "lockdown=confidentiality"))
 }
 
 /// Does not return when it works. `before` runs once the kernel is loaded.
@@ -67,4 +75,13 @@ pub fn exec(kernel: &Path, initrd: &Path, cmdline: &str, before: &dyn Fn()) -> i
     }
     unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_KEXEC) };
     Err(io::Error::last_os_error())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn locks() {
+        assert!(super::locks("console=ttyS0 lockdown=integrity") && super::locks("lockdown=confidentiality quiet"));
+        assert!(!super::locks("psboot.lockdown=integrity lockdown=none quiet"));
+    }
 }
