@@ -89,7 +89,7 @@ impl Network {
     /// no URL of psboot's own.
     fn other(&self) -> Picked {
         let last = self.0.lock().unwrap().typed.as_ref().map(|t| t.0.clone()).unwrap_or_default();
-        let note = "https:// or http://: a list of entries, or a unified kernel image";
+        let note = "https:// or http://: a list of entries, or a unified kernel image; or one a plugin takes";
         log!("Address?");
         let Some(text) = ui::edit(title(), "Address", note, &last) else { return Picked::Nothing };
         let text = text.trim();
@@ -274,17 +274,24 @@ fn room() -> u64 {
 
 /// `url` into the file `to`, in memory: by HTTP, else by a plugin.
 fn file(url: &str, to: &Path) -> Result<u64, String> {
+    download(url, to, u64::MAX, &[])
+}
+
+/// `url` into the file `to`, in memory, `max` bytes at most, asked with `headers`: by HTTP or TFTP, else by a
+/// plugin.
+pub fn download(url: &str, to: &Path, max: u64, headers: &[String]) -> Result<u64, String> {
+    let max = max.min(room());
     if url.starts_with("http://") {
-        return http::file(url, to, room()).map_err(|e| format!("{url}: {e}"));
+        return http::file(url, to, max, headers).map_err(|e| format!("{url}: {e}"));
     }
     if url.starts_with("tftp://") {
-        return tftp::file(url, to, room()).map_err(|e| format!("{url}: {e}"));
+        return tftp::file(url, to, max).map_err(|e| format!("{url}: {e}"));
     }
     if let Some(d) = to.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
     #[cfg(feature = "plugins")]
-    if let Some(r) = crate::plugins::get(url, to, room()) {
+    if let Some(r) = crate::plugins::get(url, to, max, headers) {
         return r.map_err(|e| format!("{url}: {e}"));
     }
     Err(format!("{url}: no plugin takes it"))

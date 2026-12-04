@@ -28,8 +28,8 @@ struct Https;
 psboot_plugin::plugin!(Https);
 
 impl host::Plugin for Https {
-    fn get(&self, url: &str, to: &str, max: u64) -> Option<Result<u64, String>> {
-        url.starts_with("https://").then(|| download(url, to, max))
+    fn get(&self, url: &str, to: &str, max: u64, headers: &[String]) -> Option<Result<u64, String>> {
+        url.starts_with("https://").then(|| download(url, to, max, headers))
     }
 }
 
@@ -37,10 +37,10 @@ fn err(e: impl core::fmt::Display) -> String {
     e.to_string()
 }
 
-fn download(url: &str, to: &str, max: u64) -> Result<u64, String> {
+fn download(url: &str, to: &str, max: u64, headers: &[String]) -> Result<u64, String> {
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC;
     let out = fs::open(to, flags, Mode::from_raw_mode(0o600)).map_err(err)?;
-    let r = fetch(url, &out, max);
+    let r = fetch(url, &out, max, headers);
     if r.is_err() {
         let _ = fs::unlink(to);
     }
@@ -71,17 +71,22 @@ fn join(base: &str, to: &str) -> String {
     format!("{}{to}", &base[..dir])
 }
 
-/// The body of `url` into `out`, `max` bytes at most; follows up to three redirects, to https only.
-fn fetch(url: &str, out: &OwnedFd, max: u64) -> Result<u64, String> {
+/// The body of `url` into `out`, `max` bytes at most, asked with `headers` (not on another host); follows up to three
+/// redirects, to https only.
+fn fetch(url: &str, out: &OwnedFd, max: u64, headers: &[String]) -> Result<u64, String> {
     let mut url = url.to_string();
+    let first = parse(&url)?.0;
     for _ in 0..4 {
         let (host, port, path) = parse(&url)?;
         let mut c = Conn::open(&host, port)?;
-        let ask = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: psboot\r\nConnection: close\r\n\r\n");
-        c.send(ask.as_bytes())?;
+        let mut ask = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: psboot\r\nConnection: close\r\n");
+        for h in headers.iter().filter(|_| host == first) {
+            ask += &format!("{h}\r\n");
+        }
+        c.send(format!("{ask}\r\n").as_bytes())?;
         let status = c.line()?;
         let code: u16 = status.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or("not HTTP")?;
-        let (mut len, mut chunked, mut location) = (None, false, None);
+        let (mut len, mut chunked, mut location, mut auth) = (None, false, None, None);
         for n in 0.. {
             let l = c.line()?;
             if l.is_empty() {
@@ -96,6 +101,7 @@ fn fetch(url: &str, out: &OwnedFd, max: u64) -> Result<u64, String> {
                 "content-length" => len = Some(v.parse::<u64>().map_err(|_| "a bad Content-Length")?),
                 "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
                 "location" => location = Some(v.to_string()),
+                "www-authenticate" => auth = Some(v.to_string()),
                 _ => {}
             }
         }
@@ -108,8 +114,10 @@ fn fetch(url: &str, out: &OwnedFd, max: u64) -> Result<u64, String> {
             }
             continue;
         }
-        if code != 200 {
-            return Err(format!("HTTP {code}"));
+        match (code, auth) {
+            (200, _) => {}
+            (401, Some(a)) => return Err(format!("HTTP 401: {a}")),
+            _ => return Err(format!("HTTP {code}")),
         }
         return c.body(out, len, chunked, max);
     }
@@ -392,7 +400,7 @@ mod tests {
     fn server() {
         let url = std::env::var("PSBOOT_TEST_URL").unwrap();
         let to = "/tmp/psboot-https-test";
-        let r = download(&url, to, 1 << 30);
+        let r = download(&url, to, 1 << 30, &[]);
         assert!(r.is_ok(), "{r:?}");
     }
 }

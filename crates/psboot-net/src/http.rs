@@ -60,22 +60,29 @@ pub fn join(base: &str, rel: &str) -> String {
     format!("{dir}{rel}")
 }
 
-/// The body of `url`, of `max` bytes at most, written to `out` within `wait`; follows up to three redirects.
-pub fn get(url: &str, out: &mut dyn Write, max: u64, wait: Duration) -> io::Result<u64> {
+/// The body of `url`, of `max` bytes at most, written to `out` within `wait`, asked with `headers` ("Name: value"),
+/// which do not follow a redirect to another host; follows up to three redirects. An answer that is not 200 is the
+/// error `HTTP <code>`, with `: <WWW-Authenticate>` when the server asks for one.
+pub fn get(url: &str, out: &mut dyn Write, max: u64, wait: Duration, headers: &[String]) -> io::Result<u64> {
     let mut url = url.to_string();
     let end = Instant::now() + wait;
+    let first = parse(url.as_str())?.0;
     for _ in 0..4 {
         let (host, port, path) = parse(&url)?;
         let ip = crate::dns::resolve(&host)?;
         let left = end.saturating_duration_since(Instant::now());
         let connect = left.clamp(Duration::from_millis(1), Duration::from_secs(10));
         let mut s = TcpStream::connect_timeout(&(ip, port).into(), connect)?;
-        s.write_all(format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: psboot\r\n\r\n").as_bytes())?;
+        let mut ask = format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: psboot\r\n");
+        for h in headers.iter().filter(|_| host == first) {
+            ask += &format!("{h}\r\n");
+        }
+        s.write_all(format!("{ask}\r\n").as_bytes())?;
         let mut r = BufReader::new(Timed(s, end));
         let mut l = String::new();
         line(&mut r, &mut l)?;
         let code: u16 = l.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
-        let (mut location, mut chunked, mut length) = (None, false, None);
+        let (mut location, mut chunked, mut length, mut auth) = (None, false, None, None);
         for n in 0.. {
             if line(&mut r, &mut l)? == 0 || l.trim().is_empty() {
                 break;
@@ -90,6 +97,8 @@ pub fn get(url: &str, out: &mut dyn Write, max: u64, wait: Duration) -> io::Resu
                 chunked = v.trim().eq_ignore_ascii_case("chunked");
             } else if k.eq_ignore_ascii_case("content-length") {
                 length = v.trim().parse::<u64>().ok();
+            } else if k.eq_ignore_ascii_case("www-authenticate") {
+                auth = Some(v.trim().to_string());
             }
         }
         match (code, location) {
@@ -107,10 +116,18 @@ pub fn get(url: &str, out: &mut dyn Write, max: u64, wait: Duration) -> io::Resu
                 };
             }
             (301 | 302 | 303 | 307 | 308, Some(l)) => url = l,
-            _ => return Err(io::Error::other(format!("{url}: HTTP {code}"))),
+            _ => return Err(io::Error::other(status(code, auth))),
         }
     }
     Err(io::Error::other(format!("{url}: too many redirects")))
+}
+
+/// `HTTP <code>`, and what the server asks for.
+pub fn status(code: u16, auth: Option<String>) -> String {
+    match auth {
+        Some(a) if code == 401 => format!("HTTP 401: {a}"),
+        _ => format!("HTTP {code}"),
+    }
 }
 
 /// A chunked body of `max` bytes at most: hex sizes, each chunk, a zero size.
@@ -139,16 +156,17 @@ fn unchunk(r: &mut impl BufRead, out: &mut dyn Write, max: u64) -> io::Result<u6
 /// A list of entries or the like: 1 MiB at most, within 30 s.
 pub fn text(url: &str) -> io::Result<String> {
     let mut b = vec![];
-    get(url, &mut b, 1 << 20, Duration::from_secs(30))?;
+    get(url, &mut b, 1 << 20, Duration::from_secs(30), &[])?;
     String::from_utf8(b).map_err(io::Error::other)
 }
 
 /// `url` to the file `to`, which is in memory: `max` bytes at most, within half an hour.
-pub fn file(url: &str, to: &Path, max: u64) -> io::Result<u64> {
+pub fn file(url: &str, to: &Path, max: u64, headers: &[String]) -> io::Result<u64> {
     if let Some(d) = to.parent() {
         fs::create_dir_all(d)?;
     }
-    get(url, &mut File::create(to)?, max, Duration::from_secs(1800)).inspect_err(|_| {
+    let mut out = io::BufWriter::new(File::create(to)?);
+    get(url, &mut out, max, Duration::from_secs(1800), headers).and_then(|n| out.flush().map(|_| n)).inspect_err(|_| {
         let _ = fs::remove_file(to);
     })
 }
@@ -198,6 +216,36 @@ mod tests {
     }
 
     #[test]
+    fn headers_and_status() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (n, s) in l.incoming().enumerate() {
+                let mut s = s.unwrap();
+                let mut req = vec![];
+                let mut b = [0u8; 512];
+                while !req.ends_with(b"\r\n\r\n") {
+                    let k = s.read(&mut b).unwrap();
+                    req.extend(&b[..k]);
+                }
+                let a = if n == 0 {
+                    let r = String::from_utf8(req).unwrap();
+                    let accept = r.lines().find(|l| l.starts_with("Accept:")).unwrap_or("none").to_string();
+                    format!("HTTP/1.0 200 OK\r\n\r\n{accept}")
+                } else {
+                    "HTTP/1.0 401 No\r\nWWW-Authenticate: Bearer realm=\"https://r/token\"\r\n\r\n".into()
+                };
+                let _ = s.write_all(a.as_bytes());
+            }
+        });
+        let mut b = vec![];
+        get(&url, &mut b, 100, Duration::from_secs(5), &["Accept: a/b".into()]).unwrap();
+        assert_eq!(b, b"Accept: a/b");
+        let e = get(&url, &mut vec![], 100, Duration::from_secs(5), &[]).unwrap_err();
+        assert_eq!(e.to_string(), r#"HTTP 401: Bearer realm="https://r/token""#);
+    }
+
+    #[test]
     fn bounds() {
         let ok = "HTTP/1.0 200 OK\r\n";
         let url = serve(vec![
@@ -212,7 +260,7 @@ mod tests {
         ]);
         let get = |max| {
             let mut b = vec![];
-            get(&url, &mut b, max, Duration::from_secs(5))
+            get(&url, &mut b, max, Duration::from_secs(5), &[])
                 .map(|_| String::from_utf8(b).unwrap())
                 .map_err(|e| e.to_string())
         };
@@ -227,6 +275,6 @@ mod tests {
         // A server that says nothing.
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", l.local_addr().unwrap());
-        assert!(super::get(&url, &mut vec![], 4, Duration::from_millis(50)).is_err());
+        assert!(super::get(&url, &mut vec![], 4, Duration::from_millis(50), &[]).is_err());
     }
 }
