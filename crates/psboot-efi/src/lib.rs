@@ -5,9 +5,9 @@
 //! command line the shim was given. The booted system writes its VarToFile
 //! variable back to DIR/ubootefi.var at shutdown: the uefi plugin's EFIVARS,
 //! added to the initrd, has systemd do that. A root's own DIR/init is used
-//! instead, as init=, when it has one (an initrd without systemd). Entries on
-//! an ESP (bootc's composefs backend) keep DIR there, which the booted system
-//! finds by its UUID.
+//! instead, as init=, when it has one (an initrd without systemd). The system
+//! finds the file system with DIR by its UUID: its root, or the ESP that bootc's
+//! composefs backend keeps the entries on.
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -53,18 +53,14 @@ pub fn wrap(
     } else {
         return Ok(None);
     };
-    let on_esp = esp_uuid(dev);
-    let seen = match &on_esp {
-        Some(uuid) => format!("{DIR} {uuid}"),
-        None => {
-            // bootc systems see their root file system at /sysroot.
-            let sysroot = cmdline.split_whitespace().any(|a| a.starts_with("ostree=") || a.starts_with("composefs="));
-            format!("{}/{DIR}", if sysroot { "/sysroot" } else { "" })
-        }
-    };
-    let (cmdline, more) = if on_esp.is_none() && dir.join("init").is_file() {
-        (with_init(cmdline, &seen), vec![])
+    // bootc systems see their root file system at /sysroot.
+    let sysroot = cmdline.split_whitespace().any(|a| a.starts_with("ostree=") || a.starts_with("composefs="));
+    let path = format!("{}/{DIR}", if sysroot { "/sysroot" } else { "" });
+    let (cmdline, more) = if dir.join("init").is_file() {
+        (with_init(cmdline, &path), vec![])
     } else {
+        // The file system psboot read DIR from, where the system has it mounted (an ESP maybe not at all).
+        let seen = fs_uuid(dev).map_or(path, |uuid| format!("{DIR} {uuid}"));
         let saver = fs::read(EFIVARS).map(|s| saver(&s, &seen, fs::metadata(initrd).map_or(0, |m| m.len())));
         (cmdline.to_string(), saver.unwrap_or_default())
     };
@@ -89,10 +85,9 @@ pub fn wrap(
     Ok(Some(Boot { kernel: shim, initrd: out, cmdline, shim: true }))
 }
 
-/// UUID= of a FAT file system: an ESP, where bootc's composefs backend puts the entries. The booted
-/// system may not have it mounted.
-fn esp_uuid(dev: &Path) -> Option<String> {
-    psboot_blk::probe::probe(dev).filter(|f| f.kind == "vfat" && !f.uuid.is_empty()).map(|f| format!("UUID={}", f.uuid))
+/// UUID= of the file system on `dev`.
+fn fs_uuid(dev: &Path) -> Option<String> {
+    psboot_blk::probe::probe(dev).filter(|f| !f.uuid.is_empty()).map(|f| format!("UUID={}", f.uuid))
 }
 
 pub struct Boot {
@@ -105,8 +100,8 @@ pub struct Boot {
 
 /// A cpio for after an initrd `len` bytes long: `script` and a unit that has
 /// systemd in the initrd run `script setup seen`, which installs the unit
-/// saving the variables to `seen` (DIR as the booted system sees it, or DIR
-/// and the UUID= of the file system it is on) in /run.
+/// saving the variables to `seen` (DIR and the UUID= of the file system it is
+/// on, or DIR as the booted system sees it) in /run.
 fn saver(script: &[u8], seen: &str, len: u64) -> Vec<u8> {
     let unit = format!(
         "[Unit]\nDescription=Have psboot-efivars.service save U-Boot's EFI variables\nDefaultDependencies=no\n\
