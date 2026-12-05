@@ -4,10 +4,10 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const USBDEVFS_CONTROL: libc::Ioctl = 0xc018_5500;
-const USBDEVFS_BULK: libc::Ioctl = 0xc018_5502;
-const USBDEVFS_CLAIMINTERFACE: libc::Ioctl = 0x8004_550f;
-const USBDEVFS_RELEASEINTERFACE: libc::Ioctl = 0x8004_5510;
+const USBDEVFS_CONTROL: libc::Ioctl = 0xc018_5500u32 as libc::Ioctl;
+const USBDEVFS_BULK: libc::Ioctl = 0xc018_5502u32 as libc::Ioctl;
+const USBDEVFS_CLAIMINTERFACE: libc::Ioctl = 0x8004_550fu32 as libc::Ioctl;
+const USBDEVFS_RELEASEINTERFACE: libc::Ioctl = 0x8004_5510u32 as libc::Ioctl;
 
 #[repr(C)]
 struct Ctrl {
