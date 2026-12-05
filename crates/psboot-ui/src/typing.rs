@@ -350,7 +350,7 @@ fn command_key(
 static HISTORY: Mutex<History> = Mutex::new(History::new());
 
 /// The command line's console, as GRUB's: what was typed and what it brought stay over the line being typed.
-/// The screen is its own until it is dropped.
+/// The screen is its own until it is dropped, and the kernel's messages stay off it, and off the serial lines.
 pub struct Console {
     title: String,
     prompt: String,
@@ -363,6 +363,13 @@ pub struct Console {
     /// Keys typed after an Enter, before its line was done with.
     ahead: VecDeque<Key>,
     stdin: Stdin,
+    was: bool,
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        quiet(self.was);
+    }
 }
 
 impl Console {
@@ -373,7 +380,9 @@ impl Console {
         });
         let prompt = format!("{}> ", psboot_core::name());
         let (rows, ahead, stdin) = Default::default();
-        Console { title: title.into(), prompt, screen, rows, back: 0, per: 1, ahead, stdin }
+        let was = QUIET.load(Ordering::Relaxed);
+        quiet(true);
+        Console { title: title.into(), prompt, screen, rows, back: 0, per: 1, ahead, stdin, was }
     }
 
     /// The screen again; `typed`: the line being typed and its caret.
