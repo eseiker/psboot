@@ -1,7 +1,8 @@
 //! Where this image came from, as systemd-stub tells it in the boot loader interface's EFI variables:
-//! StubDevicePartUUID and StubImageIdentifier, and the Loader pair where no loader set them. psboot finds its
-//! own directory by them. A partition of an MBR disk, which those cannot name, is in StubDevicePartMBR as
-//! Linux's PARTUUID has it. An image from memory, no partition on its device's path, sets none.
+//! StubDevicePartUUID and StubImageIdentifier, and the Loader pair and LoaderInfo where no loader set
+//! them. psboot finds its own directory by them. A partition of an MBR disk, which those cannot name, is
+//! in StubDevicePartMBR as Linux's PARTUUID has it. An image from memory, no partition on its device's
+//! path, sets none.
 use crate::addon::{PATH, Path, file_path};
 use crate::rd;
 use core::ffi::c_void;
@@ -75,6 +76,9 @@ unsafe fn set(rt: &RuntimeServices, name: &[u16], text: &[u16], always: bool) {
 
 pub unsafe fn export(rt: &RuntimeServices, bs: &BootServices, li: &LoadedImageProtocol) {
     unsafe {
+        // bootc's composefs backend reads which boot loader it has here: psboot boots
+        // what systemd-boot would, and without this bootc takes it for GRUB.
+        set(rt, &b"LoaderInfo\0".map(u16::from), &b"psboot (systemd-boot compatible)\0".map(u16::from), false);
         let Some((part, mbr)) = partition(bs, li) else { return };
         let part = &part[..=part.iter().position(|&c| c == 0).unwrap_or(36)];
         let mut image = Path { c: [0; PATH], n: 0 };
