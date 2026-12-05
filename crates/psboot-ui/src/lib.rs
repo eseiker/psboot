@@ -12,6 +12,7 @@ use std::ops::{Deref, DerefMut};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
@@ -121,6 +122,13 @@ static QUIET: AtomicBool = AtomicBool::new(false);
 /// where `psboot.rotate=` does not say.
 pub fn rotate(degrees: u16) {
     turn::TOLD.store(degrees, Ordering::Relaxed);
+}
+
+static POWER: OnceLock<fn()> = OnceLock::new();
+
+/// What the power button (KEY_POWER: ACPI's, the PS5's) does wherever the menu reads keys.
+pub fn on_power(f: fn()) {
+    let _ = POWER.set(f);
 }
 
 pub fn quiet(on: bool) {
@@ -362,6 +370,9 @@ impl Inputs {
                     for e in b[..n].chunks_exact(24) {
                         let u = |i: usize| u16::from_ne_bytes([e[i], e[i + 1]]);
                         let ev = (u(16), u(18), i32::from_ne_bytes(e[20..24].try_into().unwrap()));
+                        if let (Some(f), (1, 116, 1)) = (POWER.get(), ev) {
+                            f();
+                        }
                         acts.extend(cur.event(d.kind, &mut d.track, ev));
                         out.extend(match (d.pad, ev) {
                             (Some(p), (1, code, v)) => profiles[p].key(code).map(|c| (1, c, v)),
