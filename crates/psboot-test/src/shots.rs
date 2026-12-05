@@ -63,7 +63,7 @@ pub fn run(qmp: &str, serial: &str, out: &str, keys: Option<&str>) -> Result {
             return Err("no 'psboot: booting' in time".into());
         }
         let log = fs::read(serial).map(|l| without_kernel_lines(&String::from_utf8_lossy(&l))).unwrap_or_default();
-        if log.contains("psboot: booting") || log.contains("Kernel panic") {
+        if ["psboot: booting", "psboot: power button", "Kernel panic"].iter().any(|s| log.contains(s)) {
             break;
         }
         if !typing.is_empty() && log.contains("psboot: Passphrase for") {

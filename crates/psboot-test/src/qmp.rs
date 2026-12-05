@@ -39,8 +39,11 @@ impl Qmp {
         }
     }
 
-    /// A key by QEMU's name for it, or several held together: ctrl-x.
+    /// A key by QEMU's name for it, or several held together: ctrl-x; powerdown: the ACPI power button.
     pub fn key(&mut self, qcodes: &str) -> Result {
+        if qcodes == "powerdown" {
+            return self.cmd("system_powerdown", json!({})).map(drop);
+        }
         let keys: Vec<Value> = qcodes.split('-').map(|k| json!({"type": "qcode", "data": k})).collect();
         self.cmd("send-key", json!({"keys": keys})).map(drop)
     }

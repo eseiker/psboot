@@ -595,6 +595,10 @@ fn menu(roots: &[Root], dev: &Path, secs: Option<u64>, picked: Option<usize>, op
 /// exiting, for the init to drop to a shell.
 pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     let _ = SETUP.set((title, plugins));
+    ui::on_power(|| {
+        log!("power button: shutting down");
+        Power.picked(Place::Power, 1);
+    });
     // The root of a boot that failed, when the init starts psboot again: the same one does not mount there twice.
     disk::umount(psboot_core::MNT_C);
     let mut o = opts();
