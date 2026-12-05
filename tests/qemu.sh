@@ -11,7 +11,7 @@
 #   SHIM=<shimx64.efi>                 the same through shim, that key in its MOK list
 #   SYSLINUX=<dir with mbr/mbr.bin>    SeaBIOS starts it through SYSLINUX from an MBR disk
 #   CRYPT=1                            a root on LVM in LUKS2 (made with sudo), the passphrase typed on the menu
-#   BOOTC_DISK=<disk image>            tests/bootc-composefs.sh's, booted to its root
+#   BOOTC_DISK=<disk image>            tests/bootc-composefs.sh's, booted to its root; with UBOOT_SHIM, through U-Boot
 #   PSBOOT_OUT=<psboot-build's out>    its files, a root on btrfs on NVMe, drivers psboot loads itself: "pc" (OVMF starts
 #                                      the UKI, arguments as load options, a USB keyboard), "board" (kernel and minimal
 #                                      initrd without UEFI, on the serial console), "net" (entries, kernel and initrd
@@ -470,7 +470,7 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
     local name="$1" want="$2" args="$3" ok=0 ui=fb n=0 boot keys="${KEYS:-}" gpu=(-device "$GPU") serial=(-serial "file:$W/serial")
     local cmdline="console=$CON panic=-1 psboot.menu=6 $args"
     local disks=(-drive "file=$W/root.img,format=raw,if=virtio" -drive "file=$W/esp.img,format=raw,if=virtio"
-        ${BOOTC_DISK:+-drive "file=$BOOTC_DISK,format=raw,if=virtio,snapshot=on"}
+        ${BOOTC_DISK:+-drive "file=$BOOTC_DISK,format=raw,if=virtio,snapshot=${SNAPSHOT:-on}"}
         ${CRYPT:+-drive "file=$W/crypt.img,format=raw,if=virtio,snapshot=on"}
         ${WRITTEN:+-drive "file=$WRITTEN,format=raw,if=virtio,readonly=on"})
     [[ "$args" == *psboot.ui=kms* ]] && ui=kms
@@ -795,8 +795,8 @@ fi
 [ -z "${BOOTC_DISK:-}" ] && exit
 # psboot passes arguments it does not know on to the entry; the entry has
 # no root=, psboot adds the one gpt-auto would find.
-bootc() { # <name>
-    run "$1" "Welcome to .*Fedora" "psboot.root=LABEL=EFI-SYSTEM systemd.unit=poweroff.target"
+bootc() { # <name> [<kernel arguments>]
+    run "$1" "Welcome to .*Fedora" "psboot.root=LABEL=EFI-SYSTEM ${2:-systemd.unit=poweroff.target}"
     local log
     log="$(sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' "$OUT/$1.log")"
     grep -aE "psboot: extra|Command line:|bootc-root-setup|EXT4-fs|erofs|Power down" <<<"$log" | sed 's/digest=[^ ]*/digest=.../' | tail -12
@@ -806,3 +806,14 @@ bootc() { # <name>
 }
 bootc bootc
 [ -z "${OVMF:-}" ] || FW=uefi bootc uefi-bootc
+if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
+    # Through U-Boot's UEFI: at shutdown the system saves U-Boot's variables in psboot's directory on the ESP
+    # its entries are on, which it does not have mounted, for psboot to put back.
+    cp --sparse=always "$BOOTC_DISK" "$W/bootc.img"
+    BOOTC_DISK="$W/bootc.img" SNAPSHOT=off INITRD="$W/psboot-uefi.img" bootc uboot-bootc psboot-test.poweroff
+    grep -aE "efi: EFI v.* by Das U-Boot" "$OUT/uboot-bootc.log" || { echo "uboot-bootc: no UEFI from U-Boot"; exit 1; }
+    esp=$(sfdisk -d "$W/bootc.img" | awk -F'[ ,=]+' '/C12A7328-F81F-11D2-BA4B-00A0C93EC93B/ {for (i = 1; i < NF; i++) if ($i == "start") print $(i + 1)}')
+    mdir -i "$W/bootc.img@@$((esp * 512))" ::/boot/psboot/ubootefi.var ||
+        { echo "uboot-bootc: no ubootefi.var on the ESP"; grep -a "psboot-efivars\|efivars" "$OUT/uboot-bootc.log"; exit 1; }
+    rm -f "$W/bootc.img"
+fi
