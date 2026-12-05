@@ -637,7 +637,7 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
         "file /usr/lib/psboot/efivars $HERE/../crates/psboot-build/sets/uefi/files/usr/lib/psboot/efivars 644" | t cpio > "$W/uefi.cpio"
     cat "$W/psboot.img" "$W/uefi.cpio" > "$W/psboot-uefi.img"
     INITRD="$W/psboot-uefi.img" run uboot "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
-    grep -aq "PSBOOT-QEMU-EFIVARS ExecStart=/bin/sh /usr/lib/psboot/efivars setup /boot/psboot" "$OUT/uboot.log" &&
+    grep -aqE "PSBOOT-QEMU-EFIVARS ExecStart=/bin/sh /usr/lib/psboot/efivars setup boot/psboot UUID=[0-9a-f-]{36}" "$OUT/uboot.log" &&
         ! grep -aq "PSBOOT-QEMU-FINAL.* init=" "$OUT/uboot.log" || { echo "uboot: no efivars unit in the initrd"; exit 1; }
     grep -aE "efi: EFI v.* by Das U-Boot" "$OUT/uboot.log" || { echo "uboot: no UEFI from U-Boot"; exit 1; }
     # U-Boot first, psboot as its EFI application, given as the shim's initrd (as a
