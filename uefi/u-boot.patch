@@ -290,6 +290,18 @@ index 473c65b5..88e0c379 100644
  }
  
  static ulong blkmap_blk_read_slice(struct blkmap *bm, struct blkmap_slice *bms,
+diff --git a/drivers/video/coreboot.c b/drivers/video/coreboot.c
+--- a/drivers/video/coreboot.c
++++ b/drivers/video/coreboot.c
+@@ -56,7 +56,7 @@
+ 		goto err;
+ 	}
+ 
+-	ret = vesa_setup_video_priv(vesa, vesa->phys_base_ptr, uc_priv, plat);
++	ret = vesa_setup_video_priv(vesa, fb->physical_address, uc_priv, plat);
+ 	if (ret) {
+ 		ret = log_msg_ret("setup", ret);
+ 		goto err;
 diff --git a/include/configs/psboot-arm64.h b/include/configs/psboot-arm64.h
 new file mode 100644
 index 00000000..aa4b5b42
