@@ -1,5 +1,6 @@
 //! The adapter over usbfs, before its driver has it: the links that whatever ran before left on the chip.
 use std::fs::{self, File, OpenOptions};
+use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -140,25 +141,52 @@ fn disconnect_status(p: &[u8]) -> Option<u8> {
 /// button boots Linux with that pad's link up, and the driver's reset ends it without telling the pad, which then
 /// ignores its PS button until the link times out. The pad hears "remote user terminated" now. Which handles are
 /// in use is not known: each is tried, and the chip's Command Status says. Returns the handles that were up, or
-/// None when the chip does not answer.
-pub fn drop_links(hci: &Hci) -> Option<Vec<u16>> {
-    let f = OpenOptions::new().read(true).write(true).open(&hci.node).ok()?;
+/// why nothing could be asked.
+pub fn drop_links(hci: &Hci) -> Result<Vec<u16>, String> {
+    let err = |what: &str| format!("{what}: {}", io::Error::last_os_error());
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&hci.node)
+        .map_err(|e| format!("{}: {e}", hci.node.display()))?;
     let iface = hci.iface as u32;
     if unsafe { libc::ioctl(f.as_raw_fd(), USBDEVFS_CLAIMINTERFACE, &iface) } < 0 {
-        return None;
+        return Err(err("claim"));
     }
     let _claimed = Claimed(&f, iface);
     // What the chip had queued for whatever ran before.
-    for _ in 0..64 {
-        if event(&f, hci.events, 20).is_none() {
-            break;
+    let mut queued = 0;
+    while queued < 64 && event(&f, hci.events, 20).is_some() {
+        queued += 1;
+    }
+    // Read Local Version Information: whether the chip runs HCI at all.
+    if !command(&f, hci.iface, 0x1001, &[]) {
+        return Err(err("command"));
+    }
+    let mut seen = vec![];
+    let end = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < end
+        && !seen.iter().any(|p: &Vec<u8>| p.starts_with(&[0x0e]) && p.get(3..5) == Some(&[1, 0x10]))
+    {
+        match event(&f, hci.events, 200) {
+            Some(p) => seen.push(p),
+            None if seen.is_empty() => {}
+            None => break,
         }
+    }
+    if !seen.iter().any(|p| p.starts_with(&[0x0e])) {
+        let hex = |p: &Vec<u8>| p.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>();
+        let what = seen.iter().map(hex).collect::<Vec<_>>().join(" ");
+        return Err(format!(
+            "no HCI answer ({queued} queued events{}{what})",
+            if what.is_empty() { "" } else { "; then " }
+        ));
     }
     let mut up = vec![];
     for handle in 0..=0x0effu16 {
         let [lo, hi] = handle.to_le_bytes();
         if !command(&f, hci.iface, 0x0406, &[lo, hi, 0x13]) {
-            return (handle > 0).then_some(up);
+            return Err(err(&format!("Disconnect {handle:#05x}")));
         }
         let end = Instant::now() + Duration::from_millis(300);
         let status = loop {
@@ -172,11 +200,10 @@ pub fn drop_links(hci: &Hci) -> Option<Vec<u16>> {
         match status {
             Some(0) => up.push(handle),
             Some(_) => {}
-            // No answer: a chip that is not running, or one that stopped answering.
-            None => return (handle > 0).then_some(up),
+            None => return Err(format!("no answer to Disconnect {handle:#05x}, after {up:x?}")),
         }
     }
-    Some(up)
+    Ok(up)
 }
 
 #[cfg(test)]

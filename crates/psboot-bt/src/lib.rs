@@ -94,9 +94,9 @@ fn drop_links() {
         let seen = usb::interfaces(Path::new("/sys"));
         if let Some(s) = seen.iter().find(|s| s.driver.is_none()) {
             break match usb::drop_links(&s.hci) {
-                None => format!("{}: the adapter did not answer", s.name),
-                Some(up) if up.is_empty() => format!("{}: no links", s.name),
-                Some(up) => format!(
+                Err(e) => format!("{}: {e}", s.name),
+                Ok(up) if up.is_empty() => format!("{}: no links", s.name),
+                Ok(up) => format!(
                     "{}: ended {}",
                     s.name,
                     up.iter().map(|h| format!("{h:#05x}")).collect::<Vec<_>>().join(", ")
