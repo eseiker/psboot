@@ -261,6 +261,34 @@ unsafe fn uncached(pt: *mut u64, a: u64) {
     }
 }
 
+/// Write-combining for the framebuffer [a, a + n), as Linux maps one: in RAM (a GPU's carve-out)
+/// U-Boot's console would otherwise stay in the CPU's caches. Its 2 MiB pages get PAT entry 1,
+/// which becomes WC as Linux sets it; a 1 GiB page there is split first, into a PD from those
+/// that 1 GiB pages leave unused.
+unsafe fn write_combining(pt: *mut u64, a: u64, n: u64) {
+    let mut spare = pt.add(2048);
+    for m in (a & !0x1f_ffff..a + n).step_by(0x20_0000) {
+        let g = m >> 30;
+        if g >= 1024 {
+            return;
+        }
+        let e = pt.add(1024 + g as usize);
+        if *e & 0x80 != 0 {
+            for i in 0..512u64 {
+                *spare.add(i as usize) = (g << 30) + (i << 21) + 0x83;
+            }
+            *e = spare as u64 | 3;
+            spare = spare.add(512);
+        }
+        if *e & 1 != 0 {
+            *((*e & !0xfff) as *mut u64).add((m >> 21 & 511) as usize) |= 0x8;
+        }
+    }
+    let (lo, hi): (u32, u32);
+    asm!("rdmsr", in("ecx") 0x277, out("eax") lo, out("edx") hi, options(nomem, nostack));
+    asm!("wrmsr", in("ecx") 0x277, in("eax") lo & !0xff00 | 0x100, in("edx") hi, options(nomem, nostack));
+}
+
 /// The loader's command line (cmdline.txt, then the payload's one-shot part)
 /// for U-Boot: kernel bootargs (as "bootargs=..." for env import) and the
 /// LoaderCmdline variable; the last psboot.uefi.entry= also becomes
@@ -440,14 +468,15 @@ pub unsafe fn main(bp: u64, platform: unsafe fn(u64) -> Platform) -> u64 {
         t.n += 1;
     }
     // A VESA or EFI GOP framebuffer.
+    let mut fb = (0, 0);
     if matches!(rd::<u8>(bp + 0x0f), 0x23 | 0x70) {
-        let mut fb = rd::<u32>(bp + 0x18) as u64;
+        fb = (rd::<u32>(bp + 0x18) as u64, rd::<u16>(bp + 0x24) as u64 * rd::<u16>(bp + 0x14) as u64);
         if rd::<u32>(bp + 0x36) & 2 != 0 {
-            fb |= (rd::<u32>(bp + 0x3a) as u64) << 32;
+            fb.0 |= (rd::<u32>(bp + 0x3a) as u64) << 32;
         }
         t.p32(0x12);
         t.p32(40);
-        t.p64(fb);
+        t.p64(fb.0);
         for o in [0x12, 0x14, 0x24] {
             t.p32(rd::<u16>(bp + o) as u32);
         }
@@ -471,6 +500,9 @@ pub unsafe fn main(bp: u64, platform: unsafe fn(u64) -> Platform) -> u64 {
     let cr3 = idmap(pt, 64, p.uncached[0], p.uncached[1]);
     for a in p.uncached.into_iter().filter(|&a| a != 0) {
         uncached(pt, a);
+    }
+    if fb.0 != 0 && fb.1 != 0 {
+        write_combining(pt, fb.0, fb.1);
     }
     let gdt = (GDT_DESC + 0x10) as *mut u64;
     *gdt.add(2) = 0x00cf9b000000ffff;
