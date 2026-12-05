@@ -36,8 +36,18 @@ pub struct Hci {
     pub events: u8,
 }
 
-/// The HCI interfaces under `sys` (/sys) that no driver holds: class e0/01/01 with an interrupt IN endpoint.
-pub fn unbound(sys: &Path) -> Vec<Hci> {
+/// An HCI interface under `sys` (/sys): class e0/01/01, alternate setting 0, with an interrupt IN endpoint.
+#[derive(Debug, PartialEq)]
+pub struct Seen {
+    /// Its name in sysfs: <bus>-<port>:<config>.<interface>.
+    pub name: String,
+    /// The driver that holds it.
+    pub driver: Option<String>,
+    pub hci: Hci,
+}
+
+/// The HCI interfaces under `sys` (/sys).
+pub fn interfaces(sys: &Path) -> Vec<Seen> {
     let devices = sys.join("bus/usb/devices");
     let read = |p: PathBuf| fs::read_to_string(p).unwrap_or_default().trim().to_string();
     let mut found = vec![];
@@ -45,8 +55,7 @@ pub fn unbound(sys: &Path) -> Vec<Hci> {
         let name = i.file_name().to_string_lossy().into_owned();
         let Some((dev, _)) = name.split_once(':') else { continue };
         let class = ["bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol"].map(|f| read(i.path().join(f)));
-        let held = fs::symlink_metadata(i.path().join("driver")).is_ok();
-        if class != ["e0", "01", "01"] || held || read(i.path().join("bAlternateSetting")) != "0" {
+        if class != ["e0", "01", "01"] || read(i.path().join("bAlternateSetting")) != "0" {
             continue;
         }
         let events = fs::read_dir(i.path()).into_iter().flatten().flatten().find_map(|e| {
@@ -54,6 +63,9 @@ pub fn unbound(sys: &Path) -> Vec<Hci> {
             let addr = u8::from_str_radix(&read(ep.join("bEndpointAddress")), 16).ok()?;
             (read(ep.join("type")) == "Interrupt" && addr & 0x80 != 0).then_some(addr)
         });
+        let driver = fs::read_link(i.path().join("driver"))
+            .ok()
+            .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()));
         let number = |f: &str| read(devices.join(dev).join(f)).parse::<u32>();
         if let (Some(events), Ok(iface), Ok(bus), Ok(d)) = (
             events,
@@ -61,11 +73,26 @@ pub fn unbound(sys: &Path) -> Vec<Hci> {
             number("busnum"),
             number("devnum"),
         ) {
-            found.push(Hci { node: PathBuf::from(format!("/dev/bus/usb/{bus:03}/{d:03}")), iface, events });
+            let node = PathBuf::from(format!("/dev/bus/usb/{bus:03}/{d:03}"));
+            found.push(Seen { name, driver, hci: Hci { node, iface, events } });
         }
     }
-    found.sort_by(|a, b| (&a.node, a.iface).cmp(&(&b.node, b.iface)));
+    found.sort_by(|a, b| a.name.cmp(&b.name));
     found
+}
+
+/// The USB devices under `sys` (/sys), as vendor:product.
+pub fn ids(sys: &Path) -> String {
+    let read = |p: PathBuf| fs::read_to_string(p).unwrap_or_default().trim().to_string();
+    let mut ids: Vec<String> = fs::read_dir(sys.join("bus/usb/devices"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|d| !d.file_name().to_string_lossy().contains(':'))
+        .map(|d| format!("{}:{}", read(d.path().join("idVendor")), read(d.path().join("idProduct"))))
+        .collect();
+    ids.sort();
+    ids.join(" ")
 }
 
 struct Claimed<'a>(&'a File, u32);
@@ -157,7 +184,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unbound() {
+    fn interfaces() {
         let sys = std::env::temp_dir().join(format!("psboot-bt-usb-{}", std::process::id()));
         let devices = sys.join("bus/usb/devices");
         let add = |name: &str, files: &[(&str, &str)]| {
@@ -180,14 +207,21 @@ mod tests {
         // Isochronous, for audio: no interrupt endpoint.
         add("1-4:1.1", &hci("01"));
         add("1-4:1.1/ep_83", &[("bEndpointAddress", "83"), ("type", "Isoc")]);
-        // Held by a driver.
+        // Held by a driver: listed with it.
         add("2-1", &[("busnum", "2"), ("devnum", "2")]);
         add("2-1:1.0", &hci("00"));
         add("2-1:1.0/ep_81", &[("bEndpointAddress", "81"), ("type", "Interrupt")]);
         std::os::unix::fs::symlink("../../drivers/btusb", devices.join("2-1:1.0/driver")).unwrap();
-        let found = super::unbound(&sys);
+        let found = super::interfaces(&sys);
         fs::remove_dir_all(&sys).unwrap();
-        assert_eq!(found, [Hci { node: "/dev/bus/usb/001/005".into(), iface: 0, events: 0x81 }]);
+        let hci = |node: &str| Hci { node: node.into(), iface: 0, events: 0x81 };
+        assert_eq!(
+            found,
+            [
+                Seen { name: "1-4:1.0".into(), driver: None, hci: hci("/dev/bus/usb/001/005") },
+                Seen { name: "2-1:1.0".into(), driver: Some("btusb".into()), hci: hci("/dev/bus/usb/002/002") },
+            ]
+        );
     }
 
     #[test]

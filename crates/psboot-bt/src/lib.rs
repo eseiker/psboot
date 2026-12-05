@@ -86,16 +86,30 @@ pub fn before() -> String {
     BEFORE.lock().map(|s| s.clone()).unwrap_or_default()
 }
 
-/// Ends the links that what ran before left on an adapter that no driver has yet ([`usb::drop_links`]).
+/// Ends the links that what ran before left on an adapter that no driver has yet ([`usb::drop_links`]). The
+/// adapter may take a while to show up on its USB bus.
 fn drop_links() {
     let t = Instant::now();
-    let what = match usb::unbound(Path::new("/sys")).first() {
-        None => "no adapter without its driver".to_string(),
-        Some(h) => match usb::drop_links(h) {
-            None => "the adapter did not answer".into(),
-            Some(up) if up.is_empty() => "no links".into(),
-            Some(up) => format!("ended {}", up.iter().map(|h| format!("{h:#05x}")).collect::<Vec<_>>().join(", ")),
-        },
+    let what = loop {
+        let seen = usb::interfaces(Path::new("/sys"));
+        if let Some(s) = seen.iter().find(|s| s.driver.is_none()) {
+            break match usb::drop_links(&s.hci) {
+                None => format!("{}: the adapter did not answer", s.name),
+                Some(up) if up.is_empty() => format!("{}: no links", s.name),
+                Some(up) => format!(
+                    "{}: ended {}",
+                    s.name,
+                    up.iter().map(|h| format!("{h:#05x}")).collect::<Vec<_>>().join(", ")
+                ),
+            };
+        }
+        if let Some(s) = seen.first() {
+            break format!("{} already has {}", s.name, s.driver.as_deref().unwrap_or("?"));
+        }
+        if t.elapsed() > Duration::from_secs(10) {
+            break format!("no USB Bluetooth interface after 10 s; USB devices: {}", usb::ids(Path::new("/sys")));
+        }
+        sleep(Duration::from_millis(250));
     };
     if let Ok(mut b) = BEFORE.lock() {
         *b = format!("before the driver: {what} ({:.1} s)", t.elapsed().as_secs_f32());
