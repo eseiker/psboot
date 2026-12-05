@@ -1,0 +1,200 @@
+//! The adapter over usbfs, before its driver has it: the links that whatever ran before left on the chip.
+use std::fs::{self, File, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const USBDEVFS_CONTROL: libc::Ioctl = 0xc018_5500;
+const USBDEVFS_BULK: libc::Ioctl = 0xc018_5502;
+const USBDEVFS_CLAIMINTERFACE: libc::Ioctl = 0x8004_550f;
+const USBDEVFS_RELEASEINTERFACE: libc::Ioctl = 0x8004_5510;
+
+#[repr(C)]
+struct Ctrl {
+    request_type: u8,
+    request: u8,
+    value: u16,
+    index: u16,
+    length: u16,
+    timeout: u32,
+    data: *mut libc::c_void,
+}
+
+#[repr(C)]
+struct Bulk {
+    ep: u32,
+    len: u32,
+    timeout: u32,
+    data: *mut libc::c_void,
+}
+
+/// An HCI interface of a USB adapter: its device node, interface number and event (interrupt IN) endpoint.
+#[derive(Debug, PartialEq)]
+pub struct Hci {
+    pub node: PathBuf,
+    pub iface: u8,
+    pub events: u8,
+}
+
+/// The HCI interfaces under `sys` (/sys) that no driver holds: class e0/01/01 with an interrupt IN endpoint.
+pub fn unbound(sys: &Path) -> Vec<Hci> {
+    let devices = sys.join("bus/usb/devices");
+    let read = |p: PathBuf| fs::read_to_string(p).unwrap_or_default().trim().to_string();
+    let mut found = vec![];
+    for i in fs::read_dir(&devices).into_iter().flatten().flatten() {
+        let name = i.file_name().to_string_lossy().into_owned();
+        let Some((dev, _)) = name.split_once(':') else { continue };
+        let class = ["bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol"].map(|f| read(i.path().join(f)));
+        let held = fs::symlink_metadata(i.path().join("driver")).is_ok();
+        if class != ["e0", "01", "01"] || held || read(i.path().join("bAlternateSetting")) != "0" {
+            continue;
+        }
+        let events = fs::read_dir(i.path()).into_iter().flatten().flatten().find_map(|e| {
+            let ep = e.path();
+            let addr = u8::from_str_radix(&read(ep.join("bEndpointAddress")), 16).ok()?;
+            (read(ep.join("type")) == "Interrupt" && addr & 0x80 != 0).then_some(addr)
+        });
+        let number = |f: &str| read(devices.join(dev).join(f)).parse::<u32>();
+        if let (Some(events), Ok(iface), Ok(bus), Ok(d)) = (
+            events,
+            u8::from_str_radix(&read(i.path().join("bInterfaceNumber")), 16),
+            number("busnum"),
+            number("devnum"),
+        ) {
+            found.push(Hci { node: PathBuf::from(format!("/dev/bus/usb/{bus:03}/{d:03}")), iface, events });
+        }
+    }
+    found.sort_by(|a, b| (&a.node, a.iface).cmp(&(&b.node, b.iface)));
+    found
+}
+
+struct Claimed<'a>(&'a File, u32);
+
+impl Drop for Claimed<'_> {
+    fn drop(&mut self) {
+        unsafe { libc::ioctl(self.0.as_raw_fd(), USBDEVFS_RELEASEINTERFACE, &self.1) };
+    }
+}
+
+fn command(f: &File, iface: u8, op: u16, params: &[u8]) -> bool {
+    let mut pkt = [&op.to_le_bytes()[..], &[params.len() as u8], params].concat();
+    let c = Ctrl {
+        request_type: 0x20, // class, to the device
+        request: 0,
+        value: 0,
+        index: iface as u16,
+        length: pkt.len() as u16,
+        timeout: 500,
+        data: pkt.as_mut_ptr().cast(),
+    };
+    unsafe { libc::ioctl(f.as_raw_fd(), USBDEVFS_CONTROL, &c) >= 0 }
+}
+
+/// The next event packet, waiting up to `ms`.
+fn event(f: &File, ep: u8, ms: u32) -> Option<Vec<u8>> {
+    let mut b = vec![0u8; 64];
+    let r = Bulk { ep: ep as u32, len: b.len() as u32, timeout: ms, data: b.as_mut_ptr().cast() };
+    let n = unsafe { libc::ioctl(f.as_raw_fd(), USBDEVFS_BULK, &r) };
+    (n >= 0).then(|| {
+        b.truncate(n as usize);
+        b
+    })
+}
+
+/// The Command Status of HCI Disconnect in `p`, if that is what it is.
+fn disconnect_status(p: &[u8]) -> Option<u8> {
+    match p {
+        [0x0f, 4, status, _, 0x06, 0x04, ..] => Some(*status),
+        _ => None,
+    }
+}
+
+/// Ends, with HCI Disconnect, the links that something before left on `hci`'s chip: a PS5 woken by a pad's PS
+/// button boots Linux with that pad's link up, and the driver's reset ends it without telling the pad, which then
+/// ignores its PS button until the link times out. The pad hears "remote user terminated" now. Which handles are
+/// in use is not known: each is tried, and the chip's Command Status says. Returns the handles that were up, or
+/// None when the chip does not answer.
+pub fn drop_links(hci: &Hci) -> Option<Vec<u16>> {
+    let f = OpenOptions::new().read(true).write(true).open(&hci.node).ok()?;
+    let iface = hci.iface as u32;
+    if unsafe { libc::ioctl(f.as_raw_fd(), USBDEVFS_CLAIMINTERFACE, &iface) } < 0 {
+        return None;
+    }
+    let _claimed = Claimed(&f, iface);
+    // What the chip had queued for whatever ran before.
+    for _ in 0..64 {
+        if event(&f, hci.events, 20).is_none() {
+            break;
+        }
+    }
+    let mut up = vec![];
+    for handle in 0..=0x0effu16 {
+        let [lo, hi] = handle.to_le_bytes();
+        if !command(&f, hci.iface, 0x0406, &[lo, hi, 0x13]) {
+            return (handle > 0).then_some(up);
+        }
+        let end = Instant::now() + Duration::from_millis(300);
+        let status = loop {
+            let left = end.saturating_duration_since(Instant::now()).as_millis() as u32;
+            match event(&f, hci.events, left.max(1)) {
+                Some(p) if disconnect_status(&p).is_some() => break disconnect_status(&p),
+                Some(_) if left > 0 => continue,
+                _ => break None,
+            }
+        };
+        match status {
+            Some(0) => up.push(handle),
+            Some(_) => {}
+            // No answer: a chip that is not running, or one that stopped answering.
+            None => return (handle > 0).then_some(up),
+        }
+    }
+    Some(up)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unbound() {
+        let sys = std::env::temp_dir().join(format!("psboot-bt-usb-{}", std::process::id()));
+        let devices = sys.join("bus/usb/devices");
+        let add = |name: &str, files: &[(&str, &str)]| {
+            fs::create_dir_all(devices.join(name)).unwrap();
+            files.iter().for_each(|(f, v)| fs::write(devices.join(name).join(f), format!("{v}\n")).unwrap());
+        };
+        let hci = |n: &'static str| {
+            [
+                ("bInterfaceClass", "e0"),
+                ("bInterfaceSubClass", "01"),
+                ("bInterfaceProtocol", "01"),
+                ("bAlternateSetting", " 0"),
+                ("bInterfaceNumber", n),
+            ]
+        };
+        add("1-4", &[("busnum", "1"), ("devnum", "5")]);
+        add("1-4:1.0", &hci("00"));
+        add("1-4:1.0/ep_81", &[("bEndpointAddress", "81"), ("type", "Interrupt")]);
+        add("1-4:1.0/ep_02", &[("bEndpointAddress", "02"), ("type", "Bulk")]);
+        // Isochronous, for audio: no interrupt endpoint.
+        add("1-4:1.1", &hci("01"));
+        add("1-4:1.1/ep_83", &[("bEndpointAddress", "83"), ("type", "Isoc")]);
+        // Held by a driver.
+        add("2-1", &[("busnum", "2"), ("devnum", "2")]);
+        add("2-1:1.0", &hci("00"));
+        add("2-1:1.0/ep_81", &[("bEndpointAddress", "81"), ("type", "Interrupt")]);
+        std::os::unix::fs::symlink("../../drivers/btusb", devices.join("2-1:1.0/driver")).unwrap();
+        let found = super::unbound(&sys);
+        fs::remove_dir_all(&sys).unwrap();
+        assert_eq!(found, [Hci { node: "/dev/bus/usb/001/005".into(), iface: 0, events: 0x81 }]);
+    }
+
+    #[test]
+    fn status() {
+        assert_eq!(disconnect_status(&[0x0f, 4, 0x02, 1, 0x06, 0x04]), Some(2));
+        assert_eq!(disconnect_status(&[0x0f, 4, 0x00, 1, 0x06, 0x04]), Some(0));
+        assert_eq!(disconnect_status(&[0x0f, 4, 0x00, 1, 0x05, 0x04]), None);
+        assert_eq!(disconnect_status(&[0x05, 4, 0, 1, 0, 0x13]), None);
+    }
+}

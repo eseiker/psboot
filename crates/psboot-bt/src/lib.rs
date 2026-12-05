@@ -9,6 +9,7 @@ mod kmsg;
 mod sdp;
 mod sock;
 mod trace;
+mod usb;
 
 pub use keys::{Key, hex, show};
 pub use kmsg::Kmsg;
@@ -64,8 +65,10 @@ fn fail(s: String) {
 /// `load` loads the adapter's driver; it returns the modules that failed.
 pub fn start<F: Fn() -> Vec<String> + Send + Copy + 'static>(keys: Vec<Key>, load: F) {
     *PEERS.lock().unwrap() = keys.iter().map(|k| (k.peer, k.name.clone())).collect();
-    set("loading the driver".into());
     thread::spawn(move || {
+        set("ending links left on the adapter".into());
+        drop_links();
+        set("loading the driver".into());
         let failed = load();
         if !failed.is_empty() {
             fail(format!("could not load {}", failed.join(", ")));
@@ -74,6 +77,29 @@ pub fn start<F: Fn() -> Vec<String> + Send + Copy + 'static>(keys: Vec<Key>, loa
             fail(format!("{e}"));
         }
     });
+}
+
+/// What was on the adapter before its driver came, for the menu.
+static BEFORE: Mutex<String> = Mutex::new(String::new());
+
+pub fn before() -> String {
+    BEFORE.lock().map(|s| s.clone()).unwrap_or_default()
+}
+
+/// Ends the links that what ran before left on an adapter that no driver has yet ([`usb::drop_links`]).
+fn drop_links() {
+    let t = Instant::now();
+    let what = match usb::unbound(Path::new("/sys")).first() {
+        None => "no adapter without its driver".to_string(),
+        Some(h) => match usb::drop_links(h) {
+            None => "the adapter did not answer".into(),
+            Some(up) if up.is_empty() => "no links".into(),
+            Some(up) => format!("ended {}", up.iter().map(|h| format!("{h:#05x}")).collect::<Vec<_>>().join(", ")),
+        },
+    };
+    if let Ok(mut b) = BEFORE.lock() {
+        *b = format!("before the driver: {what} ({:.1} s)", t.elapsed().as_secs_f32());
+    }
 }
 
 /// How many pads have pairings.

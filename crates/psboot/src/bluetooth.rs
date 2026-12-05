@@ -32,9 +32,11 @@ impl Bluetooth {
         let Some(k) = k.as_mut() else { return vec![] };
         k.read();
         let (status, failed) = (bt::status(), bt::failed());
+        let before = bt::before();
         (!status.is_empty())
             .then(|| format!("Bluetooth: {status}"))
             .into_iter()
+            .chain((!before.is_empty()).then_some(before))
             .chain(k.1.iter().filter(|_| failed).cloned())
             .chain(bt::trace())
             .collect()
