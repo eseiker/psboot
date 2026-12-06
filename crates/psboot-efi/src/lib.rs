@@ -327,15 +327,46 @@ fn saved_vars(b: &[u8]) -> Vec<(String, Vec<u8>)> {
     const AUTH: u32 = 0x10 | 0x20;
     let mut out = vec![];
     for v in vars(b) {
-        let name = String::from_utf16_lossy(&v.name);
+        let (name, guid) = (String::from_utf16_lossy(&v.name), gpt::guid(&v.guid));
         // The name becomes a file's in efivarfs: not a path out of it.
-        if v.attr & NV != 0 && v.attr & RT != 0 && v.attr & AUTH == 0 && !name.contains(['/', '\0']) {
+        if v.attr & NV != 0
+            && v.attr & RT != 0
+            && v.attr & AUTH == 0
+            && !name.contains(['/', '\0'])
+            && !secure_boot_state(&name, &guid)
+        {
             let mut value = v.attr.to_le_bytes().to_vec();
             value.extend(v.data);
-            out.push((format!("{name}-{}", gpt::guid(&v.guid)), value));
+            out.push((format!("{name}-{guid}"), value));
         }
     }
     out
+}
+
+/// What decides what Secure Boot trusts, or reports its state: a file on a disk must not set it.
+fn secure_boot_state(name: &str, guid: &str) -> bool {
+    const GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+    const IMAGE_SECURITY_DATABASE: &str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f";
+    const SHIM: &str = "605dab50-e046-4300-abb6-3dd810dd8b23";
+    const GLOBAL_SECURITY: &[&str] = &[
+        "PK",
+        "KEK",
+        "SecureBoot",
+        "SetupMode",
+        "AuditMode",
+        "DeployedMode",
+        "VendorKeys",
+        "SignatureSupport",
+        "OsIndicationsSupported",
+        "PKDefault",
+        "KEKDefault",
+        "dbDefault",
+        "dbxDefault",
+        "dbtDefault",
+        "dbrDefault",
+    ];
+    let guid = guid.to_ascii_lowercase();
+    guid == IMAGE_SECURITY_DATABASE || guid == SHIM || (guid == GLOBAL && GLOBAL_SECURITY.contains(&name))
 }
 
 /// `cmdline` with `seen`/init as its init=, the entry's own init= kept as
@@ -523,6 +554,28 @@ mod tests {
             ["Boot0000-7aacc324-7fc3-47f2-921e-440ec670fa9e", "BootOrder-7aacc324-7fc3-47f2-921e-440ec670fa9e"]
         );
         assert_eq!(got[0].1, b"\x07\0\0\0entry");
+    }
+
+    #[test]
+    fn no_secure_boot_state_from_a_disk() {
+        let global = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+        let mut b = vec![];
+        for (name, guid) in [
+            ("PK", global),
+            ("KEK", global),
+            ("SecureBoot", global),
+            ("SetupMode", global),
+            ("db", "d719b2cb-3d3a-4596-a3bc-dad00e67656f"),
+            ("dbx", "D719B2CB-3D3A-4596-A3BC-DAD00E67656F"),
+            ("MokListRT", "605dab50-e046-4300-abb6-3dd810dd8b23"),
+            ("SbatLevel", "605dab50-e046-4300-abb6-3dd810dd8b23"),
+            ("BootOrder", global),
+            ("LoaderEntryDefault", LOADER),
+        ] {
+            b = with_var(&b, name, guid, NV_BS_RT, Some(b"x"));
+        }
+        let names: Vec<_> = saved_vars(&b).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, [format!("BootOrder-{global}"), efivar::loader("LoaderEntryDefault")]);
     }
 
     #[test]
