@@ -57,10 +57,10 @@ type Attach = unsafe extern "system" fn(Handle, *mut c_void, u32, u32, *const u3
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "C" {
     pub fn __chkstk();
-    pub fn memcpy(d: *mut u8, s: *const u8, n: usize) -> *mut u8;
-    pub fn memmove(d: *mut u8, s: *const u8, n: usize) -> *mut u8;
-    pub fn memset(d: *mut u8, c: i32, n: usize) -> *mut u8;
-    pub fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
+    pub fn memcpy(d: *mut c_void, s: *const c_void, n: usize) -> *mut c_void;
+    pub fn memmove(d: *mut c_void, s: *const c_void, n: usize) -> *mut c_void;
+    pub fn memset(d: *mut c_void, c: i32, n: usize) -> *mut c_void;
+    pub fn memcmp(a: *const c_void, b: *const c_void, n: usize) -> i32;
 }
 
 const MAGIC: &[u8; 8] = b"PSBOOTPE";
