@@ -1,6 +1,7 @@
 //! A line being typed with GRUB's (and readline's) keys, apart from where the keys come from and where it is
 //! drawn; with history, Tab completion and a terminal's window on a long line.
 use crate::evdev::*;
+use crate::keymap;
 
 /// A key of a text field.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -56,9 +57,19 @@ fn ctrl(c: char) -> Option<Key> {
     })
 }
 
+/// The modifiers held, and Caps Lock.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Mods {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub altgr: bool,
+    pub caps: bool,
+}
+
 /// A keyboard's key, by Linux's code for it, with the modifiers held.
-pub fn keyboard(code: u16, shift: bool, ctrl_held: bool, alt: bool) -> Option<Key> {
-    let word = ctrl_held || alt;
+pub fn keyboard(code: u16, m: Mods) -> Option<Key> {
+    let (alt, word) = (m.alt, m.ctrl || m.alt);
     Some(match code {
         KEY_ESC => Key::Esc,
         KEY_BACKSPACE if alt => Key::KillWord,
@@ -78,8 +89,8 @@ pub fn keyboard(code: u16, shift: bool, ctrl_held: bool, alt: bool) -> Option<Ke
         KEY_DOWN => Key::Down,
         KEY_PAGEDOWN => Key::PageDown,
         KEY_DELETE => Key::Delete,
-        _ if ctrl_held => return ctrl(crate::input::typed(code, false)?),
-        _ => match (alt, crate::input::typed(code, shift)?) {
+        _ if m.ctrl => return ctrl(keymap::typed(code, false, false, false)?),
+        _ => match (alt, keymap::typed(code, m.shift, m.altgr, m.caps)?) {
             (false, c) => Key::Char(c),
             (true, 'b') => Key::WordLeft,
             (true, 'f') => Key::WordRight,
@@ -508,6 +519,7 @@ mod tests {
 
     #[test]
     fn keyboard_keys() {
+        let keyboard = |code, shift, ctrl, alt| keyboard(code, Mods { shift, ctrl, alt, ..Default::default() });
         let plain = |code| keyboard(code, false, false, false);
         let with_ctrl = |code| keyboard(code, false, true, false);
         assert_eq!((plain(30), keyboard(30, true, false, false)), (Some(Key::Char('a')), Some(Key::Char('A'))));
@@ -554,6 +566,12 @@ mod tests {
         );
         // Shift, and a key that types nothing.
         assert_eq!((plain(42), plain(58)), (None, None));
+        // Caps Lock and Shift.
+        let caps = |code, shift| super::keyboard(code, Mods { shift, caps: true, ..Default::default() });
+        assert_eq!(
+            (caps(30, false), caps(30, true), caps(2, false)),
+            (Some(Key::Char('A')), Some(Key::Char('a')), Some(Key::Char('1')))
+        );
     }
 
     #[test]

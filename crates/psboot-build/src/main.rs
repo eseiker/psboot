@@ -621,6 +621,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn keymaps() {
+        let all = sets().unwrap();
+        let keymap = all.iter().find(|s| s.name == "keymap").unwrap();
+        assert_eq!(keymap.files.len(), 6);
+        for (to, _, b) in &keymap.files {
+            let name = to.strip_prefix("usr/share/psboot/keymaps/").unwrap();
+            assert!(psboot_ui::keymap::add(name, std::str::from_utf8(b).unwrap()), "{to}");
+        }
+    }
+
     /// What zstd, gzip and xz make of a module is the module again, as their -d has it.
     #[test]
     fn unpacks() {

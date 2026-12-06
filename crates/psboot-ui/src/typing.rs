@@ -2,11 +2,11 @@
 //! buttons and the keyboard on the screen; on the serial console from a terminal's keys.
 use crate::evdev::*;
 use crate::input::{self, Inputs, Raw, Term};
-use crate::line::{self, Decoder, History, Key, Line, Lines};
+use crate::line::{self, Decoder, History, Key, Line, Lines, Mods};
 use crate::osk::{Osk, Press};
 use crate::out::{OnScreen, Out, menu_tty, safe, size};
 use crate::pointer::{Act, Cursor};
-use crate::{CONSOLE, QUIET, look, pad, quiet, serial};
+use crate::{CONSOLE, QUIET, keymap, look, pad, quiet, serial};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Write};
@@ -28,9 +28,7 @@ struct Keys {
     inputs: Inputs,
     cur: Cursor,
     osk: Osk,
-    shift: bool,
-    ctrl: bool,
-    alt: bool,
+    mods: Mods,
     /// Whether the keyboard on the screen is of use: a pad or a pointer did something, and no keyboard typed
     /// since. A screen with room for it shows it whatever this says.
     shown: bool,
@@ -39,15 +37,7 @@ struct Keys {
 impl Keys {
     /// `term`: the serial console's keys too.
     fn new(out: &Out, term: Option<Term>) -> Keys {
-        Keys {
-            inputs: Inputs::new(term),
-            cur: out.cursor(),
-            osk: Osk::default(),
-            shift: false,
-            ctrl: false,
-            alt: false,
-            shown: false,
-        }
+        Keys { inputs: Inputs::new(term), cur: out.cursor(), osk: Osk::default(), mods: Mods::default(), shown: false }
     }
 
     /// Waits a little for keys; with them, whether the picture is another without one: the pointer moved, the
@@ -74,9 +64,11 @@ impl Keys {
         for (kind, code, v) in events {
             self.shown |= v != 0 && pad::stray(kind, code);
             match (kind, code, v) {
-                (EV_KEY, KEY_LEFTSHIFT | KEY_RIGHTSHIFT, _) => self.shift = v != 0,
-                (EV_KEY, KEY_LEFTCTRL | KEY_RIGHTCTRL, _) => self.ctrl = v != 0,
-                (EV_KEY, KEY_LEFTALT | KEY_RIGHTALT, _) => self.alt = v != 0,
+                (EV_KEY, KEY_LEFTSHIFT | KEY_RIGHTSHIFT, _) => self.mods.shift = v != 0,
+                (EV_KEY, KEY_LEFTCTRL | KEY_RIGHTCTRL, _) => self.mods.ctrl = v != 0,
+                (EV_KEY, KEY_RIGHTALT, _) if keymap::altgr() => self.mods.altgr = v != 0,
+                (EV_KEY, KEY_LEFTALT | KEY_RIGHTALT, _) => self.mods.alt = v != 0,
+                (EV_KEY, KEY_CAPSLOCK, 1) => self.mods.caps = !self.mods.caps,
                 (EV_KEY, c, _) if BTN_MOUSE.contains(&c) => {}
                 (EV_KEY, _, 0) => {}
                 (EV_KEY, KEY_BACK | pad::EAST, _) => keys.push(Key::Esc),
@@ -91,7 +83,7 @@ impl Keys {
                     self.osk.shift = !self.osk.shift;
                     dirty = true;
                 }
-                (EV_KEY, c, _) if let Some(k) = line::keyboard(c, self.shift, self.ctrl, self.alt) => {
+                (EV_KEY, c, _) if let Some(k) = line::keyboard(c, self.mods) => {
                     self.shown = false;
                     keys.push(k);
                 }

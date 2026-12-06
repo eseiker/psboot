@@ -15,6 +15,7 @@ mod fb;
 mod gfx;
 mod icons;
 mod input;
+pub mod keymap;
 mod kms;
 mod line;
 mod look;

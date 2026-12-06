@@ -61,6 +61,7 @@ so loader.conf's `timeout` does not shorten it; give psboot-build `psboot.menu=<
 | `psboot.theme=` | `themes/<name>/theme.toml` in its directory (`themes/` here has two) |
 | `psboot.ui=` | `text` or `kms` |
 | `psboot.rotate=` | `0`, `90`, `180` or `270`: the menu turned clockwise |
+| `psboot.keymap=` | keyboard layout: `us` (default); `de`, `fr`, `gb`, `es`, `it`, `dvorak` from the `keymap` plugin |
 | `psboot.url=` | a list of BLS entry files for network boot (without it, PXE) |
 | `psboot.handoff=vsock:<port>` | a host boots the entry (psboot in a browser) |
 | `psboot.uefi=0` | boot without U-Boot's UEFI |
@@ -74,6 +75,7 @@ code (`crates/psboot-plugin`); under Secure Boot programs and code only when sig
 - `bt`: Bluetooth game pads
 - `pad`: game pads' drivers and button profiles (`pads/<name>` in its directory adds one); a pad no profile fits goes
   by place with an Xbox pad's names, and a pad's left stick works as its d-pad
+- `keymap`: keyboard layouts for `psboot.keymap=`
 - `net`: network boot from `psboot.url=`, the DHCP boot file, or PXE
 - `wifi`: the same over Wi-Fi
 - `https`: `https://` URLs, checked against Mozilla's roots and `/etc/psboot/certs/*.pem`
@@ -95,6 +97,13 @@ Pairings and Wi-Fi networks come only from `/psboot/connection.json` in its init
  "devices": [{"peer": "A0:5A:5E:01:02:03", "name": "Wireless Controller", "type": 4, "key": "<32 hex digits>"}],
  "networks": [{"ssid": "Home", "psk": "correct horse"}]}
 ```
+
+A keymap, `/usr/share/psboot/keymaps/<name>` from the initramfs or a plugin (never a disk's other files), has a line
+for each key that types: its evdev name without `KEY_` (`Q`, `1`, `MINUS`, `102ND`) or code, then what it types
+plain, with Shift, with AltGr (Right Alt) and with both: a character, `U+<hex>` (`U+002D` for `-`), or `-` for
+nothing. `#` starts a comment line. Caps Lock is Shift on the keys whose Shift types their character in capitals.
+There are no dead keys: such a key types its accent at once, without waiting for the next key. The keyboard on the
+screen stays US.
 
 ## Without UEFI, in a browser
 

@@ -1,7 +1,7 @@
 //! Input for the menu: event devices and the serial console's keys.
 use crate::evdev::{self, *};
 use crate::pointer::{self, Act, Cursor};
-use crate::{CONSOLE, POWER, line, osk, pad};
+use crate::{CONSOLE, POWER, keymap, line, pad};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -43,24 +43,18 @@ pub(crate) fn key(kind: u16, code: u16, value: i32) -> Option<Key> {
             KEY_HOME | KEY_PAGEUP => Key::First,
             KEY_END | KEY_PAGEDOWN => Key::Last,
             KEY_ENTER | KEY_KPENTER | pad::SOUTH | pad::START => Key::Boot,
-            KEY_C | pad::WEST => Key::Shell,
-            KEY_E | pad::NORTH => Key::Edit,
+            pad::WEST => Key::Shell,
+            pad::NORTH => Key::Edit,
             KEY_ESC | KEY_BACK | pad::EAST => Key::Back,
-            _ => Key::Other,
+            // Where the keymap has them.
+            _ => match keymap::typed(code, false, false, false) {
+                Some('c') => Key::Shell,
+                Some('e') => Key::Edit,
+                _ => Key::Other,
+            },
         }),
         _ => None,
     }
-}
-
-/// What a key types on a US keyboard.
-pub(crate) fn typed(code: u16, shift: bool) -> Option<char> {
-    if code == KEY_SPACE {
-        return Some(' ');
-    }
-    [KEY_1, KEY_Q, KEY_A, KEY_BACKSLASH].into_iter().zip(osk::ROWS).find_map(|(first, (plain, shifted))| {
-        let i = usize::from(code.checked_sub(first)?);
-        (if shift { shifted } else { plain }).chars().nth(i)
-    })
 }
 
 struct Dev {
@@ -144,6 +138,7 @@ pub(crate) struct Inputs {
 
 impl Inputs {
     pub(crate) fn new(term: Option<Term>) -> Inputs {
+        keymap::load();
         Inputs { devs: vec![], term, profiles: pad::profiles() }
     }
 
@@ -247,13 +242,5 @@ mod tests {
             [Key::Down, Key::Up, Key::Right, Key::Boot, Key::Shell, Key::Edit, Key::Other, Key::Up, Key::First]
         );
         assert_eq!(d.flush().into_iter().map(term_key).collect::<Vec<_>>(), [Key::Back]);
-    }
-
-    #[test]
-    fn keymap() {
-        let t = |codes: &[(u16, bool)]| codes.iter().filter_map(|&(c, s)| typed(c, s)).collect::<String>();
-        assert_eq!(t(&[(25, false), (31, false), (48, false), (24, false), (24, false), (20, false)]), "psboot");
-        assert_eq!(t(&[(2, true), (57, false), (11, false), (43, false), (43, true), (53, true)]), "! 0\\|?");
-        assert_eq!(t(&[(1, false), (28, false), (58, false)]), "");
     }
 }
