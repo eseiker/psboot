@@ -32,7 +32,11 @@ if [ "$(cat "$SRC/.psboot-version" 2>/dev/null)" != "$V" ]; then
     rm -rf "$SRC" && mkdir -p "$SRC"
     url="https://cdn.kernel.org/pub/linux/kernel/v${V%%.*}.x"
     curl -sSfL "$url/linux-$V.tar.xz" -o "$SRC.tar.xz"
-    curl -sSfL "$url/sha256sums.asc" | grep " linux-$V.tar.xz$" | sed "s|linux-$V.tar.xz|$SRC.tar.xz|" | sha256sum -c --quiet
+    # kernel.org's checksum autosigner signs sha256sums.asc.
+    gpg -q --dearmor < "$HERE/kernel/kernel.org-autosigner.asc" > "$SRC.gpg"
+    curl -sSfL "$url/sha256sums.asc" | gpgv -q --keyring "$SRC.gpg" --output - | grep " linux-$V.tar.xz$" |
+        sed "s|linux-$V.tar.xz|$SRC.tar.xz|" | sha256sum -c --quiet
+    rm "$SRC.gpg"
     tar -xJf "$SRC.tar.xz" -C "$SRC" --strip-components=1
     rm "$SRC.tar.xz"
     echo "$V" > "$SRC/.psboot-version"
