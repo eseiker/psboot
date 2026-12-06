@@ -83,6 +83,7 @@ label.
 | `psboot.rotate=` | `90`, `180` or `270`: the menu turned clockwise, for a panel on its side the kernel does not know; `0` for none |
 | `psboot.url=` | the list of entries for network boot (without it, PXE) |
 | `psboot.uefi=0` | boot without U-Boot's UEFI (below) |
+| `psboot.quiet=1` | its messages only in the kernel's log until the menu, so a firmware's boot logo stays; on the kernel command line only |
 
 Firmware comes from an OS on the disks: psboot points the kernel at the
 first `(usr/)lib/firmware` it finds.

@@ -69,12 +69,11 @@ macro_rules! log {
 
 static LOUD: AtomicBool = AtomicBool::new(false);
 
-/// A line of [`log!`]: on the console, or with `quiet` on the kernel's command line only in the kernel's log
-/// (a boot logo stays) until [`loud`].
+/// A line of [`log!`]: on the console, or with psboot.quiet=1 on the kernel's command line only in the kernel's
+/// log (a boot logo stays) until [`loud`]. Not psboot/config's: reading it logs.
 pub fn say(line: &str) {
-    let quiet = || kernel_cmdline().split_whitespace().any(|w| w == "quiet");
     if !LOUD.load(Ordering::Relaxed)
-        && quiet()
+        && option_in(&kernel_cmdline(), "quiet").as_deref().and_then(boolean) == Some(true)
         && let Ok(mut k) = fs::OpenOptions::new().write(true).open("/dev/kmsg")
     {
         use std::io::Write;
