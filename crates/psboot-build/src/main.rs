@@ -6,7 +6,7 @@
 //! so psboot loads them once a plugin is unpacked.
 //!
 //! Usage: psboot-build <psboot, static> <tree with (usr/)lib/modules/<kver>> <out> [<kernel arguments>]
-//! ARCH=x86_64|aarch64 (default: this machine's); BUSYBOX=<static busybox>; WITH=<features in the
+//! ARCH=x86_64|aarch64 (default: this machine's); KVER=<the kernel, when the tree has several>; BUSYBOX=<static busybox>; WITH=<features in the
 //! initramfs, comma-separated>; NAME=<the initrd's and UKI's name, psboot-<arch> by default>; FIRMWARE=1: the features' firmware from the tree's (usr/)lib/firmware,
 //! else psboot reads it from the disk; UKIFY_ARGS: more ukify arguments (signing); STUB=<stub/'s psboot-stub.efi> for the UKI
 //! in place of systemd-stub (it takes the initrd a loader gives too), without ukify unless signing; WPA_SUPPLICANT=<static
@@ -184,8 +184,14 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
         .map(|d| tree.join(d))
         .find(|d| d.is_dir())
         .ok_or("no (usr/)lib/modules in the tree")?;
-    let kdir = fs::read_dir(&mods_root).map_err(|e| e.to_string())?.flatten().next().ok_or("no kernel")?.path();
-    let kver = kdir.file_name().unwrap().to_string_lossy().into_owned();
+    let kver = match env("KVER") {
+        k if !k.is_empty() => k,
+        _ => only_kernel(&mods_root)?,
+    };
+    let kdir = mods_root.join(&kver);
+    if !kdir.is_dir() {
+        return Err(format!("{}: no such kernel", kdir.display()));
+    }
     let out = Path::new(out);
     fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let with: Vec<String> = env("WITH").split(',').filter(|s| !s.is_empty()).map(String::from).collect();
@@ -225,6 +231,24 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
 
     let pe = kernel(&arch, tree, &kdir, &kver, out)?;
     uki(efi, &kver, &pe, &initrd, cmdline, &ukify_args, &out.join(format!("{name}.efi")))
+}
+
+/// The one kernel under `mods_root`; with several, KVER= has to name one.
+fn only_kernel(mods_root: &Path) -> Result<String> {
+    let at = |e: io::Error| format!("{}: {e}", mods_root.display());
+    let mut kvers = vec![];
+    for e in fs::read_dir(mods_root).map_err(at)? {
+        let e = e.map_err(at)?;
+        if e.path().is_dir() {
+            kvers.push(e.file_name().to_string_lossy().into_owned());
+        }
+    }
+    kvers.sort();
+    match &kvers[..] {
+        [k] => Ok(k.clone()),
+        [] => Err(format!("{}: no kernel", mods_root.display())),
+        _ => Err(format!("{}: kernels {}; KVER= names one", mods_root.display(), kvers.join(", "))),
+    }
 }
 
 /// The base's modules (None) and each feature's, with the ones modules.dep (`dep`) says they need.
@@ -625,6 +649,18 @@ mod tests {
             (vec!["a/b".to_string()], vec!["m".to_string()], vec![("V".into(), "usr/sbin/v".into())])
         );
         assert!(Set::parse("x", "dir\n").is_err() && Set::parse("x", "file a b\n").is_err());
+    }
+
+    #[test]
+    fn one_kernel_or_kver() {
+        let dir = scratch().unwrap();
+        assert!(only_kernel(&dir).is_err());
+        fs::create_dir(dir.join("6.1.0")).unwrap();
+        fs::write(dir.join("README"), "").unwrap();
+        assert_eq!(only_kernel(&dir).unwrap(), "6.1.0");
+        fs::create_dir(dir.join("6.2.0")).unwrap();
+        assert!(only_kernel(&dir).unwrap_err().contains("6.1.0, 6.2.0"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
