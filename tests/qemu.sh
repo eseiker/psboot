@@ -733,6 +733,31 @@ if [ "$ARCH" != aarch64 ] && group menu; then
         WRITTEN="$W/written.iso" KEYS=end,left,ret STEPS="psboot: Advanced:down,ret;psboot: ISO images:down,ret;psboot: PSBOOT_DD:ret;psboot: Kernel arguments for Live from disk?:ret" \
             run written "PSBOOT-QEMU-FINAL console=$CON psboot-test=written boot=casper" "psboot.root=LABEL=kroot"
     fi
+    # psboot.quiet=1: its lines only in the kernel's log, each one record there (ignore_loglevel has them here).
+    run quiet "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.entry=test psboot.quiet=1 ignore_loglevel"
+    grep -aqE "^\[ *[0-9]+\.[0-9]+\] psboot: booting " "$OUT/quiet.log" && ! grep -aq "^psboot: " "$OUT/quiet.log" ||
+        { echo "quiet: psboot's lines are not each a record of the kernel's log"; grep -a "psboot" "$OUT/quiet.log" | head -30; exit 1; }
+    # psboot-build for another's initramfs (a stage-1): no kernel, a tree without modules, a set's own /init in
+    # place of psboot's, its program 0755 however it was given, and only the plugin that is asked for.
+    mkdir -p "$W/sets/own/files" "$W/no-modules"
+    printf '%s\n' '#!/bin/busybox sh' '/bin/busybox --install -s /bin' 'mount -t proc proc /proc' 'mount -t sysfs sys /sys' \
+        'mount -t devtmpfs dev /dev' 'echo "PSBOOT-QEMU-INIT own $(stat -c %a /usr/sbin/psboot-test-tool)"' \
+        'exec /bin/psboot' > "$W/sets/own/files/init"
+    chmod 755 "$W/sets/own/files/init"
+    echo "bin PSBOOT_TEST_TOOL usr/sbin/psboot-test-tool" > "$W/sets/own/set"
+    echo tool > "$W/tool"
+    (
+        # Not the programs of the other sets, which would be plugins.
+        unset PSBOOT_FILES PSBOOT_HTTPS PSBOOT_BOOTC PSBOOT_LIVE PSBOOT_WINDOWS PSBOOT_WINPE UBOOT_SHIM WPA_SUPPLICANT KVER
+        SETS="$W/sets" WITH=own PLUGINS=keymap INITRD_ONLY=1 NAME=only BUSYBOX="$BUSYBOX" PSBOOT_TEST_TOOL="$W/tool" \
+            b "$PSBOOT" "$W/no-modules" "$W/only" > /dev/null
+    )
+    [ "$(ls "$W/only" | tr '\n' ' ')" = "only.initrd psboot-$ARCH-keymap.psb " ] &&
+        [ "$(zstd -dc "$W/only/only.initrd" | cpio -tv --quiet | grep -cE "^-rwxr-xr-x .* (init|usr/sbin/psboot-test-tool)\$")" = 2 ] ||
+        { echo "initrd-only: not an initramfs with the set's init and program, and the keymap plugin"; ls -l "$W/only"; exit 1; }
+    INITRD="$W/only/only.initrd" run initrd-only "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.entry=test"
+    told initrd-only "PSBOOT-QEMU-INIT own 755" ||
+        { echo "initrd-only: not the set's own /init"; grep -a "PSBOOT-QEMU-INIT" "$OUT/initrd-only.log"; exit 1; }
 fi
 if [ "$ARCH" != aarch64 ] && group misc && have "wifi, wifi-menu" HOSTAP; then
     # Wi-Fi: the entries, kernel and initrd from the access point's HTTP server, named by its DHCP's boot file.
