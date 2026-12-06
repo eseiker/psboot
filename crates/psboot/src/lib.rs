@@ -178,8 +178,17 @@ pub enum Place {
     Corner,
     /// Behind the power icon.
     Power,
-    /// In the Network menu, after its entries.
-    Network,
+    /// In a plugin's own menu ([`Submenu`]) of this id, after its entries.
+    Menu(&'static str),
+}
+
+/// A menu of a plugin's own, opened by its item last in Advanced: the entries of the roots it has
+/// [`Plugin::behind`] it, then the plugins' items for [`Place::Menu`] of its `id`. When the root to boot is
+/// behind it, the countdown is there.
+pub struct Submenu {
+    /// Its [`Place::Menu`]; the plugin files' place of that name too, if they have one.
+    pub id: &'static str,
+    pub item: ui::Item,
 }
 
 /// What picking an item brought.
@@ -267,13 +276,12 @@ pub trait Plugin: Sync {
         vec![]
     }
 
-    /// The Network item, last in Advanced, when it has a network. It opens a menu of the entries of the roots
-    /// that are [`Plugin::behind`] it, then the plugins' items for [`Place::Network`].
-    fn network(&self) -> Option<ui::Item> {
+    /// Its own menu, now: none, or none yet.
+    fn submenu(&self) -> Option<Submenu> {
         None
     }
 
-    /// Whether `root`'s entries are in the Network menu, not among the menu's own.
+    /// Whether `root`'s entries are in its [`Plugin::submenu`], not among the menu's own, while it has one.
     fn behind(&self, _root: &Root) -> bool {
         false
     }

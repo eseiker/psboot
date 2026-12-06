@@ -1,6 +1,6 @@
 //! Network boot: a wired link up by DHCP, then BLS entries listed at psboot.url= (or a DHCP boot file that is a
 //! URL), else PXELINUX's configuration by TFTP, its Linux entries made BLS entries.
-use crate::{Opts, Picked, Place, Plugin, Root, has_modules, load_modules, log, scratch, title, ui};
+use crate::{Opts, Picked, Place, Plugin, Root, Submenu, has_modules, load_modules, log, scratch, title, ui};
 use psboot_bootcfg::syslinux;
 use psboot_core::cpio;
 use psboot_core::disk;
@@ -19,6 +19,9 @@ const TYPED: &str = scratch::NET_TYPED;
 /// What psboot fetches itself; a plugin takes other URLs (https://).
 const HTTP: &str = "http://";
 const TFTP: &str = "tftp://";
+/// The Network menu, for its Other; the plugin files' items for their place `network` are in it too.
+const MENU_ID: &str = "network";
+const MENU: Place = Place::Menu(MENU_ID);
 /// The URLs the Network menu takes.
 const SCHEMES: [&str; 3] = ["https://", HTTP, TFTP];
 /// How long a link and an address, then the roots, are waited for when the network is asked for; and the roots
@@ -477,8 +480,8 @@ impl Plugin for Network {
         self.fetched(Duration::ZERO)
     }
 
-    /// With an address, or entries from before there was one.
-    fn network(&self) -> Option<ui::Item> {
+    /// The Network menu, last in Advanced: with an address, or entries from before there was one.
+    fn submenu(&self) -> Option<Submenu> {
         let from = {
             let s = self.0.lock().unwrap();
             s.base.clone().or(s.typed.clone().map(|t| t.0))
@@ -489,7 +492,7 @@ impl Plugin for Network {
             (None, None) => return None,
         };
         let look = Look::system("network", "Network", ui::accent::NETWORK);
-        Some(ui::Item { title: "Network".into(), root, look, ..Default::default() })
+        Some(Submenu { id: MENU_ID, item: ui::Item { title: "Network".into(), root, look, ..Default::default() } })
     }
 
     fn behind(&self, root: &Root) -> bool {
@@ -519,7 +522,7 @@ impl Plugin for Network {
     /// Its icon: with a cable in, or when there is no Wi-Fi to show instead;
     /// also when it was started without drivers of its own (built in, as in a browser).
     fn items(&self, place: Place) -> Vec<ui::Item> {
-        if place == Place::Network {
+        if place == MENU {
             let look = Look::system("network", "Other", ui::accent::NETWORK);
             return vec![ui::Item {
                 title: "Other…".into(),
@@ -557,7 +560,7 @@ impl Plugin for Network {
     }
 
     fn picked(&self, place: Place, _n: usize) -> Picked {
-        if place == Place::Network {
+        if place == MENU {
             return self.other();
         }
         let s = net::status();
@@ -604,7 +607,7 @@ mod tests {
         assert!(n.fetch(Path::new(DIR), &["../a".into()]).is_err());
         n.0.lock().unwrap().typed = Some(("http://10.0.2.2/list".into(), false, Pins::new()));
         assert!(n.untrusted(&root(TYPED), 0).unwrap().contains("from http://10.0.2.2:"));
-        assert_eq!(n.items(Place::Network).len(), 1);
+        assert_eq!(n.items(MENU).len(), 1);
         assert_eq!(uki_name("https://boot.example/a/fedora 43.efi?x=1"), "fedora43.efi");
         assert_eq!(uki_name("https://boot.example/"), "typed.efi");
         assert_eq!(uki_name("https://boot.example/.."), "typed.efi");
