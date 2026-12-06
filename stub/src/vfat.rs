@@ -8,6 +8,7 @@ use core::ffi::c_void;
 use core::ptr::null;
 use uefi_raw::Status;
 use uefi_raw::protocol::block::{BlockIoMedia, BlockIoProtocol, Lba};
+use uefi_raw::protocol::device_path::DeviceSubType;
 use uefi_raw::table::boot::BootServices;
 
 const S: u64 = 512;
@@ -145,7 +146,7 @@ pub unsafe fn start(bs: &'static BootServices, image: uefi_raw::Handle, v: &'sta
     let mut path = [0u8; 128];
     let len = f.path(first, &mut path);
     let path = core::str::from_utf8(&path[..len]).map_err(|_| bad)?;
-    unsafe { chain::run(bs, image, chain::path(bs, 1, path)?, Some(file)) }
+    unsafe { chain::run(bs, image, chain::path(bs, DeviceSubType::MEDIA_HARD_DRIVE, path)?, Some(file)) }
 }
 
 fn ok(s: Status) -> Result<(), Status> {

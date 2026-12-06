@@ -6,10 +6,10 @@
 //! and LoaderFirmwareType; and LoaderFeatures, which psboot's are, when this stub is the loader.
 use crate::addon::{PATH, Path, file_path};
 use crate::security::SHIM_LOCK;
-use crate::{rd, tpm};
+use crate::{devpath, tpm};
 use core::ffi::c_void;
 use core::ptr::null_mut;
-use uefi_raw::protocol::device_path::DevicePathProtocol;
+use uefi_raw::protocol::device_path::{DevicePathProtocol, DeviceSubType, DeviceType};
 use uefi_raw::protocol::loaded_image::LoadedImageProtocol;
 use uefi_raw::table::boot::BootServices;
 use uefi_raw::table::runtime::{RuntimeServices, VariableAttributes};
@@ -82,57 +82,46 @@ fn hex(bytes: &[u8], dashes: &[usize]) -> [u16; 37] {
 /// The partition on the device's path, as text: a GPT one's GUID, or (true) an MBR one's disk signature and
 /// number.
 unsafe fn partition(bs: &BootServices, li: &LoadedImageProtocol) -> Option<([u16; 37], bool)> {
-    unsafe {
-        // The hard drive node (media, 1): the partition's number at 4, its signature at 24, that one's kind at 41.
-        let dp = node(bs, li, 4, 1, 42)?;
-        let (n, g): (u32, [u8; 16]) = (rd(dp.add(4)), rd(dp.add(24)));
-        match *dp.add(41) {
-            2 => Some((
-                hex(&[3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15].map(|i| g[i]), &[4, 6, 8, 10]),
-                false,
-            )),
-            1 if g[..4] != [0; 4] && n < 256 => Some((hex(&[g[3], g[2], g[1], g[0], n as u8], &[4]), true)),
-            _ => None,
-        }
+    // The hard drive node: the partition's number at 0, its signature at 20, that one's kind at 37.
+    let hd = unsafe { node(bs, li, DeviceType::MEDIA, DeviceSubType::MEDIA_HARD_DRIVE) }?;
+    let hd = hd.get(..38)?;
+    let n = u32::from_le_bytes(hd[..4].try_into().ok()?);
+    let g = &hd[20..36];
+    match hd[37] {
+        2 => Some((hex(&[3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15].map(|i| g[i]), &[4, 6, 8, 10]), false)),
+        1 if g[..4] != [0; 4] && n < 256 => Some((hex(&[g[3], g[2], g[1], g[0], n as u8], &[4]), true)),
+        _ => None,
     }
 }
 
-/// The first node of `kind` and `sub`, `min` bytes long at least, on the path of the device the image came from.
-unsafe fn node(bs: &BootServices, li: &LoadedImageProtocol, kind: u8, sub: u8, min: u16) -> Option<*const u8> {
-    unsafe {
-        let mut dp: *mut c_void = null_mut();
-        if li.device_handle.is_null()
-            || (bs.handle_protocol)(li.device_handle, &DevicePathProtocol::GUID, &mut dp) != Status::SUCCESS
-        {
-            return None;
-        }
-        let mut dp = dp as *const u8;
-        while !(*dp == kind && *dp.add(1) == sub && rd::<u16>(dp.add(2)) >= min) {
-            let len = rd::<u16>(dp.add(2)) as usize;
-            if *dp == 0x7f || len < 4 {
-                return None;
-            }
-            dp = dp.add(len);
-        }
-        Some(dp)
+/// The data of the first node of `ty` and `sub` on the path of the device the image came from.
+unsafe fn node(
+    bs: &BootServices,
+    li: &LoadedImageProtocol,
+    ty: DeviceType,
+    sub: DeviceSubType,
+) -> Option<&'static [u8]> {
+    let mut dp: *mut c_void = null_mut();
+    if li.device_handle.is_null()
+        || unsafe { (bs.handle_protocol)(li.device_handle, &DevicePathProtocol::GUID, &mut dp) } != Status::SUCCESS
+    {
+        return None;
     }
+    devpath::nodes(unsafe { devpath::of(dp.cast()) }?).find(|n| n.is(ty, sub)).map(|n| n.data)
 }
 
-/// The URL it was loaded from over HTTP: the URI node (messaging, 24), as UCS-2 with its NUL in `out`. None
-/// when there is none, or it does not fit.
+/// The URL it was loaded from over HTTP: the URI node, as UCS-2 with its NUL in `out`. None when there is none, or
+/// it does not fit.
 unsafe fn url<'a>(bs: &BootServices, li: &LoadedImageProtocol, out: &'a mut [u16; 1024]) -> Option<&'a [u16]> {
-    unsafe {
-        let dp = node(bs, li, 3, 24, 5)?;
-        let len = rd::<u16>(dp.add(2)) as usize - 4;
-        if len >= out.len() {
-            return None;
-        }
-        for (i, o) in out.iter_mut().take(len).enumerate() {
-            *o = *dp.add(4 + i) as u16;
-        }
-        out[len] = 0;
-        Some(&out[..=len])
+    let uri = unsafe { node(bs, li, DeviceType::MESSAGING, DeviceSubType::MESSAGING_URI) }?;
+    if uri.is_empty() || uri.len() >= out.len() {
+        return None;
     }
+    for (o, &c) in out.iter_mut().zip(uri) {
+        *o = c as u16;
+    }
+    out[uri.len()] = 0;
+    Some(&out[..=uri.len()])
 }
 
 /// Sets `name` (with its NUL) to `value` for this boot; unless `always`, only when it is not set. Whether
@@ -293,7 +282,7 @@ pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtoc
         let Some((part, mbr)) = partition(bs, li) else { return loader };
         let part = &part[..=part.iter().position(|&c| c == 0).unwrap_or(36)];
         let mut image = Path { c: [0; PATH], n: 0 };
-        let image = file_path(li.file_path as *const u8, &mut image).then(|| &image.c[..=image.n]);
+        let image = file_path(li.file_path, &mut image).then(|| &image.c[..=image.n]);
         if mbr {
             set(rt, &b"StubDevicePartMBR\0".map(u16::from), part, true);
         } else {

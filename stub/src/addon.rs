@@ -4,10 +4,10 @@
 //! order. LoadImage checks them (under Secure Boot: the firmware's keys, or
 //! shim's). As there, one with a .linux (a UKI) or whose .uname is not this
 //! UKI's is left out.
-use crate::{loaded, pages, rd, section};
+use crate::{devpath, loaded, pages, rd, section};
 use core::ffi::c_void;
 use core::ptr::{self, null_mut};
-use uefi_raw::protocol::device_path::DevicePathProtocol;
+use uefi_raw::protocol::device_path::{DevicePathProtocol, DeviceSubType, DeviceType};
 use uefi_raw::protocol::file_system::{FileAttribute, FileMode, FileProtocolV1, SimpleFileSystemProtocol};
 use uefi_raw::protocol::loaded_image::LoadedImageProtocol;
 use uefi_raw::table::boot::BootServices;
@@ -53,29 +53,19 @@ pub fn ascii(s: &str) -> impl Iterator<Item = u16> + '_ {
 }
 
 /// The file path nodes of `dp`, joined.
-pub unsafe fn file_path(mut dp: *const u8, p: &mut Path) -> bool {
-    unsafe {
-        while !dp.is_null() && *dp != 0x7f {
-            let len = rd::<u16>(dp.add(2)) as usize;
-            if len < 4 {
-                return false;
-            }
-            if *dp == 4 && *dp.add(1) == 4 {
-                let s = (0..(len - 4) / 2).map(|i| rd::<u16>(dp.add(4 + 2 * i))).take_while(|&c| c != 0);
-                if (p.n == 0 || p.c[p.n - 1] != b'\\' as u16)
-                    && rd::<u16>(dp.add(4)) != b'\\' as u16
-                    && !p.push(ascii("\\"))
-                {
-                    return false;
-                }
-                if !p.push(s) {
-                    return false;
-                }
-            }
-            dp = dp.add(len);
+pub unsafe fn file_path(dp: *const DevicePathProtocol, p: &mut Path) -> bool {
+    let Some(path) = (unsafe { devpath::of(dp) }) else { return false };
+    for n in devpath::nodes(path).filter(|n| n.is(DeviceType::MEDIA, DeviceSubType::MEDIA_FILE_PATH)) {
+        let s = n.data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0);
+        let lead = s.clone().next() == Some(b'\\' as u16);
+        if (p.n == 0 || p.c[p.n - 1] != b'\\' as u16) && !lead && !p.push(ascii("\\")) {
+            return false;
         }
-        p.n > 0
+        if !p.push(s) {
+            return false;
+        }
     }
+    p.n > 0
 }
 
 /// The root directory of the file system the image `li` came from.
@@ -102,7 +92,7 @@ pub unsafe fn load(bs: &BootServices, image: Handle, li: &LoadedImageProtocol, s
         dir.push(ascii("\\loader\\addons"));
         from(bs, image, li.device_handle, root, &dir, sb, uname, &mut a);
         let mut dir = Path { c: [0; PATH], n: 0 };
-        if file_path(li.file_path as *const u8, &mut dir) && dir.push(ascii(".extra.d")) {
+        if file_path(li.file_path, &mut dir) && dir.push(ascii(".extra.d")) {
             from(bs, image, li.device_handle, root, &dir, sb, uname, &mut a);
         }
         let _ = ((*root).close)(root);
@@ -233,22 +223,11 @@ pub unsafe fn one(
         let data = data?;
         // Its device path: the device's, then the file's.
         let mut dp: *mut c_void = null_mut();
-        let mut dlen = 0;
-        if (bs.handle_protocol)(dev, &DevicePathProtocol::GUID, &mut dp) == Status::SUCCESS {
-            let d = dp as *const u8;
-            while *d.add(dlen) != 0x7f {
-                dlen += rd::<u16>(d.add(dlen + 2)) as usize;
-            }
-        }
-        let node = 4 + 2 * (p.n + 1);
-        let path = pages(bs, dlen + node + 4).ok()?;
-        ptr::copy_nonoverlapping(dp as *const u8, path, dlen);
-        let w = path.add(dlen);
-        *w = 4;
-        *w.add(1) = 4;
-        ptr::write_unaligned(w.add(2) as *mut u16, node as u16);
-        ptr::copy_nonoverlapping(p.c.as_ptr() as *const u8, w.add(4), 2 * (p.n + 1));
-        ptr::copy_nonoverlapping([0x7f, 0xff, 4, 0].as_ptr(), w.add(node), 4);
-        crate::load(bs, image, path as *const DevicePathProtocol, data, sb, false).ok()
+        let device = match (bs.handle_protocol)(dev, &DevicePathProtocol::GUID, &mut dp) {
+            Status::SUCCESS => devpath::of(dp.cast()).unwrap_or_default(),
+            _ => &[],
+        };
+        let path = devpath::with_file(bs, device, p.c[..p.n].iter().copied()).ok()?;
+        crate::load(bs, image, path, data, sb, false).ok()
     }
 }

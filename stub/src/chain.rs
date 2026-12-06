@@ -3,11 +3,12 @@
 //! file's extents on its partition, and the firmware finds its El Torito EFI image; the file psboot named in it (the
 //! CD's own EFI/BOOT/BOOT<arch>.EFI) starts with that as its device, else the El Torito image's. Version 2 names
 //! files a FAT disk is made of (vfat.rs). Taken once.
+use crate::devpath::{self, Node};
 use crate::{ok, pages, rd};
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use uefi_raw::protocol::block::{BlockIoMedia, BlockIoProtocol, Lba};
-use uefi_raw::protocol::device_path::DevicePathProtocol;
+use uefi_raw::protocol::device_path::{DevicePathProtocol, DeviceSubType, DeviceType};
 use uefi_raw::table::boot::{BootServices, InterfaceType, MemoryType};
 use uefi_raw::table::runtime::VariableAttributes;
 use uefi_raw::table::system::SystemTable;
@@ -252,7 +253,7 @@ unsafe fn cd(bs: &'static BootServices, image: Handle, v: &'static [u8]) -> Resu
         } else {
             None
         };
-        run(bs, image, path(bs, 2, FILE)?, buf)
+        run(bs, image, path(bs, DeviceSubType::MEDIA_CD_ROM, FILE)?, buf)
     }
 }
 
@@ -298,21 +299,6 @@ unsafe fn connect_all(bs: &BootServices) {
     }
 }
 
-/// The nodes of a device path, without its end.
-unsafe fn nodes(p: *const u8) -> &'static [u8] {
-    let mut n = 0;
-    unsafe {
-        while *p.add(n) != 0x7f {
-            let len = rd::<u16>(p.add(n + 2)) as usize;
-            if len < 4 {
-                break;
-            }
-            n += len;
-        }
-        core::slice::from_raw_parts(p, n)
-    }
-}
-
 /// The handles with `proto`, and their device paths' nodes.
 unsafe fn handles(bs: &BootServices, proto: &Guid) -> impl Iterator<Item = (Handle, &'static [u8])> {
     let (mut n, mut list): (usize, *mut Handle) = (0, null_mut());
@@ -322,38 +308,31 @@ unsafe fn handles(bs: &BootServices, proto: &Guid) -> impl Iterator<Item = (Hand
     (0..n).filter_map(move |i| unsafe {
         let h = *list.add(i);
         let mut dp: *mut c_void = null_mut();
-        ((bs.handle_protocol)(h, &DevicePathProtocol::GUID, &mut dp) == Status::SUCCESS)
-            .then(|| (h, nodes(dp as *const u8)))
+        ok((bs.handle_protocol)(h, &DevicePathProtocol::GUID, &mut dp)).ok()?;
+        Some((h, devpath::of(dp.cast())?))
     })
 }
 
-/// The last node of `nodes` of type `ty`, `sub`.
-fn last(nodes: &[u8], ty: u8, sub: u8) -> Option<&[u8]> {
-    let (mut at, mut found) = (0, None);
-    while at + 4 <= nodes.len() {
-        let len = u16::from_le_bytes([nodes[at + 2], nodes[at + 3]]) as usize;
-        let node = nodes.get(at..at + len.max(4))?;
-        if node[0] == ty && node[1] == sub {
-            found = Some(node);
-        }
-        at += len.max(4);
-    }
-    found
+/// The last node of `path` of type `ty`, `sub`.
+fn last(path: &[u8], ty: DeviceType, sub: DeviceSubType) -> Option<Node<'_>> {
+    devpath::nodes(path).filter(|n| n.is(ty, sub)).last()
 }
 
 /// The partition PsbootChain names (its number, signature, and whether that is a GPT one) whose hard drive node
 /// ends its path.
 unsafe fn partition(bs: &BootServices, id: &[u8]) -> Option<*const BlockIoProtocol> {
     let (n, sig, gpt) = (&id[..4], &id[4..20], id[20] == 1);
-    let is = |hd: &[u8]| {
-        hd.len() >= 42
-            && match (gpt, hd[41]) {
-                (true, 2) => hd[24..40] == *sig,
-                (false, 1) => hd[24..28] == sig[..4] && hd[4..8] == *n,
+    // The hard drive node's data: the partition's number at 0, its signature at 20, that one's kind at 37.
+    let is = |hd: Node| {
+        hd.data.len() >= 38
+            && match (gpt, hd.data[37]) {
+                (true, 2) => hd.data[20..36] == *sig,
+                (false, 1) => hd.data[20..24] == sig[..4] && hd.data[..4] == *n,
                 _ => false,
             }
     };
-    let (h, _) = unsafe { handles(bs, &BlockIoProtocol::GUID) }.find(|(_, p)| last(p, 4, 1).is_some_and(is))?;
+    let hd = |p: &[u8]| last(p, DeviceType::MEDIA, DeviceSubType::MEDIA_HARD_DRIVE).is_some_and(is);
+    let (h, _) = unsafe { handles(bs, &BlockIoProtocol::GUID) }.find(|(_, p)| hd(p))?;
     let mut io: *mut c_void = null_mut();
     ok(unsafe { (bs.handle_protocol)(h, &BlockIoProtocol::GUID, &mut io) }).ok()?;
     Some(io as *const BlockIoProtocol)
@@ -361,25 +340,14 @@ unsafe fn partition(bs: &BootServices, id: &[u8]) -> Option<*const BlockIoProtoc
 
 /// `file` (ASCII, `/` or `\\` between names) on the child of psboot's disk whose path ends in a media node `sub` (El Torito's CD, a hard
 /// drive's partition), else on the disk.
-pub unsafe fn path(bs: &BootServices, sub: u8, file: &str) -> Result<*const DevicePathProtocol, Fail> {
+pub unsafe fn path(bs: &BootServices, sub: DeviceSubType, file: &str) -> Result<*const DevicePathProtocol, Fail> {
     let mine = &PATH[..20];
     let all = || unsafe { handles(bs, &DevicePathProtocol::GUID) }.filter(|(_, p)| p.starts_with(mine));
     let (_, nodes) = all()
-        .find(|(_, p)| last(p, 4, sub).is_some())
+        .find(|(_, p)| last(p, DeviceType::MEDIA, sub).is_some())
         .or_else(|| all().next())
         .ok_or(("no device path for the disk", Status::SUCCESS))?;
     let lead = !file.starts_with(['/', '\\']);
-    let chars = || lead.then_some(b'\\').into_iter().chain(file.bytes().map(|c| if c == b'/' { b'\\' } else { c }));
-    let size = 4 + 2 * (chars().count() + 1);
-    let len = nodes.len() + size + 4;
-    let p = unsafe { pages(bs, len) }.map_err(|s| ("out of memory", s))?;
-    let out = unsafe { core::slice::from_raw_parts_mut(p, len) };
-    out[..nodes.len()].copy_from_slice(nodes);
-    let f = &mut out[nodes.len()..];
-    f[..4].copy_from_slice(&[4, 4, size as u8, (size >> 8) as u8]);
-    for (i, c) in chars().chain([0]).enumerate() {
-        f[4 + 2 * i..6 + 2 * i].copy_from_slice(&(c as u16).to_le_bytes());
-    }
-    f[size..size + 4].copy_from_slice(&[0x7f, 0xff, 4, 0]);
-    Ok(p as *const DevicePathProtocol)
+    let chars = lead.then_some(b'\\').into_iter().chain(file.bytes().map(|c| if c == b'/' { b'\\' } else { c }));
+    unsafe { devpath::with_file(bs, nodes, chars.map(u16::from)) }.map_err(|s| ("out of memory", s))
 }

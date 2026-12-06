@@ -13,6 +13,7 @@
 mod addon;
 #[cfg(feature = "chain")]
 mod chain;
+mod devpath;
 mod drivers;
 mod dt;
 mod security;
@@ -350,7 +351,7 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
     ok(unsafe { (bs.handle_protocol)(image, &LoadedImageProtocol::GUID, &mut li) })?;
     let li = unsafe { &*(li as *const LoadedImageProtocol) };
     // The arguments given (UCS-2), an "@<n>" before them choosing a profile of this UKI, as systemd-stub's.
-    let given = if li.load_options_size > 2 {
+    let given = if li.load_options_size > 2 && !li.load_options.is_null() {
         let (o, n) = (li.load_options as *const u16, li.load_options_size as usize / 2);
         let o = unsafe { core::slice::from_raw_parts(o, n) };
         &o[..o.iter().position(|&c| c == 0).unwrap_or(o.len())]
