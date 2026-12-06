@@ -223,15 +223,40 @@ fn version(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// The strings of the TOML array `key = [...]` in `t`.
+/// The strings of the TOML array `key = [...]` in `t`: basic ones with their escapes, literal ones, comments
+/// between them.
 fn strings(t: &str, key: &str) -> Vec<String> {
     let Some(at) = t.lines().position(|l| l.split('=').next().is_some_and(|k| k.trim() == key)) else {
         return vec![];
     };
     let rest: String = t.lines().skip(at).collect::<Vec<_>>().join("\n");
-    let Some(open) = rest.find('[') else { return vec![] };
-    let body = &rest[open + 1..rest[open..].find(']').map_or(rest.len(), |c| open + c)];
-    body.split('"').skip(1).step_by(2).map(String::from).collect()
+    let Some(array) = rest.split_once('=').and_then(|(_, v)| v.trim_start().strip_prefix('[')) else { return vec![] };
+    let mut c = array.chars();
+    let mut out = vec![];
+    while let Some(q) = c.next() {
+        match q {
+            ']' => break,
+            '#' => drop(c.by_ref().find(|&x| x == '\n')),
+            '"' | '\'' => {
+                let mut s = String::new();
+                loop {
+                    match c.next() {
+                        None => return out,
+                        Some(x) if x == q => break,
+                        Some('\\') if q == '"' => s.extend(c.next().map(|e| match e {
+                            'n' => '\n',
+                            't' => '\t',
+                            e => e,
+                        })),
+                        Some(x) => s.push(x),
+                    }
+                }
+                out.push(s);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// A cpio (newc) header and name, padded; an error for a size newc cannot hold.
@@ -381,6 +406,12 @@ mod tests {
         assert_eq!(strings(t, "kargs"), ["a=1", "b"]);
         assert_eq!(strings(t, "match-architectures"), ["x86_64", "aarch64"]);
         assert!(strings(t, "x").is_empty());
+        let t = "kargs = [\"ip=[2001:db8::1]::[2001:db8::fe]\", # ]\n 'a=\\b', \"q=\\\"x y\\\"\"]\nother = [\"o\"]\n";
+        assert_eq!(strings(t, "kargs"), ["ip=[2001:db8::1]::[2001:db8::fe]", "a=\\b", "q=\"x y\""]);
+        assert!(
+            strings("kargs = [\"a\", \"unfinished", "kargs") == ["a"]
+                && strings("kargs = 1\nother = [\"o\"]", "kargs").is_empty()
+        );
         let mut k = Kept::default();
         k.files.insert("usr/lib/modules/6.1/vmlinuz".into(), vec![]);
         k.files.insert("usr/lib/modules/6.9/vmlinuz".into(), vec![]);
