@@ -865,7 +865,7 @@ fn edit(o: &Opts, args: &[String], dev: &Path, want: &str) -> Option<(PathBuf, P
 /// psboot's and, locked down, none.
 fn once(args: &str) -> Vec<String> {
     if !args.is_empty() {
-        log!("{}/once for this boot: {args}", psboot_core::config::DIR);
+        log!("{}/once for this boot: {args}", psboot_core::config::dir(Path::new(MNT)));
     }
     args.split_whitespace().for_each(psboot_core::config::once);
     let key = psboot_core::config::key;
