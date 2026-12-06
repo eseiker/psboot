@@ -4,6 +4,7 @@ pub mod bls;
 pub mod config;
 pub mod cpio;
 pub mod disk;
+pub mod efivar;
 pub mod firmware;
 pub mod home;
 pub mod icon;

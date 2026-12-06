@@ -17,15 +17,12 @@ pub mod bios;
 use psboot_blk::gpt;
 use psboot_blk::root::{Disks, Sysfs};
 use psboot_core::cpio::{self, Entry};
+use psboot_core::efivar::{self, LOADER, NV_BS_RT};
 
 /// The uefi plugin's shim, for kernels that no UEFI (or only U-Boot's) started.
 pub const BUILTIN: &str = "/usr/lib/psboot/uboot-shim";
 /// The uefi plugin's script that saves the variables (psboot-build's sets/uefi).
 pub const EFIVARS: &str = "/usr/lib/psboot/efivars";
-/// U-Boot's variable holding all the others.
-const VAR_TO_FILE: &str = "VarToFile-b2ac5fc9-92b7-4acd-aeac-11e818c3130c";
-/// The Boot Loader Interface's vendor GUID.
-const LOADER: &str = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
 /// First sector of the ESP in the image.
 const START: u64 = 2048;
 
@@ -52,7 +49,7 @@ pub fn wrap(
     } else if fw == Firmware::None && Path::new(BUILTIN).is_file() {
         BUILTIN.into()
     } else if fw == Firmware::UBoot {
-        restore(&dir.join("ubootefi.var"));
+        restore(&dir.join("ubootefi.var"), &OWN);
         set_loader_part(dev);
         PathBuf::new()
     } else {
@@ -161,27 +158,47 @@ enum Firmware {
 }
 
 fn firmware() -> Firmware {
-    if !Path::new("/sys/firmware/efi").exists() {
-        return Firmware::None;
+    match (efivar::there(), efivar::uboot()) {
+        (false, _) => Firmware::None,
+        (true, false) => Firmware::Real,
+        (true, true) => Firmware::UBoot,
     }
-    psboot_core::efivarfs();
-    if Path::new("/sys/firmware/efi/efivars").join(VAR_TO_FILE).exists() { Firmware::UBoot } else { Firmware::Real }
+}
+
+/// What psboot sets itself, or took already, of the Boot Loader Interface: [`restore`] at the boot does not
+/// put these back from the file.
+const OWN: [&str; 4] = ["LoaderEntryOneShot", "LoaderConfigTimeoutOneShot", "LoaderEntries", "LoaderEntrySelected"];
+
+/// [`restore`] from the root on `dev` as soon as psboot found it, under U-Boot: before psboot reads what
+/// bootctl and systemctl asked of this boot.
+pub fn restore_from(dev: &Path) {
+    const AT: &str = "/tmp/psboot-efivars";
+    if firmware() != Firmware::UBoot || dev.is_dir() || fs::create_dir_all(AT).is_err() {
+        return;
+    }
+    if psboot_core::disk::peek_at(dev, AT, false).is_ok() {
+        let at = Path::new(AT);
+        restore(&at.join(psboot_core::config::dir(at)).join("ubootefi.var"), &[]);
+        psboot_core::disk::umount(c"/tmp/psboot-efivars");
+    }
 }
 
 /// U-Boot keeps its variables in memory only. Started from an ESP that does
 /// not have the root's ubootefi.var (a loader's), it does not know them: the
-/// non-volatile ones that the runtime can set go back through efivarfs.
-fn restore(file: &Path) {
+/// non-volatile ones that the runtime can set go back through efivarfs, but
+/// the Boot Loader Interface's named in `skip`.
+fn restore(file: &Path, skip: &[&str]) {
     let Ok(b) = psboot_core::read_file(file, 1 << 20) else {
         return;
     };
     let (mut set, mut failed) = (0, 0);
-    for (name, value) in saved_vars(&b) {
-        let path = Path::new("/sys/firmware/efi/efivars").join(&name);
+    let skipped: Vec<String> = skip.iter().map(|n| efivar::loader(n)).collect();
+    for (name, value) in saved_vars(&b).into_iter().filter(|(n, _)| !skipped.contains(n)) {
+        let path = efivar::path(&name);
         if fs::read(&path).is_ok_and(|v| v == value) {
             continue;
         }
-        match set_var(&path, &value) {
+        match efivar::set(&path, &value) {
             Ok(()) => set += 1,
             Err(e) => {
                 failed += 1;
@@ -200,27 +217,21 @@ fn restore(file: &Path) {
 /// variables, so it is saved with the others and set again every boot; a disk
 /// without an ESP has none. Its text, as the variable holds it.
 fn loader_part(dev: &Path) -> Option<Vec<u8>> {
-    let uuid = esp_of(&Sysfs, dev)?;
-    Some(uuid.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect())
+    Some(efivar::utf16([esp_of(&Sysfs, dev)?.as_str()]))
 }
 
 const LOADER_PART: &str = "LoaderDevicePartUUID";
-/// Non-volatile, for boot and runtime services.
-const NV_BS_RT: u32 = 7;
 
 /// [`loader_part`] in the running U-Boot's variables.
 fn set_loader_part(dev: &Path) {
-    let path = Path::new("/sys/firmware/efi/efivars").join(format!("{LOADER_PART}-{LOADER}"));
     let Some(text) = loader_part(dev) else {
-        if path.exists() && unset_var(&path).is_err() {
+        let path = efivar::path(&efivar::loader(LOADER_PART));
+        if path.exists() && efivar::unset(&path).is_err() {
             psboot_core::log!("cannot unset {LOADER_PART}");
         }
         return;
     };
-    let value = [&NV_BS_RT.to_le_bytes()[..], &text].concat();
-    if !fs::read(&path).is_ok_and(|v| v == value)
-        && let Err(e) = set_var(&path, &value)
-    {
+    if let Err(e) = efivar::set_loader(LOADER_PART, &text) {
         psboot_core::log!("cannot set {LOADER_PART}: {e}");
     }
 }
@@ -325,36 +336,6 @@ fn saved_vars(b: &[u8]) -> Vec<(String, Vec<u8>)> {
         }
     }
     out
-}
-
-/// One write, as efivarfs wants it; a variable there already may be immutable.
-fn set_var(path: &Path, value: &[u8]) -> io::Result<()> {
-    let write = || File::options().write(true).create(true).truncate(false).open(path)?.write(value).map(|_| ());
-    match write() {
-        Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
-            mutable(path)?;
-            write()
-        }
-        r => r,
-    }
-}
-
-fn unset_var(path: &Path) -> io::Result<()> {
-    mutable(path)?;
-    fs::remove_file(path)
-}
-
-/// Clears what efivarfs sets on variables not to delete by accident.
-fn mutable(path: &Path) -> io::Result<()> {
-    let f = File::open(path)?;
-    let mut flags: libc::c_long = 0;
-    unsafe {
-        use std::os::fd::AsRawFd;
-        libc::ioctl(f.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags);
-        flags &= !0x10; // FS_IMMUTABLE_FL
-        libc::ioctl(f.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags);
-    }
-    Ok(())
 }
 
 /// `cmdline` with `seen`/init as its init=, the entry's own init= kept as

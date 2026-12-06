@@ -270,12 +270,30 @@ pub fn title(conf: &Path, e: &Entry) -> String {
     e.title.clone().unwrap_or_else(|| conf.display().to_string())
 }
 
-/// psboot.entry=: a number from 1, or an entry id; `list` is `root`'s.
+/// Whether the entry in `file`, with psboot's `id`, is `want`: the id, or the file's name as systemd-boot
+/// names entries, case aside, which may be a glob.
+pub fn named(id: &str, file: &Path, want: &str) -> bool {
+    let name = file.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    id == want || glob(want.to_lowercase().as_bytes(), name.as_bytes())
+}
+
+/// `*` and `?` as in a shell.
+fn glob(p: &[u8], s: &[u8]) -> bool {
+    match (p.first(), s.first()) {
+        (None, _) => s.is_empty(),
+        (Some(b'*'), _) => glob(&p[1..], s) || (!s.is_empty() && glob(p, &s[1..])),
+        (Some(b'?'), Some(_)) => glob(&p[1..], &s[1..]),
+        (Some(a), Some(b)) if a == b => glob(&p[1..], &s[1..]),
+        _ => false,
+    }
+}
+
+/// psboot.entry=: a number from 1, or an entry ([`named`]); `list` is `root`'s.
 pub fn pick_in<'a>(root: &Path, list: &'a [(PathBuf, Entry)], want: &str) -> Result<&'a (PathBuf, Entry), String> {
     if let Ok(n) = want.parse::<usize>() {
         return list.get(n.wrapping_sub(1)).ok_or_else(|| format!("no BLS entry number {n}"));
     }
-    match list.iter().find(|(p, e)| entry_id_in(root, p, e) == want) {
+    match list.iter().find(|(p, e)| named(&entry_id_in(root, p, e), p, want)) {
         Some(x) => Ok(x),
         None => {
             log!("no BLS entry {want}; booting the default one");
@@ -314,6 +332,14 @@ pub fn resolve(p: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn as_systemd_boot_names_them() {
+        let f = Path::new("/mnt/loader/entries/bootc_Fedora-44-1.conf");
+        assert!(named("abc", f, "bootc_fedora-44-1.conf") && named("abc", f, "bootc_*-1.conf"));
+        assert!(named("abc", f, "abc") && !named("abc", f, "bootc_fedora") && !named("abc", f, "*-2.conf"));
+        assert!(glob(b"a?c*", b"abcdef") && !glob(b"a?c", b"ac"));
+    }
 
     #[test]
     fn keys_the_parser_does_not_know() {
