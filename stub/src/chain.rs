@@ -161,30 +161,35 @@ pub unsafe fn take(st: &SystemTable, bs: &'static BootServices, image: Handle) -
     // Once, whatever comes of it.
     let _ = unsafe { (rt.set_variable)(name.as_ptr(), &PSBOOT, attr, 0, null()) };
     let r = unsafe { start(bs, image, core::slice::from_raw_parts(v, len)) };
-    r.map_err(|e| say(st, e)).ok()
+    r.map_err(|(e, s)| say(st, e, s)).ok()
 }
 
-fn say(st: &SystemTable, e: &str) {
+fn say(st: &SystemTable, e: &str, s: Status) {
     let mut w = [0u16; 128];
-    let msg = b"psboot-stub: cannot start the image: ".iter().chain(e.as_bytes()).chain(b"\r\n");
+    let mut code = *b" (status 0x0000000000000000)";
+    (0..16).for_each(|i| code[25 - i] = b"0123456789abcdef"[(s.0 >> (4 * i)) & 15]);
+    let code = if s == Status::SUCCESS { &[][..] } else { &code[..] };
+    let msg = b"psboot-stub: cannot start the image: ".iter().chain(e.as_bytes()).chain(code).chain(b"\r\n");
     msg.take(w.len() - 1).enumerate().for_each(|(i, &b)| w[i] = b as u16);
     if !st.stdout.is_null() {
         let _ = unsafe { ((*st.stdout).output_string)(st.stdout, w.as_ptr()) };
     }
 }
 
-unsafe fn start(bs: &'static BootServices, image: Handle, v: &'static [u8]) -> Result<Status, &'static str> {
+unsafe fn start(bs: &'static BootServices, image: Handle, v: &'static [u8]) -> Result<Status, (&'static str, Status)> {
     let num = |at: usize| v.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()));
     let n = v.get(64..68).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or_default()) as usize);
-    let (Some(size), Some(file), Some(file_len)) = (num(40), num(48), num(56)) else { return Err("bad PsbootChain") };
+    let (Some(size), Some(file), Some(file_len)) = (num(40), num(48), num(56)) else {
+        return Err(("bad PsbootChain", Status::SUCCESS));
+    };
     if v.get(..12) != Some(b"PSBCHAIN\x01\0\0\0") || v.len() < 68 + 16 * n || size == 0 {
-        return Err("bad PsbootChain");
+        return Err(("bad PsbootChain", Status::SUCCESS));
     }
     let parent = match unsafe { partition(bs, &v[12..36]) } {
         Some(p) => p,
         None => {
             unsafe { connect_all(bs) };
-            unsafe { partition(bs, &v[12..36]) }.ok_or("no partition with the file")?
+            unsafe { partition(bs, &v[12..36]) }.ok_or(("no partition with the file", Status::SUCCESS))?
         }
     };
     unsafe {
@@ -199,22 +204,25 @@ unsafe fn start(bs: &'static BootServices, image: Handle, v: &'static [u8]) -> R
         let mut h: Handle = null_mut();
         let path = PATH.as_ptr() as *const c_void;
         ok((bs.install_protocol_interface)(&mut h, &DevicePathProtocol::GUID, InterfaceType::NATIVE_INTERFACE, path))
-            .map_err(|_| "cannot add the CD")?;
+            .map_err(|s| ("cannot add the CD", s))?;
         let io = &raw const (*d).io as *const c_void;
         ok((bs.install_protocol_interface)(&mut h, &BlockIoProtocol::GUID, InterfaceType::NATIVE_INTERFACE, io))
-            .map_err(|_| "cannot add the CD")?;
+            .map_err(|s| ("cannot add the CD", s))?;
         let _ = (bs.connect_controller)(h, null_mut(), null(), Boolean(1));
-        let at = image_path(bs).ok_or("no device path for the CD")?;
+        let at = image_path(bs).ok_or(("no device path for the CD", Status::SUCCESS))?;
         let mut started: Handle = null_mut();
         let (buf, n) = if file_len > 0 {
-            let b = pages(bs, file_len as usize).map_err(|_| "out of memory")?;
+            let b = pages(bs, file_len as usize).map_err(|s| ("out of memory", s))?;
             let s = read_at(&*d, file, core::slice::from_raw_parts_mut(b, file_len as usize));
-            ok(s).map_err(|_| "cannot read the CD")?;
+            ok(s).map_err(|s| ("cannot read the CD", s))?;
+            if !core::slice::from_raw_parts(b, 2.min(file_len as usize)).starts_with(b"MZ") {
+                return Err(("no EFI program where psboot found its boot loader", Status::SUCCESS));
+            }
             (b as *const u8, file_len as usize)
         } else {
             (null(), 0)
         };
-        ok((bs.load_image)(Boolean(0), image, at, buf, n, &mut started)).map_err(|_| "the firmware refused it")?;
+        ok((bs.load_image)(Boolean(0), image, at, buf, n, &mut started)).map_err(|s| ("the firmware refused it", s))?;
         Ok((bs.start_image)(started, null_mut(), null_mut()))
     }
 }
