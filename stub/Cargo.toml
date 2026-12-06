@@ -6,9 +6,11 @@ license = "Apache-2.0"
 publish = false
 
 [features]
-default = ["chain"]
+default = ["chain", "uboot"]
 # An image in a file (a CD), started after a restart: Windows' and other EFI ISOs.
 chain = ["dep:psboot-wim"]
+# Under psboot's uboot-shim (x86_64): its platform's hook sees the boot's steps.
+uboot = []
 
 [dependencies]
 uefi-raw = "0.13"

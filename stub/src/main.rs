@@ -17,6 +17,8 @@ mod drivers;
 mod dt;
 mod security;
 mod tpm;
+#[cfg(all(feature = "uboot", target_arch = "x86_64"))]
+mod uboot;
 mod vars;
 #[cfg(feature = "chain")]
 mod vfat;
@@ -232,45 +234,23 @@ unsafe fn load(
     r.map(|_| loaded)
 }
 
-/// Under U-Boot from psboot's uboot-shim: its platform's hook, which shows the steps of the boot.
-static mut HOOK: usize = 0;
-
-/// uboot-shim's (uefi/src/lib.rs): its magic at MAPSAVE, the hook at bda::HOOK, inside RESV.
-unsafe fn find_hook(st: &SystemTable) {
-    let v = st.firmware_vendor;
-    let uboot = !v.is_null() && (0..10).all(|i| unsafe { *v.add(i) } == b"Das U-Boot"[i] as u16);
-    if cfg!(target_arch = "x86_64") && uboot {
-        let (magic, f) =
-            unsafe { (ptr::read_volatile(0x84_7000 as *const [u8; 8]), ptr::read_volatile(0x4e0 as *const u64)) };
-        if magic == *b"SHIMMAP1" && (0x80_0000..0x90_0000).contains(&f) {
-            unsafe { HOOK = f as usize };
-        }
-    }
-}
-
-/// How far this stub got, for the hook, as U-Boot's "go <hook> <n>" calls it.
-fn step(n: u8) {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        if HOOK == 0 {
-            return;
-        }
-        let arg = [b'0' + n, 0];
-        let argv = [c"go".as_ptr().cast::<u8>(), arg.as_ptr()];
-        let f: unsafe extern "sysv64" fn(i32, *const *const u8) -> i64 = core::mem::transmute(HOOK);
-        f(2, argv.as_ptr());
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = n;
-}
-
 #[unsafe(export_name = "efi_main")]
 unsafe extern "efiapi" fn main(image: Handle, st: *const SystemTable) -> Status {
-    unsafe { find_hook(&*st) };
+    #[cfg(all(feature = "uboot", target_arch = "x86_64"))]
+    unsafe {
+        uboot::find(&*st)
+    };
     step(1);
     let s = unsafe { run(image, st) }.unwrap_or_else(|s| s);
     step(6);
     s
+}
+
+fn step(n: u8) {
+    #[cfg(all(feature = "uboot", target_arch = "x86_64"))]
+    uboot::step(n);
+    #[cfg(not(all(feature = "uboot", target_arch = "x86_64")))]
+    let _ = n;
 }
 
 /// Up to this many parts make the initrd.
