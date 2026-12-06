@@ -695,6 +695,12 @@ if group menu; then
         { echo "uki: plugins"; grep -a "psboot: plugin" "$OUT/uki.log"; exit 1; }
     other uki
 fi
+if [ "$ARCH" = aarch64 ]; then
+    # The entry's own DeviceTree, through kexec_load: not the running kernel's.
+    run dt "PSBOOT-QEMU-FINAL.*psboot-test=dt" "psboot.root=LABEL=kroot psboot.entry=dt"
+    grep -aq "PSBOOT-QEMU-DT psboot,entry-dt!" "$OUT/dt.log" ||
+        { echo "dt: not the entry's DeviceTree"; grep -a "PSBOOT-QEMU-DT\|DeviceTree\|kexec" "$OUT/dt.log"; exit 1; }
+fi
 if [ "$ARCH" != aarch64 ] && group menu; then
     # C opens the command line: Tab completes one of psboot's commands, another line runs by sh, Up brings it back to
     # run again, and what they wrote scrolls; Esc goes back to the menu, which has no countdown then.
