@@ -642,7 +642,7 @@ fn boot_entry(o: &Opts, roots: &[Root], args: &[String], c: menu::Chosen) -> ! {
             let uki = bls::mounted().uki_file(e);
             let (kernel, initrd, own) = match uki.as_ref().filter(|_| policy().locked) {
                 Some(u) => signed(u, e.profile),
-                None => bls::mounted().boot_files(conf, e).map(|(k, i)| (k, i, None)),
+                None => bls::mounted().boot_files(conf, e, Path::new(scratch::TMP)).map(|(k, i)| (k, i, None)),
             }
             .unwrap_or_else(|e| fail(e));
             let mut stub = Stub::entry(uki.map(|u| (u, e.profile)));

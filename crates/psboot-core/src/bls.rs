@@ -431,10 +431,10 @@ impl Root<'_> {
         info_of(&self.resolve(efi)?, n)
     }
 
-    /// The kernel and initrd to kexec: the entry's, its initrds joined in order, or split out of its UKI.
-    pub fn boot_files(self, conf: &Path, e: &Entry) -> Result<(PathBuf, PathBuf), String> {
+    /// The kernel and initrd to kexec: the entry's, its initrds joined in order, or split out of its UKI, the
+    /// files it writes for that in `scratch`.
+    pub fn boot_files(self, conf: &Path, e: &Entry, scratch: &Path) -> Result<(PathBuf, PathBuf), String> {
         let missing = |what: &str| format!("{what} of {} not found", conf.display());
-        let scratch = Path::new(crate::SCRATCH);
         if !e.linux.is_empty() {
             let kernel = self.resolve(&e.linux).ok_or_else(|| missing("kernel"))?;
             let initrds: Vec<PathBuf> = e
@@ -618,12 +618,6 @@ pub fn named(id: &str, loader_id: &str, want: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// Held by a test that reads the files boot_files writes: they all go to the one /tmp/psboot.
-    fn scratch() -> std::sync::MutexGuard<'static, ()> {
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        ONE.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     #[test]
     fn uki_url_and_devicetree() {
         assert_eq!(beside(":b.efi", Some("http://h/d/a.efi")).unwrap(), "http://h/d/b.efi");
@@ -770,6 +764,11 @@ mod tests {
         );
     }
 
+    /// What the root `d` boots an entry with, written inside it.
+    fn files(d: &Path, conf: &Path, e: &Entry) -> Result<(PathBuf, PathBuf), String> {
+        Root(d).boot_files(conf, e, &d.join("scratch"))
+    }
+
     /// A root in the temp directory: its files with their text, or the link one is (`-> <target>`).
     fn root(name: &str, files: &[(&str, &str)]) -> PathBuf {
         let d = std::env::temp_dir().join(format!("psboot-bls-{name}-{}", std::process::id()));
@@ -785,7 +784,6 @@ mod tests {
 
     #[test]
     fn entries_of_a_root() {
-        let _one = scratch();
         let d = root(
             "type1",
             &[
@@ -814,7 +812,7 @@ mod tests {
         let ids = [Root(&d).entry_id(a, ea), Root(&d).entry_id(b, eb), Root(&d).entry_id(c, ec)];
         assert_eq!(ids, ["a", "b", "c"]);
         // /boot is a directory of the root, or the root itself.
-        assert_eq!(Root(&d).boot_files(a, ea), Ok((d.join("boot/vmlinuz-6.2"), d.join("boot/initrd-6.2"))));
+        assert_eq!(files(&d, a, ea), Ok((d.join("boot/vmlinuz-6.2"), d.join("boot/initrd-6.2"))));
         assert_eq!(Root(&d).resolve("/vmlinuz-6.10"), Some(d.join("vmlinuz-6.10")));
         // From a btrfs top level, the root mounted as its subvolume.
         assert_eq!(Root(&d).resolve("/root/boot/vmlinuz-6.2"), Some(d.join("boot/vmlinuz-6.2")));
@@ -822,13 +820,13 @@ mod tests {
         assert_eq!(Root(&d).resolve(&above), None, "a path that climbs out, even back in");
         // Every initrd, in order, each padded to 4 bytes; none is an empty one.
         let two = Entry { initrd: vec!["/initrd-6.2".into(), "/ucode".into()], ..ea.clone() };
-        let (_, joined) = Root(&d).boot_files(a, &two).unwrap();
+        let (_, joined) = files(&d, a, &two).unwrap();
         assert_eq!(fs::read(joined).unwrap(), b"initrd\0\0UC\0\0");
-        let (k, none) = Root(&d).boot_files(b, eb).unwrap();
+        let (k, none) = files(&d, b, eb).unwrap();
         assert_eq!((k, fs::read(none).unwrap()), (d.join("vmlinuz-6.10"), crate::cpio::EMPTY.to_vec()));
         let gone = Entry { initrd: vec!["/initrd-6.2".into(), "/gone".into()], ..two };
-        assert_eq!(Root(&d).boot_files(a, &gone), Err(format!("initrd /gone of {} not found", a.display())));
-        assert_eq!(Root(&d).boot_files(c, ec), Err(format!("kernel of {} not found", c.display())));
+        assert_eq!(files(&d, a, &gone), Err(format!("initrd /gone of {} not found", a.display())));
+        assert_eq!(files(&d, c, ec), Err(format!("kernel of {} not found", c.display())));
         // An id, its file's name; the first for none, or for one that is not there: a number is no place in the list.
         let pick = |want| Root(&d).pick(&list, want).map(|(p, _)| p);
         assert_eq!([pick(Some("a")), pick(Some("b.conf")), pick(Some("c"))], [Ok(a), Ok(b), Ok(c)]);
@@ -839,7 +837,6 @@ mod tests {
 
     #[test]
     fn unified_kernel_images_of_a_root() {
-        let _one = scratch();
         let d = root(
             "type2",
             &[
@@ -884,7 +881,7 @@ mod tests {
         };
         assert_eq!(*en, kept);
         assert_eq!((eg.title.as_deref(), &eg.osrel, eg.options.len()), (None, &None, 0));
-        assert_eq!(Root(&d).boot_files(gone, eg), Err(format!("UKI of {} not found", gone.display())));
+        assert_eq!(files(&d, gone, eg), Err(format!("UKI of {} not found", gone.display())));
         fs::remove_file(d.join("loader/entries/named.conf")).unwrap();
         fs::remove_file(d.join("loader/entries/gone.conf")).unwrap();
         assert!(Root(&d).found());
@@ -895,7 +892,6 @@ mod tests {
 
     #[test]
     fn never_a_file_out_of_the_root() {
-        let _one = scratch();
         let out = root("out", &[("vmlinuz", "OUT"), ("entries/x.conf", "linux /vmlinuz\n")]);
         uki::tests::fake(&out, &[(".osrel", b"NAME=Out"), (".linux", b"OUT")]);
         let link = |to: &str| format!("-> {}", out.join(to).display());
@@ -916,7 +912,7 @@ mod tests {
         assert_eq!([r.resolve("/vmlinuz-out"), r.resolve("vmlinuz-up")], [None, None]);
         assert_eq!(r.resolve("/vmlinuz-abs"), Some(d.join("boot/vmlinuz-1")));
         let list = r.entries();
-        let got: Vec<_> = list.iter().map(|(p, e)| (loader_id(p, e), r.boot_files(p, e).map(|(k, _)| k))).collect();
+        let got: Vec<_> = list.iter().map(|(p, e)| (loader_id(p, e), files(&d, p, e).map(|(k, _)| k))).collect();
         let conf = d.join("boot/loader/entries/out.conf");
         assert_eq!(
             got,
@@ -936,7 +932,6 @@ mod tests {
 
     #[test]
     fn a_unified_kernel_image_by_one_name_in_two_places() {
-        let _one = scratch();
         let d = root("namesake", &[]);
         let (boot, top) = (d.join("boot/EFI/Linux"), d.join("EFI/Linux"));
         fs::create_dir_all(&boot).unwrap();
@@ -948,7 +943,7 @@ mod tests {
         let got: Vec<_> = list
             .iter()
             .map(|(p, e)| {
-                let k = fs::read(Root(&d).boot_files(p, e).unwrap().0).unwrap();
+                let k = fs::read(files(&d, p, e).unwrap().0).unwrap();
                 (e.title.clone().unwrap(), loader_id(p, e), Root(&d).entry_id(p, e), k)
             })
             .collect();
@@ -1024,7 +1019,6 @@ mod tests {
 
     #[test]
     fn profiles_of_a_unified_kernel_image() {
-        let _one = scratch();
         let d = root("profiles", &[("loader/entries/p.conf", "uki /EFI/Linux/test.efi\nprofile 1\n")]);
         let parts: [(&str, &[u8]); 9] = [
             (".osrel", b"NAME=Fedora\nID=fedora"),
@@ -1051,9 +1045,9 @@ mod tests {
             ("p.conf", "Fedora (Rescue)", "rescue"),
         ];
         assert_eq!(got, want.map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())));
-        let (k, i) = Root(&d).boot_files(&uki, &list[1].1).unwrap();
+        let (k, i) = files(&d, &uki, &list[1].1).unwrap();
         assert_eq!((fs::read(k).unwrap(), fs::read(i).unwrap()), (b"KERNEL".to_vec(), b"CPIO".to_vec()));
-        let (_, i) = Root(&d).boot_files(&uki, &list[0].1).unwrap();
+        let (_, i) = files(&d, &uki, &list[0].1).unwrap();
         assert_eq!(fs::read(i).unwrap(), crate::cpio::EMPTY);
         fs::remove_dir_all(d).unwrap();
     }
