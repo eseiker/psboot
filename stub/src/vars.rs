@@ -4,6 +4,7 @@
 //! in StubDevicePartMBR as Linux's PARTUUID has it. An image from memory, no partition on its device's
 //! path, sets none. Also as systemd-stub: StubInfo, StubFeatures and the firmware's LoaderFirmwareInfo
 //! and LoaderFirmwareType; and LoaderFeatures, which psboot's are, when this stub is the loader.
+use crate::Role;
 use crate::addon::file_path;
 use crate::devpath::Node;
 use crate::efi::{self, le16, le32};
@@ -170,8 +171,8 @@ const STUB_FEATURES: u64 = 1 << 0 // LoaderDevicePartUUID
     | 1 << 11 // StubDeviceURL
     | 1 << 12; // SMBIOS into PCR 1
 
-/// Sets them; whether this stub is the boot loader (no other set LoaderInfo).
-pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtocol, profile: usize) -> bool {
+/// Sets them; whether this stub is the boot loader.
+pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtocol, profile: usize) -> Role {
     unsafe {
         let rt = &*st.runtime_services;
         // bootc's composefs backend reads which boot loader it has here: psboot boots
@@ -212,7 +213,8 @@ pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtoc
         set(rt, &b"LoaderFirmwareInfo\0".map(u16::from), info.get(), false);
         let kind = *Text::new().ascii(b"UEFI ").version(st.header.revision.0);
         set(rt, &b"LoaderFirmwareType\0".map(u16::from), kind.get(), false);
-        let Some((part, mbr)) = partition(bs, li) else { return loader };
+        let role = if loader { Role::Loader } else { Role::Stub };
+        let Some((part, mbr)) = partition(bs, li) else { return role };
         let part = part.get();
         let mut image = Path::new();
         let image = file_path(li.file_path, &mut image).then(|| image.get());
@@ -226,7 +228,7 @@ pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtoc
             set(rt, &b"StubImageIdentifier\0".map(u16::from), image, true);
             set(rt, &b"LoaderImageIdentifier\0".map(u16::from), image, false);
         }
-        loader
+        role
     }
 }
 
@@ -234,15 +236,15 @@ pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtoc
 pub unsafe fn measured(st: &SystemTable, image: bool, params: bool, smbios: bool) {
     unsafe {
         let rt = &*st.runtime_services;
-        let pcr = |n| *Text::new().num(n, 1);
+        let pcr = |n: u32| *Text::new().num(n as u64, 1);
         if image {
-            set(rt, &b"StubPcrKernelImage\0".map(u16::from), pcr(11).get(), true);
+            set(rt, &b"StubPcrKernelImage\0".map(u16::from), pcr(tpm::PCR_KERNEL_IMAGE).get(), true);
         }
         if params {
-            set(rt, &b"StubPcrKernelParameters\0".map(u16::from), pcr(12).get(), true);
+            set(rt, &b"StubPcrKernelParameters\0".map(u16::from), pcr(tpm::PCR_KERNEL_PARAMETERS).get(), true);
         }
         if smbios {
-            set(rt, &b"LoaderPcrSMBIOS\0".map(u16::from), pcr(1).get(), true);
+            set(rt, &b"LoaderPcrSMBIOS\0".map(u16::from), pcr(tpm::PCR_SMBIOS).get(), true);
         }
     }
 }

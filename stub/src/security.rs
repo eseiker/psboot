@@ -1,11 +1,11 @@
 //! LoadImage with the firmware's Security and Security2 checks hooked while a [`Hooks`] lives: the image this stub
 //! vouches for passes, and under Secure Boot what shim's keys pass; the rest goes to the firmware.
-use crate::efi::locate;
+use crate::efi::{locate, ok};
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use uefi_raw::protocol::device_path::DevicePathProtocol;
 use uefi_raw::table::boot::BootServices;
-use uefi_raw::{Boolean, Guid, Status, guid};
+use uefi_raw::{Boolean, Guid, Handle, Status, guid};
 
 const SECURITY: Guid = guid!("a46423e3-4617-49f1-b9ff-d1bfa9115839");
 const SECURITY2: Guid = guid!("94ab2f58-1438-4ef1-9152-18941a3a0e68");
@@ -119,4 +119,26 @@ impl Drop for Hooks {
             *s = UNHOOKED;
         }
     }
+}
+
+/// Loads an image: under Secure Boot one shim's keys pass too, and a
+/// `trusted` one (.linux: the firmware checked this image) past the checks,
+/// as systemd-stub does. Also without Secure Boot: in setup mode OVMF's
+/// check refuses a buffer that has no path (Invalid Parameter).
+pub unsafe fn load(
+    bs: &BootServices,
+    image: Handle,
+    path: *const DevicePathProtocol,
+    data: &[u8],
+    sb: bool,
+    trusted: bool,
+) -> Result<Handle, Status> {
+    let hooks = (sb || trusted).then(|| unsafe { Hooks::install(bs, path, trusted.then_some(data)) });
+    let mut loaded: Handle = null_mut();
+    let r = ok(unsafe { (bs.load_image)(Boolean(0), image, path, data.as_ptr(), data.len(), &mut loaded) });
+    drop(hooks);
+    if r.is_err() && !loaded.is_null() {
+        let _ = unsafe { (bs.unload_image)(loaded) };
+    }
+    r.map(|_| loaded)
 }

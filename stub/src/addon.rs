@@ -208,6 +208,6 @@ pub unsafe fn one(
         // Its device path: the device's, then the file's.
         let device = efi::device_path(bs, dev).unwrap_or_default();
         let path = devpath::with_file(bs, device, p.chars().iter().copied()).ok()?;
-        crate::load(bs, image, path, data, sb, false).ok()
+        crate::security::load(bs, image, path, data, sb, false).ok()
     }
 }
