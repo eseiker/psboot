@@ -8,6 +8,10 @@
 set -euo pipefail
 
 V=2.11
+declare -A SHA256=(
+    [wpa_supplicant]=912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a
+    [hostapd]=2b3facb632fd4f65e32f4bf82a76b4b72c501f995a4f62e330219fe7aed1747a
+)
 OUT="$(realpath -m "$1")"
 W="$(mktemp -d)"
 trap 'rm -rf "$W"' EXIT
@@ -17,7 +21,7 @@ if [ -n "${2:-}" ]; then
 else
     for p in wpa_supplicant hostapd; do
         curl -sSfL "https://w1.fi/releases/$p-$V.tar.gz" -o "$W/$p.tar.gz"
-        sha256sum "$W/$p.tar.gz"
+        sha256sum -c --quiet <<<"${SHA256[$p]}  $W/$p.tar.gz"
         tar -xzf "$W/$p.tar.gz" -C "$W/src" --strip-components=1
     done
 fi
