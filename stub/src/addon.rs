@@ -35,7 +35,7 @@ pub struct Path {
 }
 
 impl Path {
-    fn push(&mut self, s: impl IntoIterator<Item = u16>) -> bool {
+    pub fn push(&mut self, s: impl IntoIterator<Item = u16>) -> bool {
         for c in s {
             if self.n + 1 >= PATH {
                 return false;
@@ -48,7 +48,7 @@ impl Path {
     }
 }
 
-fn ascii(s: &str) -> impl Iterator<Item = u16> + '_ {
+pub fn ascii(s: &str) -> impl Iterator<Item = u16> + '_ {
     s.bytes().map(u16::from)
 }
 
@@ -78,20 +78,25 @@ pub unsafe fn file_path(mut dp: *const u8, p: &mut Path) -> bool {
     }
 }
 
-pub unsafe fn load(bs: &BootServices, image: Handle, li: &LoadedImageProtocol, sb: bool) -> Addons {
-    let mut a = Addons { image: [&[]; MAX], n: 0 };
+/// The root directory of the file system the image `li` came from.
+pub unsafe fn root(bs: &BootServices, li: &LoadedImageProtocol) -> Option<*mut FileProtocolV1> {
     unsafe {
         let mut fs: *mut c_void = null_mut();
         if li.device_handle.is_null()
             || (bs.handle_protocol)(li.device_handle, &SimpleFileSystemProtocol::GUID, &mut fs) != Status::SUCCESS
         {
-            return a;
+            return None;
         }
         let fs = fs as *mut SimpleFileSystemProtocol;
         let mut root = null_mut();
-        if ((*fs).open_volume)(fs, &mut root) != Status::SUCCESS {
-            return a;
-        }
+        (((*fs).open_volume)(fs, &mut root) == Status::SUCCESS).then_some(root)
+    }
+}
+
+pub unsafe fn load(bs: &BootServices, image: Handle, li: &LoadedImageProtocol, sb: bool) -> Addons {
+    let mut a = Addons { image: [&[]; MAX], n: 0 };
+    unsafe {
+        let Some(root) = root(bs, li) else { return a };
         let uname = section(loaded(li), b".uname");
         let mut dir = Path { c: [0; PATH], n: 0 };
         dir.push(ascii("\\loader\\addons"));
@@ -105,11 +110,51 @@ pub unsafe fn load(bs: &BootServices, image: Handle, li: &LoadedImageProtocol, s
     a
 }
 
-fn is_addon(name: &[u16]) -> bool {
-    const END: &[u8] = b".addon.efi";
+/// Whether `name` ends in `end`, letters in any case, and is not hidden.
+pub fn ends(name: &[u16], end: &[u8]) -> bool {
     name.first() != Some(&(b'.' as u16))
-        && name.len() > END.len()
-        && name[name.len() - END.len()..].iter().zip(END).all(|(&c, &e)| c < 128 && (c as u8).to_ascii_lowercase() == e)
+        && name.len() > end.len()
+        && name[name.len() - end.len()..].iter().zip(end).all(|(&c, &e)| c < 128 && (c as u8).to_ascii_lowercase() == e)
+}
+
+/// The paths of the files in `dir` whose names `keep` takes, up to MAX of them, in name order.
+pub unsafe fn list(
+    bs: &BootServices,
+    root: *mut FileProtocolV1,
+    dir: &Path,
+    keep: impl Fn(&[u16]) -> bool,
+) -> &'static mut [Path] {
+    unsafe {
+        let mut d = null_mut();
+        if ((*root).open)(root, &mut d, dir.c.as_ptr(), FileMode::READ, FileAttribute::empty()) != Status::SUCCESS {
+            return &mut [];
+        }
+        let (Ok(names), Ok(info)) = (pages(bs, MAX * size_of::<Path>()), pages(bs, 4096)) else {
+            let _ = ((*d).close)(d);
+            return &mut [];
+        };
+        let names = core::slice::from_raw_parts_mut(names as *mut Path, MAX);
+        let mut n = 0;
+        while n < MAX {
+            let mut size = 4096;
+            if ((*d).read)(d, &mut size, info as *mut c_void) != Status::SUCCESS || size <= 80 {
+                break;
+            }
+            // EFI_FILE_INFO: its attributes at 72, its name from 80.
+            let name = core::slice::from_raw_parts(info.add(80) as *const u16, (size - 80) / 2);
+            let name = &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())];
+            if rd::<u64>(info.add(72)) & FileAttribute::DIRECTORY.bits() == 0 && keep(name) {
+                ptr::write(&mut names[n], Path { c: [0; PATH], n: 0 });
+                if names[n].push(dir.c[..dir.n].iter().copied().chain(ascii("\\")).chain(name.iter().copied())) {
+                    n += 1;
+                }
+            }
+        }
+        let _ = ((*d).close)(d);
+        let names = &mut names[..n];
+        names.sort_unstable_by(|x, y| x.c[..x.n].cmp(&y.c[..y.n]));
+        names
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -124,39 +169,11 @@ unsafe fn from(
     a: &mut Addons,
 ) {
     unsafe {
-        let mut d = null_mut();
-        if ((*root).open)(root, &mut d, dir.c.as_ptr(), FileMode::READ, FileAttribute::empty()) != Status::SUCCESS {
-            return;
-        }
-        let (Ok(names), Ok(info)) = (pages(bs, MAX * size_of::<Path>()), pages(bs, 4096)) else {
-            let _ = ((*d).close)(d);
-            return;
-        };
-        let names = core::slice::from_raw_parts_mut(names as *mut Path, MAX);
-        let mut n = 0;
-        while n < MAX {
-            let mut size = 4096;
-            if ((*d).read)(d, &mut size, info as *mut c_void) != Status::SUCCESS || size <= 80 {
-                break;
-            }
-            // EFI_FILE_INFO: its attributes at 72, its name from 80.
-            let name = core::slice::from_raw_parts(info.add(80) as *const u16, (size - 80) / 2);
-            let name = &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())];
-            if rd::<u64>(info.add(72)) & FileAttribute::DIRECTORY.bits() == 0 && is_addon(name) {
-                ptr::write(&mut names[n], Path { c: [0; PATH], n: 0 });
-                if names[n].push(dir.c[..dir.n].iter().copied().chain(ascii("\\")).chain(name.iter().copied())) {
-                    n += 1;
-                }
-            }
-        }
-        let _ = ((*d).close)(d);
-        let names = &mut names[..n];
-        names.sort_unstable_by(|x, y| x.c[..x.n].cmp(&y.c[..y.n]));
-        for p in names.iter() {
+        for p in list(bs, root, dir, |n| ends(n, b".addon.efi")).iter() {
             if a.n == MAX {
                 break;
             }
-            if let Some(b) = one(bs, image, dev, root, p, sb)
+            if let Some(b) = one(bs, image, dev, root, p, sb).and_then(|h| loaded_of(bs, h))
                 && section(b, b".linux").is_none()
                 && (uname.is_none() || section(b, b".uname").is_none_or(|u| Some(u) == uname))
             {
@@ -167,15 +184,27 @@ unsafe fn from(
     }
 }
 
+/// The image `h` as loaded; none (and unloaded) when it has none.
+pub unsafe fn loaded_of(bs: &BootServices, h: Handle) -> Option<&'static [u8]> {
+    unsafe {
+        let mut li: *mut c_void = null_mut();
+        if (bs.handle_protocol)(h, &LoadedImageProtocol::GUID, &mut li) != Status::SUCCESS {
+            let _ = (bs.unload_image)(h);
+            return None;
+        }
+        Some(loaded(&*(li as *const LoadedImageProtocol)))
+    }
+}
+
 /// The file at `p`, loaded as an image.
-unsafe fn one(
+pub unsafe fn one(
     bs: &BootServices,
     image: Handle,
     dev: Handle,
     root: *mut FileProtocolV1,
     p: &Path,
     sb: bool,
-) -> Option<&'static [u8]> {
+) -> Option<Handle> {
     unsafe {
         let mut f = null_mut();
         if ((*root).open)(root, &mut f, p.c.as_ptr(), FileMode::READ, FileAttribute::empty()) != Status::SUCCESS {
@@ -220,12 +249,6 @@ unsafe fn one(
         ptr::write_unaligned(w.add(2) as *mut u16, node as u16);
         ptr::copy_nonoverlapping(p.c.as_ptr() as *const u8, w.add(4), 2 * (p.n + 1));
         ptr::copy_nonoverlapping([0x7f, 0xff, 4, 0].as_ptr(), w.add(node), 4);
-        let h = crate::load(bs, image, path as *const DevicePathProtocol, data, sb, false).ok()?;
-        let mut li: *mut c_void = null_mut();
-        if (bs.handle_protocol)(h, &LoadedImageProtocol::GUID, &mut li) != Status::SUCCESS {
-            let _ = (bs.unload_image)(h);
-            return None;
-        }
-        Some(loaded(&*(li as *const LoadedImageProtocol)))
+        crate::load(bs, image, path as *const DevicePathProtocol, data, sb, false).ok()
     }
 }

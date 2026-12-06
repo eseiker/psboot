@@ -13,7 +13,9 @@
 mod addon;
 #[cfg(feature = "chain")]
 mod chain;
+mod drivers;
 mod dt;
+mod tpm;
 mod vars;
 #[cfg(feature = "chain")]
 mod vfat;
@@ -98,21 +100,60 @@ fn le(b: &[u8], at: usize, n: usize) -> Option<usize> {
     Some(b.get(at..at + n)?.iter().rev().fold(0, |v, &x| v << 8 | x as usize))
 }
 
-/// The sections named `name` of the PE `image`, as loaded; one that its headers put outside the image is none.
-fn sections<'a>(image: &'a [u8], name: &[u8]) -> impl Iterator<Item = &'a [u8]> {
+/// The section table of the PE `image`: each section's name (without its NULs) and data, as loaded; none for one
+/// that its headers put outside the image.
+fn table(image: &[u8]) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
     let pe = le(image, 0x3c, 4);
     let n = pe.and_then(|pe| le(image, pe + 6, 2)).unwrap_or(0);
     let first = pe.and_then(|pe| Some(pe + 0x18 + le(image, pe + 0x14, 2)?));
-    (0..n).filter_map(move |i| {
+    (0..n).map_while(move |i| {
         let s = first? + i * 40;
         let id = image.get(s..s + 8)?;
-        let (at, len) = (le(image, s + 12, 4)?, le(image, s + 8, 4)?);
-        (id.starts_with(name) && id[name.len()..].iter().all(|&b| b == 0)).then(|| image.get(at..at + len))?
+        let id = &id[..id.iter().position(|&b| b == 0).unwrap_or(8)];
+        Some((id, (|| image.get(le(image, s + 12, 4)?..)?.get(..le(image, s + 8, 4)?))()))
     })
 }
 
-fn section<'a>(image: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
-    sections(image, name).next()
+/// A PE's sections as one of a UKI's profiles sees them: the profile's own (those after its .profile, up to the
+/// next), else the base's (those before the first .profile), as systemd-stub has it.
+#[derive(Clone, Copy)]
+struct Pe<'a> {
+    image: &'a [u8],
+    base: usize,
+    own: (usize, usize),
+}
+
+impl<'a> Pe<'a> {
+    fn whole(image: &'a [u8]) -> Self {
+        Pe { image, base: usize::MAX, own: (0, 0) }
+    }
+
+    /// Profile `n`; none when the image has no such profile (profile 0 is the whole image without any).
+    fn profile(image: &'a [u8], n: usize) -> Option<Self> {
+        let mut at = table(image).enumerate().filter(|(_, (id, _))| *id == b".profile").map(|(i, _)| i);
+        let Some(base) = at.next() else { return (n == 0).then(|| Pe::whole(image)) };
+        let start = if n == 0 { base } else { at.nth(n - 1)? };
+        let end = table(image).enumerate().skip(start + 1).find(|(_, (id, _))| *id == b".profile").map(|(i, _)| i);
+        Some(Pe { image, base, own: (start, end.unwrap_or(usize::MAX)) })
+    }
+
+    fn sections(self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+        let (lo, hi) = self.own;
+        let own = move |i: usize| lo < i && i < hi;
+        let mine = table(self.image).enumerate().any(|(i, (id, _))| own(i) && id == name);
+        table(self.image)
+            .enumerate()
+            .filter(move |&(i, (id, _))| id == name && if mine { own(i) } else { i < self.base })
+            .filter_map(|(_, (_, d))| d)
+    }
+
+    fn section(self, name: &'a [u8]) -> Option<&'a [u8]> {
+        self.sections(name).next()
+    }
+}
+
+fn section<'a>(image: &'a [u8], name: &'a [u8]) -> Option<&'a [u8]> {
+    Pe::whole(image).section(name)
 }
 
 unsafe fn pages_of(bs: &BootServices, len: usize, ty: MemoryType) -> Result<*mut u8, Status> {
@@ -377,6 +418,21 @@ fn arguments<'a>(w: &mut [u16], given: &[u16], own: &[u8], extra: impl Iterator<
     at
 }
 
+/// The profile an "@<n>" before the arguments chooses (else 0), and the arguments after it and one space.
+fn chosen(given: &[u16]) -> (usize, &[u16]) {
+    let digits = given.iter().skip(1).take_while(|c| (b'0' as u16..=b'9' as u16).contains(c)).count();
+    let rest = &given[(1 + digits).min(given.len())..];
+    if given.first() != Some(&(b'@' as u16))
+        || digits == 0
+        || digits > 9
+        || rest.first().is_some_and(|&c| c != b' ' as u16)
+    {
+        return (0, given);
+    }
+    let n = given[1..=digits].iter().fold(0, |n, &c| n * 10 + (c - b'0' as u16) as usize);
+    (n, rest.get(1..).unwrap_or(&[]))
+}
+
 unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
     let (table, bs) = unsafe { (&*st, &*(*st).boot_services) };
     #[cfg(feature = "chain")]
@@ -386,14 +442,25 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
     let mut li: *mut c_void = null_mut();
     ok(unsafe { (bs.handle_protocol)(image, &LoadedImageProtocol::GUID, &mut li) })?;
     let li = unsafe { &*(li as *const LoadedImageProtocol) };
-    let this = unsafe { loaded(li) };
-    let linux = section(this, b".linux").ok_or(Status::LOAD_ERROR)?;
-    unsafe { vars::export(table, bs, li) };
-
-    // Under Secure Boot only what was verified: this image's sections and the addons'.
+    // The arguments given (UCS-2), an "@<n>" before them choosing a profile of this UKI, as systemd-stub's.
+    let given = if li.load_options_size > 2 {
+        let (o, n) = (li.load_options as *const u16, li.load_options_size as usize / 2);
+        let o = unsafe { core::slice::from_raw_parts(o, n) };
+        &o[..o.iter().position(|&c| c == 0).unwrap_or(o.len())]
+    } else {
+        &[]
+    };
+    let (profile, given) = chosen(given);
+    let this = Pe::profile(unsafe { loaded(li) }, profile).ok_or(Status::NOT_FOUND)?;
+    let linux = this.section(b".linux").ok_or(Status::LOAD_ERROR)?;
+    let loader = unsafe { vars::export(table, bs, li, profile) };
+    // Under Secure Boot only what was verified: this image's sections, the drivers' and the addons'.
     let sb = secure_boot(table);
+    if loader {
+        unsafe { drivers::load(bs, image, li, sb) };
+    }
     let addons = unsafe { addon::load(bs, image, li, sb) };
-    let all = || once(this).chain(addons.iter());
+    let all = || once(this).chain(addons.iter().map(Pe::whole));
     let before = match unsafe { previous(bs) }? {
         _ if sb => &[][..],
         b => b,
@@ -402,7 +469,7 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
     // Microcode first, then the initrds, the one given last.
     let mut parts = [&[][..]; PARTS];
     let mut n = 0;
-    for p in all().filter_map(|b| section(b, b".ucode")).chain(all().filter_map(|b| section(b, b".initrd"))) {
+    for p in all().filter_map(|b| b.section(b".ucode")).chain(all().filter_map(|b| b.section(b".initrd"))) {
         parts[n] = p;
         n += 1;
     }
@@ -414,8 +481,8 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
     let fw = dt::firmware(table);
     let machine = fw.and_then(dt::compatible);
     let tree = all().fold(None, |t, b| {
-        let auto = sections(b, b".dtbauto").find(|d| machine.is_some() && dt::compatible(d) == machine);
-        auto.or(section(b, b".dtb")).or(t)
+        let auto = b.sections(b".dtbauto").find(|d| machine.is_some() && dt::compatible(d) == machine);
+        auto.or(b.section(b".dtb")).or(t)
     });
     // CPUs on a spin table that Linux started cannot be taken back for kexec: psboot keeps to one, and
     // the next kernel starts them.
@@ -428,15 +495,9 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
     let mut kli: *mut c_void = null_mut();
     ok(unsafe { (bs.handle_protocol)(kernel, &LoadedImageProtocol::GUID, &mut kli) })?;
     let kli = unsafe { &mut *(kli as *mut LoadedImageProtocol) };
-    // The arguments given (UCS-2), else .cmdline, then the addons'.
-    let cmdline = section(this, b".cmdline");
-    let given = if li.load_options_size > 2 && !(sb && cmdline.is_some()) {
-        let (o, n) = (li.load_options as *const u16, li.load_options_size as usize / 2);
-        let o = unsafe { core::slice::from_raw_parts(o, n) };
-        &o[..o.iter().position(|&c| c == 0).unwrap_or(o.len())]
-    } else {
-        &[]
-    };
+    // The arguments given, else .cmdline (only it under Secure Boot), then the addons'.
+    let cmdline = this.section(b".cmdline");
+    let given = if sb && cmdline.is_some() { &[] } else { given };
     let own = if given.is_empty() { cmdline.map_or(&[][..], text) } else { &[] };
     let extra = || {
         let one = spin.then_some(&b"nr_cpus=1"[..]);
