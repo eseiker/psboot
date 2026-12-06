@@ -81,9 +81,30 @@ macro_rules! debug {
 }
 
 pub fn say_debug(line: &str) {
-    use std::io::Write;
-    if let Ok(mut k) = fs::OpenOptions::new().write(true).open("/dev/kmsg") {
-        let _ = write!(k, "<7>{}: {line}", name());
+    let _ = kmsg(7, line);
+}
+
+/// The most of a line one record of the kernel's log takes, under its own limit with the prefix.
+const RECORD: usize = 900;
+
+fn kmsg(level: u8, line: &str) -> io::Result<()> {
+    records(&mut fs::OpenOptions::new().write(true).open("/dev/kmsg")?, level, line)
+}
+
+/// One write(2) is one record in /dev/kmsg, its level in front: a long line goes as several.
+fn records(k: &mut impl io::Write, level: u8, line: &str) -> io::Result<()> {
+    let mut rest = line;
+    loop {
+        let mut n = rest.len().min(RECORD);
+        while !rest.is_char_boundary(n) {
+            n -= 1;
+        }
+        let (part, more) = rest.split_at(n);
+        k.write_all(format!("<{level}>{}: {part}", name()).as_bytes())?;
+        if more.is_empty() {
+            return Ok(());
+        }
+        rest = more;
     }
 }
 
@@ -92,11 +113,7 @@ static LOUD: AtomicBool = AtomicBool::new(false);
 /// A line of [`log!`]: on the console, or with psboot.quiet=1 on the kernel's command line only in the kernel's
 /// log (a boot logo stays) until [`loud`]. Not psboot/config's: reading it logs.
 pub fn say(line: &str) {
-    if hushed()
-        && let Ok(mut k) = fs::OpenOptions::new().write(true).open("/dev/kmsg")
-    {
-        use std::io::Write;
-        let _ = write!(k, "<5>{}: {line}", name());
+    if hushed() && kmsg(5, line).is_ok() {
         return;
     }
     println!("{}: {line}", name());
@@ -204,4 +221,42 @@ pub fn efivarfs() {
         return;
     }
     let _ = disk::sys_mount(Some(c"efivarfs"), EFIVARS, Some(c"efivarfs"), 0, None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Writes(Vec<Vec<u8>>);
+
+    impl io::Write for Writes {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.push(b.to_vec());
+            Ok(b.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_line_is_one_record_with_its_level() {
+        let mut k = Writes(vec![]);
+        records(&mut k, 5, "root: /dev/sda2").unwrap();
+        assert_eq!(k.0, [format!("<5>{}: root: /dev/sda2", name()).into_bytes()]);
+    }
+
+    #[test]
+    fn a_long_line_is_cut_between_characters() {
+        let mut k = Writes(vec![]);
+        let line = format!("a{}", "가".repeat(RECORD));
+        records(&mut k, 7, &line).unwrap();
+        assert_eq!(k.0.len(), 4);
+        let prefix = format!("<7>{}: ", name());
+        let parts: Vec<&str> =
+            k.0.iter().map(|w| std::str::from_utf8(w).unwrap().strip_prefix(&prefix).unwrap()).collect();
+        assert!(parts.iter().all(|p| p.len() <= RECORD));
+        assert_eq!(parts.concat(), line);
+    }
 }
