@@ -36,11 +36,6 @@ pub fn show(a: [u8; 6]) -> String {
     a.iter().rev().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
 }
 
-/// The key in hex.
-pub fn hex(k: &Key) -> String {
-    k.val.iter().map(|x| format!("{x:02X}")).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -49,7 +44,7 @@ mod tests {
     fn parse() {
         let k = Key::parse("A0:5A:5E:01:02:03", "00112233445566778899AABBCCDDEEFF", 4, "").unwrap();
         assert_eq!((k.peer, k.val[15]), ([3, 2, 1, 0x5e, 0x5a, 0xa0], 0xff));
-        assert_eq!((show(k.peer), hex(&k)), ("A0:5A:5E:01:02:03".into(), "00112233445566778899AABBCCDDEEFF".into()));
+        assert_eq!(show(k.peer), "A0:5A:5E:01:02:03");
         assert!(Key::parse("bad", "00", 4, "").is_none());
         // 32 bytes, not 32 hex digits.
         assert!(Key::parse("A0:5A:5E:01:02:03", &format!("0{}0", "é".repeat(15)), 4, "").is_none());
