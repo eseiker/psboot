@@ -5,6 +5,22 @@ use super::*;
 use psboot_bootcfg::{grub, syslinux};
 use psboot_plugin::Disk;
 
+/// The menus looked for, in this order; loopback.cfg only in a file, as it is meant for one.
+const LOOPBACK: &str = "boot/grub/loopback.cfg";
+const GRUB: [&str; 3] = ["boot/grub/grub.cfg", "boot/grub2/grub.cfg", "EFI/BOOT/grub.cfg"];
+const SYSLINUX: [&str; 4] =
+    ["isolinux/isolinux.cfg", "boot/isolinux/isolinux.cfg", "syslinux/syslinux.cfg", "boot/syslinux/syslinux.cfg"];
+
+/// Initrds that find their image in a file: the arguments that say they are the one, and the one that names the
+/// file (`{iso}`, and the file system's `{uuid}`).
+const INITRDS: [(&[&str], &str); 3] = [
+    // dracut (Fedora's), casper (Ubuntu's).
+    (&["root=live:", "boot=casper"], "iso-scan/filename={iso}"),
+    // live-boot (Debian's).
+    (&["boot=live"], "findiso={iso}"),
+    (&["archisobasedir="], "img_dev=UUID={uuid} img_loop={iso}"),
+];
+
 pub struct Entry {
     pub title: String,
     pub kernel: String,
@@ -156,21 +172,19 @@ pub fn entries(mnt: &str, iso: &str, uuid: &str) -> Vec<Entry> {
     let vars = [("iso_path", iso)];
     let read = |c: &str| text(&join(mnt, c.trim_start_matches('/')));
     let from = |e: grub::Entry| Entry { title: e.title, kernel: e.kernel, initrd: e.initrd, options: e.options };
-    if let Some(t) = read("boot/grub/loopback.cfg").filter(|_| !iso.is_empty()) {
+    if let Some(t) = read(LOOPBACK).filter(|_| !iso.is_empty()) {
         let l = grub::entries(&t, &vars, uuid);
         if !l.is_empty() {
             return l.into_iter().map(from).collect();
         }
     }
-    for c in ["boot/grub/grub.cfg", "boot/grub2/grub.cfg", "EFI/BOOT/grub.cfg"] {
+    for c in GRUB {
         let l = read(c).map(|t| grub::entries(&t, &vars, uuid)).unwrap_or_default();
         if !l.is_empty() {
             return l.into_iter().map(from).map(|e| Entry { options: with_iso(&e.options, iso, uuid), ..e }).collect();
         }
     }
-    for c in
-        ["isolinux/isolinux.cfg", "boot/isolinux/isolinux.cfg", "syslinux/syslinux.cfg", "boot/syslinux/syslinux.cfg"]
-    {
+    for c in SYSLINUX {
         let dir = parent(c);
         let Some(t) = read(c) else { continue };
         let l = syslinux::entries(&t, &mut |f| read(&at(dir, f)));
@@ -192,24 +206,16 @@ fn at(dir: &str, p: &str) -> String {
     if p.starts_with('/') { p.into() } else { format!("/{}", join(dir, p).trim_start_matches('/')) }
 }
 
-/// `options` with what tells the initrd it knows where the image is: dracut's (Fedora's), casper's (Ubuntu's),
-/// live-boot's (Debian's) and archiso's; before casper's `---`.
+/// `options` with what tells an initrd of [`INITRDS`] where the image is, before casper's `---`.
 pub fn with_iso(options: &str, iso: &str, uuid: &str) -> String {
     let has = |k: &str| options.split_whitespace().any(|a| a.starts_with(k));
-    let add = if iso.is_empty() {
-        return options.into();
-    } else if has("root=live:") || has("boot=casper") {
-        format!("iso-scan/filename={iso}")
-    } else if has("boot=live") {
-        format!("findiso={iso}")
-    } else if has("archisobasedir=") {
-        format!("img_dev=UUID={uuid} img_loop={iso}")
-    } else {
+    let Some((_, add)) = INITRDS.iter().find(|(detect, _)| detect.iter().any(|d| has(d))) else {
         return options.into();
     };
-    if has(add.split('=').next().unwrap_or_default()) {
+    if iso.is_empty() || has(add.split('=').next().unwrap_or_default()) {
         return options.into();
     }
+    let add = add.replace("{uuid}", uuid).replace("{iso}", iso);
     match options.split_once(" ---") {
         Some((a, b)) => format!("{a} {add} ---{b}"),
         None => format!("{options} {add}").trim().into(),
