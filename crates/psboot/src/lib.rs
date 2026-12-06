@@ -86,14 +86,14 @@ const MENU_SECS: u64 = 8;
 #[derive(Default)]
 pub struct Opts {
     pub root: Option<String>,
-    pub entry: Option<String>,
+    pub(crate) entry: Option<String>,
     /// The entry the menu starts on, as LoaderEntryDefault names it ([`bli`]).
-    pub default: Option<String>,
+    pub(crate) default: Option<String>,
     /// Seconds the boot menu waits; 0: no menu, [`bli::FOREVER`]: no countdown; none: [`MENU_SECS`].
-    pub menu: Option<u64>,
+    pub(crate) menu: Option<u64>,
     pub wait: Option<u64>,
-    pub shell: bool,
-    pub pass: Vec<String>,
+    pub(crate) shell: bool,
+    pub(crate) pass: Vec<String>,
 }
 
 impl Opts {
@@ -102,7 +102,7 @@ impl Opts {
     }
 }
 
-pub fn opts() -> Opts {
+pub(crate) fn opts() -> Opts {
     let (mut o, allowed) = (Opts::default(), policy());
     let all = cmdline();
     // Locked down, the disk's words come first ([`cmdline`]) and add no kernel arguments: only psboot's options.
@@ -161,7 +161,7 @@ pub struct Boot {
     pub file: PathBuf,
     /// A disk's entry as it is, a signed UKI when locked down: what it boots may have secrets, the LUKS
     /// passphrases. Not one typed, edited, from a network or handed over by a plugin.
-    pub trusted: bool,
+    pub(crate) trusted: bool,
 }
 
 /// Where in the menu a plugin's items go.
@@ -334,17 +334,17 @@ pub trait Plugin: Sync {
 static SETUP: OnceLock<(&'static str, Vec<&'static dyn Plugin>)> = OnceLock::new();
 
 /// Every `psboot.<key>` option: psboot's own and the menu's, then the plugins'.
-pub fn options() -> Vec<&'static str> {
+pub(crate) fn options() -> Vec<&'static str> {
     let own = ["root", "entry", "menu", "wait", "shell", "theme", "ui", "rotate"];
     own.into_iter().chain(plugins().iter().flat_map(|p| p.options().iter().copied())).collect()
 }
 
 /// Over the menu.
-pub fn title() -> &'static str {
+pub(crate) fn title() -> &'static str {
     SETUP.get().map_or("psboot", |s| s.0)
 }
 
-pub fn plugins() -> &'static [&'static dyn Plugin] {
+pub(crate) fn plugins() -> &'static [&'static dyn Plugin] {
     SETUP.get().map_or(&[], |s| &s.1)
 }
 
@@ -352,11 +352,11 @@ fn each(mut f: impl FnMut(&'static dyn Plugin)) {
     plugins().iter().for_each(|p| f(*p));
 }
 
-pub fn has_modules(group: &str) -> bool {
+pub(crate) fn has_modules(group: &str) -> bool {
     plugins().iter().any(|p| p.has_modules(group))
 }
 
-pub fn load_modules(group: &str) -> Vec<String> {
+pub(crate) fn load_modules(group: &str) -> Vec<String> {
     plugins().iter().flat_map(|p| p.load_modules(group)).collect()
 }
 
@@ -707,7 +707,7 @@ fn signed(uki: &Path, profile: u32) -> Result<(PathBuf, PathBuf, Option<Vec<Stri
 }
 
 /// Boots `b`: the plugins change it, one may boot it its own way, else it is kexec'd.
-pub fn launch(mut b: Boot) -> ! {
+pub(crate) fn launch(mut b: Boot) -> ! {
     // First: a plugin's psboot.<key> in once is for this boot too.
     let more = once(&psboot_core::config::take_once(Path::new(MNT)).unwrap_or_default());
     each(|p| p.prepare(&mut b));
@@ -722,7 +722,7 @@ pub fn launch(mut b: Boot) -> ! {
 }
 
 /// Kexecs `b` as these files, which a plugin may have made of its own.
-pub fn exec_boot(b: &Boot, kernel: &Path, initrd: &Path, cmdline: &str) -> ! {
+pub(crate) fn exec_boot(b: &Boot, kernel: &Path, initrd: &Path, cmdline: &str) -> ! {
     let measured = || measure::boot(kernel, initrd, cmdline);
     let err = kexec::exec(kernel, initrd, cmdline, &measured, &stop).unwrap_err();
     let unsigned = matches!(
