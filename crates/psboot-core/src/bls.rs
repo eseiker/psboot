@@ -926,7 +926,7 @@ mod tests {
             .collect();
         let want = |t: &str, id: &str, k: &[u8]| (t.to_string(), "test.efi".to_string(), id.to_string(), k.to_vec());
         assert_eq!(got, [want("Boot", "test", b"BOOT"), want("Top", "EFI/Linux/test", b"TOP")]);
-        assert_eq!(Root(&d).pick(&list, "EFI/Linux/test").unwrap().1.title.as_deref(), Some("Top"));
+        assert_eq!(Root(&d).pick(&list, Some("EFI/Linux/test")).unwrap().1.title.as_deref(), Some("Top"));
         // The one file by both names (boot/ a link to the root, as on a /boot of its own): one entry.
         fs::remove_dir_all(d.join("boot")).unwrap();
         std::os::unix::fs::symlink(".", d.join("boot")).unwrap();
