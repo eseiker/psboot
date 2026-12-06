@@ -198,12 +198,14 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     if let Some(w) = with.iter().find(|w| !features.iter().any(|f| f.name == **w)) {
         return Err(format!("no feature {w}"));
     }
+    let left_out = left_out(&features, &with)?;
 
     if !kdir.join("modules.dep").exists() {
         run(Command::new("depmod").arg("-b").arg(mods_root.parent().unwrap().parent().unwrap()).arg(&kver))?;
     }
     let dep = fs::read_to_string(kdir.join("modules.dep")).map_err(|e| e.to_string())?;
-    let mods = modules(&dep, &base_sets, &features);
+    let mut mods = modules(&dep, &base_sets, &features);
+    mods.retain(|(s, _)| s.is_none_or(|s| !left_out.contains(&s.name)));
     let w = scratch()?;
     let (files, sizes) = stage(&w, tree, &kdir, &kver, &mods)?;
     let (entries, plugins) = lists(&w, &files, &with, psboot)?;
@@ -231,6 +233,28 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
 
     let pe = kernel(&arch, tree, &kdir, &kver, out)?;
     uki(efi, &kver, &pe, &initrd, cmdline, &ukify_args, &out.join(format!("{name}.efi")))
+}
+
+/// The sets none of whose programs are given, which make no plugin. One with only some of them, or in WITH
+/// without them, is an error.
+fn left_out(features: &[Set], with: &[String]) -> Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    for s in features {
+        let unset: Vec<&str> = s.bins.iter().map(|(v, _)| v.as_str()).filter(|v| env(v).is_empty()).collect();
+        if unset.is_empty() {
+            continue;
+        }
+        let names = unset.join(", ");
+        if unset.len() < s.bins.len() {
+            return Err(format!("{}: no {names}, though its other programs are given", s.name));
+        }
+        if with.contains(&s.name) {
+            return Err(format!("{}: in WITH, but no {names}", s.name));
+        }
+        eprintln!("{}: no {names}, no plugin", s.name);
+        out.insert(s.name.clone());
+    }
+    Ok(out)
 }
 
 /// The one kernel under `mods_root`; with several, KVER= has to name one.
@@ -320,23 +344,11 @@ fn stage<'a>(
                 }
             }
         }
-        // One that is a program and no modules, without it.
-        let no_bin = |s: &&Set| !s.bins.is_empty() && s.bins.iter().all(|(v, _)| env(v).is_empty());
-        if let Some(s) = set.filter(|_| mods.is_empty()).filter(no_bin) {
-            eprintln!(
-                "{}: no {}, no plugin",
-                s.name,
-                s.bins.iter().map(|b| b.0.as_str()).collect::<Vec<_>>().join(", ")
-            );
-            continue;
-        }
         if let Some(s) = set {
             add(&format!("etc/psboot/features/{}", s.name), what, (s.always.join("\n") + "\n").as_bytes())?;
             for (var, to) in &s.bins {
-                match env(var) {
-                    f if f.is_empty() => eprintln!("{}: no {var}, no {to}", s.name),
-                    f => add(to, what, &fs::read(&f).map_err(|e| format!("{f}: {e}"))?)?,
-                }
+                let f = env(var);
+                add(to, what, &fs::read(&f).map_err(|e| format!("{var}={f}: {e}"))?)?;
             }
             for (to, b) in &s.files {
                 add(to, what, b)?;
