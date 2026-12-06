@@ -6,11 +6,13 @@
 //! [`spawn`] started, [`Plugin::get`] on any. [`plugin!`] makes one.
 #![no_std]
 extern crate alloc;
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
+use core::sync::atomic::{AtomicPtr, Ordering};
 use psboot_json::{Json, quote};
 
 /// Where plugins are, under the initramfs' root.
@@ -288,6 +290,14 @@ fn fields(pairs: &[(&str, String)]) -> String {
     format!("{{{}}}", v.join(","))
 }
 
+/// A message's one key, which says what it is, and the object.
+fn message(line: &str) -> Option<(String, Json)> {
+    let j = Json::parse(line)?;
+    let Json::Obj(m) = &j else { return None };
+    let k = (m.len() == 1).then(|| m.keys().next().cloned())??;
+    Some((k, j))
+}
+
 fn q(s: &str) -> String {
     quote(s)
 }
@@ -403,9 +413,8 @@ impl Hook {
     }
 
     pub fn parse(line: &str) -> Option<Hook> {
-        let j = Json::parse(line)?;
-        let Json::Obj(m) = &j else { return None };
-        let (k, v) = m.iter().next()?;
+        let (k, j) = message(line)?;
+        let v = j.get(&k)?;
         let roots = || match v {
             Json::List(l) => l.iter().map(Root::from).collect(),
             _ => vec![],
@@ -495,23 +504,19 @@ impl Answer {
     }
 
     pub fn parse(line: &str) -> Option<Answer> {
-        let j = Json::parse(line)?;
-        Some(if j.get("roots").is_some() {
-            Answer::Roots(j.list("roots").iter().map(Root::from).collect())
-        } else if j.get("words").is_some() {
-            Answer::Words(words(&j, "words"))
-        } else if j.get("items").is_some() {
-            Answer::Items(j.list("items").iter().map(Item::from).collect())
-        } else if j.get("rescan").is_some() {
-            Answer::Rescan
-        } else if let Some(b) = j.get("boot") {
-            Answer::Boot(Boot::from(b))
-        } else if let Some(n) = j.num("size") {
-            Answer::Size(n as u64)
-        } else if let Some(e) = j.str("error") {
-            Answer::Error(e.into())
-        } else {
-            Answer::Done
+        if Json::parse(line)? == Json::Obj(BTreeMap::new()) {
+            return Some(Answer::Done);
+        }
+        let (k, j) = message(line)?;
+        Some(match k.as_str() {
+            "roots" => Answer::Roots(j.list("roots").iter().map(Root::from).collect()),
+            "words" => Answer::Words(words(&j, "words")),
+            "items" => Answer::Items(j.list("items").iter().map(Item::from).collect()),
+            "rescan" => Answer::Rescan,
+            "boot" => Answer::Boot(Boot::from(j.get("boot")?)),
+            "size" => Answer::Size(j.num("size")? as u64),
+            "error" => Answer::Error(j.str("error")?.into()),
+            _ => return None,
         })
     }
 }
@@ -539,29 +544,22 @@ impl ToPlugin {
     }
 
     pub fn parse(line: &str) -> Option<ToPlugin> {
-        let j = Json::parse(line)?;
-        Some(if let Some(n) = j.num("chose") {
-            ToPlugin::Chose(n as usize)
-        } else if let Some(t) = j.str("typed") {
-            ToPlugin::Typed(t.into())
-        } else if let Some(e) = j.str("error") {
-            ToPlugin::Error(e.into())
-        } else if let Some(t) = j.str("text") {
-            ToPlugin::Text(t.into())
-        } else if j.get("disks").is_some() {
-            let d = |v: &Json| Disk {
-                dev: str_of(v, "dev"),
-                label: str_of(v, "label"),
-                kind: str_of(v, "kind"),
-                uuid: str_of(v, "uuid"),
-            };
-            ToPlugin::Disks(j.list("disks").iter().map(d).collect())
-        } else if j.get("back").is_some() {
-            ToPlugin::Back
-        } else if j.get("ok").is_some() {
-            ToPlugin::Ok
-        } else {
-            return None;
+        let (k, j) = message(line)?;
+        let disk = |v: &Json| Disk {
+            dev: str_of(v, "dev"),
+            label: str_of(v, "label"),
+            kind: str_of(v, "kind"),
+            uuid: str_of(v, "uuid"),
+        };
+        Some(match k.as_str() {
+            "chose" => ToPlugin::Chose(j.num("chose")? as usize),
+            "typed" => ToPlugin::Typed(j.str("typed")?.into()),
+            "error" => ToPlugin::Error(j.str("error")?.into()),
+            "text" => ToPlugin::Text(j.str("text")?.into()),
+            "disks" => ToPlugin::Disks(j.list("disks").iter().map(disk).collect()),
+            "back" => ToPlugin::Back,
+            "ok" => ToPlugin::Ok,
+            _ => return None,
         })
     }
 }
@@ -614,9 +612,8 @@ impl FromPlugin {
     }
 
     pub fn parse(line: &str) -> Option<FromPlugin> {
-        let j = Json::parse(line)?;
-        let Json::Obj(m) = &j else { return None };
-        let (k, v) = m.iter().next()?;
+        let (k, j) = message(line)?;
+        let v = j.get(&k)?;
         let s = |k| str_of(v, k);
         let text = || match v {
             Json::Str(t) => t.clone(),
@@ -662,18 +659,20 @@ impl FromPlugin {
     }
 }
 
-static mut HOST: *const Host = core::ptr::null();
+static HOST: AtomicPtr<Host> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Keeps psboot's [`Host`]; [`plugin!`] does.
 ///
 /// # Safety
 /// `h` lives as long as the plugin.
 pub unsafe fn set_host(h: *const Host) {
-    unsafe { HOST = h };
+    HOST.store(h.cast_mut(), Ordering::Release);
 }
 
 fn host() -> &'static Host {
-    unsafe { &*HOST }
+    let h = HOST.load(Ordering::Acquire);
+    assert!(!h.is_null(), "psboot_plugin_start was not called");
+    unsafe { &*h }
 }
 
 /// Asks psboot; its answer, None when it makes no sense.
@@ -802,6 +801,9 @@ pub struct Alloc;
 
 unsafe impl GlobalAlloc for Alloc {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if HOST.load(Ordering::Acquire).is_null() {
+            return core::ptr::null_mut();
+        }
         unsafe { (host().alloc)(l.size(), l.align()) }
     }
 
@@ -812,8 +814,10 @@ unsafe impl GlobalAlloc for Alloc {
 
 /// A plugin's panic: psboot logs it and ends.
 pub fn panicked(i: &core::panic::PanicInfo) -> ! {
-    // psboot ends on it.
-    call(&FromPlugin::Panic(format!("{i}")));
+    // psboot ends on it; with no host there is no one to tell.
+    if !HOST.load(Ordering::Acquire).is_null() {
+        call(&FromPlugin::Panic(format!("{i}")));
+    }
     loop {
         core::hint::spin_loop()
     }
@@ -918,6 +922,11 @@ mod tests {
             assert_eq!(ToPlugin::parse(&m.line()), Some(m));
         }
         assert_eq!(FromPlugin::parse("{\"what\":1}"), None);
+        // One key, which says what it is.
+        assert_eq!(FromPlugin::parse(r#"{"log":"a","restart":true}"#), None);
+        assert_eq!(Hook::parse(r#"{"early":true,"stop":true}"#), None);
+        assert_eq!(ToPlugin::parse(r#"{"back":true,"ok":true}"#), None);
+        assert_eq!((Answer::parse("{ }"), Answer::parse(r#"{"what":1}"#)), (Some(Answer::Done), None));
         let root = Root { dev: "/run/net".into(), spec: "net".into(), name: "a \"b\"".into(), icon: "net".into() };
         let boot = Boot {
             kernel: "/k".into(),
