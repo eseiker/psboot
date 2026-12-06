@@ -35,7 +35,8 @@ editor or shell.
 
 Options are read from its kernel command line, then `config` in its directory (the command line's `set`, `unset`
 and `save` write it), then the EFI variable `PsbootOptionsOneShot`, removed once read (without EFI variables
-there is none); later ones win. Other words are kernel arguments for every entry. Its directory is the one
+there is none); later ones win. Other words are kernel arguments for every entry it boots, by design: its own
+command line's too (the PS5's `cmdline.txt`, say), and under Secure Boot only those. Its directory is the one
 `psboot.efi` was started from, then `psboot/` at the top of that file system: psboot reads its config, plugins,
 themes and `connection.json` only there. Options for the next boot only, from Linux:
 
@@ -43,6 +44,11 @@ themes and `connection.json` only there. Options for the next boot only, from Li
 { printf '\7\0\0\0'; printf '%s\0' 'psboot.entry=fedora.conf quiet' | iconv -t UTF-16LE; } | sudo dd bs=4k \
     iflag=fullblock of=/sys/firmware/efi/efivars/PsbootOptionsOneShot-db576f29-6644-409e-b03d-2342b173d529
 ```
+
+The menu waits 8 s (systemd-boot: 0) unless `psboot.menu=`, then `bootctl set-timeout`, then loader.conf's
+`timeout` says otherwise. A signed UKI that psboot-build makes without kernel arguments carries `psboot.menu=8`,
+so loader.conf's `timeout` does not shorten it; give psboot-build `psboot.menu=<seconds>` to change it (unsigned,
+`efibootmgr --unicode` or `set` and `save` do).
 
 | Option | |
 |---|---|
