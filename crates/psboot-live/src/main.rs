@@ -1,13 +1,14 @@
 //! /init of the bootc plugin's live initrd: loads its modules, mounts /root.squashfs under an overlay in memory,
-//! sets up the logins psboot was asked for, and starts the image's init.
+//! loads the image's SELinux policy, sets up the logins psboot was asked for (labelled), and starts the image's init.
 use psboot_core::disk;
+use psboot_selinux::{Kind, Labels};
 use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const SHADOW: &str = "/etc/shadow";
 
@@ -42,14 +43,14 @@ fn load(p: &Path) -> io::Result<()> {
 }
 
 /// What the bootc plugin's /login asks for, one a line: `user <name> <hash>`, `root <hash>`, `autologin`. Without
-/// it the image is left as it is: its own first boot setup makes the user.
-fn login(t: &str) -> io::Result<()> {
+/// it the image is left as it is: its own first boot setup makes the user. What it made or changed goes to `made`.
+fn login(t: &str, made: &mut Vec<PathBuf>) -> io::Result<()> {
     for l in t.lines() {
         match l.split_whitespace().collect::<Vec<_>>()[..] {
-            ["user", name, hash] if valid_name(name) && valid_hash(hash) => user(name, hash)?,
-            ["root", hash] if valid_hash(hash) => password("root", hash)?,
+            ["user", name, hash] if valid_name(name) && valid_hash(hash) => user(name, hash, made)?,
+            ["root", hash] if valid_hash(hash) => password("root", hash, made)?,
             // agetty logs in without a password; root's stays as the image has it.
-            ["autologin"] => autologin()?,
+            ["autologin"] => autologin(made)?,
             [] => {}
             // Not shown: it may hold a hash.
             _ => eprintln!("psboot-live: a line of /login ignored"),
@@ -80,7 +81,7 @@ fn write(f: &str, lines: &[String]) -> io::Result<()> {
 }
 
 /// `who`'s password hash in /etc/shadow, which is made only root's if the image has none.
-fn password(who: &str, hash: &str) -> io::Result<()> {
+fn password(who: &str, hash: &str, made: &mut Vec<PathBuf>) -> io::Result<()> {
     if !Path::new(SHADOW).exists() {
         fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(SHADOW)?;
     }
@@ -95,11 +96,12 @@ fn password(who: &str, hash: &str) -> io::Result<()> {
         }
         None => t.push(format!("{who}:{hash}::0:99999:7:::")),
     }
+    made.push(SHADOW.into());
     write(SHADOW, &t)
 }
 
 /// A user of its own group, an administrator (wheel or sudo, whichever the image has), with a home from /etc/skel.
-fn user(name: &str, hash: &str) -> io::Result<()> {
+fn user(name: &str, hash: &str, made: &mut Vec<PathBuf>) -> io::Result<()> {
     let files = ["/etc/passwd", "/usr/lib/passwd", "/etc/group", "/usr/lib/group"];
     let all: Vec<String> = files.iter().flat_map(|f| lines(f)).collect();
     let field = |l: &String, i: usize| l.split(':').nth(i).map(String::from);
@@ -110,9 +112,11 @@ fn user(name: &str, hash: &str) -> io::Result<()> {
         let mut p = lines("/etc/passwd");
         p.push(format!("{name}:x:{id}:{id}::/home/{name}:{shell}"));
         write("/etc/passwd", &p)?;
+        made.push("/etc/passwd".into());
         let mut g = lines("/etc/group");
         g.push(format!("{name}:x:{id}:"));
         write("/etc/group", &g)?;
+        made.push("/etc/group".into());
         for f in ["/etc/group", "/usr/lib/group"] {
             let mut g = lines(f);
             for l in g.iter_mut().filter(|l| l.starts_with("wheel:") || l.starts_with("sudo:")) {
@@ -121,13 +125,17 @@ fn user(name: &str, hash: &str) -> io::Result<()> {
             }
             if Path::new(f).exists() {
                 write(f, &g)?;
+                made.push(f.into());
             }
         }
         let home = format!("/home/{name}");
-        fs::create_dir_all(&home)?;
+        mkdirs(&home, made)?;
         for e in fs::read_dir("/etc/skel").into_iter().flatten().flatten() {
             if e.file_type().is_ok_and(|t| t.is_file()) {
-                let _ = fs::copy(e.path(), Path::new(&home).join(e.file_name()));
+                let to = Path::new(&home).join(e.file_name());
+                if fs::copy(e.path(), &to).is_ok() {
+                    made.push(to);
+                }
             }
         }
         for e in fs::read_dir(&home)?.flatten().map(|e| e.path()).chain([home.clone().into()]) {
@@ -135,18 +143,93 @@ fn user(name: &str, hash: &str) -> io::Result<()> {
         }
         fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     }
-    password(name, hash)
+    password(name, hash, made)
 }
 
 /// Root logged in on the consoles.
-fn autologin() -> io::Result<()> {
+fn autologin(made: &mut Vec<PathBuf>) -> io::Result<()> {
     for g in ["getty", "serial-getty"] {
         let d = format!("/etc/systemd/system/{g}@.service.d");
-        fs::create_dir_all(&d)?;
+        mkdirs(&d, made)?;
         let exec = "-/sbin/agetty --autologin root --noclear --keep-baud 115200,57600,38400,9600 - $TERM";
         fs::write(format!("{d}/psboot.conf"), format!("[Service]\nExecStart=\nExecStart={exec}\n"))?;
+        made.push(format!("{d}/psboot.conf").into());
     }
     Ok(())
+}
+
+/// `d` with its parents; the ones it made go to `made`, by their real paths (/home may be a link to /var/home).
+fn mkdirs(d: &str, made: &mut Vec<PathBuf>) -> io::Result<()> {
+    let new: Vec<&Path> = Path::new(d).ancestors().take_while(|a| !a.exists()).collect();
+    fs::create_dir_all(d)?;
+    made.extend(new.iter().filter_map(|a| fs::canonicalize(a).ok()));
+    Ok(())
+}
+
+/// The image's SELinux policy loaded by its own load_policy, when the kernel has SELinux and the image does not turn
+/// it off: then the overlay keeps the labels the bootc plugin gave the image's files, and what is new in memory can
+/// be labelled. Returns the labels for that. Its init is left to leave the kernel's context: systemd loads the policy
+/// again on any boot and moves to the context its file's label gives, whatever the policy calls it.
+fn selinux(cmdline: &str) -> Option<Labels> {
+    let kernel = fs::read_to_string("/proc/filesystems").unwrap_or_default().contains("selinuxfs");
+    if !kernel || cmdline.split_whitespace().any(|w| w == "selinux=0") {
+        return None;
+    }
+    let p = match psboot_selinux::policy(&mut |p| fs::read(Path::new("/").join(p)).ok()) {
+        Ok(Some(p)) if p.mode != "disabled" => p,
+        Ok(_) => return None,
+        Err(e) => {
+            eprintln!("psboot-live: SELinux: {e}");
+            return None;
+        }
+    };
+    let _ = mount("selinuxfs", "/sys/fs/selinux", "selinuxfs", libc::MS_NOSUID | libc::MS_NOEXEC, None);
+    let Some(load) = ["/usr/sbin/load_policy", "/sbin/load_policy"].into_iter().find(|l| Path::new(l).exists()) else {
+        eprintln!("psboot-live: SELinux: no load_policy in the image");
+        return None;
+    };
+    match std::process::Command::new(load).arg("-i").status() {
+        Ok(s) if s.success() => {
+            eprintln!("psboot-live: SELinux policy {} loaded", p.name);
+            Some(p.labels)
+        }
+        Ok(s) => {
+            eprintln!("psboot-live: SELinux: {load} -i: {s}");
+            None
+        }
+        Err(e) => {
+            eprintln!("psboot-live: SELinux: {load}: {e}");
+            None
+        }
+    }
+}
+
+/// `p` labelled as the image's file contexts say, by the real path of its directory as restorecon does.
+fn relabel(l: &Labels, p: &Path) {
+    let real = match (p.parent().and_then(|d| fs::canonicalize(d).ok()), p.file_name()) {
+        (Some(d), Some(n)) => d.join(n),
+        _ => p.to_path_buf(),
+    };
+    let Ok(m) = fs::symlink_metadata(&real) else { return };
+    let Some(context) = real.to_str().and_then(|r| l.lookup(r, Kind::of(m.mode()))) else { return };
+    let (path, value) = (CString::new(real.as_os_str().as_bytes()).unwrap_or_default(), c(context));
+    let value = value.as_bytes_with_nul();
+    let name = c(psboot_selinux::XATTR);
+    if unsafe { libc::lsetxattr(path.as_ptr(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0) } < 0 {
+        eprintln!("psboot-live: SELinux: {}: {}", real.display(), io::Error::last_os_error());
+    }
+}
+
+/// The paths of what is in the overlay's upper directory `dir` (at `at` in the overlay).
+fn upper(dir: &Path, at: &str, out: &mut Vec<PathBuf>) {
+    out.push(if at.is_empty() { "/".into() } else { at.into() });
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = format!("{at}/{}", e.file_name().to_string_lossy());
+        match e.file_type() {
+            Ok(t) if t.is_dir() => upper(&e.path(), &p, out),
+            _ => out.push(p.into()),
+        }
+    }
 }
 
 fn run() -> io::Result<std::convert::Infallible> {
@@ -175,6 +258,9 @@ fn run() -> io::Result<std::convert::Infallible> {
     for d in ["dev", "proc", "sys"] {
         mount(&format!("/{d}"), &format!("/sysroot/{d}"), "", libc::MS_MOVE, None)?;
     }
+    // Made before any policy could label it: the overlay's root among it.
+    let mut early = vec![];
+    upper(Path::new("/rw/upper"), "", &mut early);
     // switch_root: the overlay becomes /. What stays in the initrd's memory is the image itself.
     let _ = fs::remove_file("/init");
     let _ = fs::remove_dir_all("/lib");
@@ -184,9 +270,14 @@ fn run() -> io::Result<std::convert::Infallible> {
         return Err(io::Error::last_os_error());
     }
     std::env::set_current_dir("/")?;
-    if let Err(e) = login(&asked) {
+    let labels = selinux(&cmdline);
+    let label = |paths: &[PathBuf]| paths.iter().for_each(|p| labels.iter().for_each(|l| relabel(l, p)));
+    label(&early);
+    let mut made = vec![];
+    if let Err(e) = login(&asked, &mut made) {
         eprintln!("psboot-live: {e}");
     }
+    label(&made);
     let init = match wanted {
         Some(i) => i,
         None => ["/sbin/init", "/usr/lib/systemd/systemd"]
