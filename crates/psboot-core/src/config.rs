@@ -28,6 +28,8 @@ static CONFIG: Mutex<Option<(PathBuf, PathBuf, Vec<String>)>> = Mutex::new(None)
 static ONCE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 const NONE: &str = "psboot's directory was not found";
+/// The most bytes of config or once.
+const FILE_MAX: u64 = 64 << 10;
 
 /// Where its file system is mounted to write the file.
 const AT: &CStr = c"/run/psboot-config";
@@ -49,7 +51,7 @@ pub fn found(dev: &Path, root: &Path, dirs: &[PathBuf]) {
     let files = || dirs.iter().map(|d| d.join("config"));
     let there = |f: &PathBuf| fs::symlink_metadata(root.join(f)).is_ok_and(|m| m.is_file());
     if let (None, Some(file)) = (&*c, files().find(there).or_else(|| files().next())) {
-        let text = crate::read_text(root.join(&file), 64 << 10).unwrap_or_default();
+        let text = crate::read_text(root.join(&file), FILE_MAX).unwrap_or_default();
         *c = Some((dev.into(), file, text.split_whitespace().map(String::from).collect()));
     }
 }
@@ -131,7 +133,7 @@ fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
 /// synced) before they are used, so a boot they break is not tried again.
 pub fn take_once(root: &Path) -> Option<String> {
     let path = root.join(dir(root)).join("once");
-    let args = crate::read_text(&path, 64 << 10).ok()?;
+    let args = crate::read_text(&path, FILE_MAX).ok()?;
     if let Err(e) = writable(root, || fs::remove_file(&path)) {
         crate::log!("cannot remove {} ({e}); not using it", path.display());
         return None;

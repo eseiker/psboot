@@ -16,6 +16,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const FEATURES: &str = "etc/psboot/features";
+// The most bytes taken of each kind of file from psboot's directories.
+const PAD_MAX: u64 = 16 << 10;
+const THEME_NAME_MAX: u64 = 64 << 10;
+const CONNECTIONS_MAX: u64 = 1 << 20;
+const THEME_FILE_MAX: u64 = 16 << 20;
 
 /// The archives unpacked so far, by file name.
 static DONE: Mutex<Vec<String>> = Mutex::new(vec![]);
@@ -66,14 +71,14 @@ fn load_into(dirs: &[PathBuf], root: &Path, kver: &str) -> Vec<String> {
         for e in fs::read_dir(pads).into_iter().flatten().flatten().filter(|_| plain) {
             let to = root.join(SHARE).join("pads").join(e.file_name());
             if !to.exists()
-                && let Ok(b) = psboot_core::read_file(e.path(), 16 << 10)
+                && let Ok(b) = psboot_core::read_file(e.path(), PAD_MAX)
                 && fs::create_dir_all(root.join(SHARE).join("pads")).is_ok()
             {
                 let _ = fs::write(to, b);
             }
         }
         // The theme's name, and Bluetooth pairings.
-        for (f, cap) in [("theme", 64 << 10), ("connection.json", 1 << 20)] {
+        for (f, cap) in [("theme", THEME_NAME_MAX), ("connection.json", CONNECTIONS_MAX)] {
             let to = root.join("etc/psboot").join(f);
             if !to.exists()
                 && let Ok(b) = psboot_core::read_file(dir.join(f), cap)
@@ -142,7 +147,7 @@ fn copy(from: &Path, to: &Path, room: &mut u64) -> io::Result<()> {
         let (t, dst) = (e.file_type()?, to.join(e.file_name()));
         if t.is_dir() {
             copy(&e.path(), &dst, room)?;
-        } else if t.is_file() && e.metadata()?.len() <= 16 << 20 {
+        } else if t.is_file() && e.metadata()?.len() <= THEME_FILE_MAX {
             *room = room.checked_sub(fs::copy(e.path(), dst)?).ok_or_else(|| io::Error::other("too large"))?;
         }
     }

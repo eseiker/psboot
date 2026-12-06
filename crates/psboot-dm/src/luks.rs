@@ -23,6 +23,8 @@ const KEY: RangeInclusive<u64> = 16..=64;
 const ROUNDS: u64 = 1 << 28;
 const MEMORY: u64 = 4 << 20;
 const WORK: u64 = 1 << 30;
+/// The most of a LUKS2 header's JSON area read.
+const JSON_MAX: usize = 4 << 20;
 
 fn bad(what: &str) -> io::Error {
     io::Error::other(format!("LUKS header: {what}"))
@@ -169,7 +171,7 @@ impl Volume {
             1 => (None, String::new()),
             2 => {
                 let size = be(&hdr, 8, 8) as usize;
-                let mut j = vec![0u8; size.checked_sub(4096).filter(|&n| n < 4 << 20)?];
+                let mut j = vec![0u8; size.checked_sub(4096).filter(|&n| n < JSON_MAX)?];
                 f.read_exact_at(&mut j, 4096).ok()?;
                 (Some(Json::parse(&text(&j))?), text(&hdr[24..72]))
             }

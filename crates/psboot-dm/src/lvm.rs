@@ -154,6 +154,8 @@ impl Parser<'_> {
 
 const LABEL: &[u8] = b"LABELONE";
 const MDA_MAGIC: &[u8] = b" LVM2 x[5A%r0N*>";
+/// The most metadata text read: LVM's own areas are a MiB.
+const METADATA_MAX: u64 = 8 << 20;
 
 /// A physical volume's UUID (without dashes) and its newest metadata text.
 pub fn pv(dev: &Path) -> Option<(String, String)> {
@@ -185,8 +187,8 @@ pub fn pv(dev: &Path) -> Option<(String, String)> {
             continue;
         }
         let (off, size) = (le(&m, 40, 8), le(&m, 48, 8));
-        // Within its area, and LVM's own are a megabyte.
-        if off < 512 || off >= mda_size || size > mda_size.min(8 << 20) {
+        // Within its area.
+        if off < 512 || off >= mda_size || size > mda_size.min(METADATA_MAX) {
             continue;
         }
         let (size, from) = (size as usize, mda.checked_add(off)?);

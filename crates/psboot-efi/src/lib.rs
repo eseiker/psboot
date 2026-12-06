@@ -25,6 +25,10 @@ pub const BUILTIN: &str = "/usr/lib/psboot/uboot-shim";
 pub const EFIVARS: &str = "/usr/lib/psboot/efivars";
 /// First sector of the ESP in the image.
 const START: u64 = 2048;
+/// The most of U-Boot's variable file read.
+const VAR_FILE_MAX: u64 = 1 << 20;
+/// The ESP image's room besides its files, for FAT's own.
+const ESP_SLACK: u64 = 8 << 20;
 
 /// What boots the entry with UEFI, files in `tmp`. Under U-Boot's UEFI (U-Boot
 /// started psboot): the entry's kernel, with the root's saved variables put
@@ -82,7 +86,7 @@ pub fn wrap(
     }
     let mut files = vec![("vmlinuz", kernel.to_path_buf(), vec![]), ("initrd.img", initrd.to_path_buf(), more)];
     // The U-Boot that the shim starts reads its variables from this ESP.
-    let saved = psboot_core::read_file(dir.join("ubootefi.var"), 1 << 20).unwrap_or_default();
+    let saved = psboot_core::read_file(dir.join("ubootefi.var"), VAR_FILE_MAX).unwrap_or_default();
     let vars = tmp.join("ubootefi.var");
     fs::write(&vars, with_var(&saved, LOADER_PART, LOADER, NV_BS_RT, loader_part(dev).as_deref()))?;
     files.push(("ubootefi.var", vars, vec![]));
@@ -188,7 +192,7 @@ pub fn restore_from(dev: &Path) {
 /// non-volatile ones that the runtime can set go back through efivarfs, but
 /// the Boot Loader Interface's named in `skip`.
 fn restore(file: &Path, skip: &[&str]) {
-    let Ok(b) = psboot_core::read_file(file, 1 << 20) else {
+    let Ok(b) = psboot_core::read_file(file, VAR_FILE_MAX) else {
         return;
     };
     let (mut set, mut failed) = (0, 0);
@@ -384,11 +388,12 @@ fn with_init(cmdline: &str, seen: &str) -> String {
 /// An MBR disk image with one ESP (type 0xef, which U-Boot takes as the
 /// system partition) holding `files` in its root, each a file's bytes and more.
 pub fn esp(files: &[(&str, PathBuf, Vec<u8>)], out: &Path) -> io::Result<()> {
-    let mut size = 8 << 20;
+    let mut size = ESP_SLACK;
     for (_, p, more) in files {
         size += fs::metadata(p)?.len() + more.len() as u64;
     }
-    let sectors = size.div_ceil(1 << 20) * 2048;
+    // Whole MiBs.
+    let sectors = size.div_ceil(1 << 20) * (1 << 20) / 512;
     if let Some(d) = out.parent() {
         fs::create_dir_all(d)?;
     }
