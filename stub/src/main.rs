@@ -15,6 +15,8 @@ mod addon;
 mod chain;
 mod dt;
 mod vars;
+#[cfg(feature = "chain")]
+mod vfat;
 
 use core::ffi::c_void;
 use core::iter::once;

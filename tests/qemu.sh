@@ -675,6 +675,17 @@ if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ]; then
         WIN="$W/win.img" KEYS=ret FW=uefi run windows "PSBOOT-QEMU-FINAL console=$CON psboot-test=windows" "psboot.root=LABEL=WIN"
         grep -aqE "psboot: booting Windows on /dev/vd[a-z]1: Boot[0-9A-F]{4} next" "$OUT/windows.log" ||
             { echo "windows: not by BootNext"; grep -a "psboot: \(windows\|booting\)" "$OUT/windows.log"; exit 1; }
+        # A WIM in the file browser: the PC's boot manager, a BCD of the plugin's, boot.sdi and the WIM on psboot-stub's
+        # FAT disk after a restart. The test's boot manager ignores the BCD.
+        if [ -n "${PSBOOT_FILES:-}" ] && [ -n "${STUB:-}" ]; then
+            head -c 3170304 /dev/zero > "$W/boot.sdi"
+            head -c 1048576 /dev/urandom > "$W/boot.wim"
+            mcopy -i "$W/win.img@@1M" "$W/boot.sdi" "$W/boot.wim" ::/
+            WIN="$W/win.img" KEYS=end,left,ret STEPS="psboot: Advanced:ret;psboot: File systems:end,ret;psboot: WIN: /:end,ret" \
+                FW=uefi run wim "PSBOOT-QEMU-FINAL console=$CON psboot-test=windows" "psboot.root=LABEL=WIN"
+            grep -aq "psboot: starting .*/boot.wim through Windows' boot manager" "$OUT/wim.log" ||
+                { echo "wim: not by psboot"; grep -a "psboot: \(windows\|starting\|Cannot\)" "$OUT/wim.log"; exit 1; }
+        fi
     fi
     # The image psboot cannot boot: Advanced, ISO images, the second, Start with the firmware. After a restart
     # psboot-stub starts the image's own EFI/BOOT loader from a CD made of the file.

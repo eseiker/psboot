@@ -1,7 +1,8 @@
-//! An image in a file, started after a restart (psboot's psboot-efiboot `Chain`): psboot sets PsbootChain and
-//! BootNext to the boot option that started it. The image, a CD, becomes a block device over the file's extents
-//! on its partition, and the firmware finds its El Torito EFI image; the file psboot named in it (the CD's own
-//! EFI/BOOT/BOOT<arch>.EFI) starts with that as its device, else the El Torito image's. Taken once.
+//! An image started after a restart (psboot's psboot-efiboot `Chain` and `Files`): psboot sets PsbootChain and
+//! BootNext to the boot option that started it. Version 1 names a CD image file: it becomes a block device over the
+//! file's extents on its partition, and the firmware finds its El Torito EFI image; the file psboot named in it (the
+//! CD's own EFI/BOOT/BOOT<arch>.EFI) starts with that as its device, else the El Torito image's. Version 2 names
+//! files a FAT disk is made of (vfat.rs). Taken once.
 use crate::{ok, pages, rd};
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
@@ -20,8 +21,10 @@ const FILE: &str = "\\EFI\\BOOT\\BOOTX64.EFI";
 #[cfg(not(target_arch = "x86_64"))]
 const FILE: &str = "\\EFI\\BOOT\\BOOTAA64.EFI";
 
+pub type Fail = (&'static str, Status);
+
 /// A vendor hardware node of psboot's, then the end.
-static PATH: [u8; 24] = {
+pub static PATH: [u8; 24] = {
     let g = PSBOOT.to_bytes();
     let mut p = [1, 4, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x7f, 0xff, 4, 0];
     let mut i = 0;
@@ -32,44 +35,78 @@ static PATH: [u8; 24] = {
     p
 };
 
+/// A file's bytes on a partition: (offset, length) pairs, 16 bytes each.
+#[derive(Clone, Copy)]
+pub struct Extents {
+    pub parent: *const BlockIoProtocol,
+    pub list: *const u8,
+    pub n: usize,
+}
+
+impl Extents {
+    /// `buf` from the file at `at`; zeros past its end.
+    pub unsafe fn read(&self, bs: &BootServices, at: u64, buf: &mut [u8]) -> Status {
+        buf.fill(0);
+        let mut file = 0;
+        for i in 0..self.n {
+            let (on, len): (u64, u64) = unsafe { (rd(self.list.add(16 * i)), rd(self.list.add(16 * i + 8))) };
+            let (from, to) = (at.max(file), (at + buf.len() as u64).min(file + len));
+            if from < to {
+                let part = &mut buf[(from - at) as usize..(to - at) as usize];
+                let s = unsafe { read_parent(bs, self.parent, on + from - file, part) };
+                if s != Status::SUCCESS {
+                    return s;
+                }
+            }
+            file += len;
+        }
+        Status::SUCCESS
+    }
+}
+
 #[repr(C)]
 struct Disk {
     io: BlockIoProtocol,
     media: BlockIoMedia,
     bs: *const BootServices,
-    parent: *const BlockIoProtocol,
-    /// (offset on the partition, length) pairs, 16 bytes each.
-    extents: *const u8,
-    n: usize,
+    file: Extents,
 }
 
-static mut DISK: Disk = Disk {
-    io: BlockIoProtocol {
-        revision: 0x0001_0000,
-        media: null(),
-        reset,
-        read_blocks: read,
-        write_blocks: write,
-        flush_blocks: flush,
-    },
-    media: BlockIoMedia {
+pub const fn media(block: u32, removable: bool) -> BlockIoMedia {
+    BlockIoMedia {
         media_id: 0x7073_6263,
-        removable_media: Boolean(1),
+        removable_media: Boolean(removable as u8),
         media_present: Boolean(1),
         logical_partition: Boolean(0),
         read_only: Boolean(1),
         write_caching: Boolean(0),
-        block_size: CD as u32,
+        block_size: block,
         io_align: 0,
         last_block: 0,
         lowest_aligned_lba: 0,
         logical_blocks_per_physical_block: 1,
         optimal_transfer_length_granularity: 0,
-    },
+    }
+}
+
+pub const fn block_io(read_blocks: crate::chain::ReadBlocks) -> BlockIoProtocol {
+    BlockIoProtocol {
+        revision: 0x0001_0000,
+        media: null(),
+        reset,
+        read_blocks,
+        write_blocks: write,
+        flush_blocks: flush,
+    }
+}
+
+pub type ReadBlocks = unsafe extern "efiapi" fn(*const BlockIoProtocol, u32, Lba, usize, *mut c_void) -> Status;
+
+static mut DISK: Disk = Disk {
+    io: block_io(read),
+    media: media(CD as u32, true),
     bs: null(),
-    parent: null(),
-    extents: null(),
-    n: 0,
+    file: Extents { parent: null(), list: null(), n: 0 },
 };
 
 unsafe extern "efiapi" fn reset(_: *mut BlockIoProtocol, _: Boolean) -> Status {
@@ -84,6 +121,22 @@ unsafe extern "efiapi" fn flush(_: *mut BlockIoProtocol) -> Status {
     Status::SUCCESS
 }
 
+/// Whether a read of `len` bytes at block `lba` of `media` (`id`) into `buf` is one: its byte offset.
+pub fn check(m: &BlockIoMedia, id: u32, lba: Lba, len: usize, buf: *mut c_void) -> Result<u64, Status> {
+    let size = m.block_size as u64;
+    let at = lba.checked_mul(size);
+    if id != m.media_id {
+        return Err(Status::MEDIA_CHANGED);
+    }
+    if !(len as u64).is_multiple_of(size) {
+        return Err(Status::BAD_BUFFER_SIZE);
+    }
+    match at {
+        Some(a) if !buf.is_null() && a + len as u64 <= (m.last_block + 1) * size => Ok(a),
+        _ => Err(Status::INVALID_PARAMETER),
+    }
+}
+
 unsafe extern "efiapi" fn read(
     this: *const BlockIoProtocol,
     id: u32,
@@ -92,43 +145,16 @@ unsafe extern "efiapi" fn read(
     buf: *mut c_void,
 ) -> Status {
     let d = unsafe { &*(this as *const Disk) };
-    let end = (d.media.last_block + 1) * CD;
-    let at = lba.checked_mul(CD);
-    if id != d.media.media_id {
-        return Status::MEDIA_CHANGED;
+    match check(&d.media, id, lba, len, buf) {
+        Ok(at) => unsafe { d.file.read(&*d.bs, at, core::slice::from_raw_parts_mut(buf as *mut u8, len)) },
+        Err(s) => s,
     }
-    if !(len as u64).is_multiple_of(CD) {
-        return Status::BAD_BUFFER_SIZE;
-    }
-    if buf.is_null() || at.is_none_or(|a| a + len as u64 > end) {
-        return Status::INVALID_PARAMETER;
-    }
-    unsafe { read_at(d, at.unwrap_or(0), core::slice::from_raw_parts_mut(buf as *mut u8, len)) }
-}
-
-/// `buf` from the image at `at`.
-unsafe fn read_at(d: &Disk, at: u64, buf: &mut [u8]) -> Status {
-    buf.fill(0);
-    let mut file = 0;
-    for i in 0..d.n {
-        let (on, len): (u64, u64) = unsafe { (rd(d.extents.add(16 * i)), rd(d.extents.add(16 * i + 8))) };
-        let (from, to) = (at.max(file), (at + buf.len() as u64).min(file + len));
-        if from < to {
-            let part = &mut buf[(from - at) as usize..(to - at) as usize];
-            let s = unsafe { read_parent(d, on + from - file, part) };
-            if s != Status::SUCCESS {
-                return s;
-            }
-        }
-        file += len;
-    }
-    Status::SUCCESS
 }
 
 /// `buf` from the partition at `at`, through whole blocks of its own.
-unsafe fn read_parent(d: &Disk, at: u64, buf: &mut [u8]) -> Status {
-    let p = unsafe { &*d.parent };
-    let (m, bs) = unsafe { (&*p.media, &*d.bs) };
+unsafe fn read_parent(bs: &BootServices, p: *const BlockIoProtocol, at: u64, buf: &mut [u8]) -> Status {
+    let p = unsafe { &*p };
+    let m = unsafe { &*p.media };
     let size = m.block_size as u64;
     let first = at / size * size;
     let last = (at + buf.len() as u64).div_ceil(size) * size;
@@ -156,11 +182,16 @@ pub unsafe fn take(st: &SystemTable, bs: &'static BootServices, image: Handle) -
     if s != Status::BUFFER_TOO_SMALL {
         return None;
     }
-    let v = unsafe { pages_of(bs, len) }?;
+    let v = unsafe { crate::pages_of(bs, len, MemoryType::LOADER_DATA) }.ok()?;
     ok(unsafe { (rt.get_variable)(name.as_ptr(), &PSBOOT, &mut attr, &mut len, v) }).ok()?;
     // Once, whatever comes of it.
     let _ = unsafe { (rt.set_variable)(name.as_ptr(), &PSBOOT, attr, 0, null()) };
-    let r = unsafe { start(bs, image, core::slice::from_raw_parts(v, len)) };
+    let v = unsafe { core::slice::from_raw_parts(v, len) };
+    let r = match v.get(..12) {
+        Some(b"PSBCHAIN\x01\0\0\0") => unsafe { cd(bs, image, v) },
+        Some(b"PSBCHAIN\x02\0\0\0") => unsafe { crate::vfat::start(bs, image, v) },
+        _ => Err(("bad PsbootChain", Status::SUCCESS)),
+    };
     r.map_err(|(e, s)| say(st, e, s)).ok()
 }
 
@@ -176,58 +207,88 @@ fn say(st: &SystemTable, e: &str, s: Status) {
     }
 }
 
-unsafe fn start(bs: &'static BootServices, image: Handle, v: &'static [u8]) -> Result<Status, (&'static str, Status)> {
-    let num = |at: usize| v.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()));
-    let n = v.get(64..68).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or_default()) as usize);
-    let (Some(size), Some(file), Some(file_len)) = (num(40), num(48), num(56)) else {
-        return Err(("bad PsbootChain", Status::SUCCESS));
-    };
-    if v.get(..12) != Some(b"PSBCHAIN\x01\0\0\0") || v.len() < 68 + 16 * n || size == 0 {
-        return Err(("bad PsbootChain", Status::SUCCESS));
-    }
-    let parent = match unsafe { partition(bs, &v[12..36]) } {
-        Some(p) => p,
+pub fn num(v: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(v.get(at..at + 8)?.try_into().ok()?))
+}
+
+pub fn word(v: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(v.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// The partition a 24-byte id names (number, signature, whether GPT), connecting every handle first when it is
+/// not found, as a firmware's fast boot may leave disks unconnected.
+pub unsafe fn partition_of(bs: &BootServices, id: &[u8]) -> Result<*const BlockIoProtocol, Fail> {
+    match unsafe { partition(bs, id) } {
+        Some(p) => Ok(p),
         None => {
             unsafe { connect_all(bs) };
-            unsafe { partition(bs, &v[12..36]) }.ok_or(("no partition with the file", Status::SUCCESS))?
+            unsafe { partition(bs, id) }.ok_or(("no partition with the file", Status::SUCCESS))
         }
+    }
+}
+
+unsafe fn cd(bs: &'static BootServices, image: Handle, v: &'static [u8]) -> Result<Status, Fail> {
+    let n = word(v, 64).unwrap_or(0) as usize;
+    let (Some(size), Some(file), Some(file_len)) = (num(v, 40), num(v, 48), num(v, 56)) else {
+        return Err(("bad PsbootChain", Status::SUCCESS));
     };
+    if v.len() < 68 + 16 * n || size == 0 {
+        return Err(("bad PsbootChain", Status::SUCCESS));
+    }
+    let parent = unsafe { partition_of(bs, &v[12..36]) }?;
     unsafe {
         let d = &raw mut DISK;
         (*d).bs = bs;
-        (*d).parent = parent;
-        (*d).extents = v.as_ptr().add(68);
-        (*d).n = n;
+        (*d).file = Extents { parent, list: v.as_ptr().add(68), n };
         (*d).media.io_align = (*(*parent).media).io_align;
         (*d).media.last_block = size.div_ceil(CD) - 1;
         (*d).io.media = &raw const (*d).media;
-        let mut h: Handle = null_mut();
-        let path = PATH.as_ptr() as *const c_void;
-        ok((bs.install_protocol_interface)(&mut h, &DevicePathProtocol::GUID, InterfaceType::NATIVE_INTERFACE, path))
-            .map_err(|s| ("cannot add the CD", s))?;
-        let io = &raw const (*d).io as *const c_void;
-        ok((bs.install_protocol_interface)(&mut h, &BlockIoProtocol::GUID, InterfaceType::NATIVE_INTERFACE, io))
-            .map_err(|s| ("cannot add the CD", s))?;
-        let _ = (bs.connect_controller)(h, null_mut(), null(), Boolean(1));
-        let at = image_path(bs).ok_or(("no device path for the CD", Status::SUCCESS))?;
-        let mut started: Handle = null_mut();
-        let (buf, n) = if file_len > 0 {
+        install(bs, &raw const (*d).io)?;
+        let buf = if file_len > 0 {
             let b = pages(bs, file_len as usize).map_err(|s| ("out of memory", s))?;
-            let s = read_at(&*d, file, core::slice::from_raw_parts_mut(b, file_len as usize));
+            let s = (*d).file.read(bs, file, core::slice::from_raw_parts_mut(b, file_len as usize));
             ok(s).map_err(|s| ("cannot read the CD", s))?;
-            if !core::slice::from_raw_parts(b, 2.min(file_len as usize)).starts_with(b"MZ") {
-                return Err(("no EFI program where psboot found its boot loader", Status::SUCCESS));
-            }
-            (b as *const u8, file_len as usize)
+            Some(core::slice::from_raw_parts(b as *const u8, file_len as usize))
         } else {
-            (null(), 0)
+            None
         };
-        ok((bs.load_image)(Boolean(0), image, at, buf, n, &mut started)).map_err(|s| ("the firmware refused it", s))?;
+        run(bs, image, path(bs, 2, FILE)?, buf)
+    }
+}
+
+/// A block device with psboot's device path, connected: the firmware's drivers take it.
+pub unsafe fn install(bs: &BootServices, io: *const BlockIoProtocol) -> Result<(), Fail> {
+    let mut h: Handle = null_mut();
+    let path = PATH.as_ptr() as *const c_void;
+    unsafe {
+        ok((bs.install_protocol_interface)(&mut h, &DevicePathProtocol::GUID, InterfaceType::NATIVE_INTERFACE, path))
+            .map_err(|s| ("cannot add the disk", s))?;
+        ok((bs.install_protocol_interface)(&mut h, &BlockIoProtocol::GUID, InterfaceType::NATIVE_INTERFACE, io as _))
+            .map_err(|s| ("cannot add the disk", s))?;
+        let _ = (bs.connect_controller)(h, null_mut(), null(), Boolean(1));
+    }
+    Ok(())
+}
+
+/// Loads and starts `buf`, an EFI program, else the file `at` names.
+pub unsafe fn run(
+    bs: &BootServices,
+    image: Handle,
+    at: *const DevicePathProtocol,
+    buf: Option<&[u8]>,
+) -> Result<Status, Fail> {
+    if buf.is_some_and(|b| !b.starts_with(b"MZ")) {
+        return Err(("no EFI program where psboot found its boot loader", Status::SUCCESS));
+    }
+    let (p, n) = buf.map_or((null(), 0), |b| (b.as_ptr(), b.len()));
+    let mut started: Handle = null_mut();
+    unsafe {
+        ok((bs.load_image)(Boolean(0), image, at, p, n, &mut started)).map_err(|s| ("the firmware refused it", s))?;
         Ok((bs.start_image)(started, null_mut(), null_mut()))
     }
 }
 
-/// Connects every handle, as a firmware's fast boot may have left the disk with the file unconnected.
+/// Connects every handle.
 unsafe fn connect_all(bs: &BootServices) {
     let (mut n, mut list): (usize, *mut Handle) = (0, null_mut());
     if unsafe { (bs.locate_handle_buffer)(0, null(), null(), &mut n, &mut list) } == Status::SUCCESS {
@@ -235,10 +296,6 @@ unsafe fn connect_all(bs: &BootServices) {
             let _ = unsafe { (bs.connect_controller)(*list.add(i), null_mut(), null(), Boolean(1)) };
         }
     }
-}
-
-unsafe fn pages_of(bs: &BootServices, len: usize) -> Option<*mut u8> {
-    unsafe { crate::pages_of(bs, len, MemoryType::LOADER_DATA) }.ok()
 }
 
 /// The nodes of a device path, without its end.
@@ -302,26 +359,27 @@ unsafe fn partition(bs: &BootServices, id: &[u8]) -> Option<*const BlockIoProtoc
     Some(io as *const BlockIoProtocol)
 }
 
-/// FILE on the CD's El Torito image (a child of the disk), else on the disk.
-unsafe fn image_path(bs: &BootServices) -> Option<*const DevicePathProtocol> {
+/// `file` (ASCII, `/` or `\\` between names) on the child of psboot's disk whose path ends in a media node `sub` (El Torito's CD, a hard
+/// drive's partition), else on the disk.
+pub unsafe fn path(bs: &BootServices, sub: u8, file: &str) -> Result<*const DevicePathProtocol, Fail> {
     let mine = &PATH[..20];
     let all = || unsafe { handles(bs, &DevicePathProtocol::GUID) }.filter(|(_, p)| p.starts_with(mine));
-    let (_, nodes) = all().find(|(_, p)| last(p, 4, 2).is_some()).or_else(|| all().next())?;
-    let name: [u16; 32] = {
-        let mut w = [0; 32];
-        FILE.bytes().enumerate().for_each(|(i, b)| w[i] = b as u16);
-        w
-    };
-    let file = 4 + 2 * (FILE.len() + 1);
-    let len = nodes.len() + file + 4;
-    let p = unsafe { pages(bs, len) }.ok()?;
+    let (_, nodes) = all()
+        .find(|(_, p)| last(p, 4, sub).is_some())
+        .or_else(|| all().next())
+        .ok_or(("no device path for the disk", Status::SUCCESS))?;
+    let lead = !file.starts_with(['/', '\\']);
+    let chars = || lead.then_some(b'\\').into_iter().chain(file.bytes().map(|c| if c == b'/' { b'\\' } else { c }));
+    let size = 4 + 2 * (chars().count() + 1);
+    let len = nodes.len() + size + 4;
+    let p = unsafe { pages(bs, len) }.map_err(|s| ("out of memory", s))?;
     let out = unsafe { core::slice::from_raw_parts_mut(p, len) };
     out[..nodes.len()].copy_from_slice(nodes);
     let f = &mut out[nodes.len()..];
-    f[..4].copy_from_slice(&[4, 4, file as u8, (file >> 8) as u8]);
-    for (i, c) in name[..=FILE.len()].iter().enumerate() {
-        f[4 + 2 * i..6 + 2 * i].copy_from_slice(&c.to_le_bytes());
+    f[..4].copy_from_slice(&[4, 4, size as u8, (size >> 8) as u8]);
+    for (i, c) in chars().chain([0]).enumerate() {
+        f[4 + 2 * i..6 + 2 * i].copy_from_slice(&(c as u16).to_le_bytes());
     }
-    f[file..file + 4].copy_from_slice(&[0x7f, 0xff, 4, 0]);
-    Some(p as *const DevicePathProtocol)
+    f[size..size + 4].copy_from_slice(&[0x7f, 0xff, 4, 0]);
+    Ok(p as *const DevicePathProtocol)
 }

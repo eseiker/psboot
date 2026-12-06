@@ -9,6 +9,9 @@ use alloc::vec::Vec;
 use rustix::fs::{self as fs, IFlags, Mode, OFlags};
 use rustix::io::Errno;
 
+mod file;
+pub use file::{block, device, extents};
+
 /// The UEFI specification's own variables.
 const GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
 /// psboot's own.
@@ -55,6 +58,14 @@ impl Part {
             _ => return None,
         };
         Some(Part { n, start, size, sig, gpt })
+    }
+
+    /// For psboot-stub: number, signature, whether GPT; 24 bytes.
+    fn id(&self) -> Vec<u8> {
+        let mut b = self.n.to_le_bytes().to_vec();
+        b.extend(self.sig);
+        b.extend([self.gpt as u8, 0, 0, 0]);
+        b
     }
 
     fn node(&self) -> Vec<u8> {
@@ -254,9 +265,7 @@ impl Chain<'_> {
     fn bytes(&self) -> Vec<u8> {
         let mut b = b"PSBCHAIN".to_vec();
         b.extend(1u32.to_le_bytes());
-        b.extend(self.part.n.to_le_bytes());
-        b.extend(self.part.sig);
-        b.extend([self.part.gpt as u8, 0, 0, 0]);
+        b.extend(self.part.id());
         b.extend(2048u32.to_le_bytes());
         for v in [self.size, self.file.0, self.file.1] {
             b.extend(v.to_le_bytes());
@@ -271,10 +280,81 @@ impl Chain<'_> {
 
     /// Sets it, and BootNext to BootCurrent.
     pub fn set(&self, v: &Vars) -> Result<(), String> {
-        let current = v.get("BootCurrent").filter(|b| b.len() == 2).ok_or("psboot was not started by a boot option")?;
-        v.set(CHAIN, &self.bytes())?;
-        v.set("BootNext", &current)
+        request(v, &self.bytes())
     }
+}
+
+/// Where a file's bytes are: given, or on a partition, (offset, length) in bytes, in their order.
+pub enum Source<'a> {
+    Bytes(&'a [u8]),
+    On(&'a Part, &'a [(u64, u64)]),
+}
+
+/// A read-only FAT disk psboot-stub makes of files after a restart, through the boot option psboot was started by;
+/// it starts the first. Paths with `/`, of 8.3 names (or longer ones of letters).
+pub struct Files<'a>(pub &'a [(&'a str, Source<'a>)]);
+
+impl Files<'_> {
+    fn bytes(&self) -> Vec<u8> {
+        let mut b = b"PSBCHAIN".to_vec();
+        b.extend(2u32.to_le_bytes());
+        b.extend((self.0.len() as u32).to_le_bytes());
+        for (path, from) in self.0 {
+            b.extend((path.len() as u16).to_le_bytes());
+            b.extend(path.bytes());
+            match from {
+                Source::Bytes(d) => {
+                    let z = zeros(d);
+                    b.extend((d.len() as u64).to_le_bytes());
+                    b.push(0);
+                    b.extend((z.len() as u32).to_le_bytes());
+                    b.extend(z);
+                }
+                Source::On(part, extents) => {
+                    b.extend(extents.iter().map(|e| e.1).sum::<u64>().to_le_bytes());
+                    b.push(1);
+                    b.extend(part.id());
+                    b.extend((extents.len() as u32).to_le_bytes());
+                    for (at, len) in *extents {
+                        b.extend(at.to_le_bytes());
+                        b.extend(len.to_le_bytes());
+                    }
+                }
+            }
+        }
+        b
+    }
+
+    /// Sets it, and BootNext to BootCurrent.
+    pub fn set(&self, v: &Vars) -> Result<(), String> {
+        request(v, &self.bytes())
+    }
+}
+
+/// `d` as runs: u16 bytes as they are, those bytes, u16 zero bytes; the zeros of hives and such need no room.
+fn zeros(d: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < d.len() {
+        let lit = d[at..].windows(8).position(|w| w == [0; 8]).unwrap_or(d.len() - at).min(0xffff);
+        let z = d[at + lit..].iter().take_while(|&&c| c == 0).count().min(0xffff);
+        out.extend((lit as u16).to_le_bytes());
+        out.extend(&d[at..at + lit]);
+        out.extend((z as u16).to_le_bytes());
+        at += lit + z;
+    }
+    out
+}
+
+/// PsbootChain as `b`, and BootNext to BootCurrent.
+fn request(v: &Vars, b: &[u8]) -> Result<(), String> {
+    // Firmware takes variables of 32 KiB at least, most of the time.
+    if b.len() > 32 << 10 {
+        return Err("the file is in too many pieces".into());
+    }
+    let current = v.get("BootCurrent").filter(|b| b.len() == 2).ok_or("psboot was not started by a boot option")?;
+    v.set(CHAIN, b)?;
+    v.set("BootNext", &current)
 }
 
 /// The firmware's variables, not U-Boot's, which it forgets.
@@ -288,22 +368,38 @@ pub fn partition(dev: &str) -> Option<(Part, bool)> {
     let uevent = read(&format!("{sys}/uevent"))?;
     let key = |k: &str| uevent.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('='));
     let num = |f: &str| read(&format!("{sys}/{f}"))?.trim().parse::<u64>().ok();
-    let link = fs::readlink(sys.as_str(), Vec::new()).ok()?.into_string().ok()?;
+    let (_, sector, usb) = disk(dev)?;
+    let at = |n: u64| n * 512 / sector;
+    let part = Part::new(key("PARTUUID")?, key("PARTN")?.parse().ok()?, at(num("start")?), at(num("size")?))?;
+    Some((part, usb))
+}
+
+/// The disk partition `dev` is on ("/dev/sda"), its logical block size, and whether it is on USB.
+pub fn disk(dev: &str) -> Option<(String, u64, bool)> {
+    let link =
+        fs::readlink(format!("/sys/class/block/{}", dev.rsplit('/').next()?), Vec::new()).ok()?.into_string().ok()?;
     let disk = link.rsplit('/').nth(1)?;
     let sector = read(&format!("/sys/class/block/{disk}/queue/logical_block_size"))
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&s| s >= 512)
         .unwrap_or(512);
-    let at = |n: u64| n * 512 / sector;
-    let part = Part::new(key("PARTUUID")?, key("PARTN")?.parse().ok()?, at(num("start")?), at(num("size")?))?;
-    Some((part, link.contains("/usb")))
+    Some((format!("/dev/{disk}"), sector, link.contains("/usb")))
 }
 
 fn read(p: &str) -> Option<String> {
     let fd = fs::open(p, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).ok()?;
-    let mut b = vec![0; 4096];
-    let n = rustix::io::read(&fd, &mut b).ok()?;
-    b.truncate(n);
+    let mut b = vec![];
+    loop {
+        let n = b.len();
+        b.resize(n + 4096, 0);
+        match rustix::io::read(&fd, &mut b[n..]).ok()? {
+            0 => {
+                b.truncate(n);
+                break;
+            }
+            k => b.truncate(n + k),
+        }
+    }
     String::from_utf8(b).ok()
 }
 
@@ -411,6 +507,23 @@ mod tests {
         let b = v.get("PsbootChain").unwrap();
         assert_eq!((&b[..8], b.len()), (&b"PSBCHAIN"[..], 68 + 16));
         assert_eq!((&b[40..48], &b[48..56]), (&4096u64.to_le_bytes()[..], &2048u64.to_le_bytes()[..]));
+        let hive = [b"regf".to_vec(), vec![0; 4092], b"hbin".to_vec(), vec![0; 100]].concat();
+        Files(&[
+            ("EFI/BOOT/BOOTX64.EFI", Source::On(&p, &[(1 << 20, 4000), (3 << 20, 96)])),
+            ("BCD", Source::Bytes(&hive)),
+        ])
+        .set(&v)
+        .unwrap();
+        let b = v.get("PsbootChain").unwrap();
+        assert_eq!(
+            (&b[8..16], &b[16..18], &b[18..38]),
+            (&[2, 0, 0, 0, 1 << 1, 0, 0, 0][..], &[20, 0][..], &b"EFI/BOOT/BOOTX64.EFI"[..])
+        );
+        assert_eq!((&b[38..46], b[46], &b[47..71]), (&4096u64.to_le_bytes()[..], 1, &p.id()[..]));
+        let at = 71 + 4 + 32;
+        assert_eq!((&b[at..at + 2], &b[at + 2..at + 5], b[at + 13]), (&[3, 0][..], &b"BCD"[..], 0));
+        let runs = &b[at + 18..];
+        assert_eq!(runs, [&[4, 0][..], b"regf", &[0xfc, 0x0f][..], &[4, 0][..], b"hbin", &[100, 0][..]].concat());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

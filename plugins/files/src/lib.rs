@@ -231,6 +231,7 @@ fn folder(title: &str, d: &Disk, top: &str, dir: &str) {
             }
             Kind::Entry => boot_entry(dev, top, p),
             Kind::Iso => iso::boot(d, top, p),
+            Kind::Other if host::open(p) => None,
             Kind::Other => {
                 host::tell(n, "psboot boots kernels, unified kernel images, boot entries and ISO images");
                 None

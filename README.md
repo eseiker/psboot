@@ -140,6 +140,11 @@ a disk or a USB drive (Windows To Go). Picked, it sets BootNext to the
 firmware's Boot#### for that file and restarts, and the firmware starts
 Windows once; when the firmware has none, it makes one, which it deletes
 the next time psboot runs. Real UEFI only, not U-Boot's.
+A `.wim` (Windows PE) or a `.vhd`/`.vhdx` picked in the file browser starts
+through that Windows' boot manager: psboot writes a BCD of its own, and after
+a restart psboot-stub serves the boot manager, the BCD and, for a WIM, the WIM
+and a `boot.sdi` (next to the WIM, else from Windows' own partitions) on a
+read-only FAT disk in memory. A VHD has to be on NTFS, a WIM not on btrfs.
 
 Under Secure Boot a plugin brings programs and code only when signed with a
 key whose certificate is in db or the MOK list (and not in dbx or MokListX):

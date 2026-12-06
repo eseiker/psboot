@@ -370,6 +370,7 @@ fn answer(m: FromPlugin) -> ToPlugin {
             | FromPlugin::Show { .. }
             | FromPlugin::Boot { .. }
             | FromPlugin::Restart
+            | FromPlugin::Open(_)
     );
     if shows && !picked {
         return ToPlugin::Error("only once one of its items is picked".into());
@@ -437,6 +438,13 @@ fn answer(m: FromPlugin) -> ToPlugin {
             ToPlugin::Error(boot(what, &kernel, &initrd, &cmdline, &root))
         }
         FromPlugin::Restart => ToPlugin::Error(crate::power(false)),
+        FromPlugin::Open(file) => {
+            let n = PLUGINS.lock().unwrap().len();
+            let took = (0..n)
+                .filter(|&o| o != k)
+                .any(|o| matches!(call(o, true, Hook::Open(file.clone())), Answer::Roots(_) | Answer::Rescan));
+            if took { ToPlugin::Ok } else { ToPlugin::Error("no plugin opens it".into()) }
+        }
     }
 }
 
