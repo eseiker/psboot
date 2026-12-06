@@ -251,10 +251,14 @@ pub struct Layout {
     pub mbr: bool,
 }
 
+/// The bytes UEFI has kept for each copy of the entries, at least.
+const ENTRIES_MIN: u64 = 16384;
+
 impl Layout {
-    /// A protective MBR at `start`, the backup at `last`, all between the entries usable.
+    /// A protective MBR at `start`, the backup at `last`, all usable between the room each copy of the entries
+    /// has: [`ENTRIES_MIN`] for fewer than 128.
     pub fn new(sector: u64, start: u64, last: u64, entries: u32, disk_guid: &str) -> Layout {
-        let esec = (entries as u64 * 128).div_ceil(sector.max(1));
+        let esec = (entries as u64 * 128).max(ENTRIES_MIN).div_ceil(sector.max(1));
         Layout {
             sector,
             start,
@@ -268,15 +272,15 @@ impl Layout {
     }
 
     /// The sectors one copy of the entries takes.
-    fn entry_sectors(&self) -> u64 {
+        fn entry_sectors(&self) -> u64 {
         (self.entries as u64 * 128).div_ceil(self.sector)
     }
 }
 
 /// The GPT whose header is at `lba`, as [`write`] takes it, and its used entries; checked as UEFI does. For writing
-/// it again changed.
+/// it again changed, so None too for entries of another size than the 128 bytes [`write`] makes.
 pub fn read_layout(f: &File, lba: u64, sector: u64) -> Option<(Layout, Vec<Entry>)> {
-    let (h, e) = header_at(f, lba, sector, true)?;
+    let (h, e) = header_at(f, lba, sector, true).filter(|(h, _)| h.size == 128)?;
     let start = lba.checked_sub(1)?;
     let mut mbr = vec![0; sector as usize];
     f.read_exact_at(&mut mbr, start * sector).ok()?;
@@ -364,13 +368,21 @@ fn header_bytes(l: &Layout, lba: u64, alt: u64, at: u64, crc: u32) -> Vec<u8> {
     h
 }
 
-/// `parts`, each in its slot `n`, as the GPT `l` says, on the disk or disk image `f`, and synced: the backup's
-/// entries and header first, so that the primary header only ever names a whole table, then the primary's, then
-/// the protective MBR. That keeps the boot code of an MBR already there. Nothing is written when `l` or `parts`
-/// is wrong (InvalidInput): sizes, GUIDs, names, partitions outside the usable LBAs or overlapping.
+/// `parts`, each in its slot `n`, as the GPT `l` says, on the disk or disk image `f`: the backup's entries and
+/// header and a sync, then the primary's and a sync, so that a power cut leaves one whole copy, then the protective
+/// MBR, which keeps the boot code of an MBR already there. The header of a backup the table had elsewhere (the
+/// disk grew) is wiped last. Nothing is written when `l` or `parts` is wrong (InvalidInput): sizes, GUIDs, names,
+/// partitions outside the usable LBAs or overlapping.
 pub fn write(f: &File, l: &Layout, parts: &[Entry]) -> io::Result<()> {
     let size = f.metadata()?.len().max(seek_end(f));
     check(l, parts, size).map_err(invalid)?;
+    let sector = || vec![0; l.sector as usize];
+    let header_in = |lba: u64| {
+        let mut s = sector();
+        f.read_exact_at(&mut s, lba.checked_mul(l.sector)?).ok()?;
+        header(&s).filter(|h| h.crc.is_some() && h.lba == lba)
+    };
+    let old_backup = header_in(l.start + 1).map(|h| h.alt).filter(|&alt| alt != l.backup);
     let mut e = vec![0; l.entries as usize * 128];
     for p in parts {
         let e = &mut e[(p.n as usize - 1) * 128..][..128];
@@ -389,10 +401,12 @@ pub fn write(f: &File, l: &Layout, parts: &[Entry]) -> io::Result<()> {
     let w = |b: &[u8], lba: u64| f.write_all_at(b, lba * l.sector);
     w(&e, backup_at)?;
     w(&header_bytes(l, l.backup, primary, backup_at, crc), l.backup)?;
+    f.sync_data()?;
     w(&e, primary + 1)?;
     w(&header_bytes(l, primary, l.backup, primary + 1, crc), primary)?;
+    f.sync_data()?;
     if l.mbr {
-        let mut m = vec![0; l.sector as usize];
+        let mut m = sector();
         f.read_exact_at(&mut m, l.start * l.sector)?;
         if m[510..512] != [0x55, 0xaa] {
             m.fill(0);
@@ -404,6 +418,9 @@ pub fn write(f: &File, l: &Layout, parts: &[Entry]) -> io::Result<()> {
         put(&mut m, 458, (l.backup - l.start).min(u32::MAX as u64), 4);
         m[510..512].copy_from_slice(&[0x55, 0xaa]);
         w(&m, l.start)?;
+    }
+    if let Some(old) = old_backup.filter(|&old| header_in(old).is_some()) {
+        w(&sector(), old)?;
     }
     f.sync_all()
 }
@@ -467,6 +484,13 @@ mod tests {
         also_at(0);
         let _ = std::fs::remove_file(&img);
     }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+    use std::os::unix::fs::FileExt;
+    use std::process::Command;
 
     const DISK: &str = "5f1c1c56-8d3a-4b2e-9f0a-1d2e3f405060";
 
@@ -571,8 +595,7 @@ mod tests {
     fn written_at_an_offset() {
         let (img, f) = image("ps5", 64 << 20);
         let last = (64 << 20) / 512 - 1 - 34224;
-        let l = Layout::new(512, 65536, last, 32, DISK);
-        assert_eq!((l.first_usable, l.last_usable), (65546, last - 9));
+        let l = Layout { first_usable: 65546, last_usable: last - 9, ..Layout::new(512, 65536, last, 32, DISK) };
         let p = [part(1, ROOT_X86_64, 65536 + 2048, 90111, "ps5root-m2"), part(2, ESP, 90112, last - 9, "ps5esp-m2")];
         write(&f, &l, &p).unwrap();
         assert!(read(&f, 512).is_none());
@@ -587,6 +610,43 @@ mod tests {
         assert_eq!((mbr[450], le(&mbr, 454, 4), le(&mbr, 458, 4)), (0xee, 65537, last - 65536));
         // Nothing before it.
         assert!(std::fs::read(&img).unwrap()[..65536 * 512].iter().all(|&b| b == 0));
+        let _ = std::fs::remove_file(&img);
+    }
+
+    /// The disk grew: the backup at its new end, and no header where the old one was.
+    #[test]
+    fn a_moved_backup_leaves_no_header() {
+        let (img, f) = image("grow", 8 << 20);
+        let p = [part(1, LINUX_DATA, 2048, 4095, "a")];
+        write(&f, &Layout::new(512, 0, 8191, 128, DISK), &p).unwrap();
+        let (mut l, parts) = read_layout(&f, 1, 512).unwrap();
+        (l.backup, l.last_usable) = (16383, 16350);
+        write(&f, &l, &parts).unwrap();
+        assert_eq!(read_layout(&f, 1, 512).unwrap(), (l, p.to_vec()));
+        assert_eq!(read_at(&f, 16383, 512, true).unwrap(), p);
+        let mut old = [0xff; 512];
+        f.read_exact_at(&mut old, 8191 * 512).unwrap();
+        assert_eq!(old, [0; 512]);
+        let _ = std::fs::remove_file(&img);
+    }
+
+    /// Fewer entries than UEFI keeps room for, and entries of a size write does not make.
+    #[test]
+    fn room_and_size_of_entries() {
+        let l = Layout::new(512, 0, 2047, 32, DISK);
+        assert_eq!((l.first_usable, l.last_usable), (34, 2014));
+        let (img, f) = image("size", 1 << 20);
+        write(&f, &Layout::new(512, 0, 2047, 128, DISK), &[part(1, LINUX_DATA, 34, 100, "a")]).unwrap();
+        let mut h = [0; 512];
+        f.read_exact_at(&mut h, 512).unwrap();
+        put(&mut h, 80, 64, 4);
+        put(&mut h, 84, 256, 4);
+        put(&mut h, 16, 0, 4);
+        let own = crc32(&h[..92]);
+        put(&mut h, 16, own as u64, 4);
+        f.write_all_at(&h, 512).unwrap();
+        assert_eq!(read_at(&f, 1, 512, true).map(|p| p.len()), Some(1));
+        assert!(read_layout(&f, 1, 512).is_none());
         let _ = std::fs::remove_file(&img);
     }
 
