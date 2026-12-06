@@ -199,6 +199,8 @@ struct Conn {
     plain: Vec<u8>,
     at: usize,
     eof: bool,
+    /// Closed without TLS close_notify: what came may have been cut.
+    cut: bool,
 }
 
 impl Conn {
@@ -214,7 +216,17 @@ impl Conn {
         net::connect(&fd, &SocketAddrV4::new(ip, port)).map_err(|e| format!("{host}: {e}"))?;
         let name = ServerName::try_from(host.to_string()).map_err(err)?;
         let tls = UnbufferedClientConnection::new(config()?, name).map_err(err)?;
-        Ok(Conn { tls, fd, tls_in: vec![0; RECORD], used: 0, tls_out: vec![], plain: vec![], at: 0, eof: false })
+        Ok(Conn {
+            tls,
+            fd,
+            tls_in: vec![0; RECORD],
+            used: 0,
+            tls_out: vec![],
+            plain: vec![],
+            at: 0,
+            eof: false,
+            cut: false,
+        })
     }
 
     fn send(&mut self, data: &[u8]) -> Result<(), String> {
@@ -291,8 +303,8 @@ impl Conn {
                 }
                 let (n, _) = net::recv(&self.fd, &mut self.tls_in[self.used..], RecvFlags::empty()).map_err(err)?;
                 if n == 0 {
-                    // Closed without close_notify: only where the length is known is a cut noticed.
                     self.eof = true;
+                    self.cut = true;
                     return if data.is_some() { Err("the server closed the connection".into()) } else { Ok(()) };
                 }
                 self.used += n;
@@ -359,7 +371,12 @@ impl Conn {
         let mut total = 0;
         if !chunked {
             let n = self.copy(out, len, max, &mut total)?;
-            return if len.is_some_and(|l| n < l) { Err("the answer ends early".into()) } else { Ok(total) };
+            return match len {
+                Some(l) if n < l => Err("the answer ends early".into()),
+                // Its end is where the server closed: without close_notify, maybe not where it meant to.
+                None if self.cut => Err("the answer ends without TLS close_notify, maybe cut".into()),
+                _ => Ok(total),
+            };
         }
         loop {
             let l = self.line()?;
