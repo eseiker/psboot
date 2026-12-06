@@ -1,16 +1,7 @@
 #!/bin/bash
-# psboot's own kernel: kernel.org's release named in kernel/version, with
-# kernel/<arch>.config (make savedefconfig's output). Little is built in
-# (EFI stub, kexec_file, the firmware's framebuffer, serial console, evdev);
-# disks, USB, input and file systems are modules for the base initramfs,
-# Bluetooth, wired network and Wi-Fi modules for the plugins. <out> becomes a
-# tree for psboot-build: lib/modules/<kver>/ with the kernel as vmlinuz.
-# Usage: build/kernel.sh <out>
-#        build/kernel.sh update [<version>]: kernel/<arch>.config through
-#        olddefconfig for that release (default: kernel/version's), then saved
-#        back with savedefconfig, and kernel/version set to it.
-# ARCH=x86_64|aarch64 (default: this machine's); KERNEL_SRC=<dir to keep the
-# unpacked source in> (default: a temporary one).
+# Usage: build/kernel.sh <out>                psboot's kernel as <out>/lib/modules/<kver>/ (vmlinuz, modules)
+#        build/kernel.sh update [<version>]  kernel/<arch>.config and kernel/version brought to that release
+# ARCH=x86_64|aarch64 (default: this machine's), KERNEL_SRC=<dir to keep the unpacked source in>
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -22,7 +13,11 @@ aarch64) KARCH=arm64 IMAGE=arch/arm64/boot/vmlinuz.efi TARGET=vmlinuz.efi ;;
 esac
 CONFIG="$HERE/kernel/$ARCH.config"
 V="$(cat "$HERE/kernel/version")"
-[ "${1:-}" = update ] && V="${2:-$V}"
+case "${1:-}" in
+update) V="${2:-$V}" ;;
+"") sed -n '2,4s/^# //p' "$0" >&2 && exit 2 ;;
+*) OUT="$(realpath -m "$1")" && mkdir -p "$OUT" ;;
+esac
 
 if [ -n "${KERNEL_SRC:-}" ]; then
     SRC="$(realpath -m "$KERNEL_SRC")"
@@ -31,6 +26,9 @@ else
     trap 'rm -rf "$SRC"' EXIT
 fi
 if [ "$(cat "$SRC/.psboot-version" 2>/dev/null)" != "$V" ]; then
+    if [ -n "$(ls -A "$SRC" 2>/dev/null)" ] && [ ! -e "$SRC/.psboot-version" ]; then
+        echo "$SRC: not empty, and not a source this script unpacked" >&2 && exit 1
+    fi
     rm -rf "$SRC" && mkdir -p "$SRC"
     url="https://cdn.kernel.org/pub/linux/kernel/v${V%%.*}.x"
     curl -sSfL "$url/linux-$V.tar.xz" -o "$SRC.tar.xz"
@@ -57,7 +55,6 @@ done
 [ -z "${lost//$'\n'/}" ] || { printf "kernel/%s.config, not in %s's .config:\n%s\n" "$ARCH" "$V" "$lost" >&2; exit 1; }
 
 k -j"$(nproc)" "$TARGET" modules
-OUT="$(realpath -m "$1")"
 rm -rf "$OUT/lib/modules"
 k INSTALL_MOD_PATH="$OUT" INSTALL_MOD_STRIP=1 modules_install
 KVER="$(k kernelrelease)"
