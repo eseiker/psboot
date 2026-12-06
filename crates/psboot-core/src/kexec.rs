@@ -1,4 +1,4 @@
-//! kexec_file_load, and whether the kernel is locked down.
+//! How psboot hands over to the next kernel ([`Loader`]), and whether the kernel is locked down.
 use crate::disk::{sys_mount, umount};
 use std::ffi::{CStr, CString};
 use std::fs::File;
@@ -14,30 +14,81 @@ const SYS_KEXEC_FILE_LOAD: libc::c_long = 294;
 #[cfg(not(target_arch = "aarch64"))]
 const SYS_KEXEC_FILE_LOAD: libc::c_long = libc::SYS_kexec_file_load;
 
-/// A kexec-tools stand-in that tests name in PSBOOT_KEXEC; never one when the kernel is locked down.
-fn stand_in() -> Option<String> {
-    std::env::var("PSBOOT_KEXEC").ok().filter(|_| !locked_down())
+/// How the next kernel is loaded and started; [`Loader::pick`] chooses.
+pub enum Loader {
+    /// kexec_file_load, which passes the running kernel's DeviceTree.
+    File,
+    /// kexec_load with the entry's own DeviceTree, on arm64 ([`crate::devicetree`]).
+    Tree(Vec<u8>),
+    /// A kexec-tools stand-in that tests name in PSBOOT_KEXEC.
+    StandIn(String),
 }
 
-pub fn load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
-    if let Some(k) = stand_in() {
-        let st = Command::new(&k)
-            .arg("-l")
-            .arg(kernel)
-            .arg(format!("--initrd={}", initrd.display()))
-            .arg(format!("--command-line={cmdline}"))
-            .status()?;
-        return if st.success() { Ok(()) } else { Err(io::Error::other("kexec -l failed")) };
-    }
-    let kernel = crate::image::plain(kernel, Path::new(crate::SCRATCH))?;
-    if let Some(dtb) = crate::devicetree::take().filter(|_| cfg!(target_arch = "aarch64")) {
-        match crate::devicetree::load(&kernel, initrd, cmdline, &dtb) {
-            Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
-                crate::log!("kexec_load refused the entry's DeviceTree (locked down?): booting with the firmware's")
-            }
-            r => return r,
+impl Loader {
+    /// The stand-in, never one when the kernel is locked down; else the DeviceTree set for this boot, on arm64;
+    /// else kexec_file_load.
+    pub fn pick() -> Loader {
+        if let Some(k) = std::env::var("PSBOOT_KEXEC").ok().filter(|_| !locked_down()) {
+            return Loader::StandIn(k);
+        }
+        match crate::devicetree::take().filter(|_| cfg!(target_arch = "aarch64")) {
+            Some(dtb) => Loader::Tree(dtb),
+            None => Loader::File,
         }
     }
+
+    pub fn load(&self, kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
+        let plain = |k| crate::image::plain(k, Path::new(crate::SCRATCH));
+        match self {
+            Loader::File => file_load(&plain(kernel)?, initrd, cmdline),
+            Loader::Tree(dtb) => {
+                let kernel = plain(kernel)?;
+                match crate::devicetree::load(&kernel, initrd, cmdline, dtb) {
+                    Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
+                        crate::log!(
+                            "kexec_load refused the entry's DeviceTree (locked down?): booting with the firmware's"
+                        );
+                        file_load(&kernel, initrd, cmdline)
+                    }
+                    r => r,
+                }
+            }
+            Loader::StandIn(k) => {
+                let st = Command::new(k)
+                    .arg("-l")
+                    .arg(kernel)
+                    .arg(format!("--initrd={}", initrd.display()))
+                    .arg(format!("--command-line={cmdline}"))
+                    .status()?;
+                if st.success() { Ok(()) } else { Err(io::Error::other("kexec -l failed")) }
+            }
+        }
+    }
+
+    /// Forgets the kernel loaded.
+    pub fn unload(&self) {
+        if let Loader::StandIn(k) = self {
+            let _ = Command::new(k).arg("-u").status();
+            return;
+        }
+        // KEXEC_FILE_UNLOAD, which forgets one kexec_load loaded too.
+        unsafe { libc::syscall(SYS_KEXEC_FILE_LOAD, -1, -1, 0, 0, 1 as libc::c_ulong) };
+    }
+
+    /// Starts the kernel loaded: returns only why it did not.
+    pub fn start(&self) -> io::Error {
+        if let Loader::StandIn(k) = self {
+            return match Command::new(k).arg("-e").status() {
+                Ok(_) => io::Error::other("kexec -e returned"),
+                Err(e) => e,
+            };
+        }
+        unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_KEXEC) };
+        io::Error::last_os_error()
+    }
+}
+
+fn file_load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
     let (k, i) = (File::open(kernel)?, File::open(initrd)?);
     let c = CString::new(cmdline).map_err(io::Error::other)?;
     let r = unsafe {
@@ -53,14 +104,9 @@ pub fn load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
     if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
-/// Forgets the kernel loaded.
-pub fn unload() {
-    if let Some(k) = stand_in() {
-        let _ = Command::new(&k).arg("-u").status();
-        return;
-    }
-    // KEXEC_FILE_UNLOAD.
-    unsafe { libc::syscall(SYS_KEXEC_FILE_LOAD, -1, -1, 0, 0, 1 as libc::c_ulong) };
+/// Loads the next kernel as [`Loader::pick`] chooses.
+pub fn load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
+    Loader::pick().load(kernel, initrd, cmdline)
 }
 
 /// Whether the kernel is locked down, as Secure Boot makes it: kexec then loads only kernels signed by a key it
@@ -96,19 +142,15 @@ pub fn exec(
     loaded: &dyn Fn() -> io::Result<()>,
     before: &dyn Fn(),
 ) -> io::Result<()> {
-    load(kernel, initrd, cmdline)?;
+    let l = Loader::pick();
+    l.load(kernel, initrd, cmdline)?;
     if let Err(e) = loaded() {
-        unload();
+        l.unload();
         return Err(e);
     }
     umount(crate::MNT_C);
     before();
-    if let Some(k) = stand_in() {
-        Command::new(&k).arg("-e").status()?;
-        return Err(io::Error::other("kexec -e returned"));
-    }
-    unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_KEXEC) };
-    Err(io::Error::last_os_error())
+    Err(l.start())
 }
 
 #[cfg(test)]
