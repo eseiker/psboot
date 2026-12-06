@@ -279,7 +279,7 @@ bin WPA_SUPPLICANT usr/sbin/wpa_supplicant   # a program: the variable that name
 
 `crates/psboot` is the binary and a library. Everything past finding roots,
 listing entries and kexec (`psboot-core`) is a `psboot::Plugin`: the cargo
-features `bt`, `commands`, `handoff`, `luks`, `lvm`, `net`,
+features `bootc`, `bt`, `commands`, `handoff`, `luks`, `lvm`, `net`,
 `plugins`, `uefi` and `wifi` are each one, and a machine adds its own:
 
 ```rust
