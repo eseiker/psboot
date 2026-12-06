@@ -21,6 +21,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Where a root is mounted while it is looked at.
 pub const MNT_C: &CStr = c"/mnt";
@@ -63,7 +64,29 @@ pub fn name() -> &'static str {
 
 #[macro_export]
 macro_rules! log {
-    ($($a:tt)*) => { println!("{}: {}", $crate::name(), format!($($a)*)) };
+    ($($a:tt)*) => { $crate::say(&format!($($a)*)) };
+}
+
+static LOUD: AtomicBool = AtomicBool::new(false);
+
+/// A line of [`log!`]: on the console, or with `quiet` on the kernel's command line only in the kernel's log
+/// (a boot logo stays) until [`loud`].
+pub fn say(line: &str) {
+    let quiet = || kernel_cmdline().split_whitespace().any(|w| w == "quiet");
+    if !LOUD.load(Ordering::Relaxed)
+        && quiet()
+        && let Ok(mut k) = fs::OpenOptions::new().write(true).open("/dev/kmsg")
+    {
+        use std::io::Write;
+        let _ = write!(k, "<5>{}: {line}", name());
+        return;
+    }
+    println!("{}: {line}", name());
+}
+
+/// [`log!`] on the console from now on: the menu is up, or something failed.
+pub fn loud() {
+    LOUD.store(true, Ordering::Relaxed);
 }
 
 /// The last `psboot.<key>=` on [`cmdline`].
