@@ -59,7 +59,7 @@ fn add(random: &File, seed: &[u8]) -> io::Result<()> {
     w.write_all(seed)
 }
 
-fn getrandom(b: &mut [u8]) -> io::Result<()> {
+pub(crate) fn getrandom(b: &mut [u8]) -> io::Result<()> {
     let n = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
     if n == b.len() as isize { Ok(()) } else { Err(io::Error::last_os_error()) }
 }

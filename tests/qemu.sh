@@ -171,6 +171,7 @@ if [ -d /sys/firmware/efi ] || /bin/busybox mount -t sysfs sys /sys && [ -d /sys
         [ -e "$f" ] && echo "PSBOOT-QEMU-PCR $p=$(/bin/busybox cat "$f")"
     done
 fi
+[ -e /sys/firmware/devicetree/base/model ] && echo "PSBOOT-QEMU-DT $(/bin/busybox tr -d '\0' < /sys/firmware/devicetree/base/model)"
 echo "PSBOOT-QEMU-FINAL $(/bin/busybox cat /proc/cmdline)"
 # poweroff -f does not wait for the serial port to send it.
 /bin/busybox sleep 1
@@ -209,6 +210,13 @@ linux /boot/vmlinuz
 initrd /boot/final.img
 options console=$CON psboot-test=final
 CONF
+# arm64: an entry with its own DeviceTree, QEMU's with another model.
+if [ "$ARCH" = aarch64 ]; then
+    "${QEMU[@]}" -m 2048 -smp 2 -machine "dumpdtb=$W/root/boot/test.dtb" -display none 2> /dev/null
+    perl -pi -e 's/linux,dummy-virt/psboot,entry-dt!/g' "$W/root/boot/test.dtb"
+    printf '%s\n' "title DeviceTree entry" "linux /boot/vmlinuz" "initrd /boot/final.img" "devicetree /boot/test.dtb" \
+        "options console=$CON psboot-test=dt" > "$W/root/boot/loader/entries/dt.conf"
+fi
 # Under Secure Boot: the same kernel unsigned, and signed with the test's
 # own key. Their names sort after test.conf.
 if [ -n "${OVMF_SB:-}" ]; then

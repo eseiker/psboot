@@ -316,7 +316,7 @@ pub fn entry_files(e: &Entry) -> Vec<String> {
     if e.linux.is_empty() {
         return e.efi.iter().cloned().collect();
     }
-    [&e.linux].into_iter().chain(e.initrd.first()).cloned().collect()
+    [&e.linux].into_iter().chain(e.initrd.first()).chain(e.devicetree.as_ref()).cloned().collect()
 }
 
 /// The entry's UKI, when that is what it boots.

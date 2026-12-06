@@ -7,7 +7,9 @@ find the boot entries on every disk, show a menu, and kexec the one picked.
   ones naming a `uki`) and unified kernel images in `EFI/Linux`, in
   systemd-boot's order. That is Fedora and bootc (ostree, or composefs with
   systemd-boot's ESP), not Windows or Ubuntu's GRUB menu. An entry without
-  `root=` gets the root partition systemd's gpt-auto would find.
+  `root=` gets the root partition systemd's gpt-auto would find. On arm64
+  an entry's `devicetree` (or a UKI's `.dtb`) is the next kernel's, unless
+  locked down; overlays are left out.
 - **Disks**: mounted read-only, without replaying journals. LVM (linear and
   striped) and LUKS1/2 volumes are opened read-only; a passphrase typed in
   the menu goes on to the entry's initrd as

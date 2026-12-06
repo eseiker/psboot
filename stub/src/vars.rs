@@ -218,6 +218,7 @@ const LOADER_FEATURES: u64 = 1 << 0 // LoaderConfigTimeout
     | 1 << 7 // drop-in drivers (drivers.rs)
     | 1 << 8 // sort-key
     | 1 << 9 // @saved
+    | (cfg!(target_arch = "aarch64") as u64) << 10 // devicetree (arm64: crates/psboot-core/src/devicetree.rs)
     | 1 << 11 // Secure Boot keys from loader/keys (crates/psboot/src/firmware.rs)
     | 1 << 12 // ShimRetainProtocol
     | 1 << 13 // menu-disabled
