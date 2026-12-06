@@ -1,27 +1,19 @@
 //! Text typed in the menu, through one line editor ([`crate::line`]): on the screen from a keyboard, a pad's
 //! buttons and the keyboard on the screen; on the serial console from a terminal's keys.
+use crate::bind::{self, Act, Typing};
 use crate::evdev::*;
 use crate::input::{self, Inputs, Raw, Term};
 use crate::line::{self, Decoder, History, Key, Line, Lines, Mods};
 use crate::osk::{Osk, Press};
 use crate::out::{OnScreen, Out, menu_tty, safe, size};
-use crate::pointer::{Act, Cursor};
-use crate::{CONSOLE, QUIET, keymap, look, pad, quiet, serial};
+use crate::pointer::{self, Cursor};
+use crate::{CONSOLE, QUIET, keymap, pad, quiet, serial};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Write};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-
-/// What a pad's buttons are that differ from one screen to another: l1, r1, select, and r2 or start (the
-/// keyboard on the screen's Done too).
-struct Pad {
-    l1: Key,
-    r1: Key,
-    select: Option<Key>,
-    done: Key,
-}
 
 /// The keys of a text field on the screen, from all there is to type with.
 struct Keys {
@@ -42,7 +34,7 @@ impl Keys {
 
     /// Waits a little for keys; with them, whether the picture is another without one: the pointer moved, the
     /// keyboard on the screen changed, another pad came.
-    fn read(&mut self, out: &mut Out, pad: &Pad) -> (Vec<Key>, bool) {
+    fn read(&mut self, out: &mut Out, typing: &Typing) -> (Vec<Key>, bool) {
         self.inputs.scan();
         let was = self.shown;
         let mut dirty = out.pad(self.inputs.pad());
@@ -54,7 +46,7 @@ impl Keys {
             let (x, y) = (self.cur.x, self.cur.y);
             let hit = out.pic.as_ref().and_then(|p| p.keys.iter().position(|k| k.contains(x, y)));
             match hit {
-                Some(i) if acts.iter().any(|a| matches!(a, Act::Click)) => {
+                Some(i) if acts.iter().any(|a| matches!(a, pointer::Act::Click)) => {
                     self.osk.select(i);
                     press = true;
                 }
@@ -69,31 +61,26 @@ impl Keys {
                 (EV_KEY, KEY_RIGHTALT, _) if keymap::altgr() => self.mods.altgr = v != 0,
                 (EV_KEY, KEY_LEFTALT | KEY_RIGHTALT, _) => self.mods.alt = v != 0,
                 (EV_KEY, KEY_CAPSLOCK, 1) => self.mods.caps = !self.mods.caps,
-                (EV_KEY, c, _) if BTN_MOUSE.contains(&c) => {}
-                (EV_KEY, _, 0) => {}
-                (EV_KEY, KEY_BACK | pad::EAST, _) => keys.push(Key::Esc),
-                (EV_KEY, pad::WEST, _) => keys.push(Key::Backspace),
-                (EV_KEY, pad::NORTH, _) => keys.push(Key::Char(' ')),
-                (EV_KEY, pad::L1, _) => keys.push(pad.l1),
-                (EV_KEY, pad::R1, _) => keys.push(pad.r1),
-                (EV_KEY, pad::SELECT, _) => keys.extend(pad.select),
-                (EV_KEY, pad::START | pad::R2, _) => keys.push(pad.done),
-                (EV_KEY, pad::SOUTH, _) => press = true,
-                (EV_KEY, pad::L2, _) => {
-                    self.osk.shift = !self.osk.shift;
-                    dirty = true;
-                }
-                (EV_KEY, c, _) if let Some(k) = line::keyboard(c, self.mods) => {
-                    self.shown = false;
-                    keys.push(k);
-                }
-                // A pad's d-pad.
-                _ => {
-                    if let Some(k) = input::key(kind, code, v) {
+                _ => match typing.screen.event(kind, code, v) {
+                    Some(Act::Line(k)) => keys.push(k),
+                    Some(Act::Done) => keys.push(typing.done),
+                    Some(Act::Press) => press = true,
+                    Some(Act::Shift) => {
+                        self.osk.shift = !self.osk.shift;
+                        dirty = true;
+                    }
+                    Some(Act::Step(k)) => {
                         self.osk.step(&k);
                         dirty = true;
                     }
-                }
+                    None if kind == EV_KEY && v != 0 && !BTN_MOUSE.contains(&code) => {
+                        if let Some(k) = line::keyboard(code, self.mods) {
+                            self.shown = false;
+                            keys.push(k);
+                        }
+                    }
+                    None => {}
+                },
             }
         }
         let typed = self.inputs.term();
@@ -104,7 +91,7 @@ impl Keys {
             match self.osk.press() {
                 Press::Char(c) => keys.push(Key::Char(c)),
                 Press::Delete => keys.push(Key::Backspace),
-                Press::Done => keys.push(pad.done),
+                Press::Done => keys.push(typing.done),
                 Press::Shift => {}
             }
         }
@@ -136,16 +123,15 @@ fn ask_as(title: &str, label: &str, note: &str, shown: bool, text: &str) -> Opti
 }
 
 fn ask_screen(mut out: OnScreen, title: &str, label: &str, note: &str, shown: bool, text: &str) -> Option<String> {
-    const PAD: Pad = Pad { l1: Key::Left, r1: Key::Right, select: None, done: Key::Enter };
     let mut keys = Keys::new(&out, None);
     let (mut line, mut dirty) = (Line::new(text), true);
     'ask: loop {
         if dirty {
             let typed = if shown { line.text() } else { "•".repeat(line.text().chars().count()) };
-            let hints = if text.is_empty() { look::TYPING } else { look::EDITING };
-            out.prompt(title, label, Some((&typed, line.at())), note, Some(&keys.osk), &keys.cur, hints);
+            let hints = bind::LINE.screen.hints(if text.is_empty() { 0 } else { bind::CHANGE });
+            out.prompt(title, label, Some((&typed, line.at())), note, Some(&keys.osk), &keys.cur, &hints);
         }
-        let (typed, moved) = keys.read(&mut out, &PAD);
+        let (typed, moved) = keys.read(&mut out, &bind::LINE);
         dirty = moved || !typed.is_empty();
         for k in typed {
             match k {
@@ -179,7 +165,6 @@ pub fn edit_entry(
     shell: bool,
     complete: &dyn Fn(&str) -> Vec<String>,
 ) -> Edited {
-    const PAD: Pad = Pad { l1: Key::Left, r1: Key::Right, select: Some(Key::PageDown), done: Key::Boot };
     let Some((tty, screen)) = menu_tty() else { return Edited::Back };
     let was = QUIET.load(Ordering::Relaxed);
     quiet(true);
@@ -192,7 +177,7 @@ pub fn edit_entry(
             let osk = keys.shown.then_some(&keys.osk);
             out.entry(title, head, &lines.text(), lines.at(), &note, osk, &keys.cur, shell);
         }
-        let (typed, moved) = keys.read(&mut out, &PAD);
+        let (typed, moved) = keys.read(&mut out, &bind::ENTRY);
         dirty = moved || !typed.is_empty();
         for k in typed {
             match k {
@@ -397,7 +382,6 @@ impl Console {
     /// caret to what `complete` finds for the line up to there (whole words to put in its place). None for
     /// Esc, or when a console that is no screen ends.
     pub fn read(&mut self, complete: &dyn Fn(&str) -> Vec<String>) -> Option<String> {
-        const PAD: Pad = Pad { l1: Key::PageUp, r1: Key::PageDown, select: Some(Key::Tab), done: Key::Enter };
         let mut history = HISTORY.lock().unwrap();
         // From the last line, wherever Up and Down were left.
         history.push("");
@@ -415,7 +399,7 @@ impl Console {
                 self.draw(Some((&line.text(), line.at())));
             }
             let (out, keys) = self.screen.as_mut()?;
-            let (typed, moved) = keys.read(out, &PAD);
+            let (typed, moved) = keys.read(out, &bind::CONSOLE);
             dirty = moved || !typed.is_empty();
             self.ahead.extend(typed);
             while let Some(k) = self.ahead.pop_front() {

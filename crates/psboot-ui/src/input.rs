@@ -1,7 +1,7 @@
 //! Input for the menu: event devices and the serial console's keys.
 use crate::evdev::{self, *};
 use crate::pointer::{self, Act, Cursor};
-use crate::{CONSOLE, POWER, keymap, line, pad};
+use crate::{CONSOLE, POWER, bind, keymap, line, pad};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -9,7 +9,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Key {
     Up,
     Down,
@@ -24,37 +24,10 @@ pub(crate) enum Key {
     Other,
 }
 
-/// What an input event is in the menu.
+/// What an input event is in the menu: [`bind::MENU`]'s, else Other for any other key pressed.
 pub(crate) fn key(kind: u16, code: u16, value: i32) -> Option<Key> {
-    match (kind, code, value) {
-        // A pad's d-pad.
-        (EV_ABS, ABS_HAT0Y, -1) => Some(Key::Up),
-        (EV_ABS, ABS_HAT0Y, 1) => Some(Key::Down),
-        (EV_ABS, ABS_HAT0X, -1) => Some(Key::Left),
-        (EV_ABS, ABS_HAT0X, 1) => Some(Key::Right),
-        // Mouse buttons click where the cursor is.
-        (EV_KEY, c, _) if BTN_MOUSE.contains(&c) => None,
-        // Pressed or repeated.
-        (EV_KEY, _, 1 | 2) => Some(match code {
-            KEY_UP | BTN_DPAD_UP => Key::Up,
-            KEY_DOWN | BTN_DPAD_DOWN => Key::Down,
-            KEY_LEFT | BTN_DPAD_LEFT => Key::Left,
-            KEY_RIGHT | BTN_DPAD_RIGHT => Key::Right,
-            KEY_HOME | KEY_PAGEUP => Key::First,
-            KEY_END | KEY_PAGEDOWN => Key::Last,
-            KEY_ENTER | KEY_KPENTER | pad::SOUTH | pad::START => Key::Boot,
-            pad::WEST => Key::Shell,
-            pad::NORTH => Key::Edit,
-            KEY_ESC | KEY_BACK | pad::EAST => Key::Back,
-            // Where the keymap has them.
-            _ => match keymap::typed(code, false, false, false) {
-                Some('c') => Key::Shell,
-                Some('e') => Key::Edit,
-                _ => Key::Other,
-            },
-        }),
-        _ => None,
-    }
+    let pressed = kind == EV_KEY && matches!(value, 1 | 2) && !BTN_MOUSE.contains(&code);
+    bind::MENU.event(kind, code, value).or(pressed.then_some(Key::Other))
 }
 
 struct Dev {
@@ -69,20 +42,7 @@ struct Dev {
 
 /// What a key of a terminal on the serial console is in the menu.
 pub(crate) fn term_key(k: line::Key) -> Key {
-    use line::Key as T;
-    match k {
-        T::Up => Key::Up,
-        T::Down => Key::Down,
-        T::Left => Key::Left,
-        T::Right => Key::Right,
-        T::Home | T::PageUp => Key::First,
-        T::End | T::PageDown => Key::Last,
-        T::Enter => Key::Boot,
-        T::Char('c') => Key::Shell,
-        T::Char('e') => Key::Edit,
-        T::Esc => Key::Back,
-        _ => Key::Other,
-    }
+    bind::MENU.term(k).unwrap_or(Key::Other)
 }
 
 /// A terminal read a key at a time, without echo, until dropped.

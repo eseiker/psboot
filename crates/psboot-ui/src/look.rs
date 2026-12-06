@@ -1,6 +1,7 @@
 //! The menu as a picture in the theme's colours: big icons in rows, the picked one on a tile with a button that
 //! counts down.
 use crate::Item;
+use crate::bind::{self, Shown};
 use crate::gfx::{Canvas, Fonts, Rect};
 use crate::icons::{self, Sprite};
 use crate::osk::{self, Osk};
@@ -164,16 +165,6 @@ fn letter(c: &mut Canvas, f: &mut Fonts, it: &Item, x: f32, y: f32, size: f32) {
     f.text(c, true, fs, x + (size - w) / 2.0, y + size / 2.0 + fs * 0.36, 0xffffff, &t);
 }
 
-/// A pad's buttons by their places (`dpad`, `south`, `l1 r1`, `r2|start` for the first it has), a key, and
-/// what they do.
-pub type Hint<'a> = (&'a str, &'a str, &'a str);
-
-/// What the pad calls the buttons at `places`; nothing without a pad.
-fn named(pad: Option<&Profile>, places: &str) -> String {
-    let names = pad.map(|p| places.split(' ').map(|b| p.name(b)).filter(|n| !n.is_empty()).collect::<Vec<_>>());
-    names.unwrap_or_default().join(" ")
-}
-
 /// A pad's buttons that are shapes, by what a profile calls them.
 fn shape(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -226,12 +217,9 @@ fn button_glyph(
 }
 
 /// The hints along the bottom, centred on `mid`, their baseline at `y`.
-fn hints(c: &mut Canvas, f: &mut Fonts, cache: &mut Cache, t: &Theme, mid: f32, y: f32, s: f32, hints: &[Hint]) {
+fn hints(c: &mut Canvas, f: &mut Fonts, cache: &mut Cache, t: &Theme, mid: f32, y: f32, s: f32, hints: &[Shown]) {
     let (size, fs, gap) = (30.0 * s, 22.0 * s, 10.0 * s);
-    // One with neither a button nor a key is for a pad that is not there.
-    let pad = cache.pad.as_ref();
-    let hints: Vec<_> =
-        hints.iter().map(|h| (named(pad, h.0), h.1, h.2)).filter(|h| !(h.0.is_empty() && h.1.is_empty())).collect();
+    let hints = bind::lines(hints, cache.pad.as_ref());
     let mut draw = |mut c: Option<&mut Canvas>, f: &mut Fonts, x0: f32| {
         let mut x = x0;
         for (i, (pad, key, what)) in hints.iter().enumerate() {
@@ -301,10 +289,8 @@ pub fn frame(
     top = top.max(below + (70.0 + 32.0 * notes.len() as f32) * s);
 
     let foot = foot(c);
-    let edit = items.get(sel).is_some_and(|i| i.edit).then_some(("north", "E", "edit"));
-    let (enter, last) = if back { ("pick", ("east", "Esc", "back")) } else { ("start", ("west", "C", "commands")) };
-    let keys: Vec<Hint> =
-        [("dpad", "← →", "choose"), ("south", "Enter", enter)].into_iter().chain(edit).chain([last]).collect();
+    let edit = items.get(sel).is_some_and(|i| i.edit);
+    let keys = bind::MENU.hints(if back { bind::BACK } else { 0 } | if edit { bind::EDIT } else { 0 });
     hints(c, f, cache, t, mid, foot, s, &keys);
     // The picked entry in full: its name in the row may be cut short.
     let detail = foot - 64.0 * s;
@@ -445,38 +431,6 @@ fn layout(width: f32, icon: f32, n: usize, top: f32, bottom: f32, sel: usize) ->
     Layout { cells, icon: (icon * k).round() as usize }
 }
 
-/// Typing with the keyboard on the screen; the keys show the rest of the pad.
-pub const TYPING: &[Hint] = &[("south", "", "type"), ("r2|start", "Enter", "OK"), ("east", "Esc", "skip")];
-/// The same for text to change, with a caret to move.
-pub const EDITING: &[Hint] =
-    &[("south", "", "type"), ("l1 r1", "← →", "move"), ("r2|start", "Enter", "OK"), ("east", "Esc", "back")];
-pub const READING: &[Hint] = &[("dpad", "↑ ↓", "scroll"), ("l1 r1", "", "page"), ("south", "Enter", "OK")];
-/// A message to read.
-pub const TELL: &[Hint] = &[("south", "Enter", "OK"), ("east", "Esc", "back")];
-/// A question before something boots.
-pub const CONFIRM: &[Hint] = &[("south", "Enter", "boot"), ("east", "Esc", "back")];
-pub const CONSOLE: &[Hint] = &[
-    ("south", "", "type"),
-    ("select", "Tab", "complete"),
-    ("", "↑ ↓", "earlier"),
-    ("l1 r1", "PgUp PgDn", "scroll"),
-    ("r2|start", "Enter", "run"),
-    ("east", "Esc", "menu"),
-];
-
-/// An entry's lines to change; with `shell`, the command line is a key away.
-pub fn entry_keys(shell: bool) -> Vec<Hint<'static>> {
-    let mut keys = vec![
-        ("south", "", "type"),
-        ("l1 r1", "← →", "move"),
-        ("select", "↑ ↓", "line"),
-        ("r2|start", "Ctrl-X", "boot"),
-    ];
-    keys.extend(shell.then_some(("", "Ctrl-C", "commands")));
-    keys.push(("east", "Esc", "discard"));
-    keys
-}
-
 fn wrap(f: &mut Fonts, size: f32, text: &str, max: f32) -> Vec<String> {
     let mut rows = vec![];
     for l in text.lines() {
@@ -506,7 +460,7 @@ pub fn page(
     head: &str,
     text: &str,
     first: usize,
-    keys: &[Hint],
+    keys: &[Shown],
 ) -> (usize, usize) {
     let s = c.scale();
     let (w, mid) = (c.w as f32, c.w as f32 / 2.0);
@@ -591,7 +545,7 @@ pub fn console(
     back: usize,
     typed: Option<(&str, &str, usize)>,
     osk: Option<&Osk>,
-    keys: &[Hint],
+    keys: &[Shown],
 ) -> (usize, Vec<Rect>) {
     let s = c.scale();
     let mid = c.w as f32 / 2.0;
@@ -636,7 +590,7 @@ pub fn entry(
     at: (usize, usize),
     note: &str,
     osk: Option<&Osk>,
-    keys: &[Hint],
+    keys: &[Shown],
 ) -> Vec<Rect> {
     let s = c.scale();
     let mid = c.w as f32 / 2.0;
@@ -680,7 +634,7 @@ pub fn prompt(
     typed: Option<(&str, usize)>,
     note: &str,
     osk: Option<&Osk>,
-    keys: &[Hint],
+    keys: &[Shown],
 ) -> Vec<Rect> {
     let s = c.scale();
     let (w, mid) = (c.w as f32, c.w as f32 / 2.0);
@@ -723,14 +677,7 @@ fn keyboard(c: &mut Canvas, f: &mut Fonts, cache: &mut Cache, t: &Theme, osk: &O
             }
             let size = if k.label.chars().count() > 1 { 22.0 } else { 30.0 } * s;
             // The wide keys show their pad button too.
-            let pad = match k.press {
-                osk::Press::Shift => "l2",
-                osk::Press::Char(' ') => "north",
-                osk::Press::Delete => "west",
-                osk::Press::Done => "r2|start",
-                osk::Press::Char(_) => "",
-            };
-            let pad = &named(cache.pad.as_ref(), pad);
+            let pad = &bind::name(cache.pad.as_ref(), bind::wide(k.press)).to_string();
             let (lw, gw) = (f.width(on, size, &k.label), button_glyph(None, f, cache, pad, 0.0, 0.0, kh * 0.45, t.dim));
             let lx = kx + (kw - lw - if gw > 0.0 { gw + 10.0 * s } else { 0.0 }) / 2.0;
             f.text(c, on, size, lx, ky + kh / 2.0 + size * 0.36, t.text, &k.label);
@@ -825,13 +772,25 @@ mod tests {
         let typed = Some(("psboot> ", "linux /boot/vmlinuz-6.17 root=UUID=1234 rw", 12));
         let osk = Osk::default();
         // Fewer rows over the keyboard, each of its keys a box; the last rows unless it is scrolled back.
-        let (all, none) = console(&mut c, &mut f, &mut cache, &t, "psboot", &said, 0, typed, None, CONSOLE);
-        let (per, keys) = console(&mut c, &mut f, &mut cache, &t, "psboot", &said, 7, typed, Some(&osk), CONSOLE);
+        let (all, none) =
+            console(&mut c, &mut f, &mut cache, &t, "psboot", &said, 0, typed, None, &bind::CONSOLE.screen.hints(0));
+        let (per, keys) = console(
+            &mut c,
+            &mut f,
+            &mut cache,
+            &t,
+            "psboot",
+            &said,
+            7,
+            typed,
+            Some(&osk),
+            &bind::CONSOLE.screen.hints(0),
+        );
         assert!(per > 3 && per < all && none.is_empty());
         assert_eq!(keys.len(), osk.caps().len());
         keep(&c, ".console");
         // More rows back than there are.
-        console(&mut c, &mut f, &mut cache, &t, "psboot", &said[..2], 9, None, None, CONSOLE);
+        console(&mut c, &mut f, &mut cache, &t, "psboot", &said[..2], 9, None, None, &bind::CONSOLE.screen.hints(0));
     }
 
     #[test]
@@ -841,8 +800,8 @@ mod tests {
             format!("linux /boot/vmlinuz-6.17.9 root=UUID=1234 rw quiet {}", "console=tty0 ".repeat(12)),
             "initrd /boot/initramfs-6.17.9.img".to_string(),
         ];
-        let (osk, keys) = (Osk::default(), entry_keys(true));
-        assert_eq!((keys.len(), entry_keys(false).len()), (6, 5));
+        let (osk, keys) = (Osk::default(), bind::ENTRY.screen.hints(bind::SHELL));
+        assert_eq!((keys.len(), bind::ENTRY.screen.hints(0).len()), (6, 5));
         let none = entry(&mut c, &mut f, &mut cache, &t, "psboot", "Fedora Linux 43", &lines, (1, 6), "", None, &keys);
         assert!(none.is_empty());
         // More lines than fit over the keyboard, the caret in the last one.
@@ -927,7 +886,18 @@ mod tests {
         c.arrow(x + w / 2.0, y + h / 2.0, 1.6);
         keep(&c, "");
         let why = "Nothing checks what comes from tftp://192.168.7.1:\nanyone on this network can have put it there.";
-        prompt(&mut c, &mut f, &mut cache, &t, "ps5-bootc", "Boot Fedora Linux 43?", None, why, None, CONFIRM);
+        prompt(
+            &mut c,
+            &mut f,
+            &mut cache,
+            &t,
+            "ps5-bootc",
+            "Boot Fedora Linux 43?",
+            None,
+            why,
+            None,
+            &bind::CONFIRM.hints(0),
+        );
         keep(&c, ".confirm");
     }
 }

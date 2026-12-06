@@ -1,9 +1,10 @@
 //! Messages and questions on the screen.
+use crate::bind::{self, Read};
 use crate::evdev::*;
-use crate::input::{Inputs, Key, Term, key, term_key};
+use crate::input::{Inputs, Key, Term};
 use crate::out::{OnScreen, Out, or, safe};
 use crate::pointer::Cursor;
-use crate::{CONSOLE, look, pad, serial};
+use crate::{CONSOLE, serial};
 use psboot_core::log;
 use std::fs::OpenOptions;
 use std::time::Duration;
@@ -28,16 +29,12 @@ pub fn tell(title: &str, label: &str, note: &str) {
     let Some(mut out) = OnScreen::open() else { return };
     let mut inputs = Inputs::new(None);
     let mut no_cursor = Cursor::new(0, 0);
-    let ok = |&(kind, code, v): &(u16, u16, i32)| {
-        kind == EV_KEY
-            && v == 1
-            && matches!(code, KEY_ESC | KEY_ENTER | KEY_KPENTER | KEY_BACK | pad::SOUTH | pad::EAST | pad::START)
-    };
+    let ok = |&(kind, code, v): &(u16, u16, i32)| kind == EV_KEY && v == 1 && bind::TELL.event(kind, code, v).is_some();
     let mut shown = false;
     loop {
         inputs.scan();
         if out.pad(inputs.pad()) || !shown {
-            out.prompt(title, label, None, note, None, &no_cursor, look::TELL);
+            out.prompt(title, label, None, note, None, &no_cursor, &bind::TELL.hints(0));
             shown = true;
         }
         if inputs.events(Duration::from_millis(100), &mut no_cursor).0.iter().any(ok) {
@@ -62,18 +59,19 @@ pub fn confirm(title: &str, label: &str, note: &str) -> bool {
         inputs.scan();
         if out.pad(inputs.pad()) || !shown {
             // Text has no hints: the keys go under the note.
-            let keys =
-                format!("{}: boot   {}: back", or(inputs.pad(), "Enter", "south"), or(inputs.pad(), "Esc", "east"));
+            let or = |key, act| or(inputs.pad(), key, bind::CONFIRM.on(act));
+            let keys = format!("{}: boot   {}: back", or("Enter", Key::Boot), or("Esc", Key::Back));
             let text = format!("{}\n\n  {keys}", note.replace('\n', "\n  "));
             let note = if out.pic.is_some() { note } else { &text };
-            out.prompt(title, label, None, note, None, &no_cursor, look::CONFIRM);
+            out.prompt(title, label, None, note, None, &no_cursor, &bind::CONFIRM.hints(0));
             shown = true;
         }
         // A key held since the menu repeats: only one pressed now counts.
         let events = inputs.events(Duration::from_millis(100), &mut no_cursor).0;
-        let pressed = events.into_iter().filter(|e| e.0 != EV_KEY || e.2 == 1).filter_map(|(t, c, v)| key(t, c, v));
-        let keys: Vec<Key> = pressed.chain(inputs.term().into_iter().map(term_key)).collect();
-        if let Some(k) = keys.iter().find(|k| matches!(k, Key::Boot | Key::Back)) {
+        let pressed = events.into_iter().filter(|e| e.0 != EV_KEY || e.2 == 1);
+        let pressed = pressed.filter_map(|(t, c, v)| bind::CONFIRM.event(t, c, v));
+        let keys: Vec<Key> = pressed.chain(inputs.term().into_iter().filter_map(|k| bind::CONFIRM.term(k))).collect();
+        if let Some(k) = keys.first() {
             break *k == Key::Boot;
         }
     };
@@ -102,19 +100,15 @@ pub fn show(title: &str, head: &str, text: &str) {
         dirty |= out.pad(inputs.pad());
         for (kind, code, v) in inputs.events(Duration::from_millis(100), &mut no_cursor).0 {
             let before = first;
-            match (kind, code, v) {
-                (EV_KEY, _, 0) => {}
-                (EV_KEY, KEY_ESC | KEY_ENTER | KEY_KPENTER | KEY_BACK, _) => break 'read,
-                (EV_KEY, pad::SOUTH | pad::EAST | pad::START | pad::R2, _) => break 'read,
-                (EV_KEY, KEY_PAGEUP | pad::L1, _) => first = first.saturating_sub(per),
-                (EV_KEY, KEY_PAGEDOWN | pad::R1, _) => first += per,
-                _ => match key(kind, code, v) {
-                    Some(Key::Up) => first = first.saturating_sub(1),
-                    Some(Key::Down) => first += 1,
-                    Some(Key::First) => first = 0,
-                    Some(Key::Last) => first = usize::MAX,
-                    _ => {}
-                },
+            match bind::READ.event(kind, code, v) {
+                Some(Read::Done) => break 'read,
+                Some(Read::PageUp) => first = first.saturating_sub(per),
+                Some(Read::PageDown) => first += per,
+                Some(Read::Up) => first = first.saturating_sub(1),
+                Some(Read::Down) => first += 1,
+                Some(Read::First) => first = 0,
+                Some(Read::Last) => first = usize::MAX,
+                None => {}
             }
             dirty |= first != before;
         }
