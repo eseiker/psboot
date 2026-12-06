@@ -147,9 +147,14 @@ name = "psboot-bootcfg"
 version = "0.1.0"
 
 [[package]]
+name = "psboot-chain"
+version = "0.1.0"
+
+[[package]]
 name = "psboot-efiboot"
 version = "0.1.0"
 dependencies = [
+ "psboot-chain",
  "rustix",
 ]
 

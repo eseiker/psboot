@@ -4,9 +4,10 @@
 //! CD's own EFI/BOOT/BOOT<arch>.EFI) starts with that as its device, else the El Torito image's. Version 2 names
 //! files a FAT disk is made of (vfat.rs). Taken once.
 use crate::devpath::{self, Node};
-use crate::{ok, pages, rd};
+use crate::{ok, pages};
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
+use psboot_chain::{Part, Request};
 use uefi_raw::protocol::block::{BlockIoMedia, BlockIoProtocol, Lba};
 use uefi_raw::protocol::device_path::{DevicePathProtocol, DeviceSubType, DeviceType};
 use uefi_raw::table::boot::{BootServices, InterfaceType, MemoryType};
@@ -23,6 +24,7 @@ const FILE: &str = "\\EFI\\BOOT\\BOOTX64.EFI";
 const FILE: &str = "\\EFI\\BOOT\\BOOTAA64.EFI";
 
 pub type Fail = (&'static str, Status);
+pub const BAD: Fail = ("bad PsbootChain", Status::SUCCESS);
 
 /// A vendor hardware node of psboot's, then the end.
 pub static PATH: [u8; 24] = {
@@ -36,12 +38,11 @@ pub static PATH: [u8; 24] = {
     p
 };
 
-/// A file's bytes on a partition: (offset, length) pairs, 16 bytes each.
+/// A file's bytes on a partition.
 #[derive(Clone, Copy)]
 pub struct Extents {
     pub parent: *const BlockIoProtocol,
-    pub list: *const u8,
-    pub n: usize,
+    pub list: psboot_chain::Extents<'static>,
 }
 
 impl Extents {
@@ -49,8 +50,7 @@ impl Extents {
     pub unsafe fn read(&self, bs: &BootServices, at: u64, buf: &mut [u8]) -> Status {
         buf.fill(0);
         let mut file = 0;
-        for i in 0..self.n {
-            let (on, len): (u64, u64) = unsafe { (rd(self.list.add(16 * i)), rd(self.list.add(16 * i + 8))) };
+        for (on, len) in self.list.iter() {
             let (from, to) = (at.max(file), (at + buf.len() as u64).min(file + len));
             if from < to {
                 let part = &mut buf[(from - at) as usize..(to - at) as usize];
@@ -107,7 +107,7 @@ static mut DISK: Disk = Disk {
     io: block_io(read),
     media: media(CD as u32, true),
     bs: null(),
-    file: Extents { parent: null(), list: null(), n: 0 },
+    file: Extents { parent: null(), list: psboot_chain::Extents::NONE },
 };
 
 unsafe extern "efiapi" fn reset(_: *mut BlockIoProtocol, _: Boolean) -> Status {
@@ -188,10 +188,10 @@ pub unsafe fn take(st: &SystemTable, bs: &'static BootServices, image: Handle) -
     // Once, whatever comes of it.
     let _ = unsafe { (rt.set_variable)(name.as_ptr(), &PSBOOT, attr, 0, null()) };
     let v = unsafe { core::slice::from_raw_parts(v, len) };
-    let r = match v.get(..12) {
-        Some(b"PSBCHAIN\x01\0\0\0") => unsafe { cd(bs, image, v) },
-        Some(b"PSBCHAIN\x02\0\0\0") => unsafe { crate::vfat::start(bs, image, v) },
-        _ => Err(("bad PsbootChain", Status::SUCCESS)),
+    let r = match psboot_chain::decode(v) {
+        Ok(Request::Cd { part, size, file, extents }) => unsafe { cd(bs, image, &part, size, file, extents) },
+        Ok(Request::Files(files)) => unsafe { crate::vfat::start(bs, image, files) },
+        Err(_) => Err(BAD),
     };
     r.map_err(|(e, s)| say(st, e, s)).ok()
 }
@@ -208,39 +208,31 @@ fn say(st: &SystemTable, e: &str, s: Status) {
     }
 }
 
-pub fn num(v: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(v.get(at..at + 8)?.try_into().ok()?))
-}
-
-pub fn word(v: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(v.get(at..at + 4)?.try_into().ok()?))
-}
-
-/// The partition a 24-byte id names (number, signature, whether GPT), connecting every handle first when it is
-/// not found, as a firmware's fast boot may leave disks unconnected.
-pub unsafe fn partition_of(bs: &BootServices, id: &[u8]) -> Result<*const BlockIoProtocol, Fail> {
-    match unsafe { partition(bs, id) } {
+/// The partition `part` names, connecting every handle first when it is not found, as a firmware's fast boot may
+/// leave disks unconnected.
+pub unsafe fn partition_of(bs: &BootServices, part: &Part) -> Result<*const BlockIoProtocol, Fail> {
+    match unsafe { partition(bs, part) } {
         Some(p) => Ok(p),
         None => {
             unsafe { connect_all(bs) };
-            unsafe { partition(bs, id) }.ok_or(("no partition with the file", Status::SUCCESS))
+            unsafe { partition(bs, part) }.ok_or(("no partition with the file", Status::SUCCESS))
         }
     }
 }
 
-unsafe fn cd(bs: &'static BootServices, image: Handle, v: &'static [u8]) -> Result<Status, Fail> {
-    let n = word(v, 64).unwrap_or(0) as usize;
-    let (Some(size), Some(file), Some(file_len)) = (num(v, 40), num(v, 48), num(v, 56)) else {
-        return Err(("bad PsbootChain", Status::SUCCESS));
-    };
-    if v.len() < 68 + 16 * n || size == 0 {
-        return Err(("bad PsbootChain", Status::SUCCESS));
-    }
-    let parent = unsafe { partition_of(bs, &v[12..36]) }?;
+unsafe fn cd(
+    bs: &'static BootServices,
+    image: Handle,
+    part: &Part,
+    size: u64,
+    (file, file_len): (u64, u64),
+    list: psboot_chain::Extents<'static>,
+) -> Result<Status, Fail> {
+    let parent = unsafe { partition_of(bs, part) }?;
     unsafe {
         let d = &raw mut DISK;
         (*d).bs = bs;
-        (*d).file = Extents { parent, list: v.as_ptr().add(68), n };
+        (*d).file = Extents { parent, list };
         (*d).media.io_align = (*(*parent).media).io_align;
         (*d).media.last_block = size.div_ceil(CD) - 1;
         (*d).io.media = &raw const (*d).media;
@@ -318,16 +310,14 @@ fn last(path: &[u8], ty: DeviceType, sub: DeviceSubType) -> Option<Node<'_>> {
     devpath::nodes(path).filter(|n| n.is(ty, sub)).last()
 }
 
-/// The partition PsbootChain names (its number, signature, and whether that is a GPT one) whose hard drive node
-/// ends its path.
-unsafe fn partition(bs: &BootServices, id: &[u8]) -> Option<*const BlockIoProtocol> {
-    let (n, sig, gpt) = (&id[..4], &id[4..20], id[20] == 1);
+/// The partition `part` names whose hard drive node ends its path.
+unsafe fn partition(bs: &BootServices, part: &Part) -> Option<*const BlockIoProtocol> {
     // The hard drive node's data: the partition's number at 0, its signature at 20, that one's kind at 37.
     let is = |hd: Node| {
         hd.data.len() >= 38
-            && match (gpt, hd.data[37]) {
-                (true, 2) => hd.data[20..36] == *sig,
-                (false, 1) => hd.data[20..24] == sig[..4] && hd.data[..4] == *n,
+            && match (part.gpt, hd.data[37]) {
+                (true, 2) => hd.data[20..36] == part.sig,
+                (false, 1) => hd.data[20..24] == part.sig[..4] && hd.data[..4] == part.n.to_le_bytes(),
                 _ => false,
             }
     };

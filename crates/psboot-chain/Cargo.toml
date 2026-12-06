@@ -1,0 +1,11 @@
+[package]
+name = "psboot-chain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# The encoder, for psboot's plugins.
+alloc = []

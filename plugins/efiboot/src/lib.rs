@@ -6,6 +6,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use psboot_chain as chain;
 use rustix::fs::{self as fs, IFlags, Mode, OFlags};
 use rustix::io::Errno;
 
@@ -14,10 +15,6 @@ pub use file::{block, device, extents, find_any_case, fs_type, magic};
 
 /// The UEFI specification's own variables.
 const GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
-/// psboot's own.
-const PSBOOT: &str = "db576f29-6644-409e-b03d-2342b173d529";
-/// What psboot-stub starts next time, once ([`Chain`]).
-const CHAIN: &str = "PsbootChain";
 pub const VARS: &str = "/sys/firmware/efi/efivars";
 /// Non-volatile, for boot and runtime services.
 const NV_BS_RT: u32 = 7;
@@ -68,12 +65,8 @@ impl Part {
         Some(Part { n, start, size, sig, gpt })
     }
 
-    /// For psboot-stub: number, signature, whether GPT; 24 bytes.
-    fn id(&self) -> Vec<u8> {
-        let mut b = self.n.to_le_bytes().to_vec();
-        b.extend(self.sig);
-        b.extend([self.gpt as u8, 0, 0, 0]);
-        b
+    fn id(&self) -> chain::Part {
+        chain::Part { n: self.n, sig: self.sig, gpt: self.gpt }
     }
 
     fn node(&self) -> Vec<u8> {
@@ -150,7 +143,7 @@ pub struct Vars<'a>(pub &'a str);
 
 impl Vars<'_> {
     fn path(&self, name: &str) -> String {
-        let guid = if name == CHAIN { PSBOOT } else { GLOBAL };
+        let guid = if name == chain::NAME { chain::GUID } else { GLOBAL };
         format!("{}/{name}-{guid}", self.0)
     }
 
@@ -271,19 +264,7 @@ pub struct Chain<'a> {
 
 impl Chain<'_> {
     fn bytes(&self) -> Vec<u8> {
-        let mut b = b"PSBCHAIN".to_vec();
-        b.extend(1u32.to_le_bytes());
-        b.extend(self.part.id());
-        b.extend(2048u32.to_le_bytes());
-        for v in [self.size, self.file.0, self.file.1] {
-            b.extend(v.to_le_bytes());
-        }
-        b.extend((self.extents.len() as u32).to_le_bytes());
-        for (at, len) in self.extents {
-            b.extend(at.to_le_bytes());
-            b.extend(len.to_le_bytes());
-        }
-        b
+        chain::cd(&self.part.id(), self.size, self.file, self.extents)
     }
 
     /// Sets it, and BootNext to BootCurrent.
@@ -306,60 +287,22 @@ pub struct Files<'a>(pub &'a [(&'a str, Source)]);
 
 impl Files<'_> {
     fn bytes(&self) -> Vec<u8> {
-        let mut b = b"PSBCHAIN".to_vec();
-        b.extend(2u32.to_le_bytes());
-        b.extend((self.0.len() as u32).to_le_bytes());
-        for (path, from) in self.0 {
-            b.extend((path.len() as u16).to_le_bytes());
-            b.extend(path.bytes());
-            match from {
-                Source::Bytes(d) => {
-                    let z = zeros(d);
-                    b.extend((d.len() as u64).to_le_bytes());
-                    b.push(0);
-                    b.extend((z.len() as u32).to_le_bytes());
-                    b.extend(z);
-                }
-                Source::On(part, extents) | Source::Wim(part, extents, _) => {
-                    b.extend(extents.iter().map(|e| e.1).sum::<u64>().to_le_bytes());
-                    b.push(if let Source::Wim(..) = from { 2 } else { 1 });
-                    b.extend(part.id());
-                    b.extend((extents.len() as u32).to_le_bytes());
-                    for (at, len) in extents {
-                        b.extend(at.to_le_bytes());
-                        b.extend(len.to_le_bytes());
-                    }
-                    if let Source::Wim(.., program) = from {
-                        let z = zeros(program);
-                        b.extend((program.len() as u64).to_le_bytes());
-                        b.extend((z.len() as u32).to_le_bytes());
-                        b.extend(z);
-                    }
-                }
-            }
-        }
-        b
+        let files: Vec<_> = self
+            .0
+            .iter()
+            .map(|(path, from)| match from {
+                Source::Bytes(d) => (*path, chain::Content::Bytes(d)),
+                Source::On(p, e) => (*path, chain::Content::On(p.id(), e)),
+                Source::Wim(p, e, program) => (*path, chain::Content::Wim(p.id(), e, program)),
+            })
+            .collect();
+        chain::files(&files)
     }
 
     /// Sets it, and BootNext to BootCurrent.
     pub fn set(&self, v: &Vars) -> Result<(), String> {
         request(v, &self.bytes())
     }
-}
-
-/// `d` as runs: u16 bytes as they are, those bytes, u16 zero bytes; the zeros of hives and such need no room.
-fn zeros(d: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut at = 0;
-    while at < d.len() {
-        let lit = d[at..].windows(8).position(|w| w == [0; 8]).unwrap_or(d.len() - at).min(0xffff);
-        let z = d[at + lit..].iter().take_while(|&&c| c == 0).count().min(0xffff);
-        out.extend((lit as u16).to_le_bytes());
-        out.extend(&d[at..at + lit]);
-        out.extend((z as u16).to_le_bytes());
-        at += lit + z;
-    }
-    out
 }
 
 /// PsbootChain as `b`, and BootNext to BootCurrent.
@@ -370,7 +313,7 @@ fn request(v: &Vars, b: &[u8]) -> Result<(), String> {
         return Err("the file is in too many pieces".into());
     }
     let current = v.get("BootCurrent").filter(|b| b.len() == 2).ok_or("psboot was not started by a boot option")?;
-    v.set(CHAIN, b)?;
+    v.set(chain::NAME, b)?;
     v.set("BootNext", &current)
 }
 
@@ -547,7 +490,8 @@ mod tests {
             (&b[8..16], &b[16..18], &b[18..38]),
             (&[2, 0, 0, 0, 1 << 1, 0, 0, 0][..], &[20, 0][..], &b"EFI/BOOT/BOOTX64.EFI"[..])
         );
-        assert_eq!((&b[38..46], b[46], &b[47..71]), (&4096u64.to_le_bytes()[..], 1, &p.id()[..]));
+        let id = [&1u32.to_le_bytes()[..], &p.sig, &[1, 0, 0, 0]].concat();
+        assert_eq!((&b[38..46], b[46], &b[47..71]), (&4096u64.to_le_bytes()[..], 1, &id[..]));
         let at = 71 + 4 + 32;
         assert_eq!((&b[at..at + 2], &b[at + 2..at + 5], b[at + 13]), (&[3, 0][..], &b"BCD"[..], 0));
         let runs = &b[at + 18..];

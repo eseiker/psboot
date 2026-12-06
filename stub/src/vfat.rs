@@ -1,11 +1,12 @@
 //! PsbootChain version 2: a read-only FAT32 disk of files, whose first file starts (Windows' boot manager, with
 //! its BCD, boot.sdi and boot.wim beside it). An MBR and one partition, made up as they are read; a file's bytes
 //! come from PsbootChain (runs of zeros expanded) or from its extents on a partition.
-use crate::chain::{self, Extents, Fail, num, word};
+use crate::chain::{self, BAD, Extents, Fail};
 use crate::pages;
 use crate::wim::Wim;
 use core::ffi::c_void;
 use core::ptr::null;
+use psboot_chain::{File, Files, Runs, Source};
 use uefi_raw::Status;
 use uefi_raw::protocol::block::{BlockIoMedia, BlockIoProtocol, Lba};
 use uefi_raw::protocol::device_path::DeviceSubType;
@@ -66,44 +67,19 @@ static mut FAT: Fat = Fat {
     sectors: 0,
 };
 
-pub unsafe fn start(bs: &'static BootServices, image: uefi_raw::Handle, v: &'static [u8]) -> Result<Status, Fail> {
-    let bad = ("bad PsbootChain", Status::SUCCESS);
-    let f = unsafe { (&raw mut FAT).as_mut() }.ok_or(bad)?;
+pub unsafe fn start(bs: &'static BootServices, image: uefi_raw::Handle, files: Files<'static>) -> Result<Status, Fail> {
+    let f = unsafe { (&raw mut FAT).as_mut() }.ok_or(BAD)?;
     f.bs = bs;
-    let mut at = 16;
-    for _ in 0..word(v, 12).ok_or(bad)? {
-        let len = v.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or(bad)?;
-        let path = v.get(at + 2..at + 2 + len).ok_or(bad)?;
-        at += 2 + len;
-        let size = num(v, at).ok_or(bad)?;
-        let src = match v.get(at + 8) {
-            Some(0) => {
-                let n = word(v, at + 9).ok_or(bad)? as usize;
-                let runs = v.get(at + 13..at + 13 + n).ok_or(bad)?;
-                at += 13 + n;
-                Src::Mem(unsafe { expand(bs, runs, size) }?)
-            }
-            Some(1) => {
-                let parent = unsafe { chain::partition_of(bs, v.get(at + 9..at + 33).ok_or(bad)?) }?;
-                let n = word(v, at + 33).ok_or(bad)? as usize;
-                let list = v.get(at + 37..at + 37 + 16 * n).ok_or(bad)?.as_ptr();
-                at += 37 + 16 * n;
-                Src::On(Extents { parent, list, n })
-            }
-            Some(2) => {
-                let parent = unsafe { chain::partition_of(bs, v.get(at + 9..at + 33).ok_or(bad)?) }?;
-                let n = word(v, at + 33).ok_or(bad)? as usize;
-                let list = v.get(at + 37..at + 37 + 16 * n).ok_or(bad)?.as_ptr();
-                at += 37 + 16 * n;
-                let len = num(v, at).ok_or(bad)?;
-                let k = word(v, at + 8).ok_or(bad)? as usize;
-                let runs = v.get(at + 12..at + 12 + k).ok_or(bad)?;
-                at += 12 + k;
+    for file in files {
+        let File { path, size, source } = file.map_err(|_| BAD)?;
+        let src = match source {
+            Source::Bytes(runs) => Src::Mem(unsafe { expand(bs, runs, size) }?.as_ptr()),
+            Source::On(part, list) => Src::On(Extents { parent: unsafe { chain::partition_of(bs, &part) }?, list }),
+            Source::Wim(part, list, len, runs) => {
+                let parent = unsafe { chain::partition_of(bs, &part) }?;
                 let program = unsafe { expand(bs, runs, len) }?;
-                let program = unsafe { core::slice::from_raw_parts(program, len as usize) };
-                Src::Wim(unsafe { Wim::new(bs, Extents { parent, list, n }, size, program) }?)
+                Src::Wim(unsafe { Wim::new(bs, Extents { parent, list }, size, program) }?)
             }
-            _ => return Err(bad),
         };
         let mut dir = 0;
         let mut names = path.split(|&c| c == b'/').peekable();
@@ -142,13 +118,13 @@ pub unsafe fn start(bs: &'static BootServices, image: uefi_raw::Handle, v: &'sta
     f.media.last_block = PART + f.sectors - 1;
     f.io.media = &raw const f.media;
     unsafe { chain::install(bs, &raw const f.io) }?;
-    let first = f.nodes[..f.n].iter().position(|n| !matches!(n.src, Src::Dir)).ok_or(bad)?;
+    let first = f.nodes[..f.n].iter().position(|n| !matches!(n.src, Src::Dir)).ok_or(BAD)?;
     let file = unsafe { pages(bs, f.nodes[first].size as usize) }.map_err(|s| ("out of memory", s))?;
     let file = unsafe { core::slice::from_raw_parts_mut(file, f.nodes[first].size as usize) };
     ok(unsafe { f.node(first, 0, file) }).map_err(|s| ("cannot read the boot loader", s))?;
     let mut path = [0u8; 128];
     let len = f.path(first, &mut path);
-    let path = core::str::from_utf8(&path[..len]).map_err(|_| bad)?;
+    let path = core::str::from_utf8(&path[..len]).map_err(|_| BAD)?;
     unsafe { chain::run(bs, image, chain::path(bs, DeviceSubType::MEDIA_HARD_DRIVE, path)?, Some(file)) }
 }
 
@@ -156,20 +132,13 @@ fn ok(s: Status) -> Result<(), Status> {
     if s == Status::SUCCESS { Ok(()) } else { Err(s) }
 }
 
-/// Runs of (u16 bytes as they are, those bytes, u16 zero bytes) as `size` bytes.
-unsafe fn expand(bs: &BootServices, mut runs: &[u8], size: u64) -> Result<*const u8, Fail> {
-    let out = unsafe { pages(bs, size as usize) }.map_err(|s| ("out of memory", s))?;
-    let out = unsafe { core::slice::from_raw_parts_mut(out, size as usize) };
-    out.fill(0);
-    let mut at = 0;
-    while runs.len() >= 4 {
-        let lit = u16::from_le_bytes([runs[0], runs[1]]) as usize;
-        let (Some(b), Some(z)) = (runs.get(2..2 + lit), runs.get(2 + lit..4 + lit)) else { break };
-        out.get_mut(at..at + lit).ok_or(("bad PsbootChain", Status::SUCCESS))?.copy_from_slice(b);
-        at += lit + u16::from_le_bytes([z[0], z[1]]) as usize;
-        runs = &runs[4 + lit..];
-    }
-    Ok(out.as_ptr())
+/// `runs` as `size` bytes.
+unsafe fn expand(bs: &BootServices, runs: Runs, size: u64) -> Result<&'static [u8], Fail> {
+    let size = usize::try_from(size).map_err(|_| BAD)?;
+    let out = unsafe { pages(bs, size) }.map_err(|s| ("out of memory", s))?;
+    let out = unsafe { core::slice::from_raw_parts_mut(out, size) };
+    runs.expand(out).map_err(|_| BAD)?;
+    Ok(out)
 }
 
 impl Fat {
