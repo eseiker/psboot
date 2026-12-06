@@ -52,7 +52,7 @@ pub fn wrap(
         BUILTIN.into()
     } else if fw == Firmware::UBoot {
         restore(&dir.join("ubootefi.var"));
-        loader_part(dev);
+        set_loader_part(dev);
         PathBuf::new()
     } else {
         return Ok(None);
@@ -78,10 +78,11 @@ pub fn wrap(
         return Ok(Some(Boot { kernel: kernel.into(), initrd, cmdline, shim: false }));
     }
     let mut files = vec![("vmlinuz", kernel.to_path_buf(), vec![]), ("initrd.img", initrd.to_path_buf(), more)];
-    let vars = dir.join("ubootefi.var");
-    if vars.is_file() {
-        files.push(("ubootefi.var", vars, vec![]));
-    }
+    // The U-Boot that the shim starts reads its variables from this ESP.
+    let saved = psboot_core::read_file(dir.join("ubootefi.var"), 1 << 20).unwrap_or_default();
+    let vars = tmp.join("ubootefi.var");
+    fs::write(&vars, with_var(&saved, LOADER_PART, LOADER, NV_BS_RT, loader_part(dev).as_deref()))?;
+    files.push(("ubootefi.var", vars, vec![]));
     let out = tmp.join("esp.img");
     esp(&files, &out)?;
     Ok(Some(Boot { kernel: shim, initrd: out, cmdline, shim: true }))
@@ -178,21 +179,30 @@ fn restore(file: &Path) {
 /// gpt-auto and bootctl: the one on `dev`'s disk (`dev` when it is one), not
 /// the memory psboot came from. U-Boot's runtime only sets non-volatile
 /// variables, so it is saved with the others and set again every boot; a disk
-/// without an ESP has none.
-fn loader_part(dev: &Path) {
-    let path = Path::new("/sys/firmware/efi/efivars").join(format!("LoaderDevicePartUUID-{LOADER}"));
-    let Some(uuid) = esp_of(&Sysfs, dev) else {
+/// without an ESP has none. Its text, as the variable holds it.
+fn loader_part(dev: &Path) -> Option<Vec<u8>> {
+    let uuid = esp_of(&Sysfs, dev)?;
+    Some(uuid.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect())
+}
+
+const LOADER_PART: &str = "LoaderDevicePartUUID";
+/// Non-volatile, for boot and runtime services.
+const NV_BS_RT: u32 = 7;
+
+/// [`loader_part`] in the running U-Boot's variables.
+fn set_loader_part(dev: &Path) {
+    let path = Path::new("/sys/firmware/efi/efivars").join(format!("{LOADER_PART}-{LOADER}"));
+    let Some(text) = loader_part(dev) else {
         if path.exists() && unset_var(&path).is_err() {
-            psboot_core::log!("cannot unset LoaderDevicePartUUID");
+            psboot_core::log!("cannot unset {LOADER_PART}");
         }
         return;
     };
-    let mut value = 7u32.to_le_bytes().to_vec();
-    uuid.encode_utf16().chain([0]).for_each(|c| value.extend(c.to_le_bytes()));
+    let value = [&NV_BS_RT.to_le_bytes()[..], &text].concat();
     if !fs::read(&path).is_ok_and(|v| v == value)
         && let Err(e) = set_var(&path, &value)
     {
-        psboot_core::log!("cannot set LoaderDevicePartUUID: {e}");
+        psboot_core::log!("cannot set {LOADER_PART}: {e}");
     }
 }
 
@@ -207,42 +217,93 @@ fn esp_of(disks: &dyn Disks, dev: &Path) -> Option<String> {
     })?
 }
 
-/// U-Boot's variable file (struct efi_var_file): each variable that the
-/// runtime can set, as its efivarfs name and file (attributes, then data).
-fn saved_vars(b: &[u8]) -> Vec<(String, Vec<u8>)> {
-    const NV: u32 = 1;
-    const RT: u32 = 4;
-    const AUTH: u32 = 0x10 | 0x20;
+const MAGIC: u64 = 0x0161566966456255;
+
+/// One variable in U-Boot's file (struct efi_var_entry).
+struct Var<'a> {
+    attr: u32,
+    time: u64,
+    guid: [u8; 16],
+    name: Vec<u16>,
+    data: &'a [u8],
+}
+
+/// The variables in U-Boot's file (struct efi_var_file).
+fn vars(b: &[u8]) -> Vec<Var<'_>> {
     let u32_at = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
     let mut out = vec![];
-    if b.get(8..16) != Some(&0x0161566966456255u64.to_le_bytes()[..]) {
+    if b.get(8..16) != Some(&MAGIC.to_le_bytes()[..]) {
         return out;
     }
     let end = u32_at(16).map_or(0, |l| (l as usize).min(b.len()));
     let mut at = 24;
     while at + 32 <= end {
         let (len, attr) = (u32_at(at).unwrap() as usize, u32_at(at + 4).unwrap());
-        let g = &b[at + 16..at + 32];
-        let mut name = String::new();
+        let time = u64::from_le_bytes(b[at + 8..at + 16].try_into().unwrap());
+        let guid = b[at + 16..at + 32].try_into().unwrap();
+        let mut name = vec![];
         let mut p = at + 32;
         while let Some(c) = b.get(p..p + 2).map(|c| u16::from_le_bytes([c[0], c[1]])) {
             p += 2;
             if c == 0 {
                 break;
             }
-            name.push(char::from_u32(c as u32).unwrap_or('?'));
+            name.push(c);
         }
         let Some(data) = b.get(p..p + len) else {
             break;
         };
-        // The name becomes a file's in efivarfs: not a path out of it.
-        if attr & NV != 0 && attr & RT != 0 && attr & AUTH == 0 && !name.contains(['/', '\0']) {
-            let guid = psboot_blk::gpt::guid(g);
-            let mut value = attr.to_le_bytes().to_vec();
-            value.extend(data);
-            out.push((format!("{name}-{guid}"), value));
-        }
+        out.push(Var { attr, time, guid, name, data });
         at = (p + len).next_multiple_of(8);
+    }
+    out
+}
+
+/// U-Boot's file with `vars`.
+fn var_file(vars: &[Var]) -> Vec<u8> {
+    let mut e = vec![];
+    for v in vars {
+        e.extend((v.data.len() as u32).to_le_bytes());
+        e.extend(v.attr.to_le_bytes());
+        e.extend(v.time.to_le_bytes());
+        e.extend(v.guid);
+        e.extend(v.name.iter().chain(&[0]).flat_map(|c| c.to_le_bytes()));
+        e.extend(v.data);
+        e.resize(e.len().next_multiple_of(8), 0);
+    }
+    let mut b = vec![0; 8];
+    b.extend(MAGIC.to_le_bytes());
+    b.extend((24 + e.len() as u32).to_le_bytes());
+    b.extend(gpt::crc32(&e).to_le_bytes());
+    b.extend(e);
+    b
+}
+
+/// U-Boot's file `b` with the variable `name` of `guid` set to `data`, or without it.
+fn with_var(b: &[u8], name: &str, guid: &str, attr: u32, data: Option<&[u8]>) -> Vec<u8> {
+    let (name, guid): (Vec<u16>, _) = (name.encode_utf16().collect(), gpt::guid_bytes(guid));
+    let mut v: Vec<Var> = vars(b).into_iter().filter(|v| v.name != name || v.guid != guid).collect();
+    if let Some(data) = data {
+        v.push(Var { attr, time: 0, guid, name, data });
+    }
+    var_file(&v)
+}
+
+/// Each variable in U-Boot's file `b` that the runtime can set, as its
+/// efivarfs name and file (attributes, then data).
+fn saved_vars(b: &[u8]) -> Vec<(String, Vec<u8>)> {
+    const NV: u32 = 1;
+    const RT: u32 = 4;
+    const AUTH: u32 = 0x10 | 0x20;
+    let mut out = vec![];
+    for v in vars(b) {
+        let name = String::from_utf16_lossy(&v.name);
+        // The name becomes a file's in efivarfs: not a path out of it.
+        if v.attr & NV != 0 && v.attr & RT != 0 && v.attr & AUTH == 0 && !name.contains(['/', '\0']) {
+            let mut value = v.attr.to_le_bytes().to_vec();
+            value.extend(v.data);
+            out.push((format!("{name}-{}", gpt::guid(&v.guid)), value));
+        }
     }
     out
 }
@@ -462,6 +523,21 @@ mod tests {
             ["Boot0000-7aacc324-7fc3-47f2-921e-440ec670fa9e", "BootOrder-7aacc324-7fc3-47f2-921e-440ec670fa9e"]
         );
         assert_eq!(got[0].1, b"\x07\0\0\0entry");
+    }
+
+    #[test]
+    fn a_variable_set_and_removed_in_the_file() {
+        let g = "7aacc324-7fc3-47f2-921e-440ec670fa9e";
+        let b = with_var(&with_var(&[], "A", g, 7, Some(b"one")), "B", g, 7, Some(b"two"));
+        let b = with_var(&b, "A", g, 7, Some(b"three"));
+        let names = |b: &[u8]| saved_vars(b).into_iter().map(|(n, v)| (n[..1].to_string(), v)).collect::<Vec<_>>();
+        assert_eq!(names(&b), [("B".into(), b"\x07\0\0\0two".to_vec()), ("A".into(), b"\x07\0\0\0three".to_vec())]);
+        // U-Boot checks the length and the CRC of what follows the header.
+        assert_eq!(u32::from_le_bytes(b[16..20].try_into().unwrap()) as usize, b.len());
+        assert_eq!(u32::from_le_bytes(b[20..24].try_into().unwrap()), gpt::crc32(&b[24..]));
+        let b = with_var(&b, "B", g, 7, None);
+        assert_eq!(names(&b), [("A".into(), b"\x07\0\0\0three".to_vec())]);
+        assert_eq!(with_var(b"not U-Boot's", "A", g, 7, None).len(), 24);
     }
 
     #[test]
