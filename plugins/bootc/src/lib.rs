@@ -25,10 +25,13 @@ const MODULES: [&str; 3] = ["/loop.ko", "/squashfs.ko", "/overlay.ko"];
 /// cpio's limit for one file.
 const MAX: u64 = u32::MAX as u64;
 
+/// The image's platform, and the kernel's name for the architecture (bootc's match-architectures).
 #[cfg(target_arch = "x86_64")]
-const ARCH: (&str, &str) = ("amd64", "x86_64");
+const ARCH: (registry::Platform, &str) = (registry::Platform { arch: "amd64", variant: None }, "x86_64");
 #[cfg(target_arch = "aarch64")]
-const ARCH: (&str, &str) = ("arm64", "aarch64");
+const ARCH: (registry::Platform, &str) = (registry::Platform { arch: "arm64", variant: Some("v8") }, "aarch64");
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!("bootc: no OCI platform for this architecture");
 
 struct Bootc;
 
@@ -201,7 +204,7 @@ fn boot(r: &str, login: &str) -> Option<String> {
         Err(e) => return Some(e),
     };
     host::busy(&format!("Reading {r}"));
-    let layers = match c.layers(ARCH.0) {
+    let layers = match c.layers(&ARCH.0) {
         Ok(l) => l,
         Err(e) => return Some(e),
     };

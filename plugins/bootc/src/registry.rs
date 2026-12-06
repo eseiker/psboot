@@ -59,6 +59,33 @@ pub fn sha256(d: &str) -> Result<&str, String> {
     }
 }
 
+/// An OCI platform's architecture and variant: amd64, arm64/v8.
+pub struct Platform<'a> {
+    pub arch: &'a str,
+    pub variant: Option<&'a str>,
+}
+
+impl Platform<'_> {
+    /// Whether an index's platform or an image's config is for it; a variant missing on either side fits, as in
+    /// containerd.
+    fn fits(&self, p: &Json) -> bool {
+        let variant = match (p.str("variant"), self.variant) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        p.str("architecture") == Some(self.arch) && variant
+    }
+}
+
+impl core::fmt::Display for Platform<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        match self.variant {
+            Some(v) => write!(f, "{}/{v}", self.arch),
+            None => f.write_str(self.arch),
+        }
+    }
+}
+
 pub struct Layer {
     pub digest: String,
     pub size: u64,
@@ -130,15 +157,13 @@ impl Client {
         Json::parse(&t).ok_or_else(|| "the manifest is not JSON".into())
     }
 
-    /// The layers of the image for `arch` (OCI's name: amd64, arm64), bottom first.
-    pub fn layers(&mut self, arch: &str) -> Result<Vec<Layer>, String> {
+    /// The layers of the image for `platform`, bottom first.
+    pub fn layers(&mut self, platform: &Platform) -> Result<Vec<Layer>, String> {
         let reference = self.r.reference.clone();
         let mut m = self.manifest(&reference)?;
         if m.get("manifests").is_some() {
-            let fits = |p: &&Json| {
-                p.get("platform").is_some_and(|x| x.str("os") == Some("linux") && x.str("architecture") == Some(arch))
-            };
-            let p = m.list("manifests").iter().find(fits).ok_or_else(|| format!("no linux/{arch} image"))?;
+            let fits = |p: &&Json| p.get("platform").is_some_and(|x| x.str("os") == Some("linux") && platform.fits(x));
+            let p = m.list("manifests").iter().find(fits).ok_or_else(|| format!("no linux/{platform} image"))?;
             let d = sha256(p.str("digest").unwrap_or_default())?.to_string();
             m = self.manifest(&d)?;
         } else if let Some(c) = m.get("config").and_then(|c| c.str("digest")).map(String::from) {
@@ -149,10 +174,11 @@ impl Client {
             if files::digest(&to)? != c {
                 return Err(format!("{c}: the registry sent something else"));
             }
-            let a = Json::parse(&files::text(&to)?).and_then(|j| j.str("architecture").map(String::from));
+            let config = Json::parse(&files::text(&to)?);
             files::remove(&to);
-            if let Some(a) = a.filter(|a| a != arch) {
-                return Err(format!("an image for {a}, not {arch}"));
+            if let Some(j) = config.filter(|j| j.str("architecture").is_some() && !platform.fits(j)) {
+                let p = Platform { arch: j.str("architecture").unwrap_or_default(), variant: j.str("variant") };
+                return Err(format!("an image for {p}, not {platform}"));
             }
         }
         let layers: Vec<Layer> = m
@@ -193,6 +219,13 @@ mod tests {
         assert_eq!(r("http://10.0.2.2:5000/test").base, "http://10.0.2.2:5000/v2/test");
         assert_eq!(r("localhost/x:1").base, "https://localhost/v2/x");
         assert!(parse("ghcr.io/").is_err());
+        let arm = Platform { arch: "arm64", variant: Some("v8") };
+        let fits = |p: &Platform, j: &str| p.fits(&Json::parse(j).unwrap());
+        assert!(fits(&arm, r#"{"architecture":"arm64","variant":"v8"}"#));
+        assert!(fits(&arm, r#"{"architecture":"arm64"}"#));
+        assert!(!fits(&arm, r#"{"architecture":"arm64","variant":"v7"}"#));
+        assert!(!fits(&arm, r#"{"architecture":"arm","variant":"v8"}"#));
+        assert!(fits(&Platform { arch: "amd64", variant: None }, r#"{"architecture":"amd64","variant":"v3"}"#));
         let c = r#"Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:a/b:pull""#;
         assert_eq!(param(c, "realm").unwrap(), "https://ghcr.io/token");
         assert_eq!(param(c, "scope").unwrap(), "repository:a/b:pull");
