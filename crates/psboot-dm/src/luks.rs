@@ -1,6 +1,5 @@
-//! LUKS1 and LUKS2 volumes opened read-only with a passphrase, as
-//! `cryptsetup open --readonly` would; the passphrases go on to the entry's
-//! initrd so that systemd-cryptsetup does not ask again.
+//! LUKS1 and LUKS2 volumes opened read-only with a passphrase, as `cryptsetup open --readonly` would; the
+//! passphrases go on to the entry's initrd so that systemd-cryptsetup does not ask again.
 use crate::dm;
 use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use base64ct::{Base64, Encoding};

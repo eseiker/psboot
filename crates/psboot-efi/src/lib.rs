@@ -1,13 +1,5 @@
-//! Booting through U-Boot's UEFI on a machine without it: the entry's kernel,
-//! its initrd and the saved EFI variables go into an ESP disk image, which the
-//! U-Boot bzImage shim gets as its initrd. U-Boot keeps its variables in
-//! ubootefi.var on that ESP and starts /vmlinuz with /initrd.img and the
-//! command line the shim was given. The booted system writes its VarToFile
-//! variable back to ubootefi.var in the root's psboot directory
-//! ([`psboot_core::config::dir`]) at shutdown: the uefi plugin's EFIVARS, added
-//! to the initrd, has systemd do that. A root's own psboot/init is used
-//! instead, as init=, when it has one (an initrd without systemd, the root
-//! file system then /). The system finds that file system by its UUID.
+//! Booting through U-Boot's UEFI: without UEFI, a shim starts U-Boot from an ESP image holding the entry; under
+//! U-Boot's own, the entry's kernel, with the root's saved variables (ubootefi.var) put back.
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};

@@ -1,10 +1,5 @@
-//! psboot's own directories, the only ones on the disks it reads for itself: its config here, and what
-//! psboot_psb takes. They are the directory its image was started from, named by the boot loader
-//! interface's EFI variables (the stub's, with psboot-stub's own for a partition of an MBR disk, else the
-//! loader's), and `psboot` at the top of that file system.
-//! `psboot.dir=<spec>[:<dir>]` names the first instead, and where there are no variables (no UEFI, an image
-//! from memory); it counts on the kernel's own command line only, as a disk would name itself. A machine
-//! that knows better [`set`]s it.
+//! psboot's own directories on the disks: the one its image was started from, as the Boot Loader Interface's
+//! variables or `psboot.dir=<spec>[:<dir>]` on the kernel command line name it, and `psboot` at its top.
 use crate::{disk, efivar, log};
 use std::fs;
 use std::path::{Component, Path, PathBuf};

@@ -1,7 +1,5 @@
-//! Drivers as udev would load them, for an initramfs with a kernel's
-//! modules in /lib/modules: modprobe for each device's MODALIAS, now and
-//! for every device that shows up later. File systems and the like the
-//! kernel asks /sbin/modprobe for itself.
+//! Drivers as udev would load them: modprobe for each device's MODALIAS, now and as devices show up. The kernel
+//! asks /sbin/modprobe for file systems and the like itself.
 use crate::log;
 use std::fs;
 use std::io;

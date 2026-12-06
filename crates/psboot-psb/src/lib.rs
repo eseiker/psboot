@@ -1,12 +1,5 @@
-//! Plugins: `.psb` files, cpio archives (zstd or not), in psboot's own directories (psboot_core::home) or a
-//! directory in one, and nowhere else on the disks, unpacked into its root, or put in the initramfs when it is made.
-//! One turns features on: `etc/psboot/features/<name>` names one and lists modules to load that no device asks for,
-//! `usr/lib/psboot/plugins/<name>.so` is code psboot loads (psboot_plugin); kernel modules, firmware and other files
-//! come along. Under Secure Boot one that is not signed (psboot_sig) has only modules, firmware, features and themes.
-//! One made for another kernel is left out. Themes, icon packs and game pads' profiles in those directories'
-//! `themes/`, `icons/` and `pads/`, the theme's name in `theme` and pairings and networks in `connection.json`
-//! are copied to where psboot looks for them; the first directory with one wins.
-
+//! Plugins: `.psb` cpio archives (zstd or not) in psboot's own directories, unpacked into its root. Under Secure
+//! Boot an unsigned one may only bring modules, firmware, features and themes.
 use psboot_core::{SHARE, cpio, kexec, log};
 use psboot_sig as sig;
 use std::borrow::Cow;
@@ -15,6 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+/// A file here names a feature a plugin turns on and lists modules to load that no device asks for.
 const FEATURES: &str = "etc/psboot/features";
 // The most bytes taken of each kind of file from psboot's directories.
 const PAD_MAX: u64 = 16 << 10;
@@ -25,7 +19,9 @@ const THEME_FILE_MAX: u64 = 16 << 20;
 /// The archives unpacked so far, by file name.
 static DONE: Mutex<Vec<String>> = Mutex::new(vec![]);
 
-/// Unpacks the plugins in `dirs`, psboot's own, into `/`; returns the ones that were new.
+/// Unpacks the plugins in `dirs`, psboot's own, into `/`, but those with modules for another kernel; returns
+/// the ones that were new. Themes, icon packs, pad profiles, the theme's name and connection.json there are
+/// copied to where psboot looks for them, the first directory's winning.
 pub fn load(dirs: &[PathBuf]) -> Vec<String> {
     load_into(dirs, Path::new("/"), &kernel())
 }
