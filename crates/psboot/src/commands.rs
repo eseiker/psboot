@@ -79,7 +79,7 @@ impl Plugin for Commands {
         if place != Place::Advanced || !policy().console {
             return vec![];
         }
-        let look = ui::Look::system("terminal", "Command line", 0x6b7280);
+        let look = ui::Look::system("terminal", "Command line", ui::accent::SYSTEM);
         vec![ui::Item {
             title: "Command line".into(),
             root: "psboot's commands and sh".into(),

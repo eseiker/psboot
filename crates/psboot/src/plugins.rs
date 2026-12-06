@@ -18,7 +18,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const COLOR: u32 = 0x2463b5;
 /// Where plugins mount disks.
 const MOUNTS: &str = "/run/psboot-plugins";
 
@@ -337,7 +336,7 @@ fn roots(a: Answer) -> Vec<Root> {
     let Answer::Roots(list) = a else { return vec![] };
     let root = |r: abi::Root| {
         let icon = if r.icon.is_empty() { "disk" } else { &r.icon };
-        let found = disk::dir_root(Path::new(&r.dev), &r.name, &ui::Look::system(icon, &r.name, COLOR));
+        let found = disk::dir_root(Path::new(&r.dev), &r.name, &ui::Look::system(icon, &r.name, ui::accent::DEVICE));
         found.map(|f| if r.spec.is_empty() { f } else { Root { spec: r.spec.clone(), ..f } })
     };
     list.into_iter().filter_map(root).collect()
@@ -356,7 +355,7 @@ fn ui_item(i: &Item) -> ui::Item {
     ui::Item {
         title: i.title.clone(),
         root: i.sub.clone(),
-        look: ui::Look::system(icon, &i.title, COLOR),
+        look: ui::Look::system(icon, &i.title, ui::accent::DEVICE),
         off: i.off,
         ..Default::default()
     }

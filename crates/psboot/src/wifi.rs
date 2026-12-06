@@ -20,7 +20,6 @@ use std::time::{Duration, Instant};
 const SUPPLICANT: &str = "/usr/sbin/wpa_supplicant";
 const CONF: &str = "/run/psboot-wifi.conf";
 const CTRL: &str = "/run/wpa_supplicant";
-const COLOR: u32 = 0x2463b5;
 
 /// A network: its SSID, and a passphrase or a 64-digit hex key (none: open).
 #[derive(Debug, PartialEq, Clone)]
@@ -443,7 +442,7 @@ impl Plugin for Wifi {
         vec![ui::Item {
             title: "Wi-Fi".into(),
             root: on.as_deref().map_or_else(|| "Not connected".into(), name),
-            look: ui::Look::system("wifi", "Wi-Fi", COLOR),
+            look: ui::Look::system("wifi", "Wi-Fi", ui::accent::DEVICE),
             tool: true,
             off: on.is_none(),
             ..Default::default()
@@ -475,14 +474,14 @@ impl Plugin for Wifi {
                 .map(|s| ui::Item {
                     title: name(&s.ssid),
                     root: s.kind.unwrap_or("Open").into(),
-                    look: ui::Look::system("wifi", &name(&s.ssid), COLOR),
+                    look: ui::Look::system("wifi", &name(&s.ssid), ui::accent::DEVICE),
                     ..Default::default()
                 })
                 .collect();
             items.push(ui::Item {
                 title: "Other network…".into(),
                 root: "Hidden".into(),
-                look: ui::Look::system("wifi", "Other network", COLOR),
+                look: ui::Look::system("wifi", "Other network", ui::accent::DEVICE),
                 ..Default::default()
             });
             log!("Wi-Fi networks: {}", items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>().join(", "));

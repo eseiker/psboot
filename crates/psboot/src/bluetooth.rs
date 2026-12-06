@@ -7,8 +7,6 @@ use psboot_bt as bt;
 use psboot_json::Json;
 use std::sync::Mutex;
 
-const COLOR: u32 = 0x2463b5;
-
 pub struct Bluetooth {
     kmsg: Mutex<Option<bt::Kmsg>>,
 }
@@ -73,7 +71,7 @@ impl Plugin for Bluetooth {
         } else {
             ("Waiting for a pad", true)
         };
-        let look = ui::Look::system("bluetooth", "Bluetooth", COLOR);
+        let look = ui::Look::system("bluetooth", "Bluetooth", ui::accent::DEVICE);
         vec![ui::Item { title: "Bluetooth".into(), root: root.into(), look, tool: true, off, ..Default::default() }]
     }
 

@@ -74,7 +74,7 @@ impl Plugin for Volumes {
         if place != Place::Entries || luks::locked().is_empty() {
             return vec![];
         }
-        let look = ui::Look::system("locked", "Locked", 0x6b7280);
+        let look = ui::Look::system("locked", "Locked", ui::accent::SYSTEM);
         vec![ui::Item { title: "Unlock encrypted volumes".into(), look, ..Default::default() }]
     }
 

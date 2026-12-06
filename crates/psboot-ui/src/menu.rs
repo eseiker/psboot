@@ -157,6 +157,6 @@ pub fn choose(menu: Menu) -> Choice {
 
 /// The one corner icon of a list of what was found: look again.
 pub fn again() -> Vec<Item> {
-    let look = Look::system("refresh", "Search again", 0x6b7280);
+    let look = Look::system("refresh", "Search again", crate::accent::SYSTEM);
     vec![Item { title: "Search again".into(), look, ..Default::default() }]
 }

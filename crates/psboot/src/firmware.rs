@@ -5,7 +5,7 @@
 //! mode: an entry for each, and "auto" by itself where that is safe (a virtual machine), or forced. Not under
 //! U-Boot, which takes authenticated variables only before an OS starts.
 use crate::bli::{self, Mode};
-use crate::{GRAY, Picked, Place, Plugin, Power, fail, log, reboot, title, ui};
+use crate::{Picked, Place, Plugin, Power, fail, log, reboot, title, ui};
 use psboot_core::efivar;
 use std::fs;
 
@@ -113,8 +113,11 @@ impl Plugin for Firmware {
     }
 
     fn items(&self, place: Place) -> Vec<ui::Item> {
-        let item =
-            |icon, title: String| ui::Item { look: ui::Look::system(icon, &title, GRAY), title, ..Default::default() };
+        let item = |icon, title: String| ui::Item {
+            look: ui::Look::system(icon, &title, ui::accent::SYSTEM),
+            title,
+            ..Default::default()
+        };
         match place {
             Place::Power if setup_ui() => vec![item("advanced", "Firmware setup".into())],
             Place::Entries => {

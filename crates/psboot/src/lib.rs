@@ -48,8 +48,6 @@ pub fn fail(msg: impl std::fmt::Display) -> ! {
     exit(1)
 }
 
-const GRAY: u32 = 0x6b7280;
-
 /// What may change what boots. Locked down (Secure Boot) kexec takes only signed kernels, which boot as they
 /// are; loader.conf's `editor no` takes the editor and the command line away, as in systemd-boot.
 #[derive(Clone, Copy, Debug)]
@@ -377,7 +375,7 @@ impl Plugin for PowerMenu {
     fn items(&self, place: Place) -> Vec<ui::Item> {
         let item = |icon, title: &str| ui::Item {
             title: title.into(),
-            look: ui::Look::system(icon, title, GRAY),
+            look: ui::Look::system(icon, title, ui::accent::SYSTEM),
             ..Default::default()
         };
         if place == Place::Power { vec![item("restart", "Restart"), item("power", "Shut down")] } else { vec![] }

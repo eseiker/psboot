@@ -896,7 +896,7 @@ mod tests {
             ("Bazzite 43.20261128.0 (ostree:1)", "USB drive", look("Bazzite", Some(0x8a2be2), Some(&svg[..]))),
             ("Fedora Linux 43 (ostree:0)", "SSD", look("Fedora Linux", None, Some(&png))),
             ("Arch Linux", "SSD", look("Arch Linux", Some(0x1793d1), None)),
-            ("Fedora Linux 43", "Network", Look::system("network", "Network", 0x2f7d6d)),
+            ("Fedora Linux 43", "Network", Look::system("network", "Network", crate::accent::NETWORK)),
         ]
         .into_iter()
         .map(|(t, r, look)| Item {
@@ -910,7 +910,7 @@ mod tests {
         .chain([("Wi-Fi", "wifi"), ("Bluetooth", "bluetooth"), ("Power", "power")].map(|(t, id)| Item {
             title: t.into(),
             root: "Not connected".into(),
-            look: Look::system(id, t, 0x2463b5),
+            look: Look::system(id, t, crate::accent::DEVICE),
             tool: true,
             off: id == "wifi",
             ..Default::default()

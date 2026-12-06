@@ -20,7 +20,6 @@ use std::time::Duration;
 const DIR: &str = "/run/psboot-net";
 /// What an address typed in the menu brought.
 const TYPED: &str = "/run/psboot-net-typed";
-const COLOR: u32 = 0x2f7d6d;
 /// How long the roots wait for it when it is asked for, and when it is not but a cable is in.
 const ASKED: Duration = Duration::from_secs(30);
 const CABLE: Duration = Duration::from_secs(3);
@@ -109,7 +108,7 @@ impl Network {
             Ok(whole) => {
                 log!("network: entries from {text}");
                 self.0.lock().unwrap().typed = Some((text.into(), whole));
-                let look = Look::system("network", "Network", COLOR);
+                let look = Look::system("network", "Network", ui::accent::NETWORK);
                 Picked::Roots(disk::dir_root(Path::new(TYPED), origin(text), &look).into_iter().collect())
             }
             Err(e) => {
@@ -127,7 +126,7 @@ impl Network {
             Ok(Ok((from, base))) => {
                 log!("network: entries from {from}");
                 self.0.lock().unwrap().base = Some(base);
-                let look = Look::system("network", "Network", COLOR);
+                let look = Look::system("network", "Network", ui::accent::NETWORK);
                 disk::dir_root(Path::new(DIR), "Network", &look)
                     .map(|r| Root { spec: "net".into(), ..r })
                     .into_iter()
@@ -421,7 +420,7 @@ impl Plugin for Network {
             (None, Some(from)) => origin(&from).into(),
             (None, None) => return None,
         };
-        let look = Look::system("network", "Network", COLOR);
+        let look = Look::system("network", "Network", ui::accent::NETWORK);
         Some(ui::Item { title: "Network".into(), root, look, ..Default::default() })
     }
 
@@ -452,7 +451,7 @@ impl Plugin for Network {
     /// also when it was started without drivers of its own (built in, as in a browser).
     fn items(&self, place: Place) -> Vec<ui::Item> {
         if place == Place::Network {
-            let look = Look::system("network", "Other", COLOR);
+            let look = Look::system("network", "Other", ui::accent::NETWORK);
             return vec![ui::Item {
                 title: "Other…".into(),
                 root: "Type an address".into(),
@@ -477,7 +476,7 @@ impl Plugin for Network {
             (Some(i), None) => format!("{i}: no address yet"),
             (None, _) => "No cable".into(),
         };
-        let look = Look::system("wired", "Wired network", COLOR);
+        let look = Look::system("wired", "Wired network", ui::accent::NETWORK);
         vec![ui::Item {
             title: "Wired network".into(),
             root,

@@ -31,6 +31,16 @@ pub use dialogs::{Busy, busy, confirm, show, tell};
 pub use menu::{Choice, Item, Menu, again, choose};
 pub use typing::{Console, Edited, ask, ask_text, edit, edit_entry};
 
+/// The colours of icons that are no entry's.
+pub mod accent {
+    /// psboot's own: Advanced, power, the command line.
+    pub const SYSTEM: u32 = 0x6b7280;
+    /// Devices and what plugins bring: Bluetooth, Wi-Fi, disks.
+    pub const DEVICE: u32 = 0x2463b5;
+    /// The wired network and its entries.
+    pub const NETWORK: u32 = 0x2f7d6d;
+}
+
 const TTY: &str = "/dev/tty0";
 const CONSOLE: &str = "/dev/console";
 

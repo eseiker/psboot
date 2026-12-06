@@ -1,7 +1,5 @@
 //! The boot menu: the roots' entries, the plugins' items, Advanced and Network, and an entry's editor.
-use crate::{
-    Files, GRAY, Opts, Picked, Place, Plugin, Root, bli, bls, disk, each, log, plugins, policy, title, typed, ui,
-};
+use crate::{Files, Opts, Picked, Place, Plugin, Root, bli, bls, disk, each, log, plugins, policy, title, typed, ui};
 use psboot_core::MNT;
 use std::cell::RefCell;
 use std::fs;
@@ -217,7 +215,7 @@ fn menu(roots: &[Root], dev: &Path, want: &str, r: Resume) -> Pick {
         }
     };
     if advanced {
-        let look = ui::Look::system("advanced", "Advanced", GRAY);
+        let look = ui::Look::system("advanced", "Advanced", ui::accent::SYSTEM);
         shown.push(ui::Item {
             title: "Advanced".into(),
             root: "Other ways to boot".into(),
@@ -226,7 +224,7 @@ fn menu(roots: &[Root], dev: &Path, want: &str, r: Resume) -> Pick {
         });
     }
     let tools = || {
-        let look = ui::Look::system("power", "Power", GRAY);
+        let look = ui::Look::system("power", "Power", ui::accent::SYSTEM);
         let power = ui::Item { title: "Restart or shut down".into(), look, ..Default::default() };
         let off = (!items(Place::Power).is_empty()).then_some(power);
         items(Place::Corner).into_iter().map(|c| c.item).chain(off).collect()
