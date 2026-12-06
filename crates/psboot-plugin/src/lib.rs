@@ -151,6 +151,11 @@ pub trait Plugin: Sync {
     fn address(&self, _text: &str) -> Option<Picked> {
         None
     }
+    /// A file picked in another plugin's file browser that it does not start itself: None when it does not take
+    /// such a one, else as [`Plugin::picked`].
+    fn open(&self, _file: &str) -> Option<Picked> {
+        None
+    }
 }
 
 /// psboot calling a hook.
@@ -169,6 +174,7 @@ pub enum Hook {
     Thread(String),
     Get { url: String, to: String, max: u64, headers: Vec<String> },
     Address(String),
+    Open(String),
 }
 
 /// A hook's answer.
@@ -271,6 +277,8 @@ pub enum FromPlugin {
     Log(String),
     /// Stops psboot and restarts the machine; answered by Error when it cannot.
     Restart,
+    /// Has another plugin open a file ([`Plugin::open`]); answered by Ok when one took it, else Error.
+    Open(String),
     /// The plugin panicked: psboot ends.
     Panic(String),
 }
@@ -390,6 +398,7 @@ impl Hook {
             Hook::Thread(id) => fields(&[("thread", q(id))]),
             Hook::Get { url, to, max, headers } => fields(&[("get", get_json(url, to, *max, headers))]),
             Hook::Address(t) => fields(&[("address", q(t))]),
+            Hook::Open(f) => fields(&[("open", q(f))]),
         }
     }
 
@@ -419,6 +428,7 @@ impl Hook {
                 Hook::Get { url, to, max, headers }
             }
             "address" => Hook::Address(text()),
+            "open" => Hook::Open(text()),
             _ => return None,
         })
     }
@@ -453,16 +463,20 @@ impl Hook {
                     Some(Err(e)) => Answer::Error(e),
                 };
             }
-            Hook::Address(t) => {
-                return match p.address(&t) {
-                    None => Answer::Done,
-                    Some(Picked::Nothing) => Answer::Roots(vec![]),
-                    Some(Picked::Roots(r)) => Answer::Roots(r),
-                    Some(Picked::Rescan) => Answer::Rescan,
-                };
-            }
+            Hook::Address(t) => return taken(p.address(&t)),
+            Hook::Open(f) => return taken(p.open(&f)),
         }
         Answer::Done
+    }
+}
+
+/// What [`Plugin::address`] or [`Plugin::open`] said.
+fn taken(p: Option<Picked>) -> Answer {
+    match p {
+        None => Answer::Done,
+        Some(Picked::Nothing) => Answer::Roots(vec![]),
+        Some(Picked::Roots(r)) => Answer::Roots(r),
+        Some(Picked::Rescan) => Answer::Rescan,
     }
 }
 
@@ -595,6 +609,7 @@ impl FromPlugin {
             FromPlugin::Get { url, to, max, headers } => fields(&[("get", get_json(url, to, *max, headers))]),
             FromPlugin::Log(t) => fields(&[("log", q(t))]),
             FromPlugin::Restart => fields(&[("restart", "true".into())]),
+            FromPlugin::Open(f) => fields(&[("open", q(f))]),
         }
     }
 
@@ -641,6 +656,7 @@ impl FromPlugin {
             }
             "log" => FromPlugin::Log(text()),
             "restart" => FromPlugin::Restart,
+            "open" => FromPlugin::Open(text()),
             _ => return None,
         })
     }
@@ -776,6 +792,11 @@ pub fn restart() -> String {
     }
 }
 
+/// Has another plugin open `file`: whether one took it.
+pub fn open(file: &str) -> bool {
+    matches!(call(&FromPlugin::Open(file.into())), Some(ToPlugin::Ok))
+}
+
 /// A plugin's allocator: psboot's.
 pub struct Alloc;
 
@@ -874,6 +895,7 @@ mod tests {
             FromPlugin::Get { url: "http://r/v2/".into(), to: "/x".into(), max: 9, headers: vec!["A: b".into()] },
             FromPlugin::Log("hi".into()),
             FromPlugin::Restart,
+            FromPlugin::Open("/run/a/b.wim".into()),
         ];
         for m in from {
             assert_eq!(FromPlugin::parse(&m.line()), Some(m));
@@ -919,6 +941,7 @@ mod tests {
             Hook::Get { url: "https://a".into(), to: "/x".into(), max: 1, headers: vec!["Accept: a/b".into()] },
             Hook::Items(Place::Network),
             Hook::Address("quay.io/fedora/fedora-bootc:43".into()),
+            Hook::Open("/run/a/b.vhdx".into()),
         ];
         for h in hooks {
             assert_eq!(Hook::parse(&h.line()), Some(h));
