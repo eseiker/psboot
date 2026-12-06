@@ -421,8 +421,8 @@ fn draw(
     let w = cols.saturating_sub(4).max(20);
     let room = rows.saturating_sub(10 + notes.len()).max(1);
     let top = sel.saturating_sub(room - 1).min(items.len().saturating_sub(room));
-    let fit = |s: &str, n: usize| s.chars().take(n).collect::<String>();
-    let mut s = format!("\x1b[H\x1b[?25l\n  {title}\x1b[K\n\x1b[K\n");
+    let fit = |s: &str, n: usize| safe(s).chars().filter(|&c| c != '\n').take(n).collect::<String>();
+    let mut s = format!("\x1b[H\x1b[?25l\n  {}\x1b[K\n\x1b[K\n", fit(title, cols));
     let rw = items.iter().map(|i| i.root.chars().count()).max().unwrap_or(0).min(w / 3);
     for (i, it) in items.iter().enumerate().skip(top).take(room) {
         let title = if it.warn { format!("! {}", it.title) } else { it.title.clone() };
@@ -648,6 +648,7 @@ impl Out {
             None => {
                 let (t, at) = typed.unwrap_or_default();
                 let typed = caret(t, at, size(&self.tty).1.saturating_sub(4));
+                let (title, label, note) = (safe(title), safe(label), safe(note));
                 let s = format!("\x1b[H\x1b[J\n  {title}\n\n  {label}\n\n  {typed}\n\n  {note}\n").replace('•', "*");
                 let _ = self.tty.write_all(s.as_bytes());
             }
@@ -677,15 +678,15 @@ impl Out {
                 let (rows, cols) = size(&self.tty);
                 let (w, room) = (cols.saturating_sub(4), rows.saturating_sub(10).max(1));
                 let first = at.0.saturating_sub(room - 1).min(lines.len().saturating_sub(room));
-                let mut s = format!("\x1b[H\x1b[?25l\n  {title}: {head}\x1b[K\n\x1b[K\n");
+                let mut s = format!("\x1b[H\x1b[?25l\n  {}: {}\x1b[K\n\x1b[K\n", safe(title), safe(head));
                 for (i, l) in lines.iter().enumerate().skip(first).take(room) {
-                    let l = if i == at.0 { caret(l, at.1, w) } else { line::window(l, 0, w).0 };
+                    let l = if i == at.0 { caret(l, at.1, w) } else { line::window(&safe(l), 0, w).0 };
                     s += &format!("  {l}\x1b[K\n");
                 }
                 let (boot, back) = (or(self.pad.as_ref(), "Ctrl-x", "r2|start"), or(self.pad.as_ref(), "Esc", "east"));
                 let commands = if shell { "   Ctrl-c: commands" } else { "" };
                 let keys = format!("Up, Down: line   {boot}: boot{commands}   {back}: discard");
-                let fit = |s: &str| s.chars().take(w).collect::<String>();
+                let fit = |s: &str| safe(s).chars().take(w).collect::<String>();
                 s += &format!("\x1b[K\n  {}\x1b[K\n\x1b[K\n  {}\x1b[K\n\x1b[J", fit(&keys), fit(note));
                 let _ = self.tty.write_all(s.as_bytes());
             }
@@ -730,13 +731,13 @@ impl Out {
                 let (n, cols) = size(&self.tty);
                 let per = n.saturating_sub(6).max(1);
                 let back = back.min(rows.len().saturating_sub(per));
-                let mut s = format!("\x1b[H\x1b[?25l\n  {title}\x1b[K\n\x1b[K\n");
+                let mut s = format!("\x1b[H\x1b[?25l\n  {}\x1b[K\n\x1b[K\n", safe(title));
                 for r in &rows[rows.len().saturating_sub(back + per)..rows.len() - back] {
-                    s += &format!("  {r}\x1b[K\n");
+                    s += &format!("  {}\x1b[K\n", safe(r));
                 }
                 if let Some((prompt, text, at)) = typed {
                     let room = cols.saturating_sub(4 + prompt.chars().count());
-                    s += &format!("  {prompt}{}\x1b[K\n", caret(text, at, room));
+                    s += &format!("  {}{}\x1b[K\n", safe(prompt), caret(text, at, room));
                 }
                 s += "\x1b[J";
                 let _ = self.tty.write_all(s.as_bytes());
@@ -758,8 +759,9 @@ impl Out {
                 let per = rows.saturating_sub(6).max(1);
                 let lines: Vec<&str> = text.lines().collect();
                 let first = first.min(lines.len().saturating_sub(per));
-                let shown = lines.iter().skip(first).take(per).map(|l| format!("  {l}\n")).collect::<String>();
-                let s = format!("\x1b[H\x1b[J\n  {title}: {head}\n\n{shown}");
+                let row = |l: &&str| format!("  {}\n", safe(&l.replace('\t', "    ")));
+                let shown = lines.iter().skip(first).take(per).map(row).collect::<String>();
+                let s = format!("\x1b[H\x1b[J\n  {}: {}\n\n{shown}", safe(title), safe(head));
                 let _ = self.tty.write_all(s.as_bytes());
                 (first, per)
             }
@@ -948,6 +950,19 @@ pub fn again() -> Vec<Item> {
     vec![Item { title: "Search again".into(), look, ..Default::default() }]
 }
 
+/// `s` for a terminal, which would act on a control character (ESC above all): each is a `?`, but line breaks
+/// and tabs (a space).
+fn safe(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\n' => '\n',
+            '\t' => ' ',
+            c if c.is_control() => '?',
+            c => c,
+        })
+        .collect()
+}
+
 /// The byte offset of char `at`.
 fn byte(s: &str, at: usize) -> usize {
     s.char_indices().nth(at).map_or(s.len(), |(b, _)| b)
@@ -955,7 +970,7 @@ fn byte(s: &str, at: usize) -> usize {
 
 /// A line being typed, for a terminal: as much as `width` columns hold, the char at the caret in reverse.
 fn caret(text: &str, at: usize, width: usize) -> String {
-    let (shown, at) = line::window(text, at, width);
+    let (shown, at) = line::window(&safe(text), at, width);
     let (before, after) = shown.split_at(byte(&shown, at));
     let mut after = after.chars();
     format!("{before}\x1b[7m{}\x1b[0m{}", after.next().unwrap_or(' '), after.as_str())
@@ -1038,7 +1053,7 @@ pub fn confirm(title: &str, label: &str, note: &str) -> bool {
 /// Enter, Esc or a pad's button; on the console, only printed.
 pub fn show(title: &str, head: &str, text: &str) {
     let Some(mut out) = OnScreen::open() else {
-        println!("{text}");
+        println!("{}", safe(&text.replace('\t', "    ")));
         return;
     };
     let mut inputs = Inputs::new(None);
@@ -1097,6 +1112,12 @@ mod tests {
             [Key::Down, Key::Up, Key::Right, Key::Boot, Key::Shell, Key::Edit, Key::Other, Key::Up, Key::First]
         );
         assert_eq!(d.flush().into_iter().map(term_key).collect::<Vec<_>>(), [Key::Back]);
+    }
+
+    #[test]
+    fn terminal_text() {
+        assert_eq!(safe("a\x1b[2Jb\tc\u{9b}d\n"), "a?[2Jb c?d\n");
+        assert_eq!(caret("x\x1by", 1, 80), "x\x1b[7m?\x1b[0my");
     }
 
     #[test]

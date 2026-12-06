@@ -3,7 +3,7 @@
 use crate::line::{self, Decoder, History, Key, Line, Lines};
 use crate::osk::{Osk, Press};
 use crate::pointer::{Act, Cursor};
-use crate::{Inputs, OnScreen, Out, QUIET, Raw, TTY, Term, connected, look, pad, quiet, serial, size};
+use crate::{Inputs, OnScreen, Out, QUIET, Raw, TTY, Term, connected, look, pad, quiet, safe, serial, size};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -272,12 +272,14 @@ impl Stdin {
         complete: &dyn Fn(&str) -> Vec<String>,
     ) -> Option<String> {
         let _raw = Raw::on(0)?;
+        let prompt = &safe(prompt);
         let cols = File::open("/dev/console").map_or(80, |c| size(&c).1);
         let room = cols.saturating_sub(prompt.chars().count());
         let mut line = Line::new(text);
         let mut out = io::stdout();
         loop {
-            let (typed, at) = if shown { line::window(&line.text(), line.at(), room) } else { Default::default() };
+            let (typed, at) =
+                if shown { line::window(&safe(&line.text()), line.at(), room) } else { Default::default() };
             // The line again, and the cursor back to the caret.
             let _ = write!(out, "\r{prompt}{typed}\x1b[K\r\x1b[{}C", prompt.chars().count() + at);
             let _ = out.flush();
@@ -286,7 +288,7 @@ impl Stdin {
                 Some(Key::Esc) | None => None,
                 Some(k) => {
                     if let Some(found) = command_key(&mut line, k, history, complete) {
-                        let _ = writeln!(out, "\n{found}");
+                        let _ = writeln!(out, "\n{}", safe(&found));
                     }
                     continue;
                 }
@@ -299,7 +301,7 @@ impl Stdin {
 
 /// A line from stdin that is no terminal, as it comes; None when stdin ends.
 fn piped(prompt: &str) -> Option<String> {
-    print!("{prompt}");
+    print!("{}", safe(prompt));
     let _ = io::stdout().flush();
     let mut line = String::new();
     let read = io::stdin().read_line(&mut line);
@@ -309,14 +311,14 @@ fn piped(prompt: &str) -> Option<String> {
 
 fn ask_console(label: &str, note: &str, shown: bool, text: &str) -> Option<String> {
     if !note.is_empty() {
-        println!("{note}");
+        println!("{}", safe(note));
     }
     let prompt = format!("{label}: ");
     if unsafe { libc::isatty(0) } == 1 {
         return Stdin::default().line(&prompt, text, shown, &mut History::new(), &|_| vec![]);
     }
     if !text.is_empty() {
-        println!("Now: {text}\nEnter keeps it, or type it anew.");
+        println!("Now: {}\nEnter keeps it, or type it anew.", safe(text));
     }
     piped(&prompt).map(|l| if l.is_empty() { text.to_string() } else { l })
 }
@@ -396,7 +398,7 @@ impl Console {
 
     /// Adds `text` under what is there.
     pub fn print(&mut self, text: &str) {
-        let Some((out, ..)) = &mut self.screen else { return println!("{text}") };
+        let Some((out, ..)) = &mut self.screen else { return println!("{}", safe(&text.replace('\t', "    "))) };
         self.rows.extend(out.rows(text));
         // More than anyone scrolls back through.
         self.rows.drain(..self.rows.len().saturating_sub(4000));
