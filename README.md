@@ -28,6 +28,9 @@ sudo efibootmgr --create --disk /dev/nvme0n1 --part 1 --label psboot \
     --loader '\EFI\psboot\psboot.efi' --unicode 'psboot.menu=5'
 ```
 
+`bootctl status` shows it under "Boot Loaders Listed in EFI Variables"; under "Available Boot Loaders on ESP", with
+its version, only from `EFI/BOOT`.
+
 In the menu `e` edits an entry for one boot and `c` opens a command line (`help`); under Secure Boot there is no
 editor or shell.
 
