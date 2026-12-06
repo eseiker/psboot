@@ -210,6 +210,9 @@ if [ "$ARCH" = aarch64 ]; then
     printf '%s\n' "title DeviceTree entry" "linux /boot/vmlinuz" "initrd /boot/final.img" "devicetree /boot/test.dtb" \
         "options console=$CON psboot-test=dt" > "$W/root/boot/loader/entries/dt.conf"
 fi
+# Boot counting without EFI variables, by psboot.count=always.
+printf '%s\n' "title counted" "linux /boot/vmlinuz" "initrd /boot/final.img" "options console=$CON psboot-test=counted" \
+    > "$W/root/boot/loader/entries/old-counted+3.conf"
 # Under Secure Boot: the same kernel unsigned, and signed with the test's own key; "old-" sorts them after test.conf.
 if [ -n "${OVMF_SB:-}" ]; then
     openssl req -new -x509 -newkey rsa:2048 -nodes -days 7 -subj /CN=psboot-test \
@@ -675,6 +678,10 @@ if [ "$ARCH" = aarch64 ]; then
         { echo "dt: not the entry's DeviceTree"; grep -a "PSBOOT-QEMU-DT\|DeviceTree\|kexec" "$OUT/dt.log"; exit 1; }
 fi
 if [ "$ARCH" != aarch64 ] && group menu; then
+    # No EFI variables: counted for psboot.count=always, and the system told which file it is now.
+    run counted "PSBOOT-QEMU-FINAL.*psboot-test=counted" "psboot.root=LABEL=kroot psboot.entry=old-counted psboot.count=always"
+    grep -aqE "PSBOOT-QEMU-FINAL.* psboot.counted=$(blkid -s UUID -o value "$W/root.img"):/boot/loader/entries/old-counted\+2-1.conf" \
+        "$OUT/counted.log" || { echo "counted: no psboot.counted="; grep -a "count\|PSBOOT-QEMU-FINAL" "$OUT/counted.log"; exit 1; }
     # The command line: Tab completes, sh runs other lines, Up brings one back, output scrolls; Esc back to the menu.
     KEYS=c STEPS='psboot: Command?:=lsm,tab,ret,=uname,ret;psboot: $ uname:up,ret,=hel,tab,ret,pgup,pgdn,esc;psboot: $ help:ret' \
         run fb "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"

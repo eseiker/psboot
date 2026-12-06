@@ -68,17 +68,18 @@ fn next(name: &str) -> Option<String> {
     Some(format!("{base}+{}-{}.{ext}", left.saturating_sub(1), done.saturating_add(1)))
 }
 
-/// Counts a boot of the entry in `file`, on the root mounted on `root`, as systemd-boot does: renames it to
-/// [`next`]; then the path systemd-bless-boot is told (LoaderBootCountPath), from the top of the partition
-/// with `loader`. None when it has no counter, or cannot be renamed.
-pub fn count_boot(root: &Path, file: &Path) -> Option<io::Result<String>> {
-    let name = file.file_name()?.to_str()?;
-    let to = file.with_file_name(next(name)?);
-    if let Err(e) = fs::rename(file, &to) {
-        return Some(Err(e));
-    }
-    let rel = to.strip_prefix(top(root)).ok()?.to_string_lossy().into_owned();
-    Some(Ok(format!("\\{}", rel.replace('/', "\\"))))
+/// Counts a boot of the entry in `file` as systemd-boot does: renames it to [`next`], and returns that. None
+/// when it has no counter.
+pub fn count_boot(file: &Path) -> Option<io::Result<PathBuf>> {
+    let to = file.with_file_name(next(file.file_name()?.to_str()?)?);
+    Some(fs::rename(file, &to).map(|()| to))
+}
+
+/// The path of `file`, on the root mounted on `root`, as systemd-bless-boot is told it (LoaderBootCountPath):
+/// from the top of the partition with `loader`.
+pub fn loader_path(root: &Path, file: &Path) -> Option<String> {
+    let rel = file.strip_prefix(top(root)).ok()?.to_string_lossy().into_owned();
+    Some(format!("\\{}", rel.replace('/', "\\")))
 }
 
 /// The top of the boot partition on `root`: the root itself when it is one, else its /boot.
@@ -963,10 +964,10 @@ mod tests {
                 ("old.conf".into(), "old".into(), Some((0, 3))),
             ]
         );
-        let path = count_boot(&d, &list[1].0).unwrap().unwrap();
-        assert_eq!(path, "\\loader\\entries\\new+1-2.conf");
+        let to = count_boot(&list[1].0).unwrap().unwrap();
+        assert_eq!(loader_path(&d, &to).unwrap(), "\\loader\\entries\\new+1-2.conf");
         assert!(d.join("boot/loader/entries/new+1-2.conf").is_file());
-        assert!(count_boot(&d, &list[0].0).is_none());
+        assert!(count_boot(&list[0].0).is_none());
         fs::remove_dir_all(d).unwrap();
     }
 
