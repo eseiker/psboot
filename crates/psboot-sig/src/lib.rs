@@ -76,19 +76,30 @@ fn firmware() -> Trust {
     psboot_core::efivarfs();
     let var = |name: &str, guid: &str| {
         let b = fs::read(Path::new("/sys/firmware/efi/efivars").join(format!("{name}-{guid}"))).ok()?;
-        b.get(4..).map(<[u8]>::to_vec)
+        Some((u32::from_le_bytes(*b.first_chunk()?), b[4..].to_vec()))
     };
+    let db = |name: &str| var(name, EFI_GLOBAL_DB).map(|(_, b)| b);
     // shim hands its lists on in a config table; the variables are its copies.
-    let mok = |name: &str| fs::read(Path::new("/sys/firmware/efi/mok-variables").join(name)).ok();
+    let mok = |name: &str| {
+        let table = fs::read(Path::new("/sys/firmware/efi/mok-variables").join(name)).ok();
+        table.or_else(|| shim_made(var(name, SHIM)?))
+    };
     let mut ok = Lists::default();
     let mut no = Lists::default();
-    for b in [var("db", EFI_GLOBAL_DB), mok("MokListRT").or_else(|| var("MokListRT", SHIM))].into_iter().flatten() {
+    for b in [db("db"), mok("MokListRT")].into_iter().flatten() {
         ok.read(&b);
     }
-    for b in [var("dbx", EFI_GLOBAL_DB), mok("MokListXRT").or_else(|| var("MokListXRT", SHIM))].into_iter().flatten() {
+    for b in [db("dbx"), mok("MokListXRT")].into_iter().flatten() {
         no.read(&b);
     }
     Trust::new(ok, no)
+}
+
+/// A MOK list variable's data when shim made it: volatile. A non-volatile one came from elsewhere, such as a
+/// disk's saved variables that U-Boot's UEFI was given.
+fn shim_made((attr, data): (u32, Vec<u8>)) -> Option<Vec<u8>> {
+    const NON_VOLATILE: u32 = 1;
+    (attr & NON_VOLATILE == 0).then_some(data)
 }
 
 impl Trust {
@@ -239,6 +250,12 @@ mod tests {
         long.extend(9u32.to_be_bytes());
         long.extend(MAGIC);
         assert_eq!(split(&long).1, None);
+    }
+
+    #[test]
+    fn only_a_volatile_mok_list() {
+        assert_eq!(shim_made((6, b"list".to_vec())).as_deref(), Some(&b"list"[..]));
+        assert_eq!(shim_made((7, b"list".to_vec())), None);
     }
 
     #[test]
