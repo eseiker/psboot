@@ -19,26 +19,23 @@ update) V="${2:-$V}" ;;
 *) OUT="$(realpath -m "$1")" && mkdir -p "$OUT" ;;
 esac
 
-if [ -n "${KERNEL_SRC:-}" ]; then
-    SRC="$(realpath -m "$KERNEL_SRC")"
-else
-    SRC="$(mktemp -d)"
-    trap 'rm -rf "$SRC"' EXIT
-fi
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+SRC="$TMP/src"
+[ -z "${KERNEL_SRC:-}" ] || SRC="$(realpath -m "$KERNEL_SRC")"
 if [ "$(cat "$SRC/.psboot-version" 2>/dev/null)" != "$V" ]; then
     if [ -n "$(ls -A "$SRC" 2>/dev/null)" ] && [ ! -e "$SRC/.psboot-version" ]; then
         echo "$SRC: not empty, and not a source this script unpacked" >&2 && exit 1
     fi
     rm -rf "$SRC" && mkdir -p "$SRC"
     url="https://cdn.kernel.org/pub/linux/kernel/v${V%%.*}.x"
-    curl -sSfL "$url/linux-$V.tar.xz" -o "$SRC.tar.xz"
+    curl -sSfL "$url/linux-$V.tar.xz" -o "$TMP/linux.tar.xz"
     # kernel.org's checksum autosigner signs sha256sums.asc.
-    gpg -q --dearmor < "$HERE/kernel/kernel.org-autosigner.asc" > "$SRC.gpg"
-    curl -sSfL "$url/sha256sums.asc" | gpgv -q --keyring "$SRC.gpg" --output - | grep " linux-$V.tar.xz$" |
-        sed "s|linux-$V.tar.xz|$SRC.tar.xz|" | sha256sum -c --quiet
-    rm "$SRC.gpg"
-    tar -xJf "$SRC.tar.xz" -C "$SRC" --strip-components=1
-    rm "$SRC.tar.xz"
+    gpg -q --dearmor < "$HERE/kernel/kernel.org-autosigner.asc" > "$TMP/keyring.gpg"
+    curl -sSfL "$url/sha256sums.asc" | gpgv -q --keyring "$TMP/keyring.gpg" --output - | grep " linux-$V.tar.xz$" |
+        sed "s|linux-$V.tar.xz|$TMP/linux.tar.xz|" | sha256sum -c --quiet
+    tar -xJf "$TMP/linux.tar.xz" -C "$SRC" --strip-components=1
+    rm "$TMP/linux.tar.xz"
     echo "$V" > "$SRC/.psboot-version"
 fi
 k() { make -s -C "$SRC" ARCH="$KARCH" "$@"; }

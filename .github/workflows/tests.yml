@@ -158,7 +158,7 @@ jobs:
           sh .github/apt.sh install qemu-system-arm qemu-efi-aarch64 busybox-static e2fsprogs xorriso \
             btrfs-progs zstd kmod cpio systemd-ukify systemd-boot-efi dosfstools mtools fdisk podman libnl-3-dev libnl-genl-3-dev \
             libssl-dev libzstd-dev zlib1g-dev pkg-config build-essential bison flex bc libelf-dev libgnutls28-dev uuid-dev
-          command -v cargo || { curl -sSf --retry 3 --max-time 120 https://sh.rustup.rs | sh -s -- -y -q --profile minimal && echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; }
+          sh .github/rust.sh
           mkdir -p work/fedora/usr/lib
           sudo podman pull -q "quay.io/fedora/fedora-bootc:$FEDORA"
           sudo cp -r "$(sudo podman image mount "quay.io/fedora/fedora-bootc:$FEDORA")/usr/lib/modules" work/fedora/usr/lib/
@@ -264,8 +264,11 @@ jobs:
           pattern: psboot-*64
           merge-multiple: true
           path: psboot
-      - run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | sudo podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          echo "$TOKEN" | sudo podman login ghcr.io -u "$ACTOR" --password-stdin
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/psboot:latest"
           ls -l psboot
           sudo podman artifact add "$image" psboot/*

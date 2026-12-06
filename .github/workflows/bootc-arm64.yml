@@ -23,7 +23,7 @@ jobs:
       - name: podman, Rust
         run: |
           command -v podman || { sudo apt-get update -qq && sudo apt-get install -y -qq podman >/dev/null; }
-          command -v cargo || { curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal && echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; }
+          sh .github/rust.sh
       - name: psboot
         run: |
           rustup target add aarch64-unknown-linux-musl
