@@ -60,19 +60,25 @@ fn password(who: &str) -> Option<String> {
         if p.is_empty() {
             continue;
         }
-        if host::secret(&format!("Password for {who}, again"), "")? == p {
-            return Some(sha512_crypt(p.as_bytes(), &salt()));
+        if host::secret(&format!("Password for {who}, again"), "")? != p {
+            host::tell("The passwords differ", "Type it again");
+            continue;
         }
-        host::tell("The passwords differ", "Type it again");
+        let Some(salt) = salt() else {
+            host::tell("Cannot hash the password", "The kernel gave no random numbers for its salt");
+            return None;
+        };
+        return Some(sha512_crypt(p.as_bytes(), &salt));
     }
 }
 
 const B64: &[u8] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
-fn salt() -> Vec<u8> {
+/// 16 random characters; None rather than a salt anyone could guess.
+fn salt() -> Option<Vec<u8>> {
     let mut r = [0u8; 16];
-    let _ = rustix::rand::getrandom(&mut r, rustix::rand::GetRandomFlags::empty());
-    r.iter().map(|b| B64[(b & 63) as usize]).collect()
+    let got = rustix::rand::getrandom(&mut r, rustix::rand::GetRandomFlags::empty()).ok()?;
+    (got == r.len()).then(|| r.iter().map(|b| B64[(b & 63) as usize]).collect())
 }
 
 /// glibc's SHA-512 crypt ($6$), 5000 rounds.
