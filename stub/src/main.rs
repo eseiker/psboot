@@ -4,12 +4,15 @@
 //! psboot's own), where systemd-stub keeps only its own. Under Secure Boot,
 //! like systemd-stub, only its own sections and verified addons', and .linux
 //! past the firmware's check. systemd-stub's addons (addon.rs), .ucode and
-//! DeviceTrees (dt.rs) work as there, and its EFI variables say where this image came from (vars.rs).
+//! DeviceTrees (dt.rs) work as there, and its EFI variables say where this image came from (vars.rs). With the
+//! chain feature it starts an image in a file after a restart when psboot asks for it (chain.rs).
 //! Build: cargo build --release --target x86_64-unknown-uefi (or aarch64-unknown-uefi).
 #![no_std]
 #![no_main]
 
 mod addon;
+#[cfg(feature = "chain")]
+mod chain;
 mod dt;
 mod vars;
 
@@ -372,6 +375,10 @@ fn arguments<'a>(w: &mut [u16], given: &[u16], own: &[u8], extra: impl Iterator<
 
 unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
     let (table, bs) = unsafe { (&*st, &*(*st).boot_services) };
+    #[cfg(feature = "chain")]
+    if let Some(s) = unsafe { chain::take(table, bs, image) } {
+        return Ok(s);
+    }
     let mut li: *mut c_void = null_mut();
     ok(unsafe { (bs.handle_protocol)(image, &LoadedImageProtocol::GUID, &mut li) })?;
     let li = unsafe { &*(li as *const LoadedImageProtocol) };

@@ -147,10 +147,18 @@ name = "psboot-bootcfg"
 version = "0.1.0"
 
 [[package]]
+name = "psboot-efiboot"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+]
+
+[[package]]
 name = "psboot-files"
 version = "0.1.0"
 dependencies = [
  "psboot-bootcfg",
+ "psboot-efiboot",
  "psboot-plugin",
  "rustix",
 ]
@@ -181,6 +189,7 @@ dependencies = [
 name = "psboot-windows"
 version = "0.1.0"
 dependencies = [
+ "psboot-efiboot",
  "psboot-plugin",
  "rustix",
 ]
