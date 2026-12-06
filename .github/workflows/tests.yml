@@ -15,6 +15,10 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # Fedora's release for fedora-bootc and the bootctl run.
+  FEDORA: 45
+
 jobs:
   changes:
     uses: ./.github/workflows/changes.yml
@@ -121,7 +125,7 @@ jobs:
       - name: A bootc install with the composefs backend and systemd-boot
         if: matrix.group == 'bootc'
         run: |
-          sudo bash tests/bootc-install.sh quay.io/fedora/fedora-bootc:45 composefs work/bootc.img
+          sudo bash tests/bootc-install.sh "quay.io/fedora/fedora-bootc:$FEDORA" composefs work/bootc.img
           sudo chmod a+r work/bootc.img
       - uses: actions/download-artifact@v4
         with:
@@ -156,8 +160,8 @@ jobs:
             libssl-dev libzstd-dev zlib1g-dev pkg-config build-essential bison flex bc libelf-dev libgnutls28-dev uuid-dev
           command -v cargo || { curl -sSf --retry 3 --max-time 120 https://sh.rustup.rs | sh -s -- -y -q --profile minimal && echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; }
           mkdir -p work/fedora/usr/lib
-          sudo podman pull -q quay.io/fedora/fedora-bootc:45
-          sudo cp -r "$(sudo podman image mount quay.io/fedora/fedora-bootc:45)/usr/lib/modules" work/fedora/usr/lib/
+          sudo podman pull -q "quay.io/fedora/fedora-bootc:$FEDORA"
+          sudo cp -r "$(sudo podman image mount "quay.io/fedora/fedora-bootc:$FEDORA")/usr/lib/modules" work/fedora/usr/lib/
           sudo chown -R "$USER" work/fedora
           if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm && echo KVM=1 >> "$GITHUB_ENV"; fi
       - uses: actions/cache@v4
@@ -313,18 +317,15 @@ jobs:
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
-    container: quay.io/fedora/fedora:45
-    defaults:
-      run:
-        shell: bash
     steps:
       - run: |
-          dnf install -y -q systemd systemd-boot-unsigned
-          test ! -e /sys/firmware/efi
-          mkdir /esp
-          SYSTEMD_RELAX_ESP_CHECKS=1 SYSTEMD_IN_CHROOT=0 bootctl install --root / --esp-path /esp
-          find /esp -type f
-          test -f /esp/EFI/systemd/systemd-bootx64.efi && test -f /esp/loader/loader.conf
+          docker run --rm "quay.io/fedora/fedora:$FEDORA" bash -eo pipefail -c '
+            dnf install -y -q systemd systemd-boot-unsigned
+            test ! -e /sys/firmware/efi
+            mkdir /esp
+            SYSTEMD_RELAX_ESP_CHECKS=1 SYSTEMD_IN_CHROOT=0 bootctl install --root / --esp-path /esp
+            find /esp -type f
+            test -f /esp/EFI/systemd/systemd-bootx64.efi && test -f /esp/loader/loader.conf'
 
   # The required check: green when every test passed or was skipped (a PR of only .md files).
   tests-ok:
