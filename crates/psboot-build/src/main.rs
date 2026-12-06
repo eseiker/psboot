@@ -84,13 +84,17 @@ impl Set {
 fn sets() -> Result<Vec<Set>> {
     let mut all: BTreeMap<String, Vec<u8>> = SETS.iter().map(|(p, b)| (p.to_string(), b.to_vec())).collect();
     let dir = env("SETS");
-    for e in fs::read_dir(&dir).into_iter().flatten().flatten().filter(|_| !dir.is_empty()) {
-        let name = e.file_name().to_string_lossy().into_owned();
+    let entries = |p: &Path| -> Result<Vec<PathBuf>> {
+        let at = |e: io::Error| format!("{}: {e}", p.display());
+        fs::read_dir(p).map_err(at)?.map(|e| e.map(|e| e.path()).map_err(at)).collect()
+    };
+    for set in if dir.is_empty() { vec![] } else { entries(Path::new(&dir))? } {
+        let name = set.file_name().unwrap().to_string_lossy().into_owned();
         all.retain(|p, _| !p.starts_with(&format!("{name}/")));
-        let mut todo = vec![e.path()];
+        let mut todo = vec![set];
         while let Some(p) = todo.pop() {
             if p.is_dir() {
-                todo.extend(fs::read_dir(&p).map_err(|e| format!("{}: {e}", p.display()))?.flatten().map(|e| e.path()));
+                todo.extend(entries(&p)?);
             } else {
                 let rel = p.strip_prefix(&dir).unwrap().to_string_lossy().into_owned();
                 all.insert(rel, fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?);
@@ -382,15 +386,16 @@ fn lists<'a>(w: &Path, files: &Staged<'a>, with: &[String], psboot: &str) -> Res
     let busybox = busybox.ok_or("no busybox")?;
     let read = |p: &str| fs::read(p).map_err(|e| format!("{p}: {e}"));
     let (bb, ps) = (read(&busybox)?, read(psboot)?);
-    let mut entries: Files = ["bin", "dev", "proc", "sys", "mnt", "tmp", "lib", "lib/modules"]
-        .iter()
-        .map(|d| (d.to_string(), cpio::DIR | 0o755, vec![]))
-        .collect();
+    let top = ["bin", "dev", "proc", "sys", "mnt", "tmp", "lib", "lib/modules"].map(String::from);
+    let mut entries: Files = top.iter().map(|d| (d.clone(), cpio::DIR | 0o755, vec![])).collect();
     entries.push(("sbin".into(), cpio::LINK | 0o777, b"bin".to_vec()));
     entries.push(("bin/busybox".into(), cpio::FILE | 0o755, bb));
     entries.push(("bin/psboot".into(), cpio::FILE | 0o755, ps));
     entries.push(("init".into(), cpio::FILE | 0o755, INIT.as_bytes().to_vec()));
     let mut plugins: BTreeMap<&str, Files> = BTreeMap::new();
+    // Each list's directories, so that one goes in once.
+    let mut dirs_of: BTreeMap<Option<&str>, BTreeSet<String>> = BTreeMap::new();
+    dirs_of.insert(None, top.into());
     for (p, what) in files {
         let rel = p.strip_prefix(w).unwrap().to_string_lossy().into_owned();
         let b = fs::read(p).map_err(|e| e.to_string())?;
@@ -400,15 +405,13 @@ fn lists<'a>(w: &Path, files: &Staged<'a>, with: &[String], psboot: &str) -> Res
             dirs.push((x.to_string_lossy().into_owned(), cpio::DIR | 0o755, vec![]));
             d = x.parent();
         }
-        let list = match what {
-            Some(f) if !with.iter().any(|x| x == f) => plugins.entry(f).or_default(),
-            _ => &mut entries,
+        let plugin = what.filter(|f| !with.iter().any(|x| x == f));
+        let list = match plugin {
+            Some(f) => plugins.entry(f).or_default(),
+            None => &mut entries,
         };
-        for x in dirs.into_iter().rev() {
-            if !list.iter().any(|e| e.0 == x.0) {
-                list.push(x);
-            }
-        }
+        let seen = dirs_of.entry(plugin).or_default();
+        list.extend(dirs.into_iter().rev().filter(|x| seen.insert(x.0.clone())));
         let mode = if rel.starts_with("usr/sbin/") { 0o755 } else { 0o644 };
         list.push((rel, cpio::FILE | mode, b));
     }
