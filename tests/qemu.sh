@@ -162,9 +162,13 @@ done
 # What the stub and its drivers said, in the Boot Loader Interface's variables.
 if [ -d /sys/firmware/efi ] || /bin/busybox mount -t sysfs sys /sys && [ -d /sys/firmware/efi ]; then
     /bin/busybox mount -t efivarfs efivarfs /sys/firmware/efi/efivars
-    for v in StubProfile LoaderTpm2ActivePcrBanks LoaderKeyboardLayout PsbootTestDriver; do
+    for v in StubProfile LoaderTpm2ActivePcrBanks LoaderKeyboardLayout PsbootTestDriver StubPcrKernelImage LoaderPcrSMBIOS; do
         f=/sys/firmware/efi/efivars/$v-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
         [ -e "$f" ] && echo "PSBOOT-QEMU-VAR $v=$(/bin/busybox tail -c +5 "$f" | /bin/busybox tr -d '\0')"
+    done
+    for p in 11 12; do
+        f=/sys/class/tpm/tpm0/pcr-sha256/$p
+        [ -e "$f" ] && echo "PSBOOT-QEMU-PCR $p=$(/bin/busybox cat "$f")"
     done
 fi
 echo "PSBOOT-QEMU-FINAL $(/bin/busybox cat /proc/cmdline)"
@@ -603,6 +607,12 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
     # NET=<URL>: a NIC whose DHCP server gives that as the boot file; the wifi run has no NIC.
     [ -z "${NET:-}" ] || disks+=(-nic "user,model=virtio-net-pci,bootfile=$NET${TFTP:+,tftp=$TFTP}")
     [[ "$args" != *psboot-test.wifi* ]] || disks+=(-nic none)
+    # TPM=1: a TPM 2.0 (swtpm), cleared each run.
+    if [ -n "${TPM:-}" ]; then
+        rm -rf "$W/tpm" && mkdir "$W/tpm"
+        swtpm socket --tpm2 --tpmstate "dir=$W/tpm" --ctrl "type=unixio,path=$W/tpm/sock" --terminate --daemon
+        disks+=(-chardev "socket,id=tpm,path=$W/tpm/sock" -tpmdev emulator,id=tpm,chardev=tpm -device tpm-tis,tpmdev=tpm)
+    fi
     "${QEMU[@]}" -m 2048 -smp 2 "${reboot[@]}" -display none "${gpu[@]}" -device virtio-tablet-pci "${disks[@]}" "${boot[@]}" \
         ${SMBIOS:+-smbios "$SMBIOS"} "${serial[@]}" -qmp "unix:$W/qmp,server,nowait" -pidfile "$W/pid" -daemonize
     # An entry given on the command line skips the menu.
@@ -641,6 +651,26 @@ addons() { # <name> <the end>
 other() { # <name>
     ! grep -aqE "psboot: plugin old\.psb|psboot: themes: old|psboot-test\.old" "$OUT/$1.log" ||
         { echo "$1: read what is not psboot's own"; grep -aE "psboot: (plugin|themes)|psboot-test\.old" "$OUT/$1.log"; exit 1; }
+}
+
+# The PCR 11 (SHA-256) systemd-stub makes of a UKI's sections, as systemd-measure has it.
+pcr11() { # <UKI>
+    local f="$1" d="$W/sections" pe n opt at name virt raw args=()
+    u32() { od -An -tu4 -j "$1" -N4 "$f" | tr -d ' '; }
+    u16() { od -An -tu2 -j "$1" -N2 "$f" | tr -d ' '; }
+    rm -rf "$d" && mkdir "$d"
+    pe=$(u32 60) && n=$(u16 $((pe + 6))) && opt=$(u16 $((pe + 20)))
+    for ((i = 0; i < n; i++)); do
+        at=$((pe + 24 + opt + i * 40))
+        name=$(dd if="$f" bs=1 skip=$at count=8 status=none | tr -d '\0')
+        case "$name" in .linux | .osrel | .cmdline | .initrd | .splash | .dtb | .uname | .sbat | .pcrpkey) ;; *) continue ;; esac
+        virt=$(u32 $((at + 8))) && raw=$(u32 $((at + 16)))
+        dd if="$f" of="$d/${name#.}" bs=1M iflag=skip_bytes,count_bytes skip="$(u32 $((at + 20)))" \
+            count=$((virt < raw ? virt : raw)) status=none
+        truncate -s "$virt" "$d/${name#.}"
+        args+=("--${name#.}=$d/${name#.}")
+    done
+    /usr/lib/systemd/systemd-measure calculate --bank=sha256 --phase= "${args[@]}" | sed -n 's/^11:sha256=//p'
 }
 
 signed() { # <name>
@@ -806,6 +836,13 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ] && group misc; then
     PROFILE="${STUB:+@1 }" wrap wrap-uki "$W/wrap-uki.rd"
     [ -z "${STUB:-}" ] || grep -aq "PSBOOT-QEMU-VAR StubProfile=1" "$OUT/wrap-uki.log" && ! grep -aq "Command line: @1" "$OUT/wrap-uki.log" ||
         { echo "wrap-uki: not its second profile"; grep -a "PSBOOT-QEMU-VAR\|Command line:" "$OUT/wrap-uki.log"; exit 1; }
+fi
+if [ -n "${OVMF:-}" ] && [ -n "${STUB:-}" ] && [ "$ARCH" != aarch64 ] && group uefi; then
+    # A TPM: psboot measures the UKI it boots as systemd-stub does, so PCR 11 is what systemd-measure predicts.
+    TPM=1 FW=uefi run tpm "PSBOOT-QEMU-FINAL.*psboot-test=uki-type2" "psboot.root=LABEL=KESP psboot.entry=2"
+    want=$(pcr11 "$W/type2.efi")
+    grep -aqi "PSBOOT-QEMU-PCR 11=$want" "$OUT/tpm.log" && grep -aq "PSBOOT-QEMU-VAR StubPcrKernelImage=11" "$OUT/tpm.log" ||
+        { echo "tpm: PCR 11 is not $want"; grep -a "PSBOOT-QEMU-PCR\|PSBOOT-QEMU-VAR\|TPM\|measure" "$OUT/tpm.log"; exit 1; }
 fi
 if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" = aarch64 ] && group misc; then
     # A board whose firmware boots a Linux kernel, its DeviceTree in x0 and

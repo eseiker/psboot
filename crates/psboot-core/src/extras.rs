@@ -2,6 +2,7 @@
 //! credentials and system and configuration extensions beside it, in an initrd of their own under /.extra,
 //! and the kernel arguments the machine's SMBIOS OEM strings (type 11) hold.
 use crate::cpio::{self, DIR, FILE};
+use crate::tpm::{KERNEL_CONFIG, SYSEXTS};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -10,19 +11,23 @@ struct Target {
     dir: &'static str,
     dir_mode: u32,
     mode: u32,
+    pcr: u32,
 }
 
-const CREDENTIALS: Target = Target { dir: ".extra/credentials", dir_mode: 0o500, mode: 0o400 };
-const GLOBAL_CREDENTIALS: Target = Target { dir: ".extra/global_credentials", dir_mode: 0o500, mode: 0o400 };
-const SYSEXT: Target = Target { dir: ".extra/sysext", dir_mode: 0o555, mode: 0o444 };
-const GLOBAL_SYSEXT: Target = Target { dir: ".extra/global_sysext", dir_mode: 0o555, mode: 0o444 };
-const CONFEXT: Target = Target { dir: ".extra/confext", dir_mode: 0o555, mode: 0o444 };
-const GLOBAL_CONFEXT: Target = Target { dir: ".extra/global_confext", dir_mode: 0o555, mode: 0o444 };
+const CREDENTIALS: Target = Target { dir: ".extra/credentials", dir_mode: 0o500, mode: 0o400, pcr: KERNEL_CONFIG };
+const GLOBAL_CREDENTIALS: Target =
+    Target { dir: ".extra/global_credentials", dir_mode: 0o500, mode: 0o400, pcr: KERNEL_CONFIG };
+const SYSEXT: Target = Target { dir: ".extra/sysext", dir_mode: 0o555, mode: 0o444, pcr: SYSEXTS };
+const GLOBAL_SYSEXT: Target = Target { dir: ".extra/global_sysext", dir_mode: 0o555, mode: 0o444, pcr: SYSEXTS };
+const CONFEXT: Target = Target { dir: ".extra/confext", dir_mode: 0o555, mode: 0o444, pcr: KERNEL_CONFIG };
+const GLOBAL_CONFEXT: Target =
+    Target { dir: ".extra/global_confext", dir_mode: 0o555, mode: 0o444, pcr: KERNEL_CONFIG };
 
-/// The archive of what is beside `uki`, as systemd-stub picks it up: from `<uki>.extra.d` (the boot counter
-/// left out of the name) `*.cred`, `*.raw` but `*.confext.raw`, and `*.confext.raw`; from `loader/credentials`
-/// and `loader/extensions` of its partition (where its EFI directory is) the global ones. Empty: none.
-pub fn initrd(uki: &Path) -> Vec<u8> {
+/// The archives of what is beside `uki`, as systemd-stub picks them up, each with the PCR it measures it into:
+/// from `<uki>.extra.d` (the boot counter left out of the name) `*.cred`, `*.raw` but `*.confext.raw`, and
+/// `*.confext.raw`; from `loader/credentials` and `loader/extensions` of its partition (where its EFI directory
+/// is) the global ones. An archive for each set that has files, in systemd-stub's order.
+pub fn initrd(uki: &Path) -> Vec<(u32, Vec<u8>)> {
     let own = extra_dir(uki);
     let part =
         uki.ancestors().find(|a| a.file_name().is_some_and(|n| n.eq_ignore_ascii_case("EFI"))).and_then(Path::parent);
@@ -35,25 +40,18 @@ pub fn initrd(uki: &Path) -> Vec<u8> {
         (Some(own), ".confext.raw", None, &CONFEXT),
         (global("extensions"), ".confext.raw", None, &GLOBAL_CONFEXT),
     ];
-    let mut files: Vec<(String, u32, Vec<u8>)> = vec![];
-    let mut dirs: Vec<(&str, u32)> = vec![];
+    let mut v = vec![];
     for (dir, suffix, not, t) in sets {
         let found = dir.map(|d| picked(&d, suffix, not)).unwrap_or_default();
         if found.is_empty() {
             continue;
         }
-        dirs.push((t.dir, t.dir_mode));
-        for (name, data) in found {
-            files.push((format!("{}/{name}", t.dir), t.mode, data));
-        }
+        let head = [cpio::Entry::new(".extra", DIR | 0o555, &[]), cpio::Entry::new(t.dir, DIR | t.dir_mode, &[])];
+        let names: Vec<_> = found.iter().map(|(name, _)| format!("{}/{name}", t.dir)).collect();
+        let files = found.iter().zip(&names).map(|((_, d), n)| cpio::Entry::new(n, FILE | t.mode, d));
+        v.push((t.pcr, cpio::write(head.into_iter().chain(files))));
     }
-    if files.is_empty() {
-        return vec![];
-    }
-    let head = [cpio::Entry::new(".extra", DIR | 0o555, &[])];
-    let dirs = dirs.into_iter().map(|(d, m)| cpio::Entry::new(d, DIR | m, &[]));
-    let files = files.iter().map(|(n, m, d)| cpio::Entry::new(n, FILE | m, d));
-    cpio::write(head.into_iter().chain(dirs).chain(files))
+    v
 }
 
 /// `<uki>.extra.d`, of the name without a boot counter (`+3-0`).
@@ -91,6 +89,24 @@ fn picked(dir: &Path, suffix: &str, not: Option<&str>) -> Vec<(String, Vec<u8>)>
 pub fn smbios_cmdline() -> Option<String> {
     let t = fs::read("/sys/firmware/dmi/tables/DMI").ok()?;
     oem_string(&t, "io.systemd.stub.kernel-cmdline-extra=").map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// The SMBIOS structures systemd-boot measures into PCR 1: types 1 (its wake-up type zeroed, which changes with
+/// how the machine started), 2 and 11, each whole, with its strings.
+pub fn smbios_measured() -> Vec<Vec<u8>> {
+    fs::read("/sys/firmware/dmi/tables/DMI").map(|t| measured_structures(&t)).unwrap_or_default()
+}
+
+fn measured_structures(t: &[u8]) -> Vec<Vec<u8>> {
+    let kept = structures(t).filter(|(f, _)| matches!(f[0], 1 | 2 | 11));
+    kept.map(|(f, s)| {
+        let mut b = [f, s, &[0, 0]].concat();
+        if f[0] == 1 && f.len() > 0x18 {
+            b[0x18] = 0;
+        }
+        b
+    })
+    .collect()
 }
 
 /// The structures of an SMBIOS table: each one's formatted part and its strings.
@@ -151,24 +167,32 @@ mod tests {
         ] {
             fs::write(d.join(f), data).unwrap();
         }
-        let b = initrd(&d.join("EFI/Linux/fedora+2-1.efi"));
-        let got: Vec<_> =
-            cpio::read(&b).unwrap().iter().map(|e| (e.name.to_string(), e.mode, e.data.to_vec())).collect();
+        let sets = initrd(&d.join("EFI/Linux/fedora+2-1.efi"));
+        let got: Vec<_> = sets
+            .iter()
+            .map(|(pcr, b)| {
+                let e = cpio::read(b).unwrap();
+                (*pcr, e.iter().map(|e| (e.name.to_string(), e.mode, String::from_utf8_lossy(e.data).into())).collect())
+            })
+            .collect();
+        let set = |pcr, dir: &str, dir_mode, files: &[(&str, u32, &str)]| {
+            let head = [(".extra", DIR | 0o555, ""), (dir, DIR | dir_mode, "")];
+            let all = head.iter().chain(files).map(|&(n, m, d)| (n.to_string(), m, d.to_string()));
+            (pcr, all.collect::<Vec<(String, u32, String)>>())
+        };
         let want = [
-            (".extra", DIR | 0o555, ""),
-            (".extra/credentials", DIR | 0o500, ""),
-            (".extra/global_credentials", DIR | 0o500, ""),
-            (".extra/sysext", DIR | 0o555, ""),
-            (".extra/global_sysext", DIR | 0o555, ""),
-            (".extra/confext", DIR | 0o555, ""),
-            (".extra/credentials/a.cred", FILE | 0o400, "A"),
-            (".extra/credentials/b.cred", FILE | 0o400, "B"),
-            (".extra/global_credentials/g.cred", FILE | 0o400, "G"),
-            (".extra/sysext/tools.sysext.raw", FILE | 0o444, "S"),
-            (".extra/global_sysext/old.raw", FILE | 0o444, "O"),
-            (".extra/confext/etc.confext.raw", FILE | 0o444, "C"),
+            set(
+                12,
+                ".extra/credentials",
+                0o500,
+                &[(".extra/credentials/a.cred", FILE | 0o400, "A"), (".extra/credentials/b.cred", FILE | 0o400, "B")],
+            ),
+            set(12, ".extra/global_credentials", 0o500, &[(".extra/global_credentials/g.cred", FILE | 0o400, "G")]),
+            set(13, ".extra/sysext", 0o555, &[(".extra/sysext/tools.sysext.raw", FILE | 0o444, "S")]),
+            set(13, ".extra/global_sysext", 0o555, &[(".extra/global_sysext/old.raw", FILE | 0o444, "O")]),
+            set(12, ".extra/confext", 0o555, &[(".extra/confext/etc.confext.raw", FILE | 0o444, "C")]),
         ];
-        assert_eq!(got, want.map(|(n, m, d)| (n.to_string(), m, d.as_bytes().to_vec())));
+        assert_eq!(got, want);
         assert!(!initrd(&d.join("EFI/Linux/other.efi")).is_empty(), "the global ones");
         fs::remove_dir_all(d.join("loader")).unwrap();
         assert!(initrd(&d.join("EFI/Linux/other.efi")).is_empty());
@@ -185,6 +209,17 @@ mod tests {
         assert_eq!(oem_string(&t, "none="), None);
         assert_eq!(oem_string(&t[..9], "x"), None);
         assert!(!smbios_virtual(&t));
+        assert_eq!(
+            measured_structures(&t),
+            [
+                b"\x01\x04\0\0x\0\0".to_vec(),
+                b"\x0b\x05\x01\x00\x02other=1\0io.systemd.stub.kernel-cmdline-extra=quiet a=b\0\0".to_vec()
+            ]
+        );
+        let mut one = vec![1u8, 0x19];
+        one.extend([7; 0x17]);
+        one.extend([0, 0]);
+        assert_eq!(measured_structures(&one)[0][0x18], 0);
         let mut v = vec![0u8, 0x14];
         v.extend([0; 0x11]);
         v.push(1 << 4);

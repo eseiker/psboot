@@ -64,9 +64,10 @@ fn locks(cmdline: &str) -> bool {
     cmdline.split_whitespace().any(|a| matches!(a, "lockdown=integrity" | "lockdown=confidentiality"))
 }
 
-/// Does not return when it works. `before` runs once the kernel is loaded.
-pub fn exec(kernel: &Path, initrd: &Path, cmdline: &str, before: &dyn Fn()) -> io::Result<()> {
+/// Does not return when it works. `loaded` runs once the kernel is loaded, then `before` once the root is unmounted.
+pub fn exec(kernel: &Path, initrd: &Path, cmdline: &str, loaded: &dyn Fn(), before: &dyn Fn()) -> io::Result<()> {
     load(kernel, initrd, cmdline)?;
+    loaded();
     umount(crate::MNT_C);
     before();
     if let Ok(k) = std::env::var("PSBOOT_KEXEC") {

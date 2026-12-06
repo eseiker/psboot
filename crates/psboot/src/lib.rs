@@ -12,6 +12,7 @@ mod connection;
 mod firmware;
 #[cfg(feature = "handoff")]
 mod handoff;
+mod measure;
 #[cfg(feature = "net")]
 mod network;
 #[cfg(feature = "plugins")]
@@ -762,7 +763,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
             }
             .unwrap_or_else(|e| fail(e));
             let (initrd, own) = match bls::uki_file(e) {
-                Some(u) => stub_extras(&u, initrd, own),
+                Some(u) => stub_extras(&u, e.profile, initrd, own),
                 None => (initrd, own),
             };
             let (options, extra) = arguments(&o, &args, &dev, own);
@@ -792,10 +793,12 @@ fn uki_url(mut e: bls::Entry) -> Result<bls::Entry, String> {
 
 /// What systemd-stub adds to the UKI `uki` ([`psboot_core::extras`]): the initrd with the credentials and
 /// extensions beside it, and the command line with the SMBIOS one at its end.
-fn stub_extras(uki: &Path, initrd: PathBuf, mut options: Vec<String>) -> (PathBuf, Vec<String>) {
+fn stub_extras(uki: &Path, profile: u32, initrd: PathBuf, mut options: Vec<String>) -> (PathBuf, Vec<String>) {
     use psboot_core::extras;
     options.extend(extras::smbios_cmdline().iter().flat_map(|x| x.split_whitespace().map(String::from)));
-    let more = extras::initrd(uki);
+    let sets = extras::initrd(uki);
+    let more: Vec<u8> = sets.iter().flat_map(|(_, b)| b.iter().copied()).collect();
+    measure::uki(uki, profile, sets);
     if more.is_empty() {
         return (initrd, options);
     }
@@ -843,7 +846,8 @@ pub fn launch(mut b: Boot) -> ! {
 
 /// Kexecs `b` as these files, which a plugin may have made of its own.
 pub fn kexec(b: &Boot, kernel: &Path, initrd: &Path, cmdline: &str) -> ! {
-    let err = kexec::exec(kernel, initrd, cmdline, &stop).unwrap_err();
+    let measured = || measure::boot(kernel, initrd, cmdline);
+    let err = kexec::exec(kernel, initrd, cmdline, &measured, &stop).unwrap_err();
     let unsigned = matches!(
         err.raw_os_error(),
         Some(libc::EPERM | libc::EKEYREJECTED | libc::ENOKEY | libc::EBADMSG | libc::ENODATA)

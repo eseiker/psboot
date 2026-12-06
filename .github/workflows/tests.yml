@@ -109,7 +109,7 @@ jobs:
         run: |
           sh .github/apt.sh install qemu-system-x86 busybox-static e2fsprogs btrfs-progs zstd kmod xorriso cpio systemd-ukify \
             systemd-boot-efi dosfstools mtools ovmf syslinux syslinux-common cryptsetup-bin lvm2 sbsigntool python3-virt-firmware \
-            shim-signed wimtools efitools
+            shim-signed wimtools swtpm efitools
           image="$(apt-cache depends linux-image-generic | awk '/Depends: linux-image-[0-9]/ {print $2}')"
           mkdir -p work/debs work/kernel && cd work/debs
           sh ../../.github/apt.sh download "$image" "${image/image/modules}"

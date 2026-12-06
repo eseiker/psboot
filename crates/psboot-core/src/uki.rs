@@ -8,6 +8,8 @@ struct Section {
     name: String,
     at: u64,
     len: u64,
+    /// Its size in memory, zeros after `len`.
+    virt: u64,
 }
 
 fn u16_at(b: &[u8], i: usize) -> u16 {
@@ -47,7 +49,7 @@ fn sections(f: &mut (impl Read + Seek)) -> io::Result<Vec<Section>> {
             // The data is padded to the file alignment; the virtual size is what counts.
             let (virt, raw) = (u32_at(s, 8), u32_at(s, 16));
             let len = if virt == 0 { raw } else { virt.min(raw) };
-            Section { name, at: u32_at(s, 20) as u64, len: len as u64 }
+            Section { name, at: u32_at(s, 20) as u64, len: len as u64, virt: if virt == 0 { raw } else { virt } as u64 }
         })
         .collect())
 }
@@ -118,6 +120,29 @@ pub fn info_at(f: &mut (impl Read + Seek), n: u32) -> io::Result<Info> {
 /// An os-release value, unquoted.
 pub fn osrel<'a>(osrel: &'a str, key: &str) -> Option<&'a str> {
     osrel.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).map(|v| v.trim().trim_matches(['"', '\'']))
+}
+
+/// The sections systemd-stub measures into PCR 11, in its order: its unified sections but .pcrsig, and
+/// .dtbauto, which psboot does not choose.
+const MEASURED: [&str; 13] = [
+    ".linux", ".osrel", ".cmdline", ".initrd", ".ucode", ".splash", ".dtb", ".uname", ".sbat", ".pcrpkey", ".profile",
+    ".hwids", ".efifw",
+];
+
+/// What systemd-stub measures of profile `n`, to `each`: each section's name and its data as it has it in memory.
+pub fn measured(
+    f: &mut (impl Read + Seek),
+    n: u32,
+    mut each: impl FnMut(&str, &mut dyn Read) -> io::Result<()>,
+) -> io::Result<()> {
+    let all = sections(f)?;
+    let s = profile(&all, n)?;
+    for name in MEASURED {
+        let Some(x) = find(&s, name) else { continue };
+        f.seek(SeekFrom::Start(x.at))?;
+        each(name, &mut f.by_ref().take(x.len).chain(io::repeat(0).take(x.virt.saturating_sub(x.len))))?;
+    }
+    Ok(())
 }
 
 /// The kernel and initrd as files in `dir`. A UKI without an initrd gets an
