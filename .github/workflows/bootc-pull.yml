@@ -35,4 +35,5 @@ jobs:
       - name: Pulled onto a disk, then psboot boots it to a login prompt
         env:
           IMAGE: ${{ matrix.image }}
+          REGISTRY_PROXY: ${{ vars.REGISTRY_PROXY }}
         run: node web/login.mjs target/aarch64-unknown-linux-musl/release/psboot "$IMAGE" 50

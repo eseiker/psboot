@@ -4,6 +4,9 @@ import { pull, relabel } from "./container.mjs";
 import { boot, within } from "./host.mjs";
 
 const $ = (id) => document.getElementById(id);
+// build.sh's: the registry proxy and the source's URL.
+const config = await fetch("config.json").then((r) => r.json());
+$("source").href = config.source;
 const screen = $("screen");
 const ctx = screen.getContext("2d");
 const term = new globalThis.Terminal({ cols: 120, rows: 30, convertEol: false, fontSize: 13 });
@@ -95,7 +98,7 @@ const disksFor = async (cmdline) =>
 
 // Container images pulled before (their disks are kept in IndexedDB), and
 // the registry proxy (registry-proxy/; ?proxy= for another).
-const PROXY = new URLSearchParams(location.search).get("proxy") ?? "https://psboot-registry.eseiker.workers.dev";
+const PROXY = new URLSearchParams(location.search).get("proxy") ?? config.proxy;
 const KEY = "psboot.images";
 const saved = () => {
   try {

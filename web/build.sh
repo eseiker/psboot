@@ -4,12 +4,15 @@
 # distros (from its release), and the sample disks in samples.json: Alpine
 # for arm64 with its own kernel (alpine-arm64.sh). Run `npm ci` in web/ first.
 # Usage: web/build.sh <psboot for aarch64, static> <out>
+#   REGISTRY_PROXY=<registry-proxy/'s URL>, GITHUB_REPOSITORY=<owner/repo> for the Source link
 #   (needs sfdisk, mkfs.ext4, curl, node, cargo, podman with arm64 emulation)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PSBOOT="$(realpath "$1")"
 OUT="$(realpath -m "$2")"
+REGISTRY_PROXY="${REGISTRY_PROXY:-https://psboot-registry.eseiker.workers.dev}"
+GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-eseiker/psboot}"
 UNKERNEL="$HERE/node_modules/unkernel"
 VERSION="$(node -p "require('$UNKERNEL/package.json').version")"
 W="$(mktemp -d)"
@@ -19,6 +22,8 @@ mkdir -p "$OUT/unkernel" "$OUT/samples" "$OUT/xterm" "$OUT/fzstd"
 cp "$HERE"/node_modules/@xterm/xterm/{lib/xterm.js,css/xterm.css} "$OUT/xterm/"
 cp "$HERE"/node_modules/fzstd/esm/index.mjs "$OUT/fzstd/"
 cp "$HERE"/{index.html,page.mjs,host.mjs,container.mjs} "$OUT/"
+node -e 'process.stdout.write(JSON.stringify({ proxy: process.argv[1], source: process.argv[2] }) + "\n")' \
+    "$REGISTRY_PROXY" "${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY" > "$OUT/config.json"
 cp "$UNKERNEL"/dist/*.mjs "$UNKERNEL"/dist/*.wasm "$OUT/unkernel/"
 cp -r "$UNKERNEL/dist/_chunks" "$OUT/unkernel/"
 rm -f "$OUT"/unkernel/{,_chunks/}*.d.mts

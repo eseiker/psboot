@@ -4,6 +4,7 @@
 // first, through the registry proxy (registry-proxy/), as the page does,
 // and says where the boot's time went.
 // Usage: node login.mjs <psboot for aarch64, static> <disk.img | image> <minutes> [proxy]
+//   (the proxy: REGISTRY_PROXY by default)
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, truncateSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,7 +14,7 @@ import { bundledBoot, createImageFromKwsparse, openDisk } from "unkernel/node";
 import { pull, relabel } from "./container.mjs";
 import { boot } from "./host.mjs";
 
-const [psboot, what, minutes, proxy = "https://psboot-registry.eseiker.workers.dev"] = process.argv.slice(2);
+const [psboot, what, minutes, proxy = process.env.REGISTRY_PROXY] = process.argv.slice(2);
 const here = fileURLToPath(new URL(".", import.meta.url));
 const kernel = await WebAssembly.compile(readFileSync(new URL(import.meta.resolve("unkernel/unkernel.wasm"))));
 const cpio = (files) =>
@@ -30,6 +31,7 @@ const timer = setTimeout(() => {
 let disk;
 if (existsSync(what)) disk = await openDisk(what, { readOnly: false });
 else {
+  if (!proxy) throw new Error("no registry proxy: give one, or REGISTRY_PROXY");
   // The proxy answers pages: a browser would send the Origin.
   const fetch0 = globalThis.fetch;
   globalThis.fetch = (u, o = {}) => fetch0(u, { ...o, headers: { ...o.headers, origin: "http://localhost" } });
