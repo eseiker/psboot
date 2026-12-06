@@ -5,7 +5,8 @@
 # Linux Image that runs on the DeviceTree its firmware gives and boots the initrd.
 # UBOOT=<U-Boot tree> uses that tree as it is; else U-Boot at u-boot.rev,
 # with u-boot.patch, is fetched into a temporary directory. SHIM=<crate> builds a
-# machine's own final crate in place of pc/. Needs Rust's x86_64-unknown-none target.
+# machine's own final crate in place of pc/, and adds its u-boot.config, if any, to
+# U-Boot's options. Needs Rust's x86_64-unknown-none target.
 set -eu
 out=$(realpath "$1")
 cfg=psboot cross=
@@ -23,6 +24,7 @@ if [ -z "${UBOOT:-}" ]; then
   git -C "$UBOOT" checkout -q FETCH_HEAD
   git -C "$UBOOT" apply "$here/u-boot.patch"
   cp "$here/${cfg}_defconfig" "$UBOOT/configs/"
+  [ ! -f "${SHIM:-}/u-boot.config" ] || cat "$SHIM/u-boot.config" >> "$UBOOT/configs/${cfg}_defconfig"
   make -s -C "$UBOOT" ${cross:+CROSS_COMPILE=$cross} "${cfg}_defconfig"
   make -s -C "$UBOOT" ${cross:+CROSS_COMPILE=$cross} -j"$(nproc)" u-boot.bin
 fi
