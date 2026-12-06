@@ -58,7 +58,7 @@ impl Json {
         }
     }
 
-    /// The object under `k`: its keys in order, each with its value.
+    /// The object under `k`: its keys sorted, not as written, each with its value (the last, for a key twice).
     pub fn obj(&self, k: &str) -> Option<&BTreeMap<String, Json>> {
         match self.get(k)? {
             Json::Obj(m) => Some(m),
