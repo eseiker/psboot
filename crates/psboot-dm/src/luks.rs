@@ -428,7 +428,7 @@ pub fn with_keys(initrd: &Path, dev: &Path) -> io::Result<PathBuf> {
     let len = fs::metadata(initrd)?.len();
     let mut more = vec![0; (len.next_multiple_of(4) - len) as usize];
     let files = names.iter().zip(&keys).map(|(n, k)| Entry::new(n, cpio::FILE | 0o400, &k.pass));
-    more.extend(cpio::write(dirs.into_iter().chain(files)));
+    more.extend(cpio::write(dirs.into_iter().chain(files))?);
     let out = PathBuf::from("/tmp/psboot-initrd");
     fs::create_dir_all("/tmp")?;
     cpio::append_to(initrd, &more, &out)?;

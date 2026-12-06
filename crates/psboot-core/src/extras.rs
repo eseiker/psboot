@@ -50,7 +50,8 @@ pub fn initrd(uki: &Path) -> Vec<(u32, Vec<u8>)> {
         let head = [cpio::Entry::new(".extra", DIR | 0o555, &[]), cpio::Entry::new(t.dir, DIR | t.dir_mode, &[])];
         let names: Vec<_> = found.iter().map(|(name, _)| format!("{}/{name}", t.dir)).collect();
         let files = found.iter().zip(&names).map(|((_, d), n)| cpio::Entry::new(n, FILE | t.mode, d));
-        v.push((t.pcr, cpio::write(head.into_iter().chain(files))));
+        let Ok(b) = cpio::write(head.into_iter().chain(files)) else { continue };
+        v.push((t.pcr, b));
     }
     v
 }
@@ -62,7 +63,8 @@ fn extra_dir(uki: &Path) -> PathBuf {
 }
 
 /// The files of `dir` named `*<suffix>` but not `*<not>`, by name, with their bytes. Not through a link: the
-/// UKI's path has none ([`crate::rooted::real`]), so one in `dir`'s may lead out of its root.
+/// UKI's path has none ([`crate::rooted::real`]), so one in `dir`'s may lead out of its root. One too big
+/// for memory, or of 4 GiB or more (newc cannot hold it), is left out.
 fn picked(dir: &Path, suffix: &str, not: Option<&str>) -> Vec<(String, Vec<u8>)> {
     if dir.canonicalize().ok().as_deref() != Some(dir) {
         return vec![];
@@ -75,7 +77,7 @@ fn picked(dir: &Path, suffix: &str, not: Option<&str>) -> Vec<(String, Vec<u8>)>
             let lower = n.to_ascii_lowercase();
             lower.ends_with(suffix) && not.is_none_or(|x| !lower.ends_with(x)) && p.is_file()
         })
-        .filter_map(|(n, p)| Some((n, crate::read_file(&p, crate::room()).ok()?)))
+        .filter_map(|(n, p)| Some((n, crate::read_file(&p, crate::room().min(u32::MAX.into())).ok()?)))
         .collect();
     v.sort();
     v

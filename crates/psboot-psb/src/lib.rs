@@ -182,10 +182,11 @@ mod tests {
             Entry::new("etc/psboot/features", D | 0o755, &[]),
             Entry::new("etc/psboot/features/net", FILE | 0o644, b"af_packet # always\n"),
             Entry::new("lib/modules/6.1.0/kernel/r8169.ko", FILE | 0o644, ko),
-        ]);
+        ])
+        .unwrap();
         let z = ruzstd::encoding::compress_to_vec(&net[..], ruzstd::encoding::CompressionLevel::Fastest);
         fs::write(top.join("10-net.psb"), z).unwrap();
-        let old = cpio::write([Entry::new("lib/modules/5.0.0/kernel/x.ko", FILE | 0o644, ko)]);
+        let old = cpio::write([Entry::new("lib/modules/5.0.0/kernel/x.ko", FILE | 0o644, ko)]).unwrap();
         fs::write(top.join("20-old.psb"), old).unwrap();
         fs::write(top.join("README"), "not a plugin").unwrap();
         fs::write(top.join("30-junk.psb"), "not one either").unwrap();

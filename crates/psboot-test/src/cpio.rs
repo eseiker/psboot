@@ -31,5 +31,6 @@ pub fn run() -> Result {
         };
         entries.push(e);
     }
-    std::io::stdout().write_all(&write(entries)).map_err(|e| e.to_string())
+    let c = write(entries).map_err(|e| e.to_string())?;
+    std::io::stdout().write_all(&c).map_err(|e| e.to_string())
 }

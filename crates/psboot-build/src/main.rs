@@ -440,7 +440,7 @@ fn mode_of(p: &Path) -> u32 {
 
 /// `list` as a cpio archive, zstd, at `to`.
 fn pack(list: &Files, to: &Path) -> Result {
-    let c = cpio::write(list.iter().map(|(n, m, b)| Entry::new(n, *m, b)));
+    let c = cpio::write(list.iter().map(|(n, m, b)| Entry::new(n, *m, b))).map_err(|e| e.to_string())?;
     let mut z = Command::new("zstd")
         .args(["-q", "-19", "-T0", "-c"])
         .stdin(Stdio::piped())

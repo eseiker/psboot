@@ -32,24 +32,19 @@ fn pad(b: &mut Vec<u8>) {
     b.resize(b.len().next_multiple_of(4), 0);
 }
 
-/// The entries, then the trailer.
-///
-/// Panics on an entry of 4 GiB or more, which newc cannot hold; [`try_write`] returns an error instead.
-pub fn write<'a>(entries: impl IntoIterator<Item = Entry<'a>>) -> Vec<u8> {
-    try_write(entries).expect("cpio: an entry of 4 GiB")
-}
-
 /// A size as newc has it: 32 bits.
-fn size(n: usize) -> io::Result<u32> {
-    u32::try_from(n).map_err(|_| bad("an entry of 4 GiB or more"))
+fn size(n: usize, what: &str) -> io::Result<u32> {
+    u32::try_from(n).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("cpio: {what} of 4 GiB or more")))
 }
 
-/// [`write`], an error for an entry of 4 GiB or more: newc's sizes are 32 bits.
-pub fn try_write<'a>(entries: impl IntoIterator<Item = Entry<'a>>) -> io::Result<Vec<u8>> {
+/// The entries, then the trailer; an error (InvalidInput) for an entry or a name of 4 GiB or more, which newc's
+/// 32-bit sizes cannot hold.
+pub fn write<'a>(entries: impl IntoIterator<Item = Entry<'a>>) -> io::Result<Vec<u8>> {
     let mut b = vec![];
     for (ino, e) in (1..).zip(entries.into_iter().chain([Entry::new("TRAILER!!!", 0, &[])])) {
         let name = e.name.trim_start_matches('/');
-        let f = [ino, e.mode, 0, 0, 1, 0, size(e.data.len())?, 0, 0, e.rdev.0, e.rdev.1, size(name.len() + 1)?, 0];
+        let (len, namesize) = (size(e.data.len(), "an entry")?, size(name.len() + 1, "a name")?);
+        let f = [ino, e.mode, 0, 0, 1, 0, len, 0, 0, e.rdev.0, e.rdev.1, namesize, 0];
         b.extend(b"070701");
         for x in f {
             let _ = write!(b, "{x:08x}");
@@ -168,13 +163,14 @@ mod tests {
 
     #[test]
     fn no_entry_of_4_gib() {
-        assert_eq!(size(u32::MAX as usize).unwrap(), u32::MAX);
-        assert!(size(1 << 32).is_err());
+        assert_eq!(size(u32::MAX as usize, "an entry").unwrap(), u32::MAX);
+        let e = size(1 << 32, "an entry").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
     fn round_trip() {
-        let c = write([Entry::new("/a", FILE | 0o400, b"xy"), Entry::new("d", DIR | 0o755, &[])]);
+        let c = write([Entry::new("/a", FILE | 0o400, b"xy"), Entry::new("d", DIR | 0o755, &[])]).unwrap();
         assert!(c.starts_with(
             b"070701\
             00000001000081000000000000000000000000010000000000000002"
@@ -182,7 +178,7 @@ mod tests {
         assert_eq!(c.len() % 4, 0);
         let mut two = c.clone();
         two.extend([0; 8]);
-        two.extend(write([Entry::new("l", LINK | 0o777, b"a")]));
+        two.extend(write([Entry::new("l", LINK | 0o777, b"a")]).unwrap());
         let e = read(&two).unwrap();
         let got: Vec<_> = e.iter().map(|e| (e.name, e.mode, e.data)).collect();
         assert_eq!(got, [("a", FILE | 0o400, &b"xy"[..]), ("d", DIR | 0o755, b""), ("l", LINK | 0o777, b"a")]);
@@ -193,10 +189,10 @@ mod tests {
     #[test]
     fn stays_under_root() {
         let dir = std::env::temp_dir().join(format!("psboot-cpio-{}", std::process::id()));
-        let c = write([Entry::new("x/y", FILE | 0o644, b"1"), Entry::new("z", LINK | 0o777, b"x/y")]);
+        let c = write([Entry::new("x/y", FILE | 0o644, b"1"), Entry::new("z", LINK | 0o777, b"x/y")]).unwrap();
         unpack(&read(&c).unwrap(), &dir).unwrap();
         assert_eq!(fs::read(dir.join("z")).unwrap(), b"1");
-        let evil = write([Entry::new("../evil", FILE | 0o644, b"1")]);
+        let evil = write([Entry::new("../evil", FILE | 0o644, b"1")]).unwrap();
         assert!(unpack(&read(&evil).unwrap(), &dir).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -210,12 +206,12 @@ mod tests {
         let out_s = out.to_str().unwrap();
         // The root's own links are followed: a merged /usr.
         symlink("usr/lib", root.join("lib")).unwrap();
-        unpack(&read(&write([Entry::new("lib/m.ko", FILE | 0o644, b"m")])).unwrap(), &root).unwrap();
+        unpack(&read(&write([Entry::new("lib/m.ko", FILE | 0o644, b"m")]).unwrap()).unwrap(), &root).unwrap();
         assert_eq!(fs::read(root.join("usr/lib/m.ko")).unwrap(), b"m");
         for evil in [
-            write([Entry::new("a", LINK | 0o777, out_s.as_bytes()), Entry::new("a/f", FILE | 0o644, b"1")]),
-            write([Entry::new("b", LINK | 0o777, out_s.as_bytes()), Entry::new("b/d", DIR | 0o755, &[])]),
-            write([Entry::new("c", LINK | 0o777, b"../out/f"), Entry::new("c", FILE | 0o644, b"1")]),
+            write([Entry::new("a", LINK | 0o777, out_s.as_bytes()), Entry::new("a/f", FILE | 0o644, b"1")]).unwrap(),
+            write([Entry::new("b", LINK | 0o777, out_s.as_bytes()), Entry::new("b/d", DIR | 0o755, &[])]).unwrap(),
+            write([Entry::new("c", LINK | 0o777, b"../out/f"), Entry::new("c", FILE | 0o644, b"1")]).unwrap(),
         ] {
             assert!(unpack(&read(&evil).unwrap(), &root).is_err());
         }
