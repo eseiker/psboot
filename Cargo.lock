@@ -575,6 +575,7 @@ dependencies = [
  "psboot-psb",
  "psboot-sig",
  "psboot-ui",
+ "sha2",
 ]
 
 [[package]]

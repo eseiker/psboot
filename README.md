@@ -83,6 +83,8 @@ code (`crates/psboot-plugin`); under Secure Boot programs and code only when sig
 
 Network entries are trusted when they come from an `https://` server named by `psboot.url=` or typed in the menu,
 through `psboot.handoff=`, or as a UKI under Secure Boot. Others get a warning badge and boot after a confirmation.
+A list's line `sha256 <file> <hex>` pins a file its entries name (kernel, initrd, UKI, or an entry file): psboot
+refuses a download that differs. Pins come with the list, so they leave its entries' trust as it is.
 
 Pairings and Wi-Fi networks come only from `/psboot/connection.json` in its initramfs (put there by a loader) or
 `connection.json` in its directory; Wi-Fi PSKs and Bluetooth link keys in that file are plain text on the ESP:

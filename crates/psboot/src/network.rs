@@ -6,6 +6,7 @@ use psboot_core::cpio;
 use psboot_core::disk;
 use psboot_core::icon::Look;
 use psboot_net::{self as net, http, tftp};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, channel};
@@ -27,16 +28,24 @@ const CABLE: Duration = Duration::from_secs(3);
 /// A list of entries.
 const LIST_MAX: usize = 1 << 20;
 
+/// The files a list pins (`sha256 <file> <hex>`), by their paths below it. They come with the list, so they make
+/// no entry more trusted: whoever can change its files can change its pins.
+type Pins = BTreeMap<PathBuf, [u8; 32]>;
+
+/// Where a list came from, the URL its files are relative to and its pins; or why there is none.
+type Fetched = Result<(String, String, Pins), String>;
+
 struct State {
     url: Option<String>,
     /// psboot.url= or psboot.root=net names it, or a Wi-Fi network was picked: the roots wait for it.
     asked: bool,
-    /// Where the entries came from and the URL their files are relative to, once fetched, or why not.
-    done: Option<Receiver<Result<(String, String), String>>>,
+    /// The entries, once fetched.
+    done: Option<Receiver<Fetched>>,
     started: bool,
     base: Option<String>,
-    /// The address typed in the menu, and whether all of what it boots is fetched (a unified kernel image).
-    typed: Option<(String, bool)>,
+    pins: Pins,
+    /// The address typed in the menu, whether all of what it boots is fetched (a unified kernel image), its pins.
+    typed: Option<(String, bool, Pins)>,
 }
 
 /// Where a root's entries came from.
@@ -47,12 +56,15 @@ struct Source {
     named: bool,
     /// Nothing more to fetch.
     whole: bool,
+    pins: Pins,
 }
 
 pub struct Network(Mutex<State>);
 
-pub static NET: Network =
-    Network(Mutex::new(State { url: None, asked: false, done: None, started: false, base: None, typed: None }));
+const NET_STATE: State =
+    State { url: None, asked: false, done: None, started: false, base: None, pins: BTreeMap::new(), typed: None };
+
+pub static NET: Network = Network(Mutex::new(NET_STATE));
 
 #[cfg_attr(not(feature = "wifi"), allow(dead_code))]
 impl Network {
@@ -81,10 +93,10 @@ impl Network {
     fn source(&self, root: &Path) -> Option<Source> {
         let s = self.0.lock().unwrap();
         if root == Path::new(TYPED) {
-            return s.typed.clone().map(|(base, whole)| Source { base, named: true, whole });
+            return s.typed.clone().map(|(base, whole, pins)| Source { base, named: true, whole, pins });
         }
         let base = s.base.clone().filter(|_| root == Path::new(DIR))?;
-        Some(Source { base, named: s.url.is_some(), whole: false })
+        Some(Source { base, named: s.url.is_some(), whole: false, pins: s.pins.clone() })
     }
 
     /// Asks for an address and fetches what is there: the root it makes, or what a plugin makes of one that is
@@ -108,9 +120,9 @@ impl Network {
         let got = typed(text);
         drop(busy);
         match got {
-            Ok(whole) => {
+            Ok((whole, pins)) => {
                 log!("network: entries from {text}");
-                self.0.lock().unwrap().typed = Some((text.into(), whole));
+                self.0.lock().unwrap().typed = Some((text.into(), whole, pins));
                 let look = Look::system("network", "Network", ui::accent::NETWORK);
                 Picked::Roots(disk::dir_root(Path::new(TYPED), origin(text), &look).into_iter().collect())
             }
@@ -126,9 +138,11 @@ impl Network {
     fn fetched(&self, wait: Duration) -> Vec<Root> {
         let Some(rx) = self.0.lock().unwrap().done.take() else { return vec![] };
         match rx.recv_timeout(wait) {
-            Ok(Ok((from, base))) => {
+            Ok(Ok((from, base, pins))) => {
                 log!("network: entries from {from}");
-                self.0.lock().unwrap().base = Some(base);
+                let mut s = self.0.lock().unwrap();
+                (s.base, s.pins) = (Some(base), pins);
+                drop(s);
                 let look = Look::system("network", "Network", ui::accent::NETWORK);
                 disk::dir_root(Path::new(DIR), "Network", &look)
                     .map(|r| Root { spec: "net".into(), ..r })
@@ -168,11 +182,65 @@ fn local<'a>(dir: &Path, f: &'a str) -> Result<(&'a str, PathBuf), String> {
     Ok((f, to))
 }
 
-/// The entry files a list names, into `dir`.
-fn listed(url: &str, list: &str, dir: &Path) -> Result<(), String> {
-    for f in list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+/// The entry files a list names, into `dir`; the files it pins.
+fn listed(url: &str, list: &str, dir: &Path) -> Result<Pins, String> {
+    let (files, pins) = parse(list, dir)?;
+    for f in files {
         let (f, to) = local(dir, f)?;
         file(&http::join(url, f), &to)?;
+        pinned(&pins, dir, f, &to)?;
+    }
+    Ok(pins)
+}
+
+/// A list's entry files and pins, for files below `dir`.
+fn parse<'a>(list: &'a str, dir: &Path) -> Result<(Vec<&'a str>, Pins), String> {
+    let mut pins = Pins::new();
+    let mut files = vec![];
+    for l in list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let Some(pin) = l.strip_prefix("sha256 ") else {
+            files.push(l);
+            continue;
+        };
+        let bad = || format!("{l}: not sha256 <file> <64 hex digits>");
+        let [f, hex] = pin.split_whitespace().collect::<Vec<_>>()[..] else { return Err(bad()) };
+        let (_, to) = local(dir, f)?;
+        pins.insert(below(dir, &to), sha256_hex(hex).ok_or_else(bad)?);
+    }
+    Ok((files, pins))
+}
+
+fn below(dir: &Path, to: &Path) -> PathBuf {
+    to.strip_prefix(dir).unwrap_or(to).into()
+}
+
+fn sha256_hex(h: &str) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    if h.len() != 64 || !h.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    for (o, i) in out.iter_mut().zip((0..64).step_by(2)) {
+        *o = u8::from_str_radix(&h[i..i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Whether the file `f`, fetched to `to` below `dir`, is what `pins` say if they name it; one that is not goes.
+fn pinned(pins: &Pins, dir: &Path, f: &str, to: &Path) -> Result<(), String> {
+    let Some(want) = pins.get(&below(dir, to)) else { return Ok(()) };
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    let mut r = std::fs::File::open(to).map_err(|e| format!("{f}: {e}"))?;
+    let mut b = vec![0u8; 1 << 16];
+    loop {
+        match std::io::Read::read(&mut r, &mut b).map_err(|e| format!("{f}: {e}"))? {
+            0 => break,
+            n => h.update(&b[..n]),
+        }
+    }
+    if h.finalize()[..] != want[..] {
+        let _ = std::fs::remove_file(to);
+        return Err(format!("{f}: not what the list pins (sha256)"));
     }
     Ok(())
 }
@@ -186,38 +254,38 @@ fn uki_name(url: &str) -> String {
 }
 
 /// What is at a URL typed in the menu, into TYPED in place of what was there: a unified kernel image is its one
-/// entry (true), else it is a list of entries as psboot.url= names one.
-fn typed(url: &str) -> Result<bool, String> {
+/// entry (true), else it is a list of entries as psboot.url= names one (with its pins).
+fn typed(url: &str) -> Result<(bool, Pins), String> {
     let new = Path::new(scratch::NET_TYPING);
     let _ = std::fs::remove_dir_all(new);
     let to = new.join("EFI/Linux").join(uki_name(url));
     file(url, &to)?;
     let whole = psboot_core::uki::info(&to).is_ok();
+    let mut pins = Pins::new();
     if !whole {
         let neither = || format!("{url}: neither a unified kernel image nor a list of entries");
         let list = std::fs::read(&to).ok().filter(|t| t.len() <= LIST_MAX).and_then(|t| String::from_utf8(t).ok());
         let _ = std::fs::remove_dir_all(new);
-        listed(url, &list.ok_or_else(neither)?, new)?;
+        pins = listed(url, &list.ok_or_else(neither)?, new)?;
         if !crate::bls::Root(new).found() {
             return Err(format!("{url}: no entries in its list"));
         }
     }
     let _ = std::fs::remove_dir_all(TYPED);
     std::fs::rename(new, TYPED).map_err(|e| e.to_string())?;
-    Ok(whole)
+    Ok((whole, pins))
 }
 
-/// Brings the network up and fetches the entries into DIR: where they came from, and the URL their files are
-/// relative to.
-fn entries(url: Option<String>) -> Result<(String, String), String> {
+/// Brings the network up and fetches the entries into DIR.
+fn entries(url: Option<String>) -> Fetched {
     let (i, lease) = net::up(ASKED).ok_or("no network")?;
     let Some(url) = url.or(lease.bootfile.clone().filter(|b| b.contains("://"))) else { return pxe(&i, &lease) };
-    listed(&url, &text(&url)?, Path::new(DIR))?;
-    Ok((url.clone(), url))
+    let pins = listed(&url, &text(&url)?, Path::new(DIR))?;
+    Ok((url.clone(), url, pins))
 }
 
 /// PXELINUX's configuration from the boot server, in the boot file's directory, as PXELINUX looks for it.
-fn pxe(i: &str, l: &net::Lease) -> Result<(String, String), String> {
+fn pxe(i: &str, l: &net::Lease) -> Fetched {
     let (Some(server), Some(boot)) = (&l.next, &l.bootfile) else {
         return Err("no psboot.url and no boot file".into());
     };
@@ -266,7 +334,7 @@ fn pxe(i: &str, l: &net::Lease) -> Result<(String, String), String> {
     if n == 0 {
         return Err(format!("{url}: no Linux entries"));
     }
-    Ok((url, root))
+    Ok((url, root, Pins::new()))
 }
 
 /// `url` into the file `to`, in memory: by HTTP, else by a plugin.
@@ -441,6 +509,7 @@ impl Plugin for Network {
             let (f, to) = local(root, f)?;
             log!("network: {f}");
             file(&http::join(&from.base, f), &to)?;
+            pinned(&from.pins, root, f, &to)?;
         }
         Ok(())
     }
@@ -520,18 +589,18 @@ mod tests {
         assert!(doubt("http://10.0.2.2:8088/list", true, false, false).unwrap().contains("from http://10.0.2.2:8088:"));
         assert!(doubt("tftp://10.0.2.2/", false, true, false).is_some());
         assert!(doubt("tftp://10.0.2.2/", false, false, true).unwrap().ends_with("not its initrd or arguments."));
-        let state = State { url: None, asked: false, done: None, started: true, base: None, typed: None };
+        let state = State { started: true, ..NET_STATE };
         let n = Network(Mutex::new(state));
         let root = |dev: &str| Root { dev: dev.into(), spec: String::new(), name: String::new(), entries: vec![] };
         assert!(!n.behind(&root("/dev/vda1")) && n.untrusted(&root("/dev/vda1"), 0).is_none());
         n.0.lock().unwrap().base = Some("tftp://10.0.2.2/".into());
         assert!(n.behind(&root(DIR)) && n.untrusted(&root(DIR), 0).is_some());
         // An address typed in the menu is named as psboot.url= names one; one fetched whole has no more to fetch.
-        n.0.lock().unwrap().typed = Some(("https://boot.example/a.efi".into(), true));
+        n.0.lock().unwrap().typed = Some(("https://boot.example/a.efi".into(), true, Pins::new()));
         assert!(n.behind(&root(TYPED)) && n.untrusted(&root(TYPED), 0).is_none());
         assert_eq!(n.fetch(Path::new(TYPED), &["../a".into()]), Ok(()));
         assert!(n.fetch(Path::new(DIR), &["../a".into()]).is_err());
-        n.0.lock().unwrap().typed = Some(("http://10.0.2.2/list".into(), false));
+        n.0.lock().unwrap().typed = Some(("http://10.0.2.2/list".into(), false, Pins::new()));
         assert!(n.untrusted(&root(TYPED), 0).unwrap().contains("from http://10.0.2.2:"));
         assert_eq!(n.items(Place::Network).len(), 1);
         assert_eq!(uki_name("https://boot.example/a/fedora 43.efi?x=1"), "fedora43.efi");
@@ -540,9 +609,37 @@ mod tests {
     }
 
     #[test]
+    fn pins() {
+        let dir = std::env::temp_dir().join(format!("psboot-pins-{}", std::process::id()));
+        let sum = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"; // hello
+        let list = format!("loader/entries/a.conf\n# sha256 x y\nsha256 /images/vmlinuz {sum}\n");
+        let (files, pins) = parse(&list, &dir).unwrap();
+        assert_eq!(files, ["loader/entries/a.conf"]);
+        assert_eq!(pins.keys().collect::<Vec<_>>(), [Path::new("images/vmlinuz")]);
+        for bad in [
+            "sha256 a",
+            "sha256 a 2cf2",
+            &format!("sha256 a +{}", &sum[1..]),
+            &format!("sha256 ../a {sum}"),
+            &format!("sha256 a {sum} b"),
+        ] {
+            assert!(parse(bad, &dir).is_err(), "{bad}");
+        }
+        let to = dir.join("images/vmlinuz");
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::write(&to, "hello").unwrap();
+        assert_eq!(pinned(&pins, &dir, "/images/vmlinuz", &to), Ok(()));
+        assert_eq!(pinned(&pins, &dir, "other", &dir.join("other")), Ok(()), "not pinned");
+        std::fs::write(&to, "hullo").unwrap();
+        assert!(pinned(&pins, &dir, "/images/vmlinuz", &to).unwrap_err().contains("not what the list pins"));
+        assert!(!to.exists(), "a file that is not what the list pins goes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn late_answer() {
         let (tx, rx) = channel();
-        let state = State { url: None, asked: false, done: Some(rx), started: true, base: None, typed: None };
+        let state = State { done: Some(rx), started: true, ..NET_STATE };
         let n = Network(Mutex::new(state));
         assert!(n.late().is_empty());
         assert!(n.0.lock().unwrap().done.is_some(), "still on its way");

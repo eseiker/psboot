@@ -14,7 +14,7 @@ bootc = []
 # A Bluetooth game pad in the menu.
 bt = ["dep:psboot-bt", "dep:psboot-json"]
 # Wired networking: entries from an HTTP server (psboot.url=) or by PXE.
-net = ["dep:psboot-net", "dep:psboot-bootcfg"]
+net = ["dep:psboot-net", "dep:psboot-bootcfg", "dep:sha2"]
 # Wi-Fi for that, through wpa_supplicant (build/hostap.sh) in wifi.psb.
 wifi = ["net", "dep:psboot-json"]
 # Roots in LUKS volumes and on LVM.
@@ -46,3 +46,4 @@ psboot-plugin = { workspace = true, optional = true }
 psboot-psb = { workspace = true, optional = true }
 psboot-sig.workspace = true
 libc.workspace = true
+sha2 = { version = "0.11", optional = true }
