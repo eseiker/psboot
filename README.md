@@ -125,8 +125,9 @@ cargo run -p psboot-build -- target/x86_64-unknown-linux-gnu/release/psboot work
 ```
 
 `psboot-build` without arguments prints its usage. What the initramfs and each plugin hold is a set in
-`crates/psboot-build/sets` (`SETS=<dir>` adds or replaces sets): `<name>/files/` goes in as it is, and `<name>/set`
-lists the rest:
+`crates/psboot-build/sets` (`SETS=<dir>` adds or replaces sets): `<name>/files/` goes in as it is, with its
+modes (a `files/init` in the initramfs replaces psboot's), and `<name>/set` lists the rest. `INITRD_ONLY=1` makes
+the initramfs and plugins alone, also from a tree without modules; `PLUGINS=<set>,...` names the plugins to make.
 
 ```
 dir drivers/gpu/drm/amd    # modules: a directory under kernel/ and all below it
