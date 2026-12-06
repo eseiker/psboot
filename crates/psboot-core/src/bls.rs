@@ -421,7 +421,7 @@ impl Root<'_> {
 
 /// `files` one after the other in `to`, each padded to 4 bytes, as the kernel reads concatenated cpio archives;
 /// none is an empty archive, which kexec_file_load takes for no initrd.
-fn joined(files: &[PathBuf], to: &Path) -> io::Result<PathBuf> {
+pub fn joined(files: &[PathBuf], to: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(to.parent().unwrap_or(to))?;
     let mut out = fs::File::create(to)?;
     if files.is_empty() {

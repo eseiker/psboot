@@ -348,17 +348,17 @@ fn found(a: &At, edited: Option<Files>) -> Option<Chosen> {
     }
 }
 
-/// An entry as GRUB's editor shows one, a command a line: `word` (linux, or uki for a unified kernel image)
-/// with the first of `files` and the arguments it would boot with (`now`), and initrd with the next. The files
-/// are the entry's (`bls::entry_files`), shown where they are on the root on /mnt; as the entry names them
-/// when they are yet to be fetched.
-fn entry_lines(word: &str, files: &[String], now: &str) -> Vec<String> {
+/// An entry as GRUB's editor shows one: `word` (linux, or uki) with `kernel` and the arguments it would boot
+/// with (`now`), then one initrd line naming every initrd; paths as they are on the root on /mnt.
+fn entry_lines(word: &str, kernel: Option<&String>, initrds: &[String], now: &str) -> Vec<String> {
     let path = |p: &String| match bls::mounted().resolve(p) {
         Some(f) => format!("/{}", f.strip_prefix(MNT).unwrap_or(&f).display()),
         None => format!("/{}", p.trim_start_matches('/')),
     };
-    let mut lines: Vec<String> = files.first().map(|f| format!("{word} {} {now}", path(f))).into_iter().collect();
-    lines.extend(files.iter().skip(1).map(|f| format!("initrd {}", path(f))));
+    let mut lines: Vec<String> = kernel.map(|f| format!("{word} {} {now}", path(f))).into_iter().collect();
+    if !initrds.is_empty() {
+        lines.push(format!("initrd {}", initrds.iter().map(path).collect::<Vec<_>>().join(" ")));
+    }
     lines
 }
 
@@ -381,7 +381,8 @@ fn edit(o: &Opts, args: &[String], a: &At) -> Option<Files> {
     let (c, e) = &list[at];
     let word = if e.linux.is_empty() { "uki" } else { "linux" };
     let now = crate::arguments(o, args, dev, bls::options(e)).0.join(" ");
-    let (title, mut lines) = (bls::title(c, e), entry_lines(word, &bls::entry_files(e), &now));
+    let files = bls::entry_files(e);
+    let (title, mut lines) = (bls::title(c, e), entry_lines(word, files.first(), &e.initrd, &now));
     log!("editing {title}");
     let console = console();
     let mut note = "For this boot only".to_string();

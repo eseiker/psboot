@@ -174,7 +174,7 @@ pub fn read_conf(dev: &Path) {
 
 fn conf(text: &str) -> Conf {
     let mut c = Conf::default();
-    for line in text.lines().map(|l| l.split('#').next().unwrap_or_default().trim()) {
+    for line in text.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
         match line.split_once(char::is_whitespace).map(|(k, v)| (k, v.trim())) {
             Some(("default", v)) => c.default = Some(v.into()),
             Some(("timeout", v)) => c.menu = timeout(v),

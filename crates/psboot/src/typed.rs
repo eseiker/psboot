@@ -1,7 +1,7 @@
 //! What is typed to boot, at the command line or in an entry's editor: GRUB's `linux` and `initrd`, and `uki`
 //! for a unified kernel image, their files on the root mounted on /mnt. Under Secure Boot none of it is taken.
 use crate::scratch;
-use psboot_core::{MNT, cpio, uki};
+use psboot_core::{MNT, bls, cpio, uki};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -15,7 +15,7 @@ pub(crate) struct Typed {
     /// The disk mounted on /mnt, when the files are on it; without one they are in psboot's initramfs.
     pub root: Option<PathBuf>,
     linux: Option<(PathBuf, Vec<String>)>,
-    initrd: Option<PathBuf>,
+    initrd: Vec<PathBuf>,
 }
 
 impl Typed {
@@ -38,7 +38,11 @@ impl Typed {
 
     fn take(&mut self, word: &str, rest: &str) -> Result<(), String> {
         if word == "initrd" {
-            self.initrd = Some(self.file(rest).map_err(|e| if rest.is_empty() { "initrd <file>".into() } else { e })?);
+            if rest.trim().is_empty() {
+                return Err("initrd <file>".into());
+            }
+            // As GRUB's: one command names every initrd, and replaces what an earlier one named.
+            self.initrd = rest.split_whitespace().map(|f| self.file(f)).collect::<Result<_, _>>()?;
             return Ok(());
         }
         let mut args = rest.split_whitespace();
@@ -47,7 +51,7 @@ impl Typed {
             "uki" => {
                 let (kernel, initrd) =
                     uki::split(&file, Path::new(scratch::TMP)).map_err(|e| format!("{}: {e}", file.display()))?;
-                self.initrd = Some(initrd);
+                self.initrd = vec![initrd];
                 kernel
             }
             _ => file,
@@ -62,9 +66,10 @@ impl Typed {
             return Err(REFUSED.into());
         }
         let (kernel, options) = self.linux.clone().ok_or("no linux yet")?;
-        let initrd = match &self.initrd {
-            Some(i) => i.clone(),
-            None => no_initrd()?,
+        let initrd = match &self.initrd[..] {
+            [] => no_initrd()?,
+            [one] => one.clone(),
+            all => bls::joined(all, Path::new(scratch::TYPED_INITRDS)).map_err(|e| format!("initrd: {e}"))?,
         };
         Ok((kernel, initrd, options))
     }
@@ -150,7 +155,12 @@ mod tests {
         assert!(t.command("uki", &k.display().to_string(), false).is_some_and(|r| r.is_err()));
         assert_eq!(t.command("linux", &format!("{}  root=/dev/vda1 rw ", k.display()), false), Some(Ok(())));
         assert_eq!(t.command("initrd", &i.display().to_string(), false), Some(Ok(())));
-        assert_eq!(t.files(false), Ok((k, i, vec!["root=/dev/vda1".to_string(), "rw".into()])));
+        assert_eq!(t.files(false), Ok((k.clone(), i.clone(), vec!["root=/dev/vda1".to_string(), "rw".into()])));
+        let two = format!("{} {}", i.display(), d.join("boot/vmlinuz-2").display());
+        assert_eq!(t.command("initrd", &two, false), Some(Ok(())));
+        assert_eq!(t.initrd.len(), 2);
+        assert_eq!(t.command("initrd", &i.display().to_string(), false), Some(Ok(())));
+        assert_eq!(t.initrd, [i]);
         fs::remove_dir_all(d).unwrap();
     }
 
