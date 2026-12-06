@@ -188,9 +188,11 @@ fn strings(t: &str, key: &str) -> Vec<String> {
     body.split('"').skip(1).step_by(2).map(String::from).collect()
 }
 
-/// A cpio (newc) header and name, padded.
-fn cpio(name: &str, mode: u32, size: u64) -> Vec<u8> {
-    let f = [0, mode, 0, 0, 1, 0, size as u32, 0, 0, 0, 0, name.len() as u32 + 1, 0];
+/// A cpio (newc) header and name, padded; an error for a size newc cannot hold.
+fn cpio(name: &str, mode: u32, size: u64) -> Result<Vec<u8>, String> {
+    let too_big = |_| format!("{name}: more than one initrd file holds");
+    let (size, namesize) = (u32::try_from(size).map_err(too_big)?, u32::try_from(name.len() + 1).map_err(too_big)?);
+    let f = [0, mode, 0, 0, 1, 0, size, 0, 0, 0, 0, namesize, 0];
     let mut h = String::from("070701");
     for x in f {
         h += &format!("{x:08x}");
@@ -199,7 +201,7 @@ fn cpio(name: &str, mode: u32, size: u64) -> Vec<u8> {
     b.extend_from_slice(name.as_bytes());
     b.push(0);
     b.resize(b.len().next_multiple_of(4), 0);
-    b
+    Ok(b)
 }
 
 /// Pulls `r`, builds its initrd (with `login` for the live /init) and asks psboot to boot it: why it did not, None
@@ -250,7 +252,7 @@ fn build(
     login: &str,
 ) -> Result<Option<(String, String, String)>, String> {
     let initrd = files::tmp("initrd");
-    let head = cpio("root.squashfs", 0o100600, 0);
+    let head = cpio("root.squashfs", 0o100600, 0)?;
     let mut out = files::File(files::create(&initrd)?);
     squashfs::Out::write_at(&mut out, 0, &head)?;
     let mut w = squashfs::Writer::new(out, head.len() as u64);
@@ -287,7 +289,7 @@ fn build(
     squashfs::Out::write_at(&mut out, 54, format!("{size:08x}").as_bytes())?;
     let mut end = head.len() as u64 + size;
     let mut add = |out: &mut files::File, name: &str, mode: u32, data: &[u8]| -> Result<(), String> {
-        let mut b = cpio(name, mode, data.len() as u64);
+        let mut b = cpio(name, mode, data.len() as u64)?;
         b.extend_from_slice(data);
         b.resize(b.len().next_multiple_of(4), 0);
         squashfs::Out::write_at(out, end, &b)?;
@@ -363,10 +365,11 @@ mod tests {
 
     #[test]
     fn cpio_header() {
-        let h = cpio("init", 0o100755, 5);
+        let h = cpio("init", 0o100755, 5).unwrap();
         assert_eq!(&h[..6], b"070701");
         assert_eq!(&h[54..62], b"00000005");
         assert_eq!(h.len() % 4, 0);
+        assert!(cpio("big", 0o100644, CPIO_MAX + 1).is_err());
     }
 
     /// A layer's files labelled in the squashfs from the image's file_contexts, over the labels the layer had.
