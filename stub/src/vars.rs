@@ -139,6 +139,7 @@ const LOADER_FEATURES: u64 = 1 << 0 // LoaderConfigTimeout
     | 1 << 3 // LoaderEntryOneShot
     | 1 << 4 // boot counting
     | 1 << 5 // XBOOTLDR
+    | 1 << 6 // random seed
     | 1 << 8 // sort-key
     | 1 << 9 // @saved
     | 1 << 13 // menu-disabled
@@ -151,6 +152,7 @@ const LOADER_FEATURES: u64 = 1 << 0 // LoaderConfigTimeout
 const STUB_FEATURES: u64 = 1 << 0 // LoaderDevicePartUUID
     | 1 << 1 // credentials
     | 1 << 2 // sysexts
+    | 1 << 4 // random seed
     | 1 << 5 // .cmdline addons
     | 1 << 6 // SMBIOS command line
     | 1 << 7 // .dtb addons
