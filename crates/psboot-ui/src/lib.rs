@@ -131,6 +131,14 @@ pub fn on_power(f: fn()) {
     let _ = POWER.set(f);
 }
 
+/// Drivers' kernel lines off the console too until the menu or a failure ([`quiet`]), with
+/// psboot.quiet=1: a boot logo stays.
+pub fn hush() {
+    if psboot_core::hushed() && !QUIET.swap(true, Ordering::Relaxed) {
+        let _ = fs::write("/proc/sys/kernel/printk", "1");
+    }
+}
+
 pub fn quiet(on: bool) {
     // The console is the menu's now, or it shows what went wrong.
     psboot_core::loud();

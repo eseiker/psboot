@@ -635,6 +635,7 @@ fn menu(roots: &[Root], dev: &Path, want: &str, secs: Option<u64>, picked: Optio
 /// exiting, for the init to drop to a shell.
 pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     let _ = SETUP.set((title, plugins));
+    ui::hush();
     self::plugins().iter().filter_map(|p| p.layout()).for_each(bls::add_layout);
     ui::on_power(|| {
         log!("power button: shutting down");
