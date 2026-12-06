@@ -32,14 +32,24 @@ fn pad(b: &mut Vec<u8>) {
     b.resize(b.len().next_multiple_of(4), 0);
 }
 
-/// The entries, then the trailer. A size is 32 bits in newc: a file of 4 GiB panics, where it made an archive
-/// that says less than it holds.
+/// The entries, then the trailer.
+///
+/// Panics on an entry of 4 GiB or more, which newc cannot hold; [`try_write`] returns an error instead.
 pub fn write<'a>(entries: impl IntoIterator<Item = Entry<'a>>) -> Vec<u8> {
-    let size = |n: usize| u32::try_from(n).expect("cpio: an entry of 4 GiB");
+    try_write(entries).expect("cpio: an entry of 4 GiB")
+}
+
+/// A size as newc has it: 32 bits.
+fn size(n: usize) -> io::Result<u32> {
+    u32::try_from(n).map_err(|_| bad("an entry of 4 GiB or more"))
+}
+
+/// [`write`], an error for an entry of 4 GiB or more: newc's sizes are 32 bits.
+pub fn try_write<'a>(entries: impl IntoIterator<Item = Entry<'a>>) -> io::Result<Vec<u8>> {
     let mut b = vec![];
     for (ino, e) in (1..).zip(entries.into_iter().chain([Entry::new("TRAILER!!!", 0, &[])])) {
         let name = e.name.trim_start_matches('/');
-        let f = [ino, e.mode, 0, 0, 1, 0, size(e.data.len()), 0, 0, e.rdev.0, e.rdev.1, size(name.len() + 1), 0];
+        let f = [ino, e.mode, 0, 0, 1, 0, size(e.data.len())?, 0, 0, e.rdev.0, e.rdev.1, size(name.len() + 1)?, 0];
         b.extend(b"070701");
         for x in f {
             let _ = write!(b, "{x:08x}");
@@ -50,7 +60,7 @@ pub fn write<'a>(entries: impl IntoIterator<Item = Entry<'a>>) -> Vec<u8> {
         b.extend(e.data);
         pad(&mut b);
     }
-    b
+    Ok(b)
 }
 
 /// `initrd` with `more` after it, as `out`: copied, not read into memory. `more` begins with the zeros that put
@@ -113,11 +123,16 @@ pub fn under(root: &Path, name: &str) -> Option<PathBuf> {
 }
 
 /// Directories, files and links of `entries` under `root`; a file there
-/// already is replaced. Returns the paths written.
+/// already is replaced. Nothing is written through a link the archive made.
+/// Returns the paths written.
 pub fn unpack(entries: &[Entry], root: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut done = vec![];
+    use std::os::unix::fs::OpenOptionsExt;
+    let (mut done, mut links) = (vec![], Vec::<PathBuf>::new());
     for e in entries {
         let Some(p) = under(root, e.name) else { return Err(bad(&format!("{} leaves the root", e.name))) };
+        if links.iter().any(|l| p.starts_with(l)) {
+            return Err(bad(&format!("{} is through a link of the archive", e.name)));
+        }
         if let Some(d) = p.parent() {
             fs::create_dir_all(d)?;
         }
@@ -125,13 +140,20 @@ pub fn unpack(entries: &[Entry], root: &Path) -> io::Result<Vec<PathBuf>> {
             DIR => fs::create_dir_all(&p)?,
             FILE => {
                 let _ = fs::remove_file(&p);
-                fs::write(&p, e.data)?;
-                fs::set_permissions(&p, fs::Permissions::from_mode(e.mode & 0o7777))?;
+                let mut f = fs::File::options()
+                    .write(true)
+                    .create_new(true)
+                    .mode(e.mode & 0o7777)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&p)?;
+                f.write_all(e.data)?;
+                f.set_permissions(fs::Permissions::from_mode(e.mode & 0o7777))?;
             }
             LINK => {
                 let _ = fs::remove_file(&p);
                 let to = std::str::from_utf8(e.data).map_err(|_| bad("link not UTF-8"))?;
                 symlink(to, &p)?;
+                links.push(p.clone());
             }
             _ => continue,
         }
@@ -143,6 +165,12 @@ pub fn unpack(entries: &[Entry], root: &Path) -> io::Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_entry_of_4_gib() {
+        assert_eq!(size(u32::MAX as usize).unwrap(), u32::MAX);
+        assert!(size(1 << 32).is_err());
+    }
 
     #[test]
     fn round_trip() {
@@ -170,6 +198,28 @@ mod tests {
         assert_eq!(fs::read(dir.join("z")).unwrap(), b"1");
         let evil = write([Entry::new("../evil", FILE | 0o644, b"1")]);
         assert!(unpack(&read(&evil).unwrap(), &dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nothing_through_its_own_links() {
+        let dir = std::env::temp_dir().join(format!("psboot-cpio-links-{}", std::process::id()));
+        let (root, out) = (dir.join("root"), dir.join("out"));
+        fs::create_dir_all(root.join("usr/lib")).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        let out_s = out.to_str().unwrap();
+        // The root's own links are followed: a merged /usr.
+        symlink("usr/lib", root.join("lib")).unwrap();
+        unpack(&read(&write([Entry::new("lib/m.ko", FILE | 0o644, b"m")])).unwrap(), &root).unwrap();
+        assert_eq!(fs::read(root.join("usr/lib/m.ko")).unwrap(), b"m");
+        for evil in [
+            write([Entry::new("a", LINK | 0o777, out_s.as_bytes()), Entry::new("a/f", FILE | 0o644, b"1")]),
+            write([Entry::new("b", LINK | 0o777, out_s.as_bytes()), Entry::new("b/d", DIR | 0o755, &[])]),
+            write([Entry::new("c", LINK | 0o777, b"../out/f"), Entry::new("c", FILE | 0o644, b"1")]),
+        ] {
+            assert!(unpack(&read(&evil).unwrap(), &root).is_err());
+        }
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
         fs::remove_dir_all(dir).unwrap();
     }
 }
