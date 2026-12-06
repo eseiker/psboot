@@ -35,7 +35,7 @@ impl Bluetooth {
         (!status.is_empty())
             .then(|| format!("Bluetooth: {status}"))
             .into_iter()
-            .chain(k.1.iter().filter(|_| failed).cloned())
+            .chain(k.lines.iter().filter(|_| failed).cloned())
             .chain(bt::trace())
             .collect()
     }

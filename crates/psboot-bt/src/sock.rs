@@ -49,14 +49,38 @@ pub fn hci(channel: u16) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-/// The management interface (mgmt-api.txt).
-pub struct Mgmt(pub OwnedFd);
+/// Management commands and events (mgmt-api.txt).
+pub mod mgmt {
+    /// The index of no controller, for commands to all.
+    pub const NO_INDEX: u16 = 0xffff;
+
+    pub const READ_INDEX_LIST: u16 = 0x0003;
+    pub const READ_INFO: u16 = 0x0004;
+    pub const SET_POWERED: u16 = 0x0005;
+    pub const SET_CONNECTABLE: u16 = 0x0007;
+    pub const SET_SSP: u16 = 0x000b;
+    pub const LOAD_LINK_KEYS: u16 = 0x0012;
+    pub const SET_SECURE_CONN: u16 = 0x002d;
+    pub const SET_DEF_SYSTEM_CONFIG: u16 = 0x004b;
+
+    pub const COMMAND_COMPLETE: u16 = 0x0001;
+    pub const COMMAND_STATUS: u16 = 0x0002;
+    pub const DEVICE_CONNECTED: u16 = 0x000b;
+    pub const DEVICE_DISCONNECTED: u16 = 0x000c;
+    pub const CONNECT_FAILED: u16 = 0x000d;
+    pub const AUTH_FAILED: u16 = 0x0011;
+}
+
+/// The management interface.
+pub struct Mgmt {
+    pub fd: OwnedFd,
+}
 
 impl Mgmt {
     pub fn open() -> io::Result<Mgmt> {
         let fd = hci(HCI_CHANNEL_CONTROL)?;
         timeout(&fd, 5);
-        Ok(Mgmt(fd))
+        Ok(Mgmt { fd })
     }
 
     pub fn cmd(&self, op: u16, index: u16, params: &[u8]) -> io::Result<Vec<u8>> {
@@ -76,16 +100,16 @@ impl Mgmt {
     ) -> io::Result<(u8, Vec<u8>)> {
         let mut b = [op.to_le_bytes(), index.to_le_bytes(), (params.len() as u16).to_le_bytes()].concat();
         b.extend_from_slice(params);
-        send(&self.0, &b)?;
+        send(&self.fd, &b)?;
         let mut r = [0u8; 1024];
         loop {
-            let n = recv(&self.0, &mut r)?;
+            let n = recv(&self.fd, &mut r)?;
             let u = |i: usize| u16::from_le_bytes([r[i], r[i + 1]]);
             if n < 6 || u(2) != index {
                 continue;
             }
-            // Command Complete or Command Status for this command.
-            if n >= 9 && matches!(u(0), 1 | 2) && u(6) == op {
+
+            if n >= 9 && matches!(u(0), mgmt::COMMAND_COMPLETE | mgmt::COMMAND_STATUS) && u(6) == op {
                 return Ok((r[8], r[9..n].to_vec()));
             }
             event(u(0), &r[6..n]);

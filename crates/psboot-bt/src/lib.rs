@@ -16,7 +16,7 @@ pub use trace::trace;
 
 use hid::add;
 use sdp::sdp_server;
-use sock::{BT_SECURITY_MEDIUM, Mgmt, accept, listen, recv};
+use sock::{BT_SECURITY_MEDIUM, Mgmt, accept, listen, mgmt, recv};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
@@ -88,12 +88,12 @@ pub fn pads() -> usize {
 
 /// The adapter's address.
 fn address(m: &Mgmt, index: u16) -> Option<[u8; 6]> {
-    m.cmd(0x0004, index, &[]).ok()?.get(..6)?.try_into().ok()
+    m.cmd(mgmt::READ_INFO, index, &[]).ok()?.get(..6)?.try_into().ok()
 }
 
 fn adapter() -> io::Result<(Mgmt, u16)> {
     let m = Mgmt::open()?;
-    let l = m.cmd(0x0003, 0xffff, &[])?; // Read Index List
+    let l = m.cmd(mgmt::READ_INDEX_LIST, mgmt::NO_INDEX, &[])?;
     match l.get(..4) {
         Some([n0, n1, i0, i1]) if [*n0, *n1] != [0, 0] => Ok((m, u16::from_le_bytes([*i0, *i1]))),
         _ => Err(io::Error::other("no adapter")),
@@ -137,12 +137,12 @@ fn usb_reset(adapters: &BTreeSet<(u32, u32)>) {
 /// clean for the next kernel, and a connected pad lets go.
 pub fn stop() {
     let Ok(m) = Mgmt::open() else { return };
-    let Ok(l) = m.cmd(0x0003, 0xffff, &[]) else {
+    let Ok(l) = m.cmd(mgmt::READ_INDEX_LIST, mgmt::NO_INDEX, &[]) else {
         return;
     };
     let n = l.get(..2).map_or(0, |x| u16::from_le_bytes([x[0], x[1]])) as usize;
     for i in l.get(2..2 + 2 * n).unwrap_or_default().chunks(2) {
-        let _ = m.cmd(0x0005, u16::from_le_bytes([i[0], i[1]]), &[0]);
+        let _ = m.cmd(mgmt::SET_POWERED, u16::from_le_bytes([i[0], i[1]]), &[0]);
     }
 }
 
@@ -181,8 +181,8 @@ fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
     thread::spawn(|| sdp_server().map_err(|e| note(format!("no SDP server: {e}"))));
     let hid = Some(BT_SECURITY_MEDIUM);
     let (ctrl, intr) = (listen(PSM_CTRL, hid)?, listen(PSM_INTR, hid)?);
-    let _ = m.cmd(0x000b, index, &[1]); // SSP
-    let _ = m.cmd(0x002d, index, &[1]); // Secure Connections
+    let _ = m.cmd(mgmt::SET_SSP, index, &[1]);
+    let _ = m.cmd(mgmt::SET_SECURE_CONN, index, &[1]);
     let mut p = vec![0];
     p.extend((keys.len() as u16).to_le_bytes());
     for k in keys {
@@ -191,14 +191,14 @@ fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
         p.extend(k.val);
         p.push(0);
     }
-    m.cmd(0x0012, index, &p)?; // Load Link Keys
+    m.cmd(mgmt::LOAD_LINK_KEYS, index, &p)?;
     // A pad pages its host; BlueZ's default page scan (11.25 ms every 1.28 s)
     // may be what makes it take seconds. A boot loader can scan all the time.
-    if let Err(e) = m.cmd(0x004b, index, &page_scan()) {
+    if let Err(e) = m.cmd(mgmt::SET_DEF_SYSTEM_CONFIG, index, &page_scan()) {
         note(format!("page scan: {e}"));
     }
-    m.cmd(0x0007, index, &[1])?; // Connectable
-    m.cmd(0x0005, index, &[1])?; // Powered
+    m.cmd(mgmt::SET_CONNECTABLE, index, &[1])?;
+    m.cmd(mgmt::SET_POWERED, index, &[1])?;
     let a = address(&m, index).map_or("?".into(), show);
     let paired: Vec<String> = keys.iter().map(|k| show(k.peer)).collect();
     set(if paired.is_empty() {
@@ -210,7 +210,7 @@ fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
     let mut kept = vec![];
     loop {
         let mut fds =
-            [&ctrl, &intr, &m.0].map(|f| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            [&ctrl, &intr, &m.fd].map(|f| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         unsafe { libc::poll(fds.as_mut_ptr(), 3, -1) };
         if fds[2].revents != 0 {
             event(&m, index);
@@ -262,7 +262,7 @@ fn connected(peer: [u8; 6]) {
 /// What the adapter says about a pad, for the menu.
 fn event(m: &Mgmt, index: u16) {
     let mut r = [0u8; 512];
-    let Ok(n) = recv(&m.0, &mut r) else { return };
+    let Ok(n) = recv(&m.fd, &mut r) else { return };
     let u = |i: usize| u16::from_le_bytes([r[i], r[i + 1]]);
     if n < 14 || u(2) != index {
         return;
@@ -274,8 +274,8 @@ fn event(m: &Mgmt, index: u16) {
         return;
     }
     match u(0) {
-        0x000b => set(format!("{} connected", who(0))),
-        0x000c => {
+        mgmt::DEVICE_CONNECTED => set(format!("{} connected", who(0))),
+        mgmt::DEVICE_DISCONNECTED => {
             PADS.lock().unwrap().retain(|a| a[..] != p[..6]);
             fail(format!(
                 "{} disconnected ({})",
@@ -289,8 +289,8 @@ fn event(m: &Mgmt, index: u16) {
                 }
             ))
         }
-        0x000d => fail(format!("{} could not connect: {:#04x}", who(0), p[7])),
-        0x0011 => fail(format!("{} authentication failed: {:#04x}", who(0), p[7])),
+        mgmt::CONNECT_FAILED => fail(format!("{} could not connect: {:#04x}", who(0), p[7])),
+        mgmt::AUTH_FAILED => fail(format!("{} authentication failed: {:#04x}", who(0), p[7])),
         _ => {}
     }
 }
