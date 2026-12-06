@@ -13,6 +13,7 @@ mod firmware;
 #[cfg(feature = "handoff")]
 mod handoff;
 mod measure;
+mod menu;
 #[cfg(feature = "net")]
 mod network;
 #[cfg(feature = "plugins")]
@@ -31,7 +32,6 @@ pub use psboot_core::{MNT, bls, cmdline, disk, kexec, log, modules, name, set_na
 pub use psboot_ui as ui;
 
 use disk::Root;
-use std::cell::RefCell;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -48,8 +48,6 @@ pub fn fail(msg: impl std::fmt::Display) -> ! {
     exit(1)
 }
 
-/// Marks that the menu was shown before, by this initramfs.
-const AGAIN: &str = "/tmp/psboot-again";
 const GRAY: u32 = 0x6b7280;
 
 /// What may change what boots. Locked down (Secure Boot) kexec takes only signed kernels, which boot as they
@@ -80,6 +78,9 @@ pub(crate) fn policy() -> Policy {
     Policy::new(kexec::locked_down(), bli::editor())
 }
 
+/// The boot menu's countdown when nothing says.
+const MENU_SECS: u64 = 8;
+
 /// What the kernel command line asks of the boot loader: psboot.root=, .entry=, .menu=, .wait=, .shell;
 /// a plugin reads its own with [`psboot_core::option`], and psboot.dir= is [`psboot_core::home`]'s. `pass` is
 /// for the entry's kernel.
@@ -89,17 +90,21 @@ pub struct Opts {
     pub entry: Option<String>,
     /// The entry the menu starts on, as LoaderEntryDefault names it ([`bli`]).
     pub default: Option<String>,
-    /// Seconds the boot menu waits; 0: no menu, [`bli::FOREVER`]: no countdown.
-    pub menu: u64,
-    /// psboot.menu= is given.
-    pub menu_set: bool,
+    /// Seconds the boot menu waits; 0: no menu, [`bli::FOREVER`]: no countdown; none: [`MENU_SECS`].
+    pub menu: Option<u64>,
     pub wait: Option<u64>,
     pub shell: bool,
     pub pass: Vec<String>,
 }
 
+impl Opts {
+    pub(crate) fn menu_secs(&self) -> u64 {
+        self.menu.unwrap_or(MENU_SECS)
+    }
+}
+
 pub fn opts() -> Opts {
-    let (mut o, allowed) = (Opts { menu: 8, ..Default::default() }, policy());
+    let (mut o, allowed) = (Opts::default(), policy());
     let all = cmdline();
     // Locked down, the disk's words come first ([`cmdline`]) and add no kernel arguments: only psboot's options.
     let unsigned = match allowed.extra_args {
@@ -111,7 +116,7 @@ pub fn opts() -> Opts {
         match (own(k), v) {
             (Some("root"), Some(v)) => o.root = Some(v.into()),
             (Some("entry"), Some(v)) => o.entry = Some(v.into()),
-            (Some("menu"), Some(v)) => (o.menu, o.menu_set) = (v.parse().unwrap_or(o.menu), true),
+            (Some("menu"), Some(v)) => o.menu = v.parse().ok().or(o.menu),
             (Some("wait"), Some(v)) => o.wait = v.parse().ok(),
             (Some("shell"), None) => o.shell = allowed.shell,
             (Some(_), _) => {}
@@ -493,245 +498,36 @@ fn scan() -> Vec<Root> {
     roots
 }
 
-/// An entry in the menu: its root, which one it is there, and why to ask before it boots.
-#[derive(Clone)]
-struct At {
-    dev: PathBuf,
-    want: String,
-    title: String,
-    why: Option<String>,
-}
+/// A kernel, its initramfs and its arguments.
+pub(crate) type Files = (PathBuf, PathBuf, Vec<String>);
 
-enum Pick {
-    Entry(At),
-    /// The same, to change first.
-    Edit(At),
-    Item(&'static dyn Plugin, Place, usize),
-    /// Roots that came while the menu was up, the entry picked then, the seconds left of the countdown and
-    /// whether it was the Network menu.
-    More(Vec<Root>, Option<usize>, Option<u64>, bool),
-    Again,
-}
-
-/// A plugin's item in a part of the menu, and its number there.
-struct Found {
-    plugin: &'static dyn Plugin,
-    n: usize,
-    item: ui::Item,
-}
-
-/// The plugins' items for `place`.
-fn items(place: Place) -> Vec<Found> {
-    let of = |p: &&'static dyn Plugin| {
-        let plugin = *p;
-        p.items(place).into_iter().enumerate().map(move |(n, item)| Found { plugin, n, item })
-    };
-    plugins().iter().flat_map(of).collect()
-}
-
-/// A menu of the plugins' items for `place`.
-fn submenu(place: Place) -> Pick {
-    let found = items(place);
-    if found.is_empty() {
-        return Pick::Again;
-    }
-    let shown: Vec<ui::Item> = found.iter().map(|f| f.item.clone()).collect();
-    match ui::choose(ui::Menu { title: title(), entries: &shown, back: true, ..Default::default() }) {
-        ui::Choice::Boot(i) => Pick::Item(found[i].plugin, place, found[i].n),
-        ui::Choice::Shell => shell(),
-        _ => Pick::Again,
-    }
-}
-
-/// Advanced: what the plugins put there, then Network when there is one: the menu does not change as it comes.
-fn advanced(roots: &[Root]) -> Pick {
-    let (found, net) = (items(Place::Advanced), plugins().iter().find_map(|p| p.network()));
-    let mut shown: Vec<ui::Item> = found.iter().map(|f| f.item.clone()).collect();
-    shown.extend(net.clone());
-    match ui::choose(ui::Menu { title: title(), entries: &shown, back: true, ..Default::default() }) {
-        ui::Choice::Boot(i) => match (found.get(i), &net) {
-            (Some(f), _) => Pick::Item(f.plugin, Place::Advanced, f.n),
-            (None, Some(n)) => network(roots, n, None),
-            (None, None) => Pick::Again,
-        },
-        ui::Choice::Shell => shell(),
-        _ => Pick::Again,
-    }
-}
-
-/// A plugin's command line ([`Plugin::console`]), unless the [`Policy`] says none.
-fn console() -> Option<fn()> {
-    plugins().iter().find_map(|p| p.console()).filter(|_| policy().console)
-}
-
-fn shell() -> Pick {
-    if let Some(open) = console() {
-        open();
-    }
-    Pick::Again
-}
-
-/// The entries of `roots` as a menu shows them, and where each is.
-fn listed<'a>(roots: impl Iterator<Item = &'a Root>) -> (Vec<ui::Item>, Vec<At>) {
-    let edit = policy().edit;
-    let (mut shown, mut at) = (vec![], vec![]);
-    for r in roots {
-        for (n, e) in r.entries.iter().enumerate() {
-            let why = plugins().iter().find_map(|p| p.untrusted(r, n));
-            shown.push(ui::Item {
-                title: e.title.clone(),
-                root: r.name.clone(),
-                look: e.look.clone(),
-                edit,
-                warn: why.is_some(),
-                ..Default::default()
-            });
-            at.push(At { dev: r.dev.clone(), want: (n + 1).to_string(), title: e.title.clone(), why });
+/// Root `dev` mounted on /mnt, its entries, and the one whose file [`bls::loader_id`] names `name`: no other.
+pub(crate) fn entry_on(dev: &Path, name: &str) -> Result<(Vec<(PathBuf, bls::Entry)>, usize), String> {
+    mount(dev).map_err(|e| format!("cannot mount {}: {e}", dev.display()))?;
+    let list = bls::mounted().entries();
+    match list.iter().position(|(p, e)| bls::loader_id(p, e) == name) {
+        Some(at) => Ok((list, at)),
+        None => {
+            disk::umount(psboot_core::MNT_C);
+            Err(format!("{name} is no longer on {}", dev.display()))
         }
     }
-    (shown, at)
 }
 
-/// Where `want` (psboot.entry=, LoaderEntryDefault) is in a root's entries: a number from 1, or one
-/// [`bls::named`]; else the first.
-fn at_entry(entries: &[disk::Entry], want: &str) -> usize {
-    match want.parse::<usize>() {
-        Ok(n) => n.saturating_sub(1),
-        Err(_) => entries.iter().position(|e| bls::named(&e.id, &e.name, want)).unwrap_or(0),
-    }
-}
-
-/// The seconds went by: the configuration's choice, not asked about.
-fn waited(a: &At) -> Pick {
-    Pick::Entry(At { why: None, ..a.clone() })
-}
-
-fn notes() -> Vec<String> {
-    policy().locked.then(|| "Secure Boot: only signed kernels boot".to_string()).into_iter().collect()
-}
-
-/// Asks before an entry that is not to be trusted boots.
-fn sure(a: &At) -> bool {
-    a.why.as_ref().is_none_or(|why| ui::confirm(title(), &format!("Boot {}?", a.title), why))
-}
-
-/// The Network menu: the entries of the roots behind it, then the plugins' items.
-fn network(roots: &[Root], item: &ui::Item, secs: Option<u64>) -> Pick {
-    let (mut shown, at) = listed(roots.iter().filter(|r| behind(r)));
-    let more = items(Place::Network);
-    shown.extend(more.iter().map(|m| m.item.clone()));
-    log!("{}: {} entries", item.title, at.len());
-    let secs = secs.filter(|_| !at.is_empty());
-    let late = RefCell::new(vec![]);
-    let news = || {
-        late.borrow_mut().extend(plugins().iter().flat_map(|p| p.late()));
-        !late.borrow().is_empty()
+/// Root `dev` mounted on /mnt, its entries, and the one `want` names as psboot.entry= does ([`bls::pick`]).
+fn picked_on(dev: &Path, want: &str) -> (Vec<(PathBuf, bls::Entry)>, usize) {
+    mount(dev).unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
+    let list = bls::mounted().entries();
+    let at = match bls::mounted().pick(&list, want) {
+        Ok(found) => list.iter().position(|x| std::ptr::eq(x, found)).unwrap_or_default(),
+        Err(e) => fail(format!("{e} on {}", dev.display())),
     };
-    match ui::choose(ui::Menu {
-        title: &item.title,
-        entries: &shown,
-        secs,
-        notes: &notes,
-        back: true,
-        news: &news,
-        ..Default::default()
-    }) {
-        ui::Choice::News(_, left) => Pick::More(late.into_inner(), None, left, true),
-        ui::Choice::Waited(i) if i < at.len() => waited(&at[i]),
-        ui::Choice::Boot(i) | ui::Choice::Waited(i) => match (at.get(i), more.get(i.saturating_sub(at.len()))) {
-            (Some(a), _) => Pick::Entry(a.clone()),
-            (None, Some(m)) => Pick::Item(m.plugin, Place::Network, m.n),
-            (None, None) => Pick::Again,
-        },
-        ui::Choice::Edit(i) => Pick::Edit(at[i].clone()),
-        ui::Choice::Shell => shell(),
-        _ => Pick::Again,
-    }
+    (list, at)
 }
 
-fn behind(r: &Root) -> bool {
-    plugins().iter().any(|p| p.behind(r))
-}
-
-/// The boot menu; `secs` None for no countdown, `open` to show the Network menu.
-fn menu(roots: &[Root], dev: &Path, want: &str, secs: Option<u64>, picked: Option<usize>, open: bool) -> Pick {
-    let net = plugins().iter().find_map(|p| p.network());
-    let own = || roots.iter().filter(|r| net.is_none() || !behind(r));
-    let (mut shown, at) = listed(own());
-    let entries = shown.len();
-    let more = items(Place::Entries);
-    shown.extend(more.iter().map(|m| m.item.clone()));
-    // The root to boot is behind Network: the countdown is there.
-    let there = net.is_some() && roots.iter().any(|r| r.dev == dev && behind(r));
-    if let Some(n) = net.as_ref().filter(|_| open || (there && secs.is_some() && picked.is_none())) {
-        return network(roots, n, secs);
-    }
-    let advanced = net.is_some() || !items(Place::Advanced).is_empty();
-    let default = match there {
-        true => shown.len(),
-        false => {
-            let before: usize = own().take_while(|r| r.dev != dev).map(|r| r.entries.len()).sum();
-            let n = roots.iter().find(|r| r.dev == dev).map_or(0, |r| at_entry(&r.entries, want));
-            (before + n).min(entries.saturating_sub(1))
-        }
-    };
-    if advanced {
-        let look = ui::Look::system("advanced", "Advanced", GRAY);
-        shown.push(ui::Item {
-            title: "Advanced".into(),
-            root: "Other ways to boot".into(),
-            look,
-            ..Default::default()
-        });
-    }
-    let tools = || {
-        let look = ui::Look::system("power", "Power", GRAY);
-        let power = ui::Item { title: "Restart or shut down".into(), look, ..Default::default() };
-        let off = (!items(Place::Power).is_empty()).then_some(power);
-        items(Place::Corner).into_iter().map(|c| c.item).chain(off).collect()
-    };
-    let late = RefCell::new(vec![]);
-    // Roots that came, or a network that brings Advanced; one under Advanced already changes nothing here.
-    let news = || {
-        late.borrow_mut().extend(plugins().iter().flat_map(|p| p.late()));
-        !late.borrow().is_empty() || (!advanced && plugins().iter().any(|p| p.network().is_some()))
-    };
-    // Nothing to count down to.
-    let secs = secs.filter(|_| entries > 0);
-    match ui::choose(ui::Menu {
-        title: title(),
-        entries: &shown,
-        tools: &tools,
-        default: picked.unwrap_or(default),
-        secs,
-        notes: &notes,
-        back: false,
-        news: &news,
-    }) {
-        ui::Choice::News(i, left) => Pick::More(late.into_inner(), (i < entries).then_some(i), left, false),
-        // The icons of a second ago.
-        ui::Choice::Tool(k) => match items(Place::Corner).get(k) {
-            Some(c) => Pick::Item(c.plugin, Place::Corner, c.n),
-            None => submenu(Place::Power),
-        },
-        ui::Choice::Boot(i) if i < entries => Pick::Entry(at[i].clone()),
-        ui::Choice::Waited(i) if i < entries => waited(&at[i]),
-        ui::Choice::Boot(i) | ui::Choice::Waited(i) => match more.get(i - entries) {
-            Some(m) => Pick::Item(m.plugin, Place::Entries, m.n),
-            None => {
-                log!("Advanced");
-                self::advanced(roots)
-            }
-        },
-        ui::Choice::Edit(i) => Pick::Edit(at[i].clone()),
-        ui::Choice::Shell => shell(),
-        ui::Choice::Back => Pick::Again,
-    }
-}
-
-/// Boots, `title` over the menu, with `plugins` (the [`builtin`] ones, and a machine's own). Returns only by
-/// exiting, for the init to drop to a shell.
-pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
+/// First, before the options are read: the plugins are known, and the root of a boot that failed, when the init
+/// starts psboot again, is unmounted.
+fn setup(title: &'static str, plugins: Vec<&'static dyn Plugin>) {
     let _ = SETUP.set((title, plugins));
     ui::hush();
     self::plugins().iter().filter_map(|p| p.layout()).for_each(bls::add_layout);
@@ -739,24 +535,38 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
         log!("power button: shutting down");
         fail(power(Power::Off));
     });
-    // The root of a boot that failed, when the init starts psboot again: the same one does not mount there twice.
     disk::umount(psboot_core::MNT_C);
+}
+
+/// No menu: one is not asked for, an entry or a shell is, or a plugin says so.
+fn no_menu(o: &Opts) -> bool {
+    o.menu == Some(0) || o.entry.is_some() || o.shell || plugins().iter().any(|p| p.no_menu())
+}
+
+/// The options again, with the config found on the way and what bootctl and systemctl asked of this boot.
+fn reread(dev: &Path) -> Opts {
     let mut o = opts();
+    bli::read_conf(dev);
+    bli::apply(&mut o);
+    o
+}
+
+/// Boots, `title` over the menu, with `plugins` (the [`builtin`] ones, and a machine's own). Returns only by
+/// exiting, for the init to drop to a shell.
+pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
+    setup(title, plugins);
+    let o = opts();
     if policy().locked {
         log!("locked down (Secure Boot): kexec boots only signed kernels, and there is no shell");
     }
-    let off = |o: &Opts| o.menu == 0 || o.entry.is_some() || o.shell || self::plugins().iter().any(|p| p.no_menu());
-    let screen = (!off(&o)).then(|| ui::start(|| load_modules("menu")));
+    let screen = (!no_menu(&o)).then(|| ui::start(|| load_modules("menu")));
     each(|p| p.early(&o));
-    let mut dev = self::plugins().iter().find_map(|p| p.find_root(&o)).unwrap_or_else(|| default_root(&o));
+    let dev = self::plugins().iter().find_map(|p| p.find_root(&o)).unwrap_or_else(|| default_root(&o));
     each(|p| p.found(&dev));
     fs::create_dir_all(MNT).ok();
     let mut roots = scan();
-    // With its config, found on the way, and what was asked of this boot.
-    o = opts();
-    bli::read_conf(&dev);
-    bli::apply(&mut o);
-    let screen = if off(&o) { None } else { screen.or_else(|| Some(ui::start(|| load_modules("menu")))) };
+    let mut o = reread(&dev);
+    let screen = if no_menu(&o) { None } else { screen.or_else(|| Some(ui::start(|| load_modules("menu")))) };
     firmware::auto(screen.is_some());
     roots.extend(self::plugins().iter().flat_map(|p| p.roots()));
     // A plugin's root that it then did not bring.
@@ -764,83 +574,34 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
         fail(format!("no entries from {}", o.root.as_deref().unwrap_or("the root")));
     }
     let args: Vec<String> = self::plugins().iter().flat_map(|p| p.arguments(&roots)).collect();
-    let wanted = |o: &Opts| o.entry.clone().or(o.default.clone()).unwrap_or_else(|| "1".into());
-    let mut want = wanted(&o);
-    let mut edited = None;
-    if let Some(mut s) = screen {
-        let mut devs: Vec<PathBuf> = vec![dev.clone()];
-        devs.extend(roots.iter().map(|r| r.dev.clone()).filter(|d| *d != dev));
-        psboot_core::firmware::from(&devs);
-        each(|p| p.start());
-        // Back from the shell: no countdown.
-        let again = Path::new(AGAIN).exists();
-        fs::write(AGAIN, "").ok();
-        let mut secs = (!again).then_some(o.menu).filter(|&s| s != bli::FOREVER);
-        let (mut picked, mut open) = (None, false);
-        while s.up() {
-            roots.extend(self::plugins().iter().flat_map(|p| p.late()));
-            // Back in the Network menu after an item of it.
-            match menu(&roots, &dev, &want, secs, picked.take(), std::mem::take(&mut open)) {
-                Pick::More(more, at, left, there) => {
-                    roots.extend(more);
-                    (picked, secs, open) = (at, left, there);
-                    continue;
-                }
-                Pick::Entry(a) => {
-                    if sure(&a) {
-                        (dev, want) = (a.dev, a.want);
-                        break;
-                    }
-                }
-                Pick::Edit(a) => {
-                    edited = edit(&o, &args, &a.dev, &a.want).filter(|_| sure(&a));
-                    if edited.is_some() {
-                        (dev, want) = (a.dev, a.want);
-                        break;
-                    }
-                }
-                Pick::Item(p, place, n) => {
-                    open = place == Place::Network;
-                    match p.picked(place, n) {
-                        // One that came again takes the place of the one before.
-                        Picked::Roots(r) => {
-                            roots.retain(|old| !r.iter().any(|new| new.dev == old.dev));
-                            roots.extend(r);
-                        }
-                        Picked::Rescan => {
-                            let others: Vec<_> = roots.into_iter().filter(|r| r.dev.is_dir()).collect();
-                            roots = scan();
-                            roots.extend(others);
-                        }
-                        Picked::Nothing => {}
-                    }
-                }
-                Pick::Again => {}
-            }
-            // What the command line's `set` changed.
-            o = opts();
-            bli::apply(&mut o);
-            want = wanted(&o);
-            secs = None;
-        }
-    }
+    let chosen = screen.and_then(|s| menu::choose(s, &mut o, &mut roots, &dev, &args));
     psboot_core::firmware::release();
-    mount(&dev).unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
     if o.shell {
+        if chosen.is_none() {
+            mount(&dev).unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
+        }
         fail("psboot.shell is set; root is mounted on /mnt".to_string());
     }
+    let chosen = chosen.unwrap_or_else(|| {
+        let (list, at) = picked_on(&dev, &menu::wanted(&o));
+        menu::Chosen { dev, list, at, edited: None }
+    });
+    boot_entry(&o, &roots, &args, chosen)
+}
 
-    let list = bls::mounted().entries();
-    let (conf, e) = bls::mounted().pick(&list, &want).unwrap_or_else(|e| fail(format!("{e} on {}", dev.display())));
-    bli::report(&list, &(conf.clone(), e.clone()));
+/// Boots the entry chosen, on its root on /mnt.
+fn boot_entry(o: &Opts, roots: &[Root], args: &[String], c: menu::Chosen) -> ! {
+    let (conf, e) = &c.list[c.at];
+    let dev = c.dev;
+    bli::report(&c.list, &c.list[c.at]);
     // Locked down, a UKI is verified whole below; a Type #1 entry's initrd and arguments are not.
     let from_disk = !dev.is_dir() && dev.exists() && e.uki_url.is_none();
-    let trusted = edited.is_none() && from_disk && (!policy().locked || bls::uki_file(e).is_some());
+    let trusted = c.edited.is_none() && from_disk && (!policy().locked || bls::mounted().uki_file(e).is_some());
     let e = &uki_url(e.clone()).unwrap_or_else(|e| fail(e));
-    let (kernel, initrd, options, extra) = match edited {
+    let (kernel, initrd, options, extra) = match c.edited {
         Some((kernel, initrd, options)) => (kernel, initrd, options, vec![]),
         None => {
-            for p in self::plugins() {
+            for p in plugins() {
                 p.fetch(&dev, &bls::entry_files(e)).unwrap_or_else(|e| fail(e));
             }
             let (kernel, initrd, own) = match bls::mounted().uki_file(e).filter(|_| policy().locked) {
@@ -853,7 +614,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
                 Some(u) => stub_extras(&u, e.profile, initrd, own),
                 None => (initrd, own),
             };
-            let (options, extra) = arguments(&o, &args, &dev, own);
+            let (options, extra) = arguments(o, args, &dev, own);
             (kernel, initrd, options, extra)
         }
     };
@@ -956,11 +717,11 @@ pub fn launch(mut b: Boot) -> ! {
         log!("extra kernel arguments: {}", b.extra.join(" "));
     }
     each(|p| p.boot(&b));
-    kexec(&b, &b.kernel, &b.initrd, &b.options.join(" "))
+    exec_boot(&b, &b.kernel, &b.initrd, &b.options.join(" "))
 }
 
 /// Kexecs `b` as these files, which a plugin may have made of its own.
-pub fn kexec(b: &Boot, kernel: &Path, initrd: &Path, cmdline: &str) -> ! {
+pub fn exec_boot(b: &Boot, kernel: &Path, initrd: &Path, cmdline: &str) -> ! {
     let measured = || measure::boot(kernel, initrd, cmdline);
     let err = kexec::exec(kernel, initrd, cmdline, &measured, &stop).unwrap_err();
     let unsigned = matches!(
@@ -984,7 +745,7 @@ pub(crate) fn mount(dev: &Path) -> io::Result<()> {
 
 /// The entry's kernel arguments, and after them the extra ones: from the boot
 /// loader's command line, the plugins' `args`, and root= if none.
-fn arguments(o: &Opts, args: &[String], dev: &Path, mut options: Vec<String>) -> (Vec<String>, Vec<String>) {
+pub(crate) fn arguments(o: &Opts, args: &[String], dev: &Path, mut options: Vec<String>) -> (Vec<String>, Vec<String>) {
     let key = psboot_core::config::key;
     let given = |a: &String| o.pass.iter().any(|x| key(x) == key(a));
     let mut extra = vec![];
@@ -998,78 +759,6 @@ fn arguments(o: &Opts, args: &[String], dev: &Path, mut options: Vec<String>) ->
     }
     options.extend(extra.iter().cloned());
     (options, extra)
-}
-
-/// An entry as GRUB's editor shows one, a command a line: `word` (linux, or uki for a unified kernel image)
-/// with the first of `files` and the arguments it would boot with (`now`), and initrd with the next. The files
-/// are the entry's (`bls::entry_files`), shown where they are on the root on /mnt; as the entry names them
-/// when they are yet to be fetched.
-fn entry_lines(word: &str, files: &[String], now: &str) -> Vec<String> {
-    let path = |p: &String| match bls::mounted().resolve(p) {
-        Some(f) => format!("/{}", f.strip_prefix(MNT).unwrap_or(&f).display()),
-        None => format!("/{}", p.trim_start_matches('/')),
-    };
-    let mut lines: Vec<String> = files.first().map(|f| format!("{word} {} {now}", path(f))).into_iter().collect();
-    lines.extend(files.iter().skip(1).map(|f| format!("initrd {}", path(f))));
-    lines
-}
-
-/// Entry `want` on `dev` as changed in its editor, for this boot: the kernel, its initramfs and its arguments;
-/// None to go back to the menu. Under Secure Boot there is nothing to change.
-fn edit(o: &Opts, args: &[String], dev: &Path, want: &str) -> Option<(PathBuf, PathBuf, Vec<String>)> {
-    let allowed = policy();
-    if !allowed.edit {
-        log!("{}", if allowed.locked { typed::REFUSED } else { "loader.conf: editor no" });
-        return None;
-    }
-    if let Err(e) = mount(dev) {
-        log!("cannot mount {}: {e}", dev.display());
-        return None;
-    }
-    let list = bls::mounted().entries();
-    let found = bls::mounted().pick(&list, want).ok().map(|(c, e)| {
-        let word = if e.linux.is_empty() { "uki" } else { "linux" };
-        let now = arguments(o, args, dev, bls::options(e)).0.join(" ");
-        (bls::title(c, e), entry_lines(word, &bls::entry_files(e), &now))
-    });
-    let Some((title, mut lines)) = found else {
-        disk::umount(psboot_core::MNT_C);
-        return None;
-    };
-    log!("editing {title}");
-    let console = console();
-    let mut note = "For this boot only".to_string();
-    let files = loop {
-        let complete = |before: &str| typed::complete(before, Path::new(MNT));
-        match ui::edit_entry(self::title(), &title, &note, &lines, console.is_some(), &complete) {
-            ui::Edited::Boot(l) => {
-                lines = l;
-                let fetched = plugins().iter().try_for_each(|p| p.fetch(dev, &typed::named(&lines)));
-                match fetched.and_then(|()| typed::lines(Some(dev.into()), &lines, !allowed.typed_boot)) {
-                    Ok(files) => break Some(files),
-                    Err(e) => note = e,
-                }
-            }
-            // The command line has /mnt for its own root.
-            ui::Edited::Shell(l) => {
-                lines = l;
-                disk::umount(psboot_core::MNT_C);
-                if let Some(open) = console {
-                    open();
-                }
-                if let Err(e) = mount(dev) {
-                    log!("cannot mount {}: {e}", dev.display());
-                    return None;
-                }
-            }
-            ui::Edited::Back => break None,
-        }
-    };
-    disk::umount(psboot_core::MNT_C);
-    if files.is_some() {
-        log!("{title} as edited: {}", lines.join("; "));
-    }
-    files
 }
 
 /// The root's psboot/once ([`psboot_core::config::take_once`]): all its words join the command line for this

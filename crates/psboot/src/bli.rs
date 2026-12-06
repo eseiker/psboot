@@ -224,9 +224,7 @@ fn with(o: &mut Opts, a: &Asked, c: &Conf) {
     if o.default.as_deref() == Some(SAVED) {
         o.default = a.last.clone();
     }
-    if let Some(m) = a.menu_once.or(a.menu.or(c.menu).filter(|_| !o.menu_set)) {
-        o.menu = m;
-    }
+    o.menu = a.menu_once.or(o.menu).or(a.menu).or(c.menu);
 }
 
 /// Whether the default is the entry booted last, and LoaderEntryLastBooted is to be kept: systemd-boot writes
@@ -323,8 +321,7 @@ mod tests {
     fn what_was_asked_and_the_options() {
         let o = |entry: Option<&str>, menu: Option<u64>| Opts {
             entry: entry.map(String::from),
-            menu: menu.unwrap_or(8),
-            menu_set: menu.is_some(),
+            menu,
             ..Default::default()
         };
         let asked = |entry: Option<&str>, once: Option<u64>, default: Option<&str>, menu: Option<u64>| Asked {
@@ -337,22 +334,22 @@ mod tests {
         let none = Conf::default();
         let mut x = o(Some("cmdline"), Some(3));
         with(&mut x, &asked(Some("once"), None, Some("def"), Some(9)), &none);
-        assert_eq!((x.entry.as_deref(), x.default.as_deref(), x.menu), (Some("once"), Some("def"), 3));
+        assert_eq!((x.entry.as_deref(), x.default.as_deref(), x.menu), (Some("once"), Some("def"), Some(3)));
         let mut x = o(None, None);
         with(&mut x, &asked(None, None, None, Some(9)), &none);
-        assert_eq!((x.entry, x.menu), (None, 9));
+        assert_eq!((x.entry, x.menu), (None, Some(9)));
         let mut x = o(None, Some(0));
         with(&mut x, &asked(None, Some(FOREVER), None, Some(9)), &none);
-        assert_eq!(x.menu, FOREVER);
+        assert_eq!(x.menu, Some(FOREVER));
         // loader.conf after the variables; @saved is the entry booted last.
         let c = conf("# c\ntimeout 4\ndefault @saved\neditor no\n");
         assert!(!c.editor && Conf::default().editor && conf("editor yes").editor);
         let mut x = o(None, None);
         with(&mut x, &asked(None, None, None, None), &c);
-        assert_eq!((x.default.as_deref(), x.menu), (Some("last.conf"), 4));
+        assert_eq!((x.default.as_deref(), x.menu), (Some("last.conf"), Some(4)));
         let mut x = o(None, Some(2));
         with(&mut x, &asked(None, None, Some("def"), None), &c);
-        assert_eq!((x.default.as_deref(), x.menu), (Some("def"), 2));
+        assert_eq!((x.default.as_deref(), x.menu), (Some("def"), Some(2)));
         let c = conf(
             "secure-boot-enroll force\nsecure-boot-enroll-action shutdown\nsecure-boot-enroll-timeout-sec hidden\n",
         );
