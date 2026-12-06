@@ -105,10 +105,35 @@ pub struct Client {
     token: Option<String>,
 }
 
-/// The value of `k` in a challenge: `Bearer realm="...",service="...",scope="..."`.
+/// The challenge of a 401 to `url` in what [`host::get`] said: `HTTP 401: <challenge>`, the URL before it when
+/// psboot fetched it itself.
+fn challenge<'a>(e: &'a str, url: &str) -> Option<&'a str> {
+    e.strip_prefix(url).and_then(|e| e.strip_prefix(": ")).unwrap_or(e).strip_prefix("HTTP 401: ")
+}
+
+/// The value of `k` in a Bearer challenge: `Bearer realm="...",service="...",scope="..."`.
 fn param(c: &str, k: &str) -> Option<String> {
-    let at = c.find(&format!("{k}=\""))? + k.len() + 2;
-    Some(c[at..].split('"').next()?.to_string())
+    let (scheme, mut rest) = c.trim_start().split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Bearer") {
+        return None;
+    }
+    loop {
+        let (key, value) = rest.trim_start_matches([',', ' ']).split_once('=')?;
+        let (v, after) = match value.strip_prefix('"') {
+            Some(q) => q.split_once('"')?,
+            None => value.split_at(value.find(',').unwrap_or(value.len())),
+        };
+        if key.trim_end().eq_ignore_ascii_case(k) {
+            return Some(v.to_string());
+        }
+        rest = after;
+    }
+}
+
+/// `s` as a query's value.
+fn encoded(s: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~".contains(&b);
+    s.bytes().map(|b| if plain(b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 impl Client {
@@ -128,9 +153,8 @@ impl Client {
                 headers.push(format!("Authorization: Bearer {t}"));
             }
             match host::get(&url, to, max, &headers) {
-                Err(e) if self.token.is_none() && e.contains("HTTP 401: ") => {
-                    let c = &e[e.find("HTTP 401: ").unwrap_or(0) + 10..];
-                    self.token = Some(self.login(c)?);
+                Err(e) if self.token.is_none() && challenge(&e, &url).is_some() => {
+                    self.token = Some(self.login(challenge(&e, &url).unwrap_or_default())?);
                 }
                 r => return r,
             }
@@ -143,7 +167,7 @@ impl Client {
         let mut url = realm.clone();
         for k in ["service", "scope"] {
             if let Some(v) = param(c, k) {
-                url += &format!("{}{k}={v}", if url.contains('?') { '&' } else { '?' });
+                url += &format!("{}{k}={}", if url.contains('?') { '&' } else { '?' }, encoded(&v));
             }
         }
         let to = files::tmp("token");
@@ -237,5 +261,16 @@ mod tests {
         let c = r#"Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:a/b:pull""#;
         assert_eq!(param(c, "realm").unwrap(), "https://ghcr.io/token");
         assert_eq!(param(c, "scope").unwrap(), "repository:a/b:pull");
+        assert_eq!(param(c, "service").unwrap(), "ghcr.io");
+        let c = r#"bearer Realm="https://r/t?service=x", error_scope="no", scope=plain,service="a b&c=d""#;
+        assert_eq!(param(c, "realm").unwrap(), "https://r/t?service=x");
+        assert_eq!((param(c, "scope").unwrap(), param(c, "service").unwrap()), ("plain".into(), "a b&c=d".into()));
+        assert_eq!(param(r#"Basic realm="r""#, "realm"), None);
+        assert_eq!(encoded("repository:a/b:pull a&b=c"), "repository%3Aa%2Fb%3Apull%20a%26b%3Dc");
+        let url = "http://10.0.2.2:5000/v2/a/manifests/HTTP 401: x";
+        assert_eq!(challenge("HTTP 401: Bearer realm=\"r\"", url), Some("Bearer realm=\"r\""));
+        assert_eq!(challenge(&format!("{url}: HTTP 401: Basic"), url), Some("Basic"));
+        assert_eq!(challenge(&format!("{url}: HTTP 404"), url), None);
+        assert_eq!(challenge("HTTP 404", url), None);
     }
 }
