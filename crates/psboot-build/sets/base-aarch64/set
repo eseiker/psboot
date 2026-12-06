@@ -10,6 +10,7 @@ dir drivers/power
 dir drivers/regulator
 dir drivers/reset
 dir drivers/soc
+dir drivers/spi
 dir drivers/usb/chipidea
 dir drivers/usb/dwc2
 dir drivers/usb/dwc3

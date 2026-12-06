@@ -28,12 +28,24 @@ fn loader() -> bool {
     efivar::there() && efivar::text("LoaderInfo").is_some_and(|i| i.starts_with("psboot"))
 }
 
+/// The firmware's TPM, as the stub or the boot loader told the system (LoaderTpm2ActivePcrBanks).
+fn firmware_tpm() -> bool {
+    efivar::there() && efivar::text("LoaderTpm2ActivePcrBanks").is_some_and(|b| banks(&b))
+}
+
+fn banks(text: &str) -> bool {
+    u32::from_str_radix(text.trim_start_matches("0x"), 16).is_ok_and(|b| b != 0)
+}
+
 /// The TCG's EV_SEPARATOR for an error.
 const ERROR: [u8; 4] = 1u32.to_le_bytes();
 
 /// Measures what boots: `kernel`, `initrd` and `cmdline`, as loaded, and the UKI they came from if they did.
 pub fn boot(kernel: &Path, initrd: &Path, cmdline: &str, uki: Option<&Uki>) -> io::Result<()> {
     if !tpm::there() {
+        if firmware_tpm() {
+            log!("the firmware has a TPM, but this kernel no driver for it: what boots is NOT measured into it");
+        }
         return Ok(());
     }
     let loader = loader();
@@ -92,3 +104,12 @@ fn measure(kernel: &Path, initrd: &Path, cmdline: &str, uki: Option<&Uki>, loade
 
 /// The kernel's EFI stub's PCR.
 const INITRD: u32 = 9;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn active_banks() {
+        assert!(super::banks("0x00000002") && super::banks("0x0000000a"));
+        assert!(!super::banks("0x00000000") && !super::banks("") && !super::banks("sha256"));
+    }
+}
