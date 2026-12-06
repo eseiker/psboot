@@ -2,6 +2,8 @@
 //! into the entry picked. Everything else, a machine's needs too, is a [`Plugin`].
 #[cfg(feature = "bt")]
 mod bluetooth;
+#[cfg(feature = "bootc")]
+mod bootc;
 #[cfg(feature = "commands")]
 mod commands;
 #[cfg(any(feature = "bt", feature = "wifi"))]
@@ -79,8 +81,9 @@ pub fn opts() -> Opts {
             (None, None) if ["--", "rw", "ro", "rootwait"].contains(&k) => {}
             (None, Some(_))
                 // nr_cpus is psboot-stub's, for psboot's own kernel on a spin-table machine.
-                if ["root", "rootflags", "rootfstype", "ostree", "init", "rdinit", "initrd", "BOOT_IMAGE", "nr_cpus"]
-                    .contains(&k) => {}
+                if ["root", "rootflags", "rootfstype", "init", "rdinit", "initrd", "BOOT_IMAGE", "nr_cpus"]
+                    .contains(&k)
+                    || plugins().iter().any(|p| p.not_passed().contains(&k)) => {}
             (None, _) if n < given => o.pass.push(arg.into()),
             (None, _) => {}
         }
@@ -141,6 +144,16 @@ pub trait Plugin: Sync {
     /// The `psboot.<key>` options it reads, for the command line's `set` to know them.
     fn options(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// Kernel arguments on psboot's own command line that are no entry's to get.
+    fn not_passed(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// How the systems it knows lay out an entry's tree on their roots.
+    fn layout(&self) -> Option<&'static dyn bls::Layout> {
+        None
     }
 
     /// No menu this time, whatever the command line says.
@@ -330,6 +343,8 @@ pub fn builtin() -> Vec<&'static dyn Plugin> {
         &handoff::Handoff,
         #[cfg(feature = "uefi")]
         &uefi::Uefi,
+        #[cfg(feature = "bootc")]
+        &bootc::Bootc,
         &Power,
     ]
 }
@@ -595,6 +610,7 @@ fn menu(roots: &[Root], dev: &Path, secs: Option<u64>, picked: Option<usize>, op
 /// exiting, for the init to drop to a shell.
 pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     let _ = SETUP.set((title, plugins));
+    self::plugins().iter().filter_map(|p| p.layout()).for_each(bls::add_layout);
     ui::on_power(|| {
         log!("power button: shutting down");
         Power.picked(Place::Power, 1);

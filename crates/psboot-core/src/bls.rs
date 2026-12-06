@@ -4,6 +4,7 @@ use crate::{MNT, log, uki};
 use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// An entry: the keys psboot uses, as its file has them, and what its unified kernel image says of itself.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -227,15 +228,37 @@ pub fn options(e: &Entry) -> Vec<String> {
     words(e).map(String::from).collect()
 }
 
-/// The same entry after updates: ostree's deployment on `root`, composefs' image, else the file name.
+/// How a system lays out what an entry boots on its root, which a plugin knows (bootc's backends, say).
+pub trait Layout: Sync {
+    /// The same entry after updates, from its kernel arguments.
+    fn id(&self, root: &Path, args: &[&str]) -> Option<String>;
+    /// The entry's tree, relative to the root.
+    fn tree(&self, args: &[&str]) -> Option<String>;
+    /// The trees on the root `top`, besides the root itself.
+    fn trees(&self, _top: &Path) -> Vec<PathBuf> {
+        vec![]
+    }
+}
+
+static LAYOUTS: Mutex<Vec<&'static dyn Layout>> = Mutex::new(Vec::new());
+
+pub fn add_layout(l: &'static dyn Layout) {
+    LAYOUTS.lock().unwrap().push(l);
+}
+
+fn layout<T>(f: impl Fn(&dyn Layout) -> Option<T>) -> Option<T> {
+    LAYOUTS.lock().unwrap().iter().find_map(|l| f(*l))
+}
+
+/// [`Layout::trees`] of every layout.
+pub fn trees(top: &Path) -> Vec<PathBuf> {
+    LAYOUTS.lock().unwrap().iter().flat_map(|l| l.trees(top)).collect()
+}
+
+/// The same entry after updates: as a [`Layout`] knows it, else the file name.
 pub fn entry_id_in(root: &Path, conf: &Path, e: &Entry) -> String {
-    let arg = |k: &str| words(e).find_map(|a| a.strip_prefix(k));
-    let deployment = arg("ostree=")
-        .and_then(|p| fs::read_link(root.join(p.trim_start_matches('/'))).ok())
-        .and_then(|l| Some(l.file_name()?.to_string_lossy().into_owned()));
-    deployment
-        .or_else(|| arg("composefs=").map(String::from))
-        .unwrap_or_else(|| conf.file_stem().unwrap_or_default().to_string_lossy().into_owned())
+    let args: Vec<&str> = words(e).collect();
+    layout(|l| l.id(root, &args)).unwrap_or_else(|| conf.file_stem().unwrap_or_default().to_string_lossy().into_owned())
 }
 
 /// [`entry_id_in`] the root on /mnt.
@@ -266,12 +289,15 @@ pub fn pick<'a>(list: &'a [(PathBuf, Entry)], want: &str) -> Result<&'a (PathBuf
     pick_in(Path::new(MNT), list, want)
 }
 
-/// The entry's root: its ostree deployment, or the root itself.
-pub fn deployment(options: &[String]) -> PathBuf {
-    options
-        .iter()
-        .find_map(|a| a.strip_prefix("ostree="))
-        .map_or_else(|| PathBuf::from(MNT), |p| Path::new(MNT).join(p.trim_start_matches('/')))
+/// The entry's tree relative to its root, as a [`Layout`] knows it.
+pub fn tree_of(args: &[String]) -> Option<String> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    layout(|l| l.tree(&args))
+}
+
+/// The entry's tree on the root on /mnt: the root itself, unless a [`Layout`] says otherwise.
+pub fn tree(args: &[String]) -> PathBuf {
+    Path::new(MNT).join(tree_of(args).unwrap_or_default().trim_start_matches('/'))
 }
 
 /// Relative to /boot, which may be a directory of the root on `root`.
@@ -374,7 +400,6 @@ mod tests {
                 ("boot/vmlinuz-6.2", "kernel"),
                 ("boot/initrd-6.2", "initrd"),
                 ("vmlinuz-6.10", "kernel"),
-                ("ostree/boot.1/os/abc/0", "-> ../../../deploy/os/deploy/abcdef.0"),
             ],
         );
         let list = entries_in(&d);
@@ -384,8 +409,9 @@ mod tests {
         assert!(found_in(&d));
         let [(b, eb), (a, ea), (c, ec)] = &list[..] else { panic!("{list:?}") };
         assert_eq!((title(a, ea), title(b, eb)), ("A".to_string(), b.display().to_string()));
+        // Without a Layout (a plugin's), by file name.
         let ids = [entry_id_in(&d, a, ea), entry_id_in(&d, b, eb), entry_id_in(&d, c, ec)];
-        assert_eq!(ids, ["a", "abcdef.0", "fed"]);
+        assert_eq!(ids, ["a", "b", "c"]);
         // /boot is a directory of the root, or the root itself.
         assert_eq!(boot_files_in(&d, a, ea), Ok((d.join("boot/vmlinuz-6.2"), d.join("boot/initrd-6.2"))));
         assert_eq!(resolve_in(&d, "/vmlinuz-6.10"), Some(d.join("vmlinuz-6.10")));
@@ -393,10 +419,7 @@ mod tests {
         assert_eq!(boot_files_in(&d, c, ec), Err(format!("kernel of {} not found", c.display())));
         // A number from 1, an id, and the first for an id that is not there.
         let pick = |want| pick_in(&d, &list, want).map(|(p, _)| p);
-        assert_eq!(
-            [pick("2"), pick("a"), pick("abcdef.0"), pick("fed"), pick("gone")],
-            [Ok(a), Ok(a), Ok(b), Ok(c), Ok(b)]
-        );
+        assert_eq!([pick("2"), pick("a"), pick("b"), pick("c"), pick("gone")], [Ok(a), Ok(a), Ok(b), Ok(c), Ok(b)]);
         assert_eq!((pick("0"), pick("4")), (Err("no BLS entry number 0".into()), Err("no BLS entry number 4".into())));
         assert_eq!(pick_in(&d, &[], "gone").map(|(p, _)| p), Err("no BLS entries".into()));
         fs::remove_dir_all(d).unwrap();
@@ -435,7 +458,7 @@ mod tests {
         assert_eq!(*ef, made);
         assert_eq!(
             (entry_id_in(&d, found, ef), entry_files(ef)),
-            ("abc".to_string(), vec!["/EFI/Linux/test.efi".to_string()])
+            ("test".to_string(), vec!["/EFI/Linux/test.efi".to_string()])
         );
         // An entry that names it keeps its own title and options.
         let kept =

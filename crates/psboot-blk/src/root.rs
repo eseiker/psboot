@@ -76,7 +76,7 @@ pub trait Disks {
     }
 
     /// The XBOOTLDR, else the ESP, that boots on the disk with dev on it:
-    /// where bootc's composefs backend puts the entries of the root on dev.
+    /// where the Boot Loader Specification puts the entries of the root on dev.
     fn colocated(&self, dev: &Path, boots: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
         self.disks().into_iter().find_map(|(disk, sector)| {
             let parts: Vec<(PathBuf, Entry)> =
