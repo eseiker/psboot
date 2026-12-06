@@ -161,6 +161,7 @@ pub struct Boot {
     pub file: PathBuf,
     /// A disk's entry as it is, a signed UKI when locked down: what it boots may have secrets, the LUKS
     /// passphrases. Not one typed, edited, from a network or handed over by a plugin.
+    #[cfg_attr(not(feature = "luks"), allow(dead_code))]
     pub(crate) trusted: bool,
 }
 
@@ -334,6 +335,7 @@ pub trait Plugin: Sync {
 static SETUP: OnceLock<(&'static str, Vec<&'static dyn Plugin>)> = OnceLock::new();
 
 /// Every `psboot.<key>` option: psboot's own and the menu's, then the plugins'.
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) fn options() -> Vec<&'static str> {
     let own = ["root", "entry", "menu", "wait", "shell", "theme", "ui", "rotate"];
     own.into_iter().chain(plugins().iter().flat_map(|p| p.options().iter().copied())).collect()
@@ -352,6 +354,7 @@ fn each(mut f: impl FnMut(&'static dyn Plugin)) {
     plugins().iter().for_each(|p| f(*p));
 }
 
+#[cfg_attr(not(any(feature = "bt", feature = "net")), allow(dead_code))]
 pub(crate) fn has_modules(group: &str) -> bool {
     plugins().iter().any(|p| p.has_modules(group))
 }
