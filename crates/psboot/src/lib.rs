@@ -130,6 +130,7 @@ pub fn opts() -> Opts {
 }
 
 /// `psboot.<key>=` that says where the boot comes from or goes: locked down, only the kernel's command line's.
+#[cfg(any(feature = "net", feature = "handoff"))]
 pub(crate) fn signed_option(key: &str) -> Option<String> {
     if policy().locked { psboot_core::kernel_option(key) } else { psboot_core::option(key) }
 }
@@ -154,6 +155,9 @@ pub struct Boot {
     pub extra: Vec<String>,
     /// Named in errors: the entry's file.
     pub file: PathBuf,
+    /// A disk's entry as it is, a signed UKI when locked down: what it boots may have secrets, the LUKS
+    /// passphrases. Not one typed, edited, from a network or handed over by a plugin.
+    pub trusted: bool,
 }
 
 /// Where in the menu a plugin's items go.
@@ -785,6 +789,9 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     let list = bls::mounted().entries();
     let (conf, e) = bls::mounted().pick(&list, &want).unwrap_or_else(|e| fail(format!("{e} on {}", dev.display())));
     bli::report(&list, &(conf.clone(), e.clone()));
+    // Locked down, a UKI is verified whole below; a Type #1 entry's initrd and arguments are not.
+    let from_disk = !dev.is_dir() && dev.exists() && e.uki_url.is_none();
+    let trusted = edited.is_none() && from_disk && (!policy().locked || bls::uki_file(e).is_some());
     let e = &uki_url(e.clone()).unwrap_or_else(|e| fail(e));
     let (kernel, initrd, options, extra) = match edited {
         Some((kernel, initrd, options)) => (kernel, initrd, options, vec![]),
@@ -809,7 +816,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     let spec = roots.iter().find(|r| r.dev == dev).map_or_else(|| dev.display().to_string(), |r| r.spec.clone());
     let (id, title) = (bls::mounted().entry_id(conf, e), bls::title(conf, e));
     bli::before_boot(&dev, conf);
-    launch(Boot { spec, id, title, dev, kernel, initrd, options, extra, file: conf.clone() })
+    launch(Boot { spec, id, title, dev, kernel, initrd, options, extra, file: conf.clone(), trusted })
 }
 
 /// The entry's own DeviceTree for the next kernel, as systemd-boot installs one: its `devicetree`, else its UKI's
@@ -842,15 +849,14 @@ fn devicetree(e: &bls::Entry) {
 }
 
 /// An entry's `uki-url` fetched to a file, which it then boots.
-fn uki_url(mut e: bls::Entry) -> Result<bls::Entry, String> {
+fn uki_url(e: bls::Entry) -> Result<bls::Entry, String> {
     let Some(url) = e.uki_url.clone() else { return Ok(e) };
     #[cfg(feature = "net")]
     {
         let to = PathBuf::from("/tmp/psboot/uki-url.efi");
         log!("fetching {url}");
         network::fetch(&url, &to)?;
-        e.fetched = Some(to);
-        Ok(e)
+        Ok(bls::Entry { fetched: Some(to), ..e })
     }
     #[cfg(not(feature = "net"))]
     Err(format!("{url}: psboot is built without the network"))

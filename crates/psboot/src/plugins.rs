@@ -555,5 +555,6 @@ fn boot(title: String, kernel: &str, initrd: &str, cmdline: &str, root: &str) ->
     };
     let options = cmdline.split_whitespace().map(String::from).collect();
     let (dev, spec) = (root.into(), root.into());
-    launch(Boot { dev, spec, id: String::new(), title, kernel, initrd, options, extra: vec![], file: given })
+    let (id, extra, trusted) = (String::new(), vec![], false);
+    launch(Boot { dev, spec, id, title, kernel, initrd, options, extra, file: given, trusted })
 }

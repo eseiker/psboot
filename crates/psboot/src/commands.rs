@@ -135,7 +135,8 @@ fn run() {
                 let spec = dev.display().to_string();
                 let title = format!("{} (typed)", kernel.display());
                 let file = kernel.clone();
-                launch(Boot { dev, spec, id: String::new(), title, kernel, initrd, options, extra: vec![], file })
+                let (id, extra, trusted) = (String::new(), vec![], false);
+                launch(Boot { dev, spec, id, title, kernel, initrd, options, extra, file, trusted })
             }
             Done::Power(n) => {
                 drop(con);

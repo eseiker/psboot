@@ -6,8 +6,14 @@ use crate::Plugin;
 use crate::{Boot, Picked, Place, fail, log, title, ui};
 #[cfg(feature = "luks")]
 use psboot_dm::luks;
+#[cfg(feature = "luks")]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct Volumes;
+
+/// A passphrase opened a volume.
+#[cfg(feature = "luks")]
+static OPENED: AtomicBool = AtomicBool::new(false);
 
 fn activate() {
     #[cfg(feature = "lvm")]
@@ -39,6 +45,7 @@ fn unlock() -> bool {
             }
         }
         if opened {
+            OPENED.store(true, Ordering::Relaxed);
             activate();
             return true;
         }
@@ -78,6 +85,12 @@ impl Plugin for Volumes {
 
     #[cfg(feature = "luks")]
     fn prepare(&self, b: &mut Boot) {
+        if !b.trusted {
+            if OPENED.load(Ordering::Relaxed) {
+                log!("the LUKS passphrases are not given to {}: not a disk's entry as it is", b.title);
+            }
+            return;
+        }
         b.initrd =
             luks::with_keys(&b.initrd, &b.dev).unwrap_or_else(|e| fail(format!("cannot add the passphrases: {e}")));
     }
