@@ -83,7 +83,7 @@ fn measure(kernel: &Path, initrd: &Path, cmdline: &str, uki: Option<&Uki>, loade
                 tpm::extend(tpm::KERNEL_BOOT, &[name.as_bytes(), b"\0"].concat())?;
                 tpm::extend_from(tpm::KERNEL_BOOT, data)
             })?;
-            if cmdline.trim() != own {
+            if !cmdline.split_whitespace().eq(own.split_whitespace()) {
                 tpm::extend(tpm::KERNEL_CONFIG, &options)?;
             }
             for (pcr, set) in &u.sets {

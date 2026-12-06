@@ -639,15 +639,17 @@ fn boot_entry(o: &Opts, roots: &[Root], args: &[String], c: menu::Chosen) -> ! {
             for p in plugins() {
                 p.fetch(&dev, &bls::entry_files(e)).unwrap_or_else(|e| fail(e));
             }
-            let (kernel, initrd, own) = match bls::mounted().uki_file(e).filter(|_| policy().locked) {
-                Some(u) => signed(&u, e.profile).map(|(k, i, own)| (k, i, own.unwrap_or_else(|| bls::options(e)))),
-                None => bls::mounted().boot_files(conf, e).map(|(k, i)| (k, i, bls::options(e))),
+            let uki = bls::mounted().uki_file(e);
+            let (kernel, initrd, own) = match uki.as_ref().filter(|_| policy().locked) {
+                Some(u) => signed(u, e.profile),
+                None => bls::mounted().boot_files(conf, e).map(|(k, i)| (k, i, None)),
             }
             .unwrap_or_else(|e| fail(e));
-            let mut stub = Stub::entry(bls::mounted().uki_file(e).map(|u| (u, e.profile)));
+            let mut stub = Stub::entry(uki.map(|u| (u, e.profile)));
+            stub.sealed = own.is_some();
             stub.tree = devicetree(e).unwrap_or_else(|e| fail(e));
-            let (initrd, own) = stub.files(initrd, own);
-            let (options, extra) = arguments(o, args, &dev, own);
+            let (initrd, own) = stub.files(initrd, own.unwrap_or_else(|| bls::options(e)));
+            let (options, extra) = if stub.sealed { (own, vec![]) } else { arguments(o, args, &dev, own) };
             (kernel, initrd, options, extra, stub)
         }
     };
@@ -715,13 +717,12 @@ fn signed(uki: &Path, profile: u32) -> Result<(PathBuf, PathBuf, Option<Vec<Stri
 pub(crate) fn launch(mut b: Boot) -> ! {
     bli::forget_counted();
     if let Some(a) = b.stub.before(&b.dev, &b.file) {
-        b.options.push(a.clone());
+        add(&mut b.options, [a.clone()]);
         b.extra.push(a);
     }
     let more = bli::one_shot_args().to_vec();
     each(|p| p.prepare(&mut b));
-    let at = b.options.iter().position(|a| a == "--").unwrap_or(b.options.len());
-    b.options.splice(at..at, more);
+    add(&mut b.options, more);
     log!("booting {}", b.title);
     if !b.extra.is_empty() {
         log!("extra kernel arguments: {}", b.extra.join(" "));
@@ -753,6 +754,12 @@ pub(crate) fn mount(dev: &Path) -> io::Result<()> {
     disk::mount(dev, libc::MS_RDONLY).or_else(|_| disk::peek(dev))
 }
 
+/// `more` at the end of the kernel's arguments in `options`: before a `--`, after which they are init's.
+fn add(options: &mut Vec<String>, more: impl IntoIterator<Item = String>) {
+    let at = options.iter().position(|a| a == "--").unwrap_or(options.len());
+    options.splice(at..at, more);
+}
+
 /// The entry's kernel arguments, and after them the extra ones: from the boot
 /// loader's command line, the plugins' `args`, and root= if none.
 pub(crate) fn arguments(o: &Opts, args: &[String], dev: &Path, mut options: Vec<String>) -> (Vec<String>, Vec<String>) {
@@ -767,7 +774,7 @@ pub(crate) fn arguments(o: &Opts, args: &[String], dev: &Path, mut options: Vec<
     if !options.iter().chain(&extra).any(|a| a.starts_with("root=")) {
         extra.extend(disk::gpt_auto_root(dev));
     }
-    options.extend(extra.iter().cloned());
+    add(&mut options, extra.iter().cloned());
     (options, extra)
 }
 
@@ -800,6 +807,18 @@ mod tests {
         assert_eq!(p(false, false), (false, false, true, true, true));
         assert_eq!(p(true, true), (false, true, false, false, false));
         assert_eq!(p(true, false), (false, false, false, false, false));
+    }
+
+    #[test]
+    fn extra_arguments_stay_the_kernels() {
+        let s = |w: &[&str]| w.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let o = Opts { pass: s(&["quiet", "root=/dev/x"]), ..Default::default() };
+        let (options, extra) = arguments(&o, &s(&["a=1", "quiet"]), Path::new("/"), s(&["ro", "--", "single"]));
+        assert_eq!(extra, ["quiet", "root=/dev/x", "a=1"]);
+        assert_eq!(options, ["ro", "quiet", "root=/dev/x", "a=1", "--", "single"]);
+        let mut options = s(&["ro"]);
+        add(&mut options, s(&["psboot.counted=u:/x"]));
+        assert_eq!(options, ["ro", "psboot.counted=u:/x"]);
     }
 
     #[test]

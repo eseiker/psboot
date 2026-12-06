@@ -39,7 +39,8 @@ editor or shell.
 Options are read from its kernel command line, then `config` in its directory (the command line's `set`, `unset`
 and `save` write it), then the EFI variable `PsbootOptionsOneShot`, removed once read (without EFI variables
 there is none); later ones win. Other words are kernel arguments for every entry it boots, by design: its own
-command line's too (the PS5's `cmdline.txt`, say), and under Secure Boot only those. Its directory is the one
+command line's too (the PS5's `cmdline.txt`, say), and under Secure Boot only those; a signed UKI with a command
+line of its own takes none then, as with systemd-stub. Its directory is the one
 `psboot.efi` was started from, then `psboot/` at the top of that file system: psboot reads its config, plugins,
 themes and `connection.json` only there. Options for the next boot only, from Linux:
 

@@ -28,6 +28,8 @@ const OTHER: &[Step] = &[Step::Measure];
 pub struct Stub {
     steps: &'static [Step],
     uki: Option<measure::Uki>,
+    /// A signed UKI's own command line, locked down: psboot adds nothing to it, as systemd-stub.
+    pub sealed: bool,
     /// The entry's own DeviceTree for its kernel.
     pub tree: Option<Vec<u8>>,
 }
@@ -37,13 +39,13 @@ impl Stub {
     /// edited.
     pub fn entry(uki: Option<(PathBuf, u32)>) -> Stub {
         let uki = uki.map(|(path, profile)| measure::Uki { path, profile, sets: vec![] });
-        Stub { steps: if uki.is_some() { UKI } else { ENTRY }, uki, tree: None }
+        Stub { steps: if uki.is_some() { UKI } else { ENTRY }, uki, sealed: false, tree: None }
     }
 
     /// A kernel typed or handed over by a plugin.
     #[cfg_attr(not(any(feature = "commands", feature = "plugins")), allow(dead_code))]
     pub fn other() -> Stub {
-        Stub { steps: OTHER, uki: None, tree: None }
+        Stub { steps: OTHER, uki: None, sealed: false, tree: None }
     }
 
     /// The entry's files are read: its initrd and options, as the steps change them.
@@ -65,16 +67,14 @@ impl Stub {
     }
 
     /// It is about to boot from root `dev` on /mnt, its entry in `file`: a kernel argument for it, naming the
-    /// entry whose boot was counted; a signed UKI's command line is left as it is, locked down. A UKI counted is
-    /// measured under its new name.
+    /// entry whose boot was counted; none for a sealed command line. A UKI counted is measured under its new name.
     pub fn before(&mut self, dev: &Path, file: &Path) -> Option<String> {
         if !self.steps.contains(&Step::Seed) {
             return None;
         }
-        let arg_ok = !(self.uki.is_some() && crate::policy().locked);
         let id = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
         let entry = self.uki.as_mut().filter(|u| id(&u.path).is_some_and(|i| Some(i) == id(file)));
-        let counted = bli::before_boot(dev, file, arg_ok)?;
+        let counted = bli::before_boot(dev, file, !self.sealed)?;
         if let Some(u) = entry {
             u.path = counted.file;
         }
