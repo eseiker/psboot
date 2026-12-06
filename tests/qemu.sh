@@ -686,12 +686,12 @@ if [ -n "${HOSTAP:-}" ] && group misc; then
     run wifi "PSBOOT-QEMU-FINAL.*psboot-test=wifi-2" "psboot.root=net psboot.entry=wifi-2 psboot-test.wifi"
     grep -aE "psboot: (Wi-Fi|network)" "$OUT/wifi.log"
     # The access point is hidden and has another passphrase now: Wi-Fi from the menu, Other network (the last, then
-    # the refresh icon), its name, the passphrase, then Network, its first entry, and yes to booting what nothing
-    # checks. The menu's last: Network, Advanced, and in the corner Wi-Fi, then power. Wi-Fi's icon comes when
+    # the refresh icon), its name, the passphrase, then Network (last in Advanced), its first entry, and yes to
+    # booting what nothing checks. The menu's last: Advanced, and in the corner Wi-Fi, then power. Wi-Fi's icon comes when
     # wpa_supplicant runs, which the menu does not wait for: End stops the countdown, and the icon is picked after the
     # line that says so.
     wifi="psboot: menu through:end;psboot: Wi-Fi: wlan0, 1 networks known:end,left,ret;psboot: Wi-Fi networks:end,left,ret"
-    wifi+=";psboot: Network name?:=psboot-test,ret;psboot: network: entries from:end,left,left,left,ret"
+    wifi+=";psboot: Network name?:=psboot-test,ret;psboot: network: entries from:end,left,left,ret;psboot: Advanced:end,ret"
     TYPE="psboot menu 42" STEPS="$wifi;psboot: Network: 2 entries:ret;psboot: Boot Wi-Fi entry:ret" \
         run wifi-menu "PSBOOT-QEMU-FINAL.*psboot-test=wifi-[12]" "psboot.root=LABEL=kroot psboot-test.wifi=menu"
     grep -aE "psboot: (Wi-Fi|network|Passphrase)" "$OUT/wifi-menu.log"
@@ -870,9 +870,11 @@ if [ -n "${PSBOOT_OUT:-}" ] && group pc; then
     NET=http://10.0.2.2:8088/entries.txt FW=board run net "PSBOOT-QEMU-FINAL.*psboot-test=net-2.* psboot-test.config=1" \
         "psboot.root=net psboot.entry=net-2 psboot.dir=LABEL=pcroot:psboot"
     # In the menu its entries are behind Network, where the countdown is with psboot.root=net. Nothing checks HTTP:
-    # the second one (net-1) asks first, and Esc goes back to the menu with Network picked. There the last item,
-    # Other, takes the address of another list, whose entry is after the two and boots once agreed to.
-    SERIAL_KEYS="\\x1b[B\\r|Boot Network entry 1?|\\x1b|Arrows:|\\r|Network: 2 entries|\\x1b[F\\r|Address:|"
+    # the second one (net-1) asks first, and Esc goes back to the menu with Advanced picked, where Network is last.
+    # There the last item, Other, takes the address of another list, whose entry is after the two and boots once
+    # agreed to.
+    SERIAL_KEYS="\\x1b[B\\r|Boot Network entry 1?|\\x1b|Arrows:|\\r|psboot: Advanced|\\x1b[F\\r|Network: 2 entries|"
+    SERIAL_KEYS+="\\x1b[F\\r|Address:|"
     SERIAL_KEYS+="http://10.0.2.2:8088/other.txt\\n|Network: 3 entries|\\x1b[B\\x1b[B\\r|Boot Network entry 3?|\\r"
     NET=http://10.0.2.2:8088/entries.txt FW=board run net-menu "PSBOOT-QEMU-FINAL.*psboot-test=net-3" \
         "psboot.root=net psboot.dir=LABEL=pcroot:psboot"
@@ -902,11 +904,12 @@ if [ -n "${PSBOOT_OUT:-}" ] && group pc; then
     fi
     # A bootc image from a registry, run in memory: Advanced, Container image, its name, its kernel arguments.
     if [ -e "$PSBOOT_OUT/psboot-$ARCH-bootc.psb" ]; then
-        # No entries from the network: Network, once it has an address, is the third line of the menu, and the
-        # plugin's item the first in it. A user, with a password.
+        # No entries from the network: once it has an address, Network is the last line in Advanced, the third
+        # line of the menu, and the plugin's item the first in it. A user, with a password.
         registry "$W/registry"
         "$BUSYBOX" httpd -f -p 127.0.0.1:8089 -h "$W/registry" &
-        SERIAL_KEYS="\x1b[H|10.0.2.15|\x1b[H\x1b[B\x1b[B\r|Network: 0 entries|\x1b[H\r|Container image?|"
+        SERIAL_KEYS="\x1b[H|10.0.2.15|\x1b[H\x1b[B\x1b[B\r|psboot: Advanced|\x1b[F\r|Network: 0 entries|"
+        SERIAL_KEYS+="\x1b[H\r|Container image?|"
         SERIAL_KEYS+="http://10.0.2.2:8089/test:latest\r|psboot: Log in|\x1b[B\r|User name?|psboot\r|"
         SERIAL_KEYS+="Password for psboot?|psboot 42\r|again?|psboot 42\r|Kernel arguments for|\r"
         NET=http://10.0.2.2:8089/none FW=board run bootc \
