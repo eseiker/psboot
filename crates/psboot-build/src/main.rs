@@ -1,22 +1,5 @@
-//! Makes psboot's images from a kernel and its modules (build/kernel.sh's, or a distribution's):
-//! `psboot-<arch>.initrd` (psboot, busybox, the base drivers), a plugin
-//! `psboot-<arch>-<feature>.psb` (a cpio archive, zstd) for each feature
-//! that is not in it, `psboot-<arch>.linux` and the UKI `psboot-<arch>.efi`. The base
-//! initramfs' modules.dep and modules.alias name every plugin's modules too,
-//! so psboot loads them once a plugin is unpacked.
-//!
-//! Usage: psboot-build <psboot, static> <tree with (usr/)lib/modules/<kver>> <out> [<kernel arguments>]
-//! ARCH=x86_64|aarch64 (default: this machine's); KVER=<the kernel, when the tree has several>; BUSYBOX=<static busybox>; WITH=<features in the
-//! initramfs, comma-separated>; NAME=<the initrd's and UKI's name, psboot-<arch> by default>; FIRMWARE=1: the features' firmware from the tree's (usr/)lib/firmware,
-//! else psboot reads it from the disk; UKIFY_ARGS: more ukify arguments (signing); STUB=<stub/'s psboot-stub.efi> for the UKI
-//! in place of systemd-stub (it takes the initrd a loader gives too), without ukify unless signing; WPA_SUPPLICANT=<static
-//! wpa_supplicant> (build/hostap.sh) for the wifi plugin; UBOOT_SHIM=<uboot-shim> (uefi/build.sh) for the uefi one;
-//! PSBOOT_FILES=<libpsboot_files.so> for the files one, PSBOOT_HTTPS=<libpsboot_https.so> for the https one,
-//! PSBOOT_WINDOWS=<libpsboot_windows.so> and PSBOOT_WINPE=<winpe/'s psboot-winpe.exe> for the windows one;
-//! SETS=<directory of sets, beside or in place of sets/'s>. With UKIFY_ARGS' --secureboot-private-key the plugins are
-//! signed with it: under Secure Boot psboot takes programs only from signed ones.
-//! psboot-build sign <key.pem> <plugin.psb>...: signs plugins, with a key in db or the MOK list.
-//! psboot-build kernel <vmlinuz> <out>: arm64's plain Image, which U-Boot's booti and QEMU's -kernel take.
+//! psboot's initramfs, plugins, kernel and UKI from a kernel tree (build/kernel.sh's or a distribution's), and
+//! the helpers around them; `usage()` lists the commands.
 use psboot_core::cpio::{self, Entry};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -130,7 +113,10 @@ fn main() -> ExitCode {
         ["sign", key, ref files @ ..] if !files.is_empty() => files.iter().try_for_each(|f| sign(key, Path::new(f))),
         [psboot, tree, out] => build(psboot, tree, out, ""),
         [psboot, tree, out, cmdline] => build(psboot, tree, out, cmdline),
-        _ => Err("usage: psboot-build <psboot> <tree> <out> [<kernel arguments>] | kernel <vmlinuz> <out> | bios <disk> <uboot-shim> [<kernel arguments>] | sign <key.pem> <plugin.psb>...".into()),
+        _ => {
+            eprintln!("{}", usage());
+            return ExitCode::from(2);
+        }
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -139,6 +125,33 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn usage() -> String {
+    let mut u = String::from(
+        "usage: psboot-build <psboot> <tree> <out> [<kernel arguments>]
+         <out>/<NAME>.initrd, .efi (the UKI), psboot-<arch>.linux and a psboot-<arch>-<set>.psb for each set
+         not in WITH, from <tree>'s (usr/)lib/modules/<kver>
+       psboot-build sign <key.pem> <plugin.psb>...    signs plugins with a key in db or the MOK list
+       psboot-build kernel <vmlinuz> <out>            arm64's plain Image, for U-Boot's booti and QEMU's -kernel
+       psboot-build bios <disk> <uboot-shim> [<kernel arguments>]
+                                                      makes a BIOS PC's disk start U-Boot, which boots its ESP
+ARCH=x86_64|aarch64     default: this machine's
+KVER=<kver>             the kernel, when the tree has several
+NAME=<name>             the initrd's and UKI's, default psboot-<arch>
+WITH=<set>,...          sets in the initramfs, not plugins
+BUSYBOX=<busybox>       static; default: the one on PATH
+FIRMWARE=1              the sets' firmware from the tree's (usr/)lib/firmware
+SETS=<dir>              more sets, or ones in place of the built-in ones
+STUB=<psboot-stub.efi>  the UKI's stub in place of systemd-stub
+UKIFY_ARGS=<args>       more ukify arguments; with --secureboot-private-key the plugins are signed too
+A set's programs (each given, or the set makes no plugin):",
+    );
+    for s in sets().unwrap_or_default().iter().filter(|s| !s.bins.is_empty()) {
+        let vars: Vec<&str> = s.bins.iter().map(|b| b.0.as_str()).collect();
+        u.push_str(&format!("\n  {}: {}", s.name, vars.join(", ")));
+    }
+    u
 }
 
 fn copy(from: &Path, to: &Path) -> Result {
