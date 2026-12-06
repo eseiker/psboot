@@ -916,7 +916,7 @@ if [ -n "${PSBOOT_OUT:-}" ] && group pc; then
         kill $!
     fi
 fi
-[ -n "${BOOTC_DISK:-}" ] && group bootc || exit
+[ -n "${BOOTC_DISK:-}" ] && group bootc || exit 0
 # psboot passes arguments it does not know on to the entry; the entry has
 # no root=, psboot adds the one gpt-auto would find.
 bootc() { # <name> [<kernel arguments>]
