@@ -7,10 +7,10 @@
 # Usage: build/hostap.sh <out> [<source tarball with hostapd/ and wpa_supplicant/>]
 set -euo pipefail
 
-V=2.11
+V=2.12
 declare -A SHA256=(
-    [wpa_supplicant]=912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a
-    [hostapd]=2b3facb632fd4f65e32f4bf82a76b4b72c501f995a4f62e330219fe7aed1747a
+    [wpa_supplicant]=08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6
+    [hostapd]=f43502561c28ba47ab77e18e1a973d07361c68cc8b14178e619bd5796b70eabd
 )
 OUT="$(realpath -m "$1")"
 W="$(mktemp -d)"
