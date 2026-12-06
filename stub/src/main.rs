@@ -34,7 +34,7 @@ use uefi_raw::protocol::device_path::DevicePathProtocol;
 use uefi_raw::protocol::loaded_image::LoadedImageProtocol;
 use uefi_raw::protocol::media::LoadFile2Protocol;
 use uefi_raw::table::boot::{AllocateType, BootServices, InterfaceType, MemoryType};
-use uefi_raw::table::runtime::VariableVendor;
+use uefi_raw::table::runtime::{ResetType, VariableVendor};
 use uefi_raw::table::system::SystemTable;
 use uefi_raw::{Boolean, Guid, Handle, Status, guid};
 
@@ -237,6 +237,7 @@ unsafe fn load(
 
 #[unsafe(export_name = "efi_main")]
 unsafe extern "efiapi" fn main(image: Handle, st: *const SystemTable) -> Status {
+    unsafe { SYSTEM = st };
     #[cfg(all(feature = "uboot", target_arch = "x86_64"))]
     unsafe {
         uboot::find(&*st)
@@ -507,8 +508,27 @@ unsafe fn handover_boot(
     Err(Status::UNSUPPORTED)
 }
 
+/// For the panic handler.
+static mut SYSTEM: *const SystemTable = null();
+
+/// Says so on the console, and restarts after a while.
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
+    if let Some(st) = unsafe { SYSTEM.as_ref() } {
+        // Not the message: its locations would bring the build's paths into the image.
+        let t = *vars::Text::new().ascii(b"psboot-stub: internal error, restarting\r\n");
+        unsafe {
+            if !st.stdout.is_null() {
+                let _ = ((*st.stdout).output_string)(st.stdout, t.get().as_ptr());
+            }
+            if let Some(bs) = st.boot_services.as_ref() {
+                let _ = (bs.stall)(10_000_000);
+            }
+            if let Some(rt) = st.runtime_services.as_ref() {
+                (rt.reset_system)(ResetType::COLD, Status::ABORTED, 0, null());
+            }
+        }
+    }
     loop {}
 }
 

@@ -140,13 +140,13 @@ unsafe fn set<T>(rt: &RuntimeServices, name: &[u16], value: &[T], always: bool) 
 
 /// UCS-2 text with its NUL, made a piece at a time.
 #[derive(Clone, Copy)]
-struct Text {
+pub struct Text {
     c: [u16; 128],
     n: usize,
 }
 
 impl Text {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Text { c: [0; 128], n: 0 }
     }
     fn push(&mut self, c: u16) -> &mut Self {
@@ -156,7 +156,7 @@ impl Text {
         }
         self
     }
-    fn ascii(&mut self, s: &[u8]) -> &mut Self {
+    pub fn ascii(&mut self, s: &[u8]) -> &mut Self {
         s.iter().for_each(|&c| _ = self.push(c as u16));
         self
     }
@@ -189,7 +189,7 @@ impl Text {
     fn version(&mut self, v: u32) -> &mut Self {
         self.num(v >> 16, 1).push(b'.' as u16).num(v & 0xffff, 2)
     }
-    fn get(&self) -> &[u16] {
+    pub fn get(&self) -> &[u16] {
         &self.c[..=self.n]
     }
 }
