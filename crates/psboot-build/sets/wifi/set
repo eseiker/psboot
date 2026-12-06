@@ -9,7 +9,6 @@ dir drivers/net/wireless/mediatek/mt76
 dir drivers/net/wireless/realtek/rtl8xxxu
 dir drivers/net/wireless/realtek/rtw88
 dir drivers/net/wireless/realtek/rtw89
-dir drivers/net/wireless/virtual/mac80211_hwsim
 dir net/mac80211
 dir net/wireless
 bin WPA_SUPPLICANT usr/sbin/wpa_supplicant
