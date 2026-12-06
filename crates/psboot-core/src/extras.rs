@@ -6,6 +6,9 @@ use crate::tpm::{KERNEL_CONFIG, SYSEXTS};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// The SMBIOS table, as the kernel gives it.
+const DMI: &str = "/sys/firmware/dmi/tables/DMI";
+
 /// Where they go, and with which modes: systemd's cpio targets.
 struct Target {
     dir: &'static str,
@@ -87,14 +90,14 @@ fn picked(dir: &Path, suffix: &str, not: Option<&str>) -> Vec<(String, Vec<u8>)>
 
 /// The machine's SMBIOS OEM string io.systemd.stub.kernel-cmdline-extra=, for the end of a UKI's command line.
 pub fn smbios_cmdline() -> Option<String> {
-    let t = fs::read("/sys/firmware/dmi/tables/DMI").ok()?;
+    let t = fs::read(DMI).ok()?;
     oem_string(&t, "io.systemd.stub.kernel-cmdline-extra=").map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 /// The SMBIOS structures systemd-boot measures into PCR 1: types 1 (its wake-up type zeroed, which changes with
 /// how the machine started), 2 and 11, each whole, with its strings.
 pub fn smbios_measured() -> Vec<Vec<u8>> {
-    fs::read("/sys/firmware/dmi/tables/DMI").map(|t| measured_structures(&t)).unwrap_or_default()
+    fs::read(DMI).map(|t| measured_structures(&t)).unwrap_or_default()
 }
 
 fn measured_structures(t: &[u8]) -> Vec<Vec<u8>> {
@@ -138,7 +141,7 @@ fn oem_string(t: &[u8], prefix: &str) -> Option<String> {
 pub fn virtual_machine() -> bool {
     let cpu = fs::read_to_string("/proc/cpuinfo")
         .is_ok_and(|c| c.lines().any(|l| l.starts_with("flags") && l.split_whitespace().any(|f| f == "hypervisor")));
-    cpu || fs::read("/sys/firmware/dmi/tables/DMI").is_ok_and(|t| smbios_virtual(&t))
+    cpu || fs::read(DMI).is_ok_and(|t| smbios_virtual(&t))
 }
 
 fn smbios_virtual(t: &[u8]) -> bool {

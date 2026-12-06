@@ -8,6 +8,10 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 const DEVICES: [&str; 2] = ["/dev/tpmrm0", "/dev/tpm0"];
+/// The largest response a TPM gives (TPM_BUFSIZE).
+const RESPONSE_MAX: usize = 4096;
+/// How much of what is measured is read at a time.
+const CHUNK: usize = 1 << 20;
 
 /// The kernel's PCRs systemd measures into (tpm2-pcr.h).
 pub const PLATFORM_CONFIG: u32 = 1;
@@ -27,7 +31,7 @@ fn command(cmd: &[u8]) -> io::Result<Vec<u8>> {
         .find_map(|d| File::options().read(true).write(true).open(d).ok())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no TPM"))?;
     f.write_all(cmd)?;
-    let mut r = vec![0; 4096];
+    let mut r = vec![0; RESPONSE_MAX];
     let n = f.read(&mut r)?;
     r.truncate(n);
     match r.get(6..10).map(|c| u32::from_be_bytes(c.try_into().unwrap())) {
@@ -117,7 +121,7 @@ pub fn extend_from(pcr: u32, mut r: impl Read) -> io::Result<()> {
             Hash::new(alg).map(|h| (alg, h)).ok_or_else(|| io::Error::other(format!("a PCR bank of hash {alg:#x}")))
         })
         .collect::<io::Result<Vec<_>>>()?;
-    let mut buf = vec![0; 1 << 20];
+    let mut buf = vec![0; CHUNK];
     loop {
         match r.read(&mut buf)? {
             0 => break,

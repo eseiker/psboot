@@ -12,6 +12,13 @@ struct Section {
     virt: u64,
 }
 
+/// The most entries of a section table read: a UKI with profiles has a few dozen.
+const SECTIONS_MAX: usize = 96;
+/// The largest text section read (.cmdline, .osrel, .profile): one of a megabyte is no command line.
+const TEXT_MAX: u64 = 1 << 20;
+/// The largest .dtb read.
+pub const DTB_MAX: u64 = 8 << 20;
+
 fn u16_at(b: &[u8], i: usize) -> u16 {
     u16::from_le_bytes([b[i], b[i + 1]])
 }
@@ -39,7 +46,7 @@ fn sections(f: &mut (impl Read + Seek)) -> io::Result<Vec<Section>> {
         return Err(bad("no PE header"));
     }
     let (count, opt) = (u16_at(&coff, 6) as usize, u16_at(&coff, 20) as u64);
-    let mut table = vec![0u8; count.min(96) * 40];
+    let mut table = vec![0u8; count.min(SECTIONS_MAX) * 40];
     f.seek(SeekFrom::Start(pe + 24 + opt))?;
     f.read_exact(&mut table)?;
     Ok(table
@@ -76,9 +83,9 @@ fn profiles(s: &[Section]) -> u32 {
     (s.iter().filter(|x| x.name == ".profile").count() as u32).max(1)
 }
 
-/// A section of text; one of a megabyte is no command line.
+/// A section of text.
 fn text(f: &mut (impl Read + Seek), s: &Section) -> io::Result<String> {
-    if s.len > 1 << 20 {
+    if s.len > TEXT_MAX {
         return Err(bad("a text section that large"));
     }
     let mut b = vec![0u8; s.len as usize];
@@ -147,7 +154,7 @@ pub fn dtb(path: &Path, n: u32) -> io::Result<Option<Vec<u8>>> {
     let mut f = crate::open_file(path, 0)?;
     let all = sections(&mut f)?;
     let Some(x) = find(&profile(&all, n)?, ".dtb") else { return Ok(None) };
-    if x.len > 8 << 20 {
+    if x.len > DTB_MAX {
         return Err(bad("a .dtb that large"));
     }
     let mut b = vec![0; x.len as usize];
