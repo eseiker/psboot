@@ -4,14 +4,9 @@
 use super::*;
 use psboot_efiboot::{self as efi, Chain, VARS, Vars, block, extents};
 
-#[cfg(target_arch = "x86_64")]
-const LOADER: &str = "efi/boot/bootx64.efi";
-#[cfg(not(target_arch = "x86_64"))]
-const LOADER: &str = "efi/boot/bootaa64.efi";
-
 /// The image's EFI boot loader, mounted on `mnt`, in whatever case its names are.
 fn loader(mnt: &str) -> Option<String> {
-    efi::find_any_case(mnt, LOADER).filter(|p| is_file(p))
+    efi::find_any_case(mnt, efi::REMOVABLE_LOADER).filter(|p| is_file(p))
 }
 
 /// Whether the image mounted on `mnt` is Windows' installer, which the windows plugin starts here.

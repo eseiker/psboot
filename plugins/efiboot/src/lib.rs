@@ -23,6 +23,14 @@ pub const VARS: &str = "/sys/firmware/efi/efivars";
 const NV_BS_RT: u32 = 7;
 const ACTIVE: u32 = 1;
 
+/// The loader firmware starts from removable media (UEFI 3.5.1.1).
+#[cfg(target_arch = "x86_64")]
+pub const REMOVABLE_LOADER: &str = "EFI/BOOT/BOOTX64.EFI";
+#[cfg(target_arch = "aarch64")]
+pub const REMOVABLE_LOADER: &str = "EFI/BOOT/BOOTAA64.EFI";
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!("psboot-efiboot: no removable media loader name for this architecture");
+
 /// A partition as a hard drive media device path names it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {

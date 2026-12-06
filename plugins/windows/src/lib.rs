@@ -191,10 +191,6 @@ fn sdi(file: &str) -> Option<String> {
     })
 }
 
-#[cfg(target_arch = "x86_64")]
-const LOADER: &str = "efi/boot/bootx64.efi";
-#[cfg(not(target_arch = "x86_64"))]
-const LOADER: &str = "efi/boot/bootaa64.efi";
 /// psboot's installer helper (winpe/): psboot-stub makes it boot.wim's winpeshl.exe, which mounts the ISO.
 const HELPER: &str = "/usr/lib/psboot/winpe.exe";
 /// The longest ISO path the helper takes: its buffer of 1024 UTF-16 units holds a drive (`D:`) and a NUL too.
@@ -207,7 +203,7 @@ fn setup(file: &str) -> String {
         let top = host::mount(file)?;
         let at = |p: &str| efi::find_any_case(&top, p).ok_or(format!("not Windows' installer: no {p}"));
         let wim = at("sources/boot.wim")?;
-        let (sdi, loader) = (at("boot/boot.sdi")?, at(LOADER)?);
+        let (sdi, loader) = (at("boot/boot.sdi")?, at(efi::REMOVABLE_LOADER)?);
         let (dev, mnt) = efi::device(file).ok_or("not on a disk partition")?;
         if ![magic::MSDOS, magic::EXFAT, magic::NTFS, magic::NTFS3].contains(&efi::fs_type(file)) {
             return Err("Windows Setup reads the ISO only from FAT, exFAT or NTFS".into());
