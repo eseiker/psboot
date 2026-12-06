@@ -129,11 +129,15 @@ fn unpack(f: &Path, root: &Path, kver: &str) -> io::Result<()> {
     cpio::unpack(&entries, root).map(|_| ())
 }
 
-/// Directories, and files the kernel checks (modules) or that are no code.
+/// Directories, and files the kernel checks (modules) or that are no code; no keymap: it makes what is typed for a
+/// passphrase.
 fn data(e: &cpio::Entry) -> bool {
     let n = e.name.trim_start_matches('/');
     let under = ["lib/modules/", "lib/firmware/", "usr/lib/modules/", "usr/lib/firmware/", FEATURES, SHARE];
-    e.mode & 0o170000 == cpio::DIR || (e.mode & 0o170000 == cpio::FILE && under.iter().any(|d| n.starts_with(d)))
+    let root = Path::new("/");
+    let keymap = cpio::under(root, n).is_some_and(|p| p.starts_with(root.join(SHARE).join("keymaps")));
+    e.mode & 0o170000 == cpio::DIR
+        || (e.mode & 0o170000 == cpio::FILE && under.iter().any(|d| n.starts_with(d)) && !keymap)
 }
 
 /// Files and directories, no links, none over 16 MB, `room` bytes in all.
@@ -221,6 +225,22 @@ mod tests {
         assert!(load_into(&dirs, &root, "6.1.0").is_empty());
         assert!(!root.join(SHARE).join("themes/all").exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unsigned_data() {
+        let f = |name| Entry::new(name, FILE | 0o644, b"");
+        for (name, ok) in [
+            ("lib/modules/6.1.0/kernel/x.ko", true),
+            ("usr/share/psboot/themes/dark/theme.toml", true),
+            ("usr/share/psboot/pads/mine", true),
+            ("usr/share/psboot/keymaps/de", false),
+            ("/usr/share/psboot//./keymaps/de", false),
+            ("usr/lib/psboot/plugins/x.so", false),
+        ] {
+            assert_eq!(data(&f(name)), ok, "{name}");
+        }
+        assert!(data(&Entry::new("usr/share/psboot/keymaps", D | 0o755, &[])));
     }
 
     #[test]
