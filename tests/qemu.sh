@@ -38,9 +38,9 @@ mkdir -p "$OUT"
 ARCH="${ARCH:-$(uname -m)}"
 first() { for f in "$@"; do [ -e "$f" ] && echo "$f" && return; done; }
 group() { [ -z "${GROUP:-}" ] || [ "$GROUP" = "$1" ]; }
-# What psboot said in a run's log, without the kernel's own lines in the middle of its.
-said() { sed -zE 's/\[ *[0-9]+\.[0-9]+\] [^\n]*\n//g' "$OUT/$1.log"; }
-told() { said "$1" | grep -a "${@:2}" > /dev/null; } # <name> <grep arguments>: whether psboot said it
+# What psboot and the entries' systems said in a run's log, without the kernel's own lines in the middle of theirs.
+said() { t said "$OUT/$1.log"; }
+told() { said "$1" | grep -a "${@:2}" > /dev/null; } # <name> <grep arguments>: whether they said it
 VMLINUZ="$(first "$TREE"/boot/vmlinuz-* "$TREE"/usr/lib/modules/*/vmlinuz)"
 KVER="$(basename "$(first "$TREE"/usr/lib/modules/* "$TREE"/lib/modules/*)")"
 # GPT partition types.
@@ -624,11 +624,11 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
     local menu="psboot: menu through $ui"
     [ "$ui" = serial ] && menu="psboot: no screen; the boot menu on the serial console"
     # Kernels without FB_DEVICE (Fedora's) have no /dev/fb0.
-    grep -q "psboot: no fb menu: No such file" "$W/serial" && [ "$ui" = fb ] && menu="psboot: menu through kms"
-    [[ "$args" == *psboot.entry=* ]] || grep -q "$menu" "$W/serial" ||
+    told "$name" "psboot: no fb menu: No such file" && [ "$ui" = fb ] && menu="psboot: menu through kms"
+    [[ "$args" == *psboot.entry=* ]] || told "$name" "$menu" ||
         { echo "$name: the menu did not use $ui"; grep -a "psboot: \(no \|menu\)" "$W/serial"; return 1; }
-    grep -qE "$want" "$W/serial" || { echo "$name: no '$want'"; grep -aE "psboot(-stub)?:|BdsDxe" "$W/serial"; tail -40 "$W/serial"; return 1; }
-    echo "$name: $(grep -oE "$want" "$W/serial" | tail -1)"
+    told "$name" -E "$want" || { echo "$name: no '$want'"; grep -aE "psboot(-stub)?:|BdsDxe" "$W/serial"; tail -40 "$W/serial"; return 1; }
+    echo "$name: $(said "$name" | grep -aoE "$want" | tail -1)"
 }
 
 # With STUB, psboot's command line ends with what the stub's addons add.
@@ -678,14 +678,14 @@ fi
 if [ "$ARCH" = aarch64 ]; then
     # The entry's own DeviceTree, through kexec_load: not the running kernel's.
     run dt "PSBOOT-QEMU-FINAL.*psboot-test=dt" "psboot.root=LABEL=kroot psboot.entry=dt"
-    grep -aq "PSBOOT-QEMU-DT psboot,entry-dt!" "$OUT/dt.log" ||
+    told dt "PSBOOT-QEMU-DT psboot,entry-dt!" ||
         { echo "dt: not the entry's DeviceTree"; grep -a "PSBOOT-QEMU-DT\|DeviceTree\|kexec" "$OUT/dt.log"; exit 1; }
 fi
 if [ "$ARCH" != aarch64 ] && group menu; then
     # No EFI variables: counted for psboot.count=always, and the system told which file it is now.
     run counted "PSBOOT-QEMU-FINAL.*psboot-test=counted" "psboot.root=LABEL=kroot psboot.entry=old-counted psboot.count=always"
-    grep -aqE "PSBOOT-QEMU-FINAL.* psboot.counted=$(blkid -s UUID -o value "$W/root.img"):/boot/loader/entries/old-counted\+2-1.conf" \
-        "$OUT/counted.log" || { echo "counted: no psboot.counted="; grep -a "count\|PSBOOT-QEMU-FINAL" "$OUT/counted.log"; exit 1; }
+    told counted -E "PSBOOT-QEMU-FINAL.* psboot.counted=$(blkid -s UUID -o value "$W/root.img"):/boot/loader/entries/old-counted\+2-1.conf" ||
+        { echo "counted: no psboot.counted="; grep -a "count\|PSBOOT-QEMU-FINAL" "$OUT/counted.log"; exit 1; }
     # The command line: Tab completes, sh runs other lines, Up brings one back, output scrolls; Esc back to the menu.
     KEYS=c STEPS='psboot: Command?:=lsm,tab,ret,=uname,ret;psboot: $ uname:up,ret,=hel,tab,ret,pgup,pgdn,esc;psboot: $ help:ret' \
         run fb "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
@@ -704,7 +704,7 @@ if [ "$ARCH" != aarch64 ] && group menu; then
     # As systemd-stub: the credential beside the UKI, the SMBIOS command line, the ESP's random seed.
     SMBIOS="type=11,value=io.systemd.stub.kernel-cmdline-extra=psboot-test.smbios=1" \
         run uki-type2 "PSBOOT-QEMU-FINAL.*psboot-test=uki-type2.* psboot-test.smbios=1" "psboot.root=LABEL=KESP psboot.entry=test.efi"
-    grep -aq "PSBOOT-QEMU-CRED beside" "$OUT/uki-type2.log" && told uki-type2 -E "psboot: random seed (made|used and replaced)" ||
+    told uki-type2 "PSBOOT-QEMU-CRED beside" && told uki-type2 -E "psboot: random seed (made|used and replaced)" ||
         { echo "uki-type2: no credential or random seed"; grep -a "CRED\|seed" "$OUT/uki-type2.log"; exit 1; }
     # Advanced, File systems, the root, /boot, its kernel, its initrd, more kernel arguments.
     if [ -n "${PSBOOT_FILES:-}" ]; then
@@ -713,7 +713,7 @@ if [ "$ARCH" != aarch64 ] && group menu; then
         # Advanced, ISO images, the image, its entry, its arguments.
         KEYS=end,left,ret STEPS="psboot: Advanced:down,ret;psboot: ISO images:ret;psboot: test.iso:ret;psboot: Kernel arguments for Try psboot test?:ret" \
             run iso "PSBOOT-QEMU-FINAL console=$CON psboot-test=iso iso-scan/filename=/isos/test.iso --- quiet" "psboot.root=LABEL=kroot"
-        grep -aq PSBOOT-QEMU-EXTRA "$OUT/iso.log" || { echo "iso: not both initrds"; exit 1; }
+        told iso PSBOOT-QEMU-EXTRA || { echo "iso: not both initrds"; exit 1; }
         # The disk an image was written to, after the image file.
         WRITTEN="$W/written.iso" KEYS=end,left,ret STEPS="psboot: Advanced:down,ret;psboot: ISO images:down,ret;psboot: PSBOOT_DD:ret;psboot: Kernel arguments for Live from disk?:ret" \
             run written "PSBOOT-QEMU-FINAL console=$CON psboot-test=written boot=casper" "psboot.root=LABEL=kroot"
@@ -722,13 +722,13 @@ fi
 if [ -n "${HOSTAP:-}" ] && group misc; then
     # Wi-Fi: the entries, kernel and initrd from the access point's HTTP server, named by its DHCP's boot file.
     run wifi "PSBOOT-QEMU-FINAL.*psboot-test=wifi-2" "psboot.root=net psboot.entry=wifi-2 psboot-test.wifi"
-    grep -aE "psboot: (Wi-Fi|network)" "$OUT/wifi.log"
+    said wifi | grep -aE "psboot: (Wi-Fi|network)"
     # A hidden network with a passphrase typed in the menu (Wi-Fi icon, Other network), then Network's first entry.
     wifi="psboot: menu through:end;psboot: Wi-Fi: wlan0, 1 networks known:end,left,ret;psboot: Wi-Fi networks:end,left,ret"
     wifi+=";psboot: Network name?:=psboot-test,ret;psboot: network: entries from:end,left,left,ret;psboot: Advanced:end,ret"
     TYPE="psboot menu 42" STEPS="$wifi;psboot: Network: 2 entries:ret;psboot: Boot Wi-Fi entry:ret" \
         run wifi-menu "PSBOOT-QEMU-FINAL.*psboot-test=wifi-[12]" "psboot.root=LABEL=kroot psboot-test.wifi=menu"
-    grep -aE "psboot: (Wi-Fi|network|Passphrase)" "$OUT/wifi-menu.log"
+    said wifi-menu | grep -aE "psboot: (Wi-Fi|network|Passphrase)"
 fi
 if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ] && group uefi; then
     # fb0 and KMS both find virtio-gpu's output unlit after it took over from the firmware's.
@@ -738,7 +738,7 @@ if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ] && group uefi; then
     if [ -n "${STUB:-}" ]; then
         for v in "PsbootTestDriver=started" "LoaderTpm2ActivePcrBanks=0x00000000" "StubProfile=0"; do
             [ "$v" = PsbootTestDriver=started ] && [ -z "${DRIVER:-}" ] && continue
-            grep -aq "PSBOOT-QEMU-VAR $v" "$OUT/uefi.log" || { echo "uefi: no $v"; grep -a "PSBOOT-QEMU-VAR" "$OUT/uefi.log"; exit 1; }
+            told uefi "PSBOOT-QEMU-VAR $v" || { echo "uefi: no $v"; grep -a "PSBOOT-QEMU-VAR" "$OUT/uefi.log"; exit 1; }
         done
     fi
     # Its own is where the firmware started it from: not the ESP's psboot/, another disk's here.
@@ -795,14 +795,14 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
 fi
 if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ] && group misc; then
     INITRD="$W/psboot-uefi.img" run uboot "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
-    grep -aqE "PSBOOT-QEMU-EFIVARS ExecStart=/bin/sh /usr/lib/psboot/efivars setup boot/psboot UUID=[0-9a-f-]{36}" "$OUT/uboot.log" &&
-        ! grep -aq "PSBOOT-QEMU-FINAL.* init=" "$OUT/uboot.log" || { echo "uboot: no efivars unit in the initrd"; exit 1; }
+    told uboot -E "PSBOOT-QEMU-EFIVARS ExecStart=/bin/sh /usr/lib/psboot/efivars setup boot/psboot UUID=[0-9a-f-]{36}" &&
+        ! told uboot "PSBOOT-QEMU-FINAL.* init=" || { echo "uboot: no efivars unit in the initrd"; exit 1; }
     grep -aE "efi: EFI v.* by Das U-Boot" "$OUT/uboot.log" || { echo "uboot: no UEFI from U-Boot"; exit 1; }
     # The shim first, psboot (kernel and initramfs, then a UKI) as its initrd; the entry keeps U-Boot's UEFI.
     wrap() { # <name> <initrd>
         KERNEL="$UBOOT_SHIM" INITRD="$2" run "$1" "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
         [ "$(grep -acE "efi: EFI v.* by Das U-Boot" "$OUT/$1.log")" -ge 2 ] && ! told "$1" "booting through UEFI" &&
-            grep -aq "PSBOOT-QEMU-EFIVARS ExecStart=" "$OUT/$1.log" || { echo "$1: not booted by psboot under U-Boot's UEFI"; exit 1; }
+            told "$1" "PSBOOT-QEMU-EFIVARS ExecStart=" || { echo "$1: not booted by psboot under U-Boot's UEFI"; exit 1; }
     }
     cat "$KERNEL" "$W/psboot-uefi.img" > "$W/wrap.rd"
     wrap wrap "$W/wrap.rd"
@@ -816,14 +816,14 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ] && group misc; then
         ukify build --efi-arch $EFI --linux "$PE" --initrd "$W/psboot-uefi.img" --output "$W/wrap-uki.rd" > /dev/null
     fi
     PROFILE="${STUB:+@1 }" wrap wrap-uki "$W/wrap-uki.rd"
-    [ -z "${STUB:-}" ] || grep -aq "PSBOOT-QEMU-VAR StubProfile=1" "$OUT/wrap-uki.log" && ! grep -aq "Command line: @1" "$OUT/wrap-uki.log" ||
+    [ -z "${STUB:-}" ] || told wrap-uki "PSBOOT-QEMU-VAR StubProfile=1" && ! grep -aq "Command line: @1" "$OUT/wrap-uki.log" ||
         { echo "wrap-uki: not its second profile"; grep -a "PSBOOT-QEMU-VAR\|Command line:" "$OUT/wrap-uki.log"; exit 1; }
 fi
 if [ -n "${OVMF:-}" ] && [ -n "${STUB:-}" ] && [ "$ARCH" != aarch64 ] && group uefi; then
     # A TPM: psboot measures the UKI it boots as systemd-stub does, so PCR 11 is what systemd-measure predicts.
     TPM=1 FW=uefi run tpm "PSBOOT-QEMU-FINAL.*psboot-test=uki-type2" "psboot.root=LABEL=KESP psboot.entry=test.efi"
     want=$(pcr11 "$W/type2.efi")
-    grep -aqi "PSBOOT-QEMU-PCR 11=$want" "$OUT/tpm.log" && grep -aq "PSBOOT-QEMU-VAR StubPcrKernelImage=11" "$OUT/tpm.log" ||
+    told tpm -i "PSBOOT-QEMU-PCR 11=$want" && told tpm "PSBOOT-QEMU-VAR StubPcrKernelImage=11" ||
         { echo "tpm: PCR 11 is not $want"; grep -a "PSBOOT-QEMU-PCR\|PSBOOT-QEMU-VAR\|TPM\|measure" "$OUT/tpm.log"; exit 1; }
     # A UKI whose boot is counted has a new name by then, and is measured the same.
     mcopy -i "$W/esp.img" "$W/type2.efi" "::/EFI/Linux/counted+3.efi"
@@ -842,7 +842,7 @@ fi
 if [ -n "${CRYPT:-}" ] && group misc; then
     # The root in LUKS: the passphrase typed in the menu goes on to the entry's initrd.
     TYPE="$PASS" run luks "PSBOOT-QEMU-FINAL.*psboot-test=crypt" "psboot.root=LABEL=croot"
-    grep -q "PSBOOT-QEMU-KEY luks-$uuid.key=$PASS" "$OUT/luks.log" || { echo "luks: no passphrase in the entry's initrd"; exit 1; }
+    told luks "PSBOOT-QEMU-KEY luks-$uuid.key=$PASS" || { echo "luks: no passphrase in the entry's initrd"; exit 1; }
 fi
 if [ -n "${OVMF_SB:-}" ] && [ -n "${OVMF:-}" ] && group uefi; then
     # Locked down: kexec takes a kernel signed with a key in db and refuses an unsigned one.

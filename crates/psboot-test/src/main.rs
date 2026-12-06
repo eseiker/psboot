@@ -1,4 +1,4 @@
-//! Helpers for tests/qemu.sh: `cpio`, `serial-keys`, `qemu-shots`.
+//! Helpers for tests/qemu.sh: `cpio`, `said`, `serial-keys`, `qemu-shots`.
 
 mod cpio;
 mod qmp;
@@ -14,12 +14,16 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["cpio"] => cpio::run(),
+        ["said", log] => std::fs::read(log).map_err(|e| format!("{log}: {e}")).map(|l| {
+            // A reader that has what it looked for (grep -q) closes the pipe.
+            let _ = std::io::stdout().write_all(said(&String::from_utf8_lossy(&l)).as_bytes());
+        }),
         ["serial-keys", socket, keys, ref more @ ..] if more.len() % 2 == 0 => serial_keys(socket, keys, more),
         ["qemu-shots", qmp, serial, out, ref keys @ ..] if keys.len() < 2 => {
             shots::run(qmp, serial, out, keys.first().copied())
         }
-        _ => Err("usage: psboot-test cpio < list | serial-keys <socket> <keys> [<text> <keys>]... | \
-                  qemu-shots <qmp socket> <serial log> <out> [<key>,...]"
+        _ => Err("usage: psboot-test cpio < list | said <serial log> | qemu-shots <qmp socket> <serial log> <out> \
+                  [<key>,...] | serial-keys <socket> <keys> [<text> <keys>]..."
             .into()),
     };
     match r {
@@ -41,6 +45,35 @@ pub fn connect(path: &str) -> Result<UnixStream> {
         sleep(Duration::from_millis(100));
     }
     Err(format!("{path}: no socket"))
+}
+
+/// What psboot and the systems it boots wrote to a serial console: `log` without the kernel's own lines
+/// ("[    3.402587] ...\n"), which come in the middle of theirs. psboot's lines in the kernel's log (psboot.quiet=1)
+/// stay, each a line of its own.
+pub fn said(log: &str) -> String {
+    let stamp = |t: &str| {
+        let digits = |n: &str| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit());
+        t.trim_start().split_once('.').is_some_and(|(a, b)| digits(a) && digits(b))
+    };
+    let mut out = String::with_capacity(log.len());
+    let mut rest = log;
+    while let Some(i) = rest.find('[') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let Some((_, text)) = after.split_once("] ").filter(|(t, _)| stamp(t)) else {
+            out.push('[');
+            rest = after;
+            continue;
+        };
+        let (line, next) = text.split_once('\n').map_or((None, ""), |(l, n)| (Some(l), n));
+        if let Some(ours) = line.filter(|l| l.starts_with("psboot: ")) {
+            // Before the line it came in the middle of.
+            out.insert_str(out.rfind('\n').map_or(0, |n| n + 1), &format!("{ours}\n"));
+        }
+        rest = next;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `\xNN`, `\r`, `\n`, `\\`.
@@ -84,7 +117,7 @@ fn serial_keys(socket: &str, keys: &str, more: &[&str]) -> Result {
         };
         seen.extend_from_slice(&buf[..n]);
         seen.drain(..seen.len().saturating_sub(8192));
-        if let Some((text, keys)) = steps.get(sent).filter(|(t, _)| seen.windows(t.len()).any(|w| w == t.as_bytes())) {
+        if let Some((text, keys)) = steps.get(sent).filter(|(t, _)| said(&String::from_utf8_lossy(&seen)).contains(t)) {
             sleep(Duration::from_secs(1));
             s.write_all(&unescape(keys)).map_err(|e| e.to_string())?;
             println!("serial: {text}: {keys}");
@@ -96,6 +129,19 @@ fn serial_keys(socket: &str, keys: &str, more: &[&str]) -> Result {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn said() {
+        let said = super::said;
+        let log =
+            "psboot: editing [    3.402587] EXT4-fs (vda): unmounting filesystem 63.\nthe kernel arguments of x\n";
+        assert_eq!(said(log), "psboot: editing the kernel arguments of x\n");
+        assert_eq!(said("[    0.000000] Command line: a\npsboot: [x] [1.] ok"), "psboot: [x] [1.] ok");
+        // psboot.quiet=1: its lines are the kernel's records, also one in the middle of another's line.
+        let quiet = "[    1.000000] psboot: plugin a.psb\r\n[    1.000001] usb 1-1: new\r\nPSBOOT-QEMU-FINAL a \
+                     [    2.500000] psboot: booting x\nb\n[    3.000000] psboot: not yet";
+        assert_eq!(said(quiet), "psboot: plugin a.psb\r\npsboot: booting x\nPSBOOT-QEMU-FINAL a b\n");
+    }
+
     #[test]
     fn unescape() {
         assert_eq!(super::unescape(r"\x1b[B\r"), b"\x1b[B\r");
