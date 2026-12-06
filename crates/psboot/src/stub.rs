@@ -69,12 +69,7 @@ impl Stub {
         if !self.steps.contains(&Step::Seed) {
             return None;
         }
-        let arg = bli::before_boot(dev, file)?;
-        if self.uki.is_some() && crate::policy().locked {
-            log!("Secure Boot: {arg} left out of the UKI's own command line");
-            return None;
-        }
-        Some(arg)
+        bli::before_boot(dev, file, !(self.uki.is_some() && crate::policy().locked))?.arg
     }
 
     /// `kernel`, `initrd` and `cmdline` are loaded: an error refuses them.

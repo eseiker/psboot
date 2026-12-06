@@ -633,7 +633,7 @@ fn boot_entry(o: &Opts, roots: &[Root], args: &[String], c: menu::Chosen) -> ! {
     let from_disk = !dev.is_dir() && dev.exists() && e.uki_url.is_none();
     let trusted = c.edited.is_none() && from_disk && (!policy().locked || bls::mounted().uki_file(e).is_some());
     let e = &uki_url(e.clone()).unwrap_or_else(|e| fail(e));
-    let (kernel, initrd, mut options, mut extra, stub) = match c.edited {
+    let (kernel, initrd, options, extra, stub) = match c.edited {
         Some((kernel, initrd, options)) => (kernel, initrd, options, vec![], Stub::entry(None)),
         None => {
             for p in plugins() {
@@ -653,10 +653,6 @@ fn boot_entry(o: &Opts, roots: &[Root], args: &[String], c: menu::Chosen) -> ! {
     };
     let spec = roots.iter().find(|r| r.dev == dev).map_or_else(|| dev.display().to_string(), |r| r.spec.clone());
     let (id, title) = (bls::mounted().entry_id(conf, e), bls::title(conf, e));
-    if let Some(a) = stub.before(&dev, conf) {
-        options.push(a.clone());
-        extra.push(a);
-    }
     launch(Boot { spec, id, title, dev, kernel, initrd, options, extra, file: conf.clone(), trusted, stub })
 }
 
@@ -717,6 +713,11 @@ fn signed(uki: &Path, profile: u32) -> Result<(PathBuf, PathBuf, Option<Vec<Stri
 
 /// Boots `b`: the plugins change it, one may boot it its own way, else it is kexec'd.
 pub(crate) fn launch(mut b: Boot) -> ! {
+    bli::forget_counted();
+    if let Some(a) = b.stub.before(&b.dev, &b.file) {
+        b.options.push(a.clone());
+        b.extra.push(a);
+    }
     let more = bli::one_shot_args().to_vec();
     each(|p| p.prepare(&mut b));
     let at = b.options.iter().position(|a| a == "--").unwrap_or(b.options.len());

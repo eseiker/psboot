@@ -272,25 +272,86 @@ pub fn report(list: &[(PathBuf, Entry)], booted: &(PathBuf, Entry)) {
     }
 }
 
-/// Before the entry in `file`, on the root on /mnt, boots: its boot counted, when its name has a counter, and
-/// the random seed of its boot partition used and replaced ([`psboot_core::seed`]); both write to its disk,
-/// `dev`. A directory (a network's entries) is no disk: nothing there is written. Returns the kernel argument
-/// naming the entry counted ([`count`]).
-pub fn before_boot(dev: &Path, file: &Path) -> Option<String> {
+/// The entry whose boot was counted: its file under its new name, and the kernel argument naming it.
+pub struct Counted {
+    pub file: PathBuf,
+    pub arg: Option<String>,
+}
+
+/// How the system that boots is told which entry to mark good.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Tell {
+    /// LoaderBootCountPath, systemd-bless-boot's.
+    var: bool,
+    /// psboot.counted=.
+    arg: bool,
+}
+
+const COUNT_PATH: &str = "LoaderBootCountPath";
+
+/// Whether whoever started psboot marks entries good by psboot.counted=.
+fn always() -> bool {
+    psboot_core::option("count").as_deref() == Some("always")
+}
+
+/// A boot is counted only when the system can be told, which is known before the entry is renamed: there are
+/// EFI variables (`var`), or psboot.counted= can name the file and reach the kernel (`arg`) and is asked for
+/// (`always`). Else an entry no one marks good would run out of tries.
+fn tell(var: bool, arg: bool, always: bool) -> Result<Tell, &'static str> {
+    match (var, arg, always) {
+        (true, ..) => Ok(Tell { var, arg }),
+        (false, true, true) => Ok(Tell { var, arg }),
+        (false, _, false) => Err("no EFI variables to tell systemd-bless-boot"),
+        (false, false, true) => Err("no psboot.counted= for it (no file system UUID, a space, or a signed UKI)"),
+    }
+}
+
+/// `psboot.counted=<file system UUID>:<path>` for the system to find `file`, on the root of `dev` mounted on
+/// `root`: its path from the file system's top (a btrfs one's top level). A word of the command line, which
+/// nothing would unquote.
+fn counted_arg(dev: &Path, root: &Path, file: &Path) -> Option<String> {
+    let uuid = psboot_blk::probe::probe(dev).map(|f| f.uuid).filter(|u| !u.is_empty())?;
+    let (top, rel) = (disk::fs_root(root)?, file.strip_prefix(root).ok()?.to_str()?);
+    let arg = format!("psboot.counted={uuid}:{}/{rel}", top.trim_end_matches('/'));
+    (!arg.contains(|c: char| c.is_whitespace() || c.is_control() || "\"'\\".contains(c))).then_some(arg)
+}
+
+/// Before anything boots: the LoaderBootCountPath of an earlier boot goes, which systemd-bless-boot would mark
+/// good for this one. psboot sets it from Linux, so it is not volatile as systemd-boot's.
+pub fn forget_counted() {
+    let var = efivar::path(&efivar::loader(COUNT_PATH));
+    if efivar::there()
+        && var.exists()
+        && let Err(e) = efivar::unset(&var)
+    {
+        log!("cannot remove {COUNT_PATH}: {e}");
+    }
+}
+
+/// Before the entry in `file`, on the root on /mnt, boots: its boot counted, when its name has a counter and
+/// the system can be told ([`tell`]; `arg_ok`: it may get a kernel argument), and the random seed of its boot
+/// partition used and replaced ([`psboot_core::seed`]); both write to its disk, `dev`. A directory (a network's
+/// entries) is no disk: nothing there is written.
+pub fn before_boot(dev: &Path, file: &Path, arg_ok: bool) -> Option<Counted> {
     let root = Path::new(psboot_core::MNT);
     if dev.is_dir() || !dev.exists() {
         return None;
     }
-    let counted = bls::counter(&file.file_name().unwrap_or_default().to_string_lossy()).1.is_some();
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let how = bls::counter(&name).1.and_then(|_| {
+        let var = efivar::there() && bls::loader_path(root, file).is_some();
+        let arg = arg_ok && counted_arg(dev, root, file).is_some();
+        tell(var, arg, always()).inspect_err(|why| log!("not counting the boot of {name}: {why}")).ok()
+    });
     // A boot partition's (an ESP, XBOOTLDR), as systemd-boot keeps it: not in a root's /boot.
     let seed = Some(bls::top(root)).filter(|t| t == root).map(|t| t.join("loader"));
     let seed = seed.filter(|l| fs::symlink_metadata(l).is_ok_and(|m| m.is_dir()));
-    if !counted && seed.is_none() {
-        return count(dev, root, file, false);
+    if how.is_none() && seed.is_none() {
+        return None;
     }
     if !disk::remount_rw_at(psboot_core::MNT_C) {
         log!("not counting this boot or using a random seed: {} is read-only", root.display());
-        return count(dev, root, file, false);
+        return None;
     }
     match seed.as_ref().map(|_| psboot_core::seed::refresh(root)) {
         Some(Ok(Some(true))) => log!("random seed used and replaced"),
@@ -298,48 +359,17 @@ pub fn before_boot(dev: &Path, file: &Path) -> Option<String> {
         Some(Err(e)) => log!("cannot use the random seed: {e}"),
         _ => {}
     }
-    let arg = count(dev, root, file, true);
+    let counted = how.and_then(|how| count(dev, root, file, how));
     unsafe { libc::sync() };
     disk::remount_ro_at(psboot_core::MNT_C);
-    arg
+    counted
 }
 
-/// Counts the boot of the entry in `file` when its name has a boot counter: renames it as systemd-boot does
-/// and tells systemd-bless-boot in LoaderBootCountPath, which renames it to the name without one once the
-/// system is up. Without a counter, a LoaderBootCountPath left is removed. Returns `psboot.counted=<file
-/// system UUID>:<path>` for the system to find the file renamed, its path from the file system's top (a btrfs
-/// one's top level).
-fn count(dev: &Path, root: &Path, file: &Path, writable: bool) -> Option<String> {
-    let var = efivar::path(&efivar::loader("LoaderBootCountPath"));
+/// Counts the boot of the entry in `file`: renames it as systemd-boot does and tells the system as `how` says,
+/// systemd-bless-boot in LoaderBootCountPath, which renames it to the name without a counter once the system
+/// is up. When the system could not be told after all, the file gets its name back.
+fn count(dev: &Path, root: &Path, file: &Path, how: Tell) -> Option<Counted> {
     let name = file.file_name().unwrap_or_default().to_string_lossy();
-    if bls::counter(&name).1.is_none() {
-        if efivar::there() && var.exists() {
-            let _ = efivar::unset(&var);
-        }
-        return None;
-    }
-    // psboot.counted= names the file renamed: a word of the command line, which nothing would unquote.
-    let counted = |file: &Path| {
-        let uuid = psboot_blk::probe::probe(dev).map(|f| f.uuid).filter(|u| !u.is_empty())?;
-        let (top, rel) = (disk::fs_root(root)?, file.strip_prefix(root).ok()?.to_str()?);
-        let arg = format!("psboot.counted={uuid}:{}/{rel}", top.trim_end_matches('/'));
-        (!arg.contains(|c: char| c.is_whitespace() || c.is_control() || "\"'\\".contains(c))).then_some(arg)
-    };
-    // Not without the variable, unless whoever started psboot marks entries good by psboot.counted=: else an
-    // entry no one marks good would run out of tries.
-    if !efivar::there() {
-        if psboot_core::option("count").as_deref() != Some("always") {
-            log!("not counting the boot of {name}: no EFI variables to tell systemd-bless-boot");
-            return None;
-        }
-        if counted(file).is_none() {
-            log!("not counting the boot of {name}: no psboot.counted= for it (no file system UUID, or a space)");
-            return None;
-        }
-    }
-    if !writable {
-        return None;
-    }
     let to = match bls::count_boot(file)? {
         Ok(to) => to,
         Err(e) => {
@@ -347,14 +377,21 @@ fn count(dev: &Path, root: &Path, file: &Path, writable: bool) -> Option<String>
             return None;
         }
     };
-    let path = bls::loader_path(root, &to);
-    log!("counting this boot of {name}: {}", path.clone().unwrap_or_else(|| to.display().to_string()));
-    if let Some(p) = path.filter(|_| efivar::there())
-        && let Err(e) = efivar::set_loader("LoaderBootCountPath", &efivar::utf16([p.as_str()]))
-    {
-        log!("cannot set LoaderBootCountPath: {e}");
+    let path = bls::loader_path(root, &to).filter(|_| how.var);
+    let var = path.as_ref().is_some_and(|p| {
+        let set = efivar::set_loader(COUNT_PATH, &efivar::utf16([p.as_str()]));
+        set.inspect_err(|e| log!("cannot set {COUNT_PATH}: {e}")).is_ok()
+    });
+    let arg = counted_arg(dev, root, &to).filter(|_| how.arg);
+    if !var && !(arg.is_some() && always()) {
+        match bls::rename_new(&to, file) {
+            Ok(()) => log!("not counting the boot of {name}: the system cannot be told"),
+            Err(e) => log!("the boot of {name} is counted, but the system cannot be told ({e})"),
+        }
+        return None;
     }
-    counted(&to)
+    log!("counting this boot of {name}: {}", path.unwrap_or_else(|| to.display().to_string()));
+    Some(Counted { file: to, arg })
 }
 
 #[cfg(test)]
@@ -405,5 +442,16 @@ mod tests {
             [timeout("menu-force"), timeout("menu-hidden"), timeout("5"), timeout("x")],
             [Some(FOREVER), Some(0), Some(5), None]
         );
+    }
+
+    #[test]
+    fn a_boot_is_counted_only_when_the_system_is_told() {
+        // (EFI variables, psboot.counted= possible, psboot.count=always)
+        assert_eq!(tell(true, true, false), Ok(Tell { var: true, arg: true }));
+        assert_eq!(tell(true, false, false), Ok(Tell { var: true, arg: false }));
+        assert_eq!(tell(false, true, true), Ok(Tell { var: false, arg: true }));
+        // A signed UKI's own command line takes no argument: without variables no one would mark it good.
+        assert!(tell(false, false, true).is_err());
+        assert!(tell(false, true, false).is_err() && tell(false, false, false).is_err());
     }
 }

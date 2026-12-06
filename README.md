@@ -75,7 +75,8 @@ so loader.conf's `timeout` does not shorten it; give psboot-build `psboot.menu=<
 An entry whose boot psboot counts gets `psboot.counted=<file system UUID>:<path>`: the entry file as renamed, its
 path from the top of the file system (a btrfs one's top level), for the system to rename it once it is up, as
 systemd-bless-boot does with LoaderBootCountPath. Without EFI variables nothing else tells it, so psboot counts
-only with `psboot.count=always`. An entry out of tries is shown "(failed)" and sorted last.
+only with `psboot.count=always`, and not a signed UKI whose own command line takes no argument. An entry out of
+tries is shown "(failed)" and sorted last.
 
 ## Plugins
 
