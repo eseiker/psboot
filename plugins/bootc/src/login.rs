@@ -1,10 +1,11 @@
-//! How one logs in to the image and SELinux's mode, picked before it boots; the live /init reads the login from
-//! /login.
+//! How one logs in to the image, picked before it is pulled, and SELinux's mode, after; the live /init reads the
+//! login from /login.
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use psboot_plugin::{self as host, Item};
+use psboot_selinux::Policy;
 use sha2::{Digest, Sha512};
 
 /// /login's text ("" when the image is left as it is); None for Esc.
@@ -35,12 +36,15 @@ pub fn ask() -> Option<String> {
     }
 }
 
-/// The overlay's tmpfs is made before the image loads its policy: the kernel then labels it tmpfs_t, / among it,
-/// whatever it was given. Layers built on a base image mostly come without labels too.
-const ENFORCING: &str = "Not available: what is in memory is labelled before the image's policy loads";
-
-/// SELinux's mode for the image, as its kernel argument; None for Esc. Enforcing is shown, not offered.
-pub fn selinux() -> Option<&'static str> {
+/// SELinux's mode for the image, as its kernel argument; None for Esc. Enforcing needs the image's policy: its files
+/// were labelled from it, and the live /init loads it before it writes to them.
+pub fn selinux(policy: &Result<Option<Policy>, String>) -> Option<&'static str> {
+    let why = match policy {
+        Ok(Some(p)) if p.mode == "disabled" => Some("Not available: the image has SELinux disabled".into()),
+        Ok(Some(_)) => None,
+        Ok(None) => Some("Not available: the image has no /etc/selinux/config".into()),
+        Err(e) => Some(format!("Not available: {e}")),
+    };
     let item = |id: &str, title: &str, sub: &str, off: bool| Item {
         id: id.into(),
         title: title.into(),
@@ -50,12 +54,13 @@ pub fn selinux() -> Option<&'static str> {
     };
     let items = vec![
         item("permissive", "Permissive", "Denials are logged, not enforced (enforcing=0)", false),
-        item("enforcing", "Enforcing", ENFORCING, true),
+        item("enforcing", "Enforcing", why.as_deref().unwrap_or("Denials are refused (enforcing=1)"), why.is_some()),
     ];
     loop {
-        match host::choose("SELinux", items.clone(), 0)? {
-            0 => return Some("enforcing=0"),
-            _ => host::tell("Enforcing is not available", ENFORCING),
+        match (host::choose("SELinux", items.clone(), 0)?, &why) {
+            (0, _) => return Some("enforcing=0"),
+            (_, None) => return Some("enforcing=1"),
+            (_, Some(w)) => host::tell("Enforcing is not available", w),
         }
     }
 }

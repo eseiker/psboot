@@ -81,7 +81,8 @@ code (`crates/psboot-plugin`); under Secure Boot firmware, keymaps, programs and
 - `wifi`: the same over Wi-Fi
 - `https`: `https://` URLs, checked against Mozilla's roots and `/etc/psboot/certs/*.pem`
 - `files`: a file browser that boots a kernel, UKI, BLS entry file or ISO image
-- `bootc`: a bootc container image from its registry, run in memory
+- `bootc`: a bootc container image from its registry, run in memory, its files labelled from its own SELinux policy
+  (permissive by default; enforcing when picked)
 - `windows`: Windows, WIMs, VHDs and installer ISOs, started by the firmware after a restart (real UEFI only)
 - `uefi` (x86_64): U-Boot's UEFI for the entry when psboot was started without UEFI
 
