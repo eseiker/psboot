@@ -8,7 +8,9 @@ publish.workspace = true
 
 # Its built-in plugins (README); a feature with drivers also needs them in the initramfs or a .psb.
 [features]
-default = ["bt", "commands", "handoff", "luks", "lvm", "net", "plugins", "svg", "uefi", "wifi"]
+default = ["bootc", "bt", "commands", "handoff", "luks", "lvm", "net", "plugins", "svg", "uefi", "wifi"]
+# bootc's systems: their entries' ids and trees (ostree deployments, composefs images).
+bootc = []
 # A Bluetooth game pad in the menu.
 bt = ["dep:psboot-bt", "dep:psboot-json"]
 # Wired networking: entries from an HTTP server (psboot.url=) or by PXE.

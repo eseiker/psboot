@@ -20,8 +20,8 @@ pub fn bootable(dev: &Path) -> bool {
     ok
 }
 
-/// The root spec names; when its entries are not on it (bootc's composefs
-/// backend), the XBOOTLDR or ESP on its disk that has them.
+/// The root spec names; when its entries are not on it, the XBOOTLDR or ESP
+/// on its disk that has them, where the Boot Loader Specification puts them.
 pub fn find(spec: &str) -> Option<PathBuf> {
     let dev = Sysfs.find(spec, &bootable)?;
     if bootable(&dev) {
@@ -38,7 +38,7 @@ pub fn by_type() -> Option<PathBuf> {
 /// The root systemd-gpt-auto-generator would mount: the first root
 /// partition of this architecture on the disk `dev` is on. It goes by the
 /// loader's EFI variable naming that disk, which a kexec cannot pass, so
-/// entries from an ESP (bootc's composefs backend) need it as root=.
+/// entries from an ESP need it as root=.
 pub fn gpt_auto_root(dev: &Path) -> Option<String> {
     Sysfs.disks().into_iter().find_map(|(disk, sector)| {
         let table = gpt::table(&disk, sector);
@@ -121,7 +121,7 @@ pub fn mapped(name: &str) -> Option<PathBuf> {
 /// Where another root is mounted to look at it.
 const OTHER: &CStr = c"/tmp/psboot-root";
 
-/// The looks read from other roots in one scan: by device, subvolume, ostree deployment and the UKI's os-release.
+/// The looks read from other roots in one scan: by device, subvolume, tree and the UKI's os-release.
 type Looks = HashMap<(PathBuf, Option<String>, Option<String>, Option<String>), icon::Look>;
 
 /// How the entry looks: from its own tree when that has an os-release, else
@@ -129,13 +129,14 @@ type Looks = HashMap<(PathBuf, Option<String>, Option<String>, Option<String>), 
 /// in an opened LUKS volume), mounted read-only for it.
 fn look(e: &bls::Entry, dev: &Path, seen: &mut Looks) -> icon::Look {
     let opts = bls::options(e);
-    let (tree, uki) = (bls::deployment(&opts), e.osrel.as_deref());
+    let (tree, uki) = (bls::tree(&opts), e.osrel.as_deref());
     let arg = |k: &str| opts.iter().find_map(|a| a.strip_prefix(k));
     let other = (!icon::has_release(&tree)).then(|| arg("root=").and_then(node)).flatten().filter(|d| d != dev);
     let Some(d) = other else { return icon::look(&tree, uki) };
     let subvol = arg("rootflags=").and_then(|f| f.split(',').find_map(|o| o.strip_prefix("subvol=")));
     // A root's entries mostly name the one tree: it is mounted and read once.
-    let key = (d.clone(), subvol.map(String::from), arg("ostree=").map(String::from), uki.map(String::from));
+    let rel = bls::tree_of(&opts);
+    let key = (d.clone(), subvol.map(String::from), rel.clone(), uki.map(String::from));
     if let Some(l) = seen.get(&key) {
         return l.clone();
     }
@@ -144,8 +145,8 @@ fn look(e: &bls::Entry, dev: &Path, seen: &mut Looks) -> icon::Look {
         return icon::look(&tree, uki);
     }
     let mut t = Path::new(text(OTHER)).join(subvol.unwrap_or_default().trim_start_matches('/'));
-    if let Some(o) = arg("ostree=") {
-        t.push(o.trim_start_matches('/'));
+    if let Some(r) = rel {
+        t.push(r.trim_start_matches('/'));
     }
     let l = icon::look(&t, uki);
     umount(OTHER);
@@ -309,12 +310,12 @@ mod tests {
     fn a_directory_as_a_root() {
         let d = std::env::temp_dir().join(format!("psboot-dir-root-{}", std::process::id()));
         fs::create_dir_all(d.join("loader/entries")).unwrap();
-        fs::write(d.join("loader/entries/t.conf"), "title T\nlinux /k\noptions composefs=img\n").unwrap();
+        fs::write(d.join("loader/entries/t.conf"), "title T\nlinux /k\n").unwrap();
         fs::write(d.join("loader/entries/n.conf"), "linux /k\n").unwrap();
         let look = icon::Look::system("network", "Network", 0);
         let r = dir_root(&d, "Network", &look).unwrap();
         let got: Vec<_> = r.entries.iter().map(|e| (e.id.as_str(), e.title.as_str())).collect();
-        assert_eq!(got, [("img", "T"), ("n", "/mnt/loader/entries/n.conf")]);
+        assert_eq!(got, [("t", "T"), ("n", "/mnt/loader/entries/n.conf")]);
         assert_eq!((r.dev.as_path(), r.spec, r.name.as_str()), (d.as_path(), d.display().to_string(), "Network"));
         assert!(dir_root(&d.join("loader"), "Network", &look).is_none());
         fs::remove_dir_all(d).unwrap();

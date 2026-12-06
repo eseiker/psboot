@@ -30,7 +30,7 @@ impl Look {
 
 const MAX: u64 = 2 << 20;
 
-/// `tree` is the entry's root (an ostree deployment, or /mnt); `uki` the
+/// `tree` is the entry's tree (/mnt, or where a layout puts it); `uki` the
 /// os-release of its unified kernel image, when it has one.
 pub fn look(tree: &Path, uki: Option<&str>) -> Look {
     let rel = ["etc/os-release", "usr/lib/os-release"].iter().find_map(|f| read(tree, f));

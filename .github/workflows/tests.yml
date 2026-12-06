@@ -36,7 +36,7 @@ jobs:
           cargo test --workspace --locked -- --include-ignored
           cargo test --locked --manifest-path plugins/Cargo.toml
           # Each built-in plugin builds without the others.
-          for f in "" bt commands handoff luks lvm net plugins svg uefi wifi; do
+          for f in "" bootc bt commands handoff luks lvm net plugins svg uefi wifi; do
             cargo check -q --locked -p psboot --no-default-features --features "$f"
           done
         env:

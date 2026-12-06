@@ -43,11 +43,10 @@ pub fn release() {
     umount(AT);
 }
 
-/// (usr/)lib/firmware in the tree, in a btrfs subvolume of it, or in an ostree deployment.
+/// (usr/)lib/firmware in the tree, in a btrfs subvolume of it, or in a tree a [`crate::bls::Layout`] knows.
 fn find(top: &Path) -> Option<PathBuf> {
     let dirs = |p: PathBuf| fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
-    let deploy = dirs(top.join("ostree/deploy")).into_iter().flat_map(|os| dirs(os.join("deploy")));
-    let trees = [top.to_path_buf()].into_iter().chain(dirs(top.to_path_buf())).chain(deploy);
+    let trees = [top.to_path_buf()].into_iter().chain(dirs(top.to_path_buf())).chain(crate::bls::trees(top));
     trees.flat_map(|t| [t.join("usr/lib/firmware"), t.join("lib/firmware")]).find(|d| d.is_dir())
 }
 
@@ -58,10 +57,12 @@ mod tests {
     #[test]
     fn trees() {
         let top = std::env::temp_dir().join(format!("psboot-fw-{}", std::process::id()));
-        let d = top.join("ostree/deploy/fedora/deploy/abc.0/usr/lib/firmware");
+        let d = top.join("usr/lib/firmware");
+        fs::create_dir_all(top.join("root/usr/lib/firmware")).unwrap();
+        assert_eq!(find(&top), Some(top.join("root/usr/lib/firmware")));
         fs::create_dir_all(&d).unwrap();
         assert_eq!(find(&top), Some(d));
-        fs::create_dir_all(top.join("root/usr/lib/firmware")).unwrap();
+        fs::remove_dir_all(top.join("usr")).unwrap();
         assert_eq!(find(&top), Some(top.join("root/usr/lib/firmware")));
         fs::remove_dir_all(top).unwrap();
     }
