@@ -47,14 +47,15 @@ pub fn request(xid: u32, mac: [u8; 6], kind: u8, want: Option<(Ipv4Addr, Ipv4Add
     b
 }
 
-/// A reply to `xid`: its message type and lease.
-pub fn reply(b: &[u8], xid: u32) -> Option<(u8, Lease)> {
-    if b.len() < 240 || b[0] != 2 || b[4..8] != xid.to_be_bytes() || b[236..240] != COOKIE {
+/// A reply to `xid` for `mac`: its message type and lease.
+pub fn reply(b: &[u8], xid: u32, mac: [u8; 6]) -> Option<(u8, Lease)> {
+    if b.len() < 240 || b[0] != 2 || b[4..8] != xid.to_be_bytes() || b[28..34] != mac || b[236..240] != COOKIE {
         return None;
     }
     let ip4 = |v: &[u8]| v.get(..4).map(|o| Ipv4Addr::new(o[0], o[1], o[2], o[3]));
     let mut l = Lease {
         ip: ip4(&b[16..20])?,
+        // Without option 1: a /24, the usual LAN's.
         mask: Ipv4Addr::new(255, 255, 255, 0),
         router: None,
         dns: vec![],
@@ -175,10 +176,11 @@ impl Drop for Sock {
 /// Discover, offer, request, ack on the interface, within `wait`.
 pub fn lease(index: i32, mac: [u8; 6], wait: Duration) -> io::Result<Lease> {
     let s = Sock::open(index)?;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let xid = u32::from_le_bytes([mac[2], mac[3], mac[4], mac[5]]) ^ now.subsec_nanos();
+    // Not to be guessed by another host on the link.
+    let xid = u32::from_ne_bytes(crate::random()?);
     let end = Instant::now() + wait;
     let mut want: Option<Lease> = None;
+    let usable = |l: &Lease| !(l.ip.is_unspecified() || l.ip.is_broadcast() || l.ip.is_multicast());
     while Instant::now() < end {
         let kind = if want.is_some() { 3 } else { 1 };
         let ask = want.as_ref().map(|l| (l.ip, l.server.unwrap_or(Ipv4Addr::UNSPECIFIED)));
@@ -188,13 +190,13 @@ pub fn lease(index: i32, mac: [u8; 6], wait: Duration) -> io::Result<Lease> {
         while Instant::now() < resend
             && let Some(p) = s.recv(resend.saturating_duration_since(Instant::now()))
         {
-            match payload(&p).and_then(|b| reply(b, xid)) {
-                Some((2, l)) if want.is_none() => {
+            match (payload(&p).and_then(|b| reply(b, xid, mac)), &want) {
+                (Some((2, l)), None) if usable(&l) => {
                     want = Some(l);
                     break;
                 }
-                Some((5, l)) if want.is_some() => return Ok(l),
-                Some((6, _)) => want = None,
+                (Some((5, l)), Some(w)) if l.server == w.server && usable(&l) => return Ok(l),
+                (Some((6, l)), Some(w)) if l.server == w.server => want = None,
                 _ => {}
             }
         }
@@ -224,13 +226,14 @@ mod tests {
         let mut ip =
             vec![0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 2, 2, 255, 255, 255, 255, 0, 67, 0, 68, 0, 0, 0, 0];
         ip.extend(&a);
-        let (kind, l) = reply(payload(&ip).unwrap(), 7).unwrap();
+        let (kind, l) = reply(payload(&ip).unwrap(), 7, mac).unwrap();
         assert_eq!(kind, 5);
         assert_eq!(l.ip, Ipv4Addr::new(10, 0, 2, 15));
         assert_eq!(l.router, Some(Ipv4Addr::new(10, 0, 2, 2)));
         assert_eq!(l.dns, [Ipv4Addr::new(10, 0, 2, 3), Ipv4Addr::new(1, 1, 1, 1)]);
         assert_eq!(l.bootfile.as_deref(), Some("pxe/boot.efi"));
         assert_eq!(l.next.as_deref(), Some("10.0.2.2"));
-        assert!(reply(&a, 8).is_none());
+        assert!(reply(&a, 8, mac).is_none());
+        assert!(reply(&a, 7, [0; 6]).is_none(), "for another MAC");
     }
 }

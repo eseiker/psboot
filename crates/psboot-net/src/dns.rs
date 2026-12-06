@@ -1,6 +1,5 @@
 //! A name's IPv4 address from the DHCP server's DNS servers.
-use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::time::Duration;
 
@@ -52,9 +51,7 @@ pub fn answer(b: &[u8], id: u16) -> Option<Ipv4Addr> {
 
 /// What the server `ns` answers. The socket takes that server's answers only, and the id is not to be guessed.
 fn ask(ns: Ipv4Addr, host: &str) -> io::Result<Option<Ipv4Addr>> {
-    let mut id = [0u8; 2];
-    File::open("/dev/urandom")?.read_exact(&mut id)?;
-    let id = u16::from_ne_bytes(id);
+    let id = u16::from_ne_bytes(crate::random()?);
     let s = UdpSocket::bind("0.0.0.0:0")?;
     s.connect((ns, 53))?;
     s.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -76,12 +73,16 @@ pub fn resolve(host: &str) -> io::Result<Ipv4Addr> {
         .lines()
         .filter_map(|l| l.strip_prefix("nameserver")?.trim().parse().ok())
         .collect();
+    let mut failed = None;
     for ns in servers.iter().cycle().take(servers.len() * 2) {
-        if let Some(a) = ask(*ns, host)? {
-            return Ok(a);
+        match ask(*ns, host) {
+            Ok(Some(a)) => return Ok(a),
+            Ok(None) => {}
+            // Another server may answer.
+            Err(e) => failed = Some(e),
         }
     }
-    Err(io::Error::new(io::ErrorKind::NotFound, format!("{host}: no address")))
+    Err(failed.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{host}: no address"))))
 }
 
 #[cfg(test)]

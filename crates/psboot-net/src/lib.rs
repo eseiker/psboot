@@ -47,6 +47,13 @@ fn split<'a>(url: &'a str, scheme: &str, port: u16) -> io::Result<(String, u16, 
     Ok((host.to_string(), port, rest))
 }
 
+/// From /dev/urandom, which does not wait for the pool early in boot as getrandom(2) may.
+fn random<const N: usize>() -> io::Result<[u8; N]> {
+    let mut b = [0u8; N];
+    io::Read::read_exact(&mut fs::File::open("/dev/urandom")?, &mut b)?;
+    Ok(b)
+}
+
 /// What `get` writes, into the file `to`; a partial one is removed.
 fn save(to: &Path, get: impl FnOnce(&mut dyn io::Write) -> io::Result<u64>) -> io::Result<u64> {
     if let Some(d) = to.parent() {
@@ -128,7 +135,8 @@ pub fn up(wait: Duration) -> Option<(String, Lease)> {
             .find(|i| fs::read_to_string(format!("/sys/class/net/{i}/carrier")).is_ok_and(|c| c.trim() == "1"));
         if let Some(i) = cabled.cloned() {
             set(format!("{i}: asking for an address"));
-            let left = end.saturating_duration_since(Instant::now()).max(Duration::from_secs(4));
+            // A DHCP exchange takes a while: a few seconds, if the caller has as long.
+            let left = end.saturating_duration_since(Instant::now()).max(Duration::from_secs(4).min(wait));
             match configure(&i, left) {
                 Ok(l) => {
                     set(format!("{i}: {}", l.ip));
