@@ -92,6 +92,10 @@ impl Plugin for Commands {
         run();
         Picked::Nothing
     }
+
+    fn console(&self) -> Option<fn()> {
+        Some(run)
+    }
 }
 
 /// How a command ended.

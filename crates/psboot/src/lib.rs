@@ -300,6 +300,11 @@ pub trait Plugin: Sync {
         Picked::Nothing
     }
 
+    /// Its command line, opened by `c` in the menu and Ctrl-c in the entry editor.
+    fn console(&self) -> Option<fn()> {
+        None
+    }
+
     /// The entry's files on `root` (as the entry names them), before they are read.
     fn fetch(&self, _root: &Path, _files: &[String]) -> Result<(), String> {
         Ok(())
@@ -541,10 +546,16 @@ fn advanced(roots: &[Root]) -> Pick {
     }
 }
 
-/// The command line, when it is built in.
+/// A plugin's command line ([`Plugin::console`]), unless the [`Policy`] says none.
+fn console() -> Option<fn()> {
+    plugins().iter().find_map(|p| p.console()).filter(|_| policy().console)
+}
+
 fn shell() -> Pick {
-    let console = plugins().iter().find(|p| p.name() == "commands").filter(|_| policy().console);
-    console.map_or(Pick::Again, |p| Pick::Item(*p, Place::Advanced, 0))
+    if let Some(open) = console() {
+        open();
+    }
+    Pick::Again
 }
 
 /// The entries of `roots` as a menu shows them, and where each is.
@@ -1013,11 +1024,11 @@ fn edit(o: &Opts, args: &[String], dev: &Path, want: &str) -> Option<(PathBuf, P
         return None;
     };
     log!("editing {title}");
-    let commands = plugins().iter().find(|p| p.name() == "commands").filter(|_| allowed.console);
+    let console = console();
     let mut note = "For this boot only".to_string();
     let files = loop {
         let complete = |before: &str| typed::complete(before, Path::new(MNT));
-        match ui::edit_entry(self::title(), &title, &note, &lines, commands.is_some(), &complete) {
+        match ui::edit_entry(self::title(), &title, &note, &lines, console.is_some(), &complete) {
             ui::Edited::Boot(l) => {
                 lines = l;
                 let fetched = plugins().iter().try_for_each(|p| p.fetch(dev, &typed::named(&lines)));
@@ -1030,8 +1041,8 @@ fn edit(o: &Opts, args: &[String], dev: &Path, want: &str) -> Option<(PathBuf, P
             ui::Edited::Shell(l) => {
                 lines = l;
                 disk::umount(psboot_core::MNT_C);
-                if let Some(p) = commands {
-                    p.picked(Place::Advanced, 0);
+                if let Some(open) = console {
+                    open();
                 }
                 if let Err(e) = mount(dev) {
                     log!("cannot mount {}: {e}", dev.display());
