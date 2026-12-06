@@ -97,7 +97,7 @@ impl Cursor {
         if self.w == 0.0 {
             return None;
         }
-        let s = self.h / 1080.0;
+        let s = crate::gfx::scale(self.h);
         match (kind, ty, code) {
             // A click goes where the frame's moves went.
             (_, EV_SYN, SYN_REPORT) if std::mem::take(&mut t.click) => Some(Act::Click),

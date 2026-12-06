@@ -38,6 +38,8 @@ pub use typing::{Console, Edited, ask, ask_text, edit, edit_entry};
 const TTY: &str = "/dev/tty0";
 const CONSOLE: &str = "/dev/console";
 const KDFONTOP: libc::Ioctl = 0x4b72;
+/// The pointer's size, at [`gfx::LINES`].
+const ARROW: f32 = 1.6;
 
 #[derive(Clone, Default)]
 pub struct Item {
@@ -614,7 +616,7 @@ impl Out {
     /// The picture was drawn again: all of it to the screen, the cursor on it.
     fn fresh(&mut self, cur: &Cursor) {
         if let Some(p) = &mut self.pic {
-            p.under = cur.shown.then(|| p.c.arrow(cur.x, cur.y, 1.6 * p.c.h as f32 / 1080.0));
+            p.under = cur.shown.then(|| p.c.arrow(cur.x, cur.y, ARROW * p.c.scale()));
             p.px.show(&p.c, p.turn, p.c.all());
         }
     }
@@ -626,7 +628,7 @@ impl Out {
                 p.c.restore(a, &px);
                 a
             });
-            p.under = cur.shown.then(|| p.c.arrow(cur.x, cur.y, 1.6 * p.c.h as f32 / 1080.0));
+            p.under = cur.shown.then(|| p.c.arrow(cur.x, cur.y, ARROW * p.c.scale()));
             for a in was.into_iter().chain(p.under.as_ref().map(|u| u.0)) {
                 p.px.show(&p.c, p.turn, a);
             }

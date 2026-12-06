@@ -1,6 +1,6 @@
 //! The menu as a picture, in the theme's colours: big icons in a row (rows
 //! when many), the picked one on a tile with a round button under it that
-//! counts down; laid out for 1080 lines, scaled to the mode.
+//! counts down; laid out for [`crate::gfx::LINES`] lines, scaled to the mode.
 use crate::Item;
 use crate::gfx::{Canvas, Fonts, Rect};
 use crate::icons::{self, Sprite};
@@ -10,6 +10,19 @@ use crate::theme::{Selection, Theme};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
+
+/// Sizes at [`crate::gfx::LINES`]: of titles, of text, of a row of it, and how high the hints' baseline is.
+const TITLE: f32 = 34.0;
+const TEXT: f32 = 24.0;
+const ROW: f32 = 34.0;
+const FOOT: f32 = 48.0;
+/// How wide text to read is at most.
+const READING_WIDTH: f32 = 1600.0;
+
+/// The hints' baseline.
+fn foot(c: &Canvas) -> f32 {
+    c.h as f32 - FOOT * c.scale()
+}
 
 /// Where the entries are: a box for each one on the screen.
 #[derive(Default)]
@@ -254,7 +267,7 @@ const NAME_AT: f32 = 1.4;
 const ROOT_AT: f32 = 1.62;
 const BUTTON_AT: f32 = 2.0;
 const CELL: (f32, f32) = (1.7, 2.26);
-/// The corner icons' size at 1080 lines.
+/// The corner icons' size at [`crate::gfx::LINES`] lines.
 const TOOL: f32 = 34.0;
 
 pub fn frame(
@@ -269,12 +282,12 @@ pub fn frame(
     notes: &[String],
     back: bool,
 ) -> Layout {
-    let s = c.h as f32 / 1080.0;
+    let s = c.scale();
     let (w, mid) = (c.w as f32, c.w as f32 / 2.0);
     cache.background(c, t);
     let mut top = 80.0 * s;
     if t.title {
-        centre(c, f, true, 34.0 * s, mid, 90.0 * s, t.text, title, w * 0.6);
+        centre(c, f, true, TITLE * s, mid, 90.0 * s, t.text, title, w * 0.6);
         top = 140.0 * s;
     }
     // The small icons in the top right corner, and what psboot is doing under them.
@@ -289,7 +302,7 @@ pub fn frame(
     }
     top = top.max(below + (70.0 + 32.0 * notes.len() as f32) * s);
 
-    let foot = c.h as f32 - 48.0 * s;
+    let foot = foot(c);
     let edit = items.get(sel).is_some_and(|i| i.edit).then_some(("north", "E", "edit"));
     let (enter, last) = if back { ("pick", ("east", "Esc", "back")) } else { ("start", ("west", "C", "commands")) };
     let keys: Vec<Hint> =
@@ -300,11 +313,11 @@ pub fn frame(
     if let Some(it) = items.get(sel) {
         let root = if it.root.is_empty() { String::new() } else { format!("   {}", it.root) };
         let name = f.fit(true, 28.0 * s, &it.title, w * 0.6);
-        let root = f.fit(false, 24.0 * s, &root, w * 0.3);
-        let nw = f.width(true, 28.0 * s, &name) + f.width(false, 24.0 * s, &root);
+        let root = f.fit(false, TEXT * s, &root, w * 0.3);
+        let nw = f.width(true, 28.0 * s, &name) + f.width(false, TEXT * s, &root);
         let x = mid - nw / 2.0;
         let x = x + f.text(c, true, 28.0 * s, x, detail, t.text, &name);
-        f.text(c, false, 24.0 * s, x, detail, t.dim, &root);
+        f.text(c, false, TEXT * s, x, detail, t.dim, &root);
     }
 
     // The entries in rows.
@@ -500,15 +513,15 @@ pub fn page(
     first: usize,
     keys: &[Hint],
 ) -> (usize, usize) {
-    let s = c.h as f32 / 1080.0;
+    let s = c.scale();
     let (w, mid) = (c.w as f32, c.w as f32 / 2.0);
-    let bw = (1600.0 * s).min(w * 0.9);
+    let bw = (READING_WIDTH * s).min(w * 0.9);
     cache.background(c, t);
-    centre(c, f, true, 34.0 * s, mid, 80.0 * s, t.text, title, bw);
+    centre(c, f, true, TITLE * s, mid, 80.0 * s, t.text, title, bw);
     centre(c, f, true, 26.0 * s, mid, 130.0 * s, t.dim, head, bw);
-    let foot = c.h as f32 - 48.0 * s;
+    let foot = foot(c);
     hints(c, f, cache, t, mid, foot, s, keys);
-    let (size, line, top) = (24.0 * s, 34.0 * s, 190.0 * s);
+    let (size, line, top) = (TEXT * s, ROW * s, 190.0 * s);
     let rows = wrap(f, size, text, bw);
     let per = (((foot - 60.0 * s - top) / line) as usize).max(1);
     let first = first.min(rows.len().saturating_sub(per));
@@ -545,7 +558,7 @@ fn window(f: &mut Fonts, size: f32, s: &str, at: usize, max: f32) -> (String, us
 
 /// A field with the line being typed in it, `text` in bold after `label`, a caret at char `at`.
 fn field(c: &mut Canvas, f: &mut Fonts, t: &Theme, x: f32, y: f32, w: f32, h: f32, label: &str, text: &str, at: usize) {
-    let s = c.h as f32 / 1080.0;
+    let s = c.scale();
     // In parts of its height, 72 at 1080 lines when it is the one thing asked.
     let (u, mid) = (h / 72.0, y + h / 2.0);
     let (size, base) = (34.0 * u, mid + 12.0 * u);
@@ -561,8 +574,8 @@ fn field(c: &mut Canvas, f: &mut Fonts, t: &Theme, x: f32, y: f32, w: f32, h: f3
 
 /// The size of the console's text, and how wide its rows are.
 fn console_text(c: &Canvas) -> (f32, f32) {
-    let s = c.h as f32 / 1080.0;
-    (24.0 * s, (1600.0 * s).min(c.w as f32 * 0.9))
+    let s = c.scale();
+    (TEXT * s, (READING_WIDTH * s).min(c.w as f32 * 0.9))
 }
 
 /// `text` in rows as wide as the console's.
@@ -586,18 +599,18 @@ pub fn console(
     osk: Option<&Osk>,
     keys: &[Hint],
 ) -> (usize, Vec<Rect>) {
-    let s = c.h as f32 / 1080.0;
+    let s = c.scale();
     let mid = c.w as f32 / 2.0;
     let (size, bw) = console_text(c);
     let x = mid - bw / 2.0;
     cache.background(c, t);
     centre(c, f, true, 30.0 * s, mid, 70.0 * s, t.text, title, bw);
-    let foot = c.h as f32 - 48.0 * s;
+    let foot = foot(c);
     hints(c, f, cache, t, mid, foot, s, keys);
     // From the bottom: the keyboard, the field over it, the rows in what is left.
     let unit = (bw / osk::WIDTH).min(64.0 * s);
     let keys_top = foot - 56.0 * s - if osk.is_some() { osk::HEIGHT as f32 * unit } else { 0.0 };
-    let (h, line, top) = (56.0 * s, 34.0 * s, 130.0 * s);
+    let (h, line, top) = (56.0 * s, ROW * s, 130.0 * s);
     let y = keys_top - 20.0 * s - h;
     let per = (((y - 20.0 * s - top) / line) as usize + 1).max(1);
     let back = back.min(rows.len().saturating_sub(per));
@@ -632,19 +645,19 @@ pub fn entry(
     osk: Option<&Osk>,
     keys: &[Hint],
 ) -> Vec<Rect> {
-    let s = c.h as f32 / 1080.0;
+    let s = c.scale();
     let mid = c.w as f32 / 2.0;
     let bw = (1500.0 * s).min(c.w as f32 * 0.9);
     let x = mid - bw / 2.0;
     cache.background(c, t);
-    centre(c, f, true, 34.0 * s, mid, 80.0 * s, t.text, title, bw);
+    centre(c, f, true, TITLE * s, mid, 80.0 * s, t.text, title, bw);
     centre(c, f, false, 26.0 * s, mid, 128.0 * s, t.dim, head, bw);
-    let foot = c.h as f32 - 48.0 * s;
+    let foot = foot(c);
     hints(c, f, cache, t, mid, foot, s, keys);
     // From the bottom: the keyboard, the note over it, the lines in what is left.
     let unit = (bw / osk::WIDTH).min(64.0 * s);
     let keys_top = foot - 56.0 * s - if osk.is_some() { osk::HEIGHT as f32 * unit } else { 0.0 };
-    centre(c, f, false, 24.0 * s, mid, keys_top - 28.0 * s, t.dim, note, bw);
+    centre(c, f, false, TEXT * s, mid, keys_top - 28.0 * s, t.dim, note, bw);
     let (h, step, top) = (56.0 * s, 66.0 * s, 170.0 * s);
     let room = (((keys_top - 70.0 * s - top) / step) as usize).max(1);
     let first = at.0.saturating_sub(room - 1).min(lines.len().saturating_sub(room));
@@ -677,31 +690,31 @@ pub fn prompt(
     osk: Option<&Osk>,
     keys: &[Hint],
 ) -> Vec<Rect> {
-    let s = c.h as f32 / 1080.0;
+    let s = c.scale();
     let (w, mid) = (c.w as f32, c.w as f32 / 2.0);
     let bw = (900.0 * s).min(w * 0.9);
     // Room for the keyboard under it.
     let top = if osk.is_some() { 200.0 } else { 330.0 } * s;
     cache.background(c, t);
-    centre(c, f, true, 34.0 * s, mid, top, t.text, title, bw);
+    centre(c, f, true, TITLE * s, mid, top, t.text, title, bw);
     centre(c, f, false, 28.0 * s, mid, top + 70.0 * s, t.text, label, bw);
-    hints(c, f, cache, t, mid, c.h as f32 - 48.0 * s, s, keys);
+    hints(c, f, cache, t, mid, foot(c), s, keys);
     let Some((typed, at)) = typed else {
         for (i, l) in note.lines().enumerate() {
-            centre(c, f, false, 24.0 * s, mid, top + (130.0 + 36.0 * i as f32) * s, t.dim, l, bw);
+            centre(c, f, false, TEXT * s, mid, top + (130.0 + 36.0 * i as f32) * s, t.dim, l, bw);
         }
         return vec![];
     };
     let (y, h) = (top + 110.0 * s, 72.0 * s);
     field(c, f, t, mid - bw / 2.0, y, bw, h, "", typed, at);
-    centre(c, f, false, 24.0 * s, mid, y + h + 68.0 * s, t.dim, note, bw);
+    centre(c, f, false, TEXT * s, mid, y + h + 68.0 * s, t.dim, note, bw);
     let Some(osk) = osk else { return vec![] };
     keyboard(c, f, cache, t, osk, y + h + 120.0 * s, (bw / osk::WIDTH).min(80.0 * s))
 }
 
 /// The keyboard on the screen, its top at `y0`, a key `unit` wide. Returns its keys' boxes.
 fn keyboard(c: &mut Canvas, f: &mut Fonts, cache: &mut Cache, t: &Theme, osk: &Osk, y0: f32, unit: f32) -> Vec<Rect> {
-    let s = c.h as f32 / 1080.0;
+    let s = c.scale();
     let (x0, kh, gap) = (c.w as f32 / 2.0 - unit * osk::WIDTH / 2.0, unit * 0.86, unit * 0.12);
     let here = osk.at();
     osk.caps()

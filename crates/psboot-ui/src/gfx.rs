@@ -43,9 +43,21 @@ fn mix(dst: u32, src: u32, a: f32) -> u32 {
     ch(16) | ch(8) | ch(0)
 }
 
+/// The lines the menu is laid out for; it is scaled to the mode's.
+pub const LINES: f32 = 1080.0;
+
+/// How much bigger than at [`LINES`] things are on a picture `h` high.
+pub fn scale(h: f32) -> f32 {
+    h / LINES
+}
+
 impl Canvas {
     pub fn new(w: usize, h: usize) -> Canvas {
         Canvas { w, h, px: vec![0; w * h] }
+    }
+
+    pub fn scale(&self) -> f32 {
+        scale(self.h as f32)
     }
 
     pub fn all(&self) -> Area {
