@@ -122,7 +122,7 @@ pub unsafe fn start(bs: &'static BootServices, image: uefi_raw::Handle, files: F
     let file = unsafe { core::slice::from_raw_parts_mut(file, f.nodes[first].size as usize) };
     ok(unsafe { f.node(first, 0, file) }).map_err(|s| ("cannot read the boot loader", s))?;
     let mut path = [0u8; 128];
-    let len = f.path(first, &mut path);
+    let len = f.path(first, &mut path).ok_or(BAD)?;
     let path = core::str::from_utf8(&path[..len]).map_err(|_| BAD)?;
     unsafe { chain::run(bs, image, chain::path(bs, DeviceSubType::MEDIA_HARD_DRIVE, path)?, Some(file)) }
 }
@@ -183,17 +183,16 @@ impl Fat {
         }
     }
 
-    /// Node `i`'s path from the top.
-    fn path(&self, i: usize, out: &mut [u8]) -> usize {
-        let mut len = if self.nodes[i].parent == 0 { 0 } else { self.path(self.nodes[i].parent, out) };
+    /// Node `i`'s path from the top; None when `out` has no room for all of it.
+    fn path(&self, i: usize, out: &mut [u8]) -> Option<usize> {
+        let mut len = if self.nodes[i].parent == 0 { 0 } else { self.path(self.nodes[i].parent, out)? };
         if len > 0 {
-            out[len] = b'/';
+            *out.get_mut(len)? = b'/';
             len += 1;
         }
         let name = self.nodes[i].name;
-        let end = (len + name.len()).min(out.len());
-        out[len..end].copy_from_slice(&name[..end - len]);
-        end
+        out.get_mut(len..len + name.len())?.copy_from_slice(name);
+        Some(len + name.len())
     }
 
     /// Sector `s` of the partition, unless in a file: how many sectors it filled.

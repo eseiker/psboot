@@ -36,7 +36,7 @@ use uefi_raw::protocol::loaded_image::LoadedImageProtocol;
 use uefi_raw::table::boot::BootServices;
 use uefi_raw::table::runtime::ResetType;
 use uefi_raw::table::system::SystemTable;
-use uefi_raw::{Handle, Status};
+use uefi_raw::{Guid, Handle, Status, guid};
 
 #[unsafe(export_name = "efi_main")]
 unsafe extern "efiapi" fn main(image: Handle, st: *const SystemTable) -> Status {
@@ -74,7 +74,7 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
     }
     let li = unsafe { efi::protocol::<LoadedImageProtocol>(bs, image, &LoadedImageProtocol::GUID) };
     let li = unsafe { &*li.ok_or(Status::LOAD_ERROR)? };
-    let (profile, given) = chosen(unsafe { load_options(li) });
+    let (profile, given) = chosen(unsafe { load_options(bs, image, li) });
     let this = Pe::profile(unsafe { loaded(li) }, profile).ok_or(Status::NOT_FOUND)?;
     let linux = this.section(b".linux").ok_or(Status::LOAD_ERROR)?;
     let role = unsafe { vars::export(table, bs, li, profile) };
@@ -132,13 +132,37 @@ unsafe fn start_kernel(
     Ok(s)
 }
 
-/// The arguments given (UCS-2) up to their NUL.
-unsafe fn load_options(li: &LoadedImageProtocol) -> &'static [u16] {
-    if li.load_options.is_null() || li.load_options_size <= 2 {
+const SHELL_PARAMETERS: Guid = guid!("752f3136-4e16-4fdc-a22a-e5f46812f4ca");
+
+/// The arguments given (UCS-2) up to their NUL, as systemd-stub takes them: none when they start with a control
+/// character (a boot entry's data, not text), and after the program's name when the UEFI Shell started this image.
+unsafe fn load_options(bs: &BootServices, image: Handle, li: &LoadedImageProtocol) -> &'static [u16] {
+    let o = li.load_options as *const u16;
+    if o.is_null() || !o.is_aligned() || li.load_options_size <= 2 {
         return &[];
     }
-    let o = unsafe { core::slice::from_raw_parts(li.load_options as *const u16, li.load_options_size as usize / 2) };
-    &o[..o.iter().position(|&c| c == 0).unwrap_or(o.len())]
+    let o = unsafe { core::slice::from_raw_parts(o, li.load_options_size as usize / 2) };
+    let o = &o[..o.iter().position(|&c| c == 0).unwrap_or(o.len())];
+    if o.first().is_none_or(|&c| c < 0x20) {
+        return &[];
+    }
+    match unsafe { efi::protocol::<c_void>(bs, image, &SHELL_PARAMETERS) } {
+        Some(_) => after_word(o),
+        None => o,
+    }
+}
+
+/// `o` after its first word, quoted parts of it kept whole, and the spaces around it.
+fn after_word(o: &[u16]) -> &[u16] {
+    let spaces = |o: &[u16]| o.iter().take_while(|&&c| c == b' ' as u16).count();
+    let o = &o[spaces(o)..];
+    let mut quoted = false;
+    let word = o.iter().take_while(|&&c| {
+        quoted ^= c == b'"' as u16;
+        quoted || c != b' ' as u16
+    });
+    let o = &o[word.count()..];
+    &o[spaces(o)..]
 }
 
 /// Up to this many parts make the initrd.
