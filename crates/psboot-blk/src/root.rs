@@ -55,7 +55,7 @@ pub trait Disks {
 
     /// LABEL= and UUID= name file systems, PARTLABEL= and PARTUUID= GPT
     /// partitions with one on them, PARTUUID= an MBR one too ([`Disks::mbr`]),
-    /// anything else a node. LABEL= and PARTLABEL= stand in for each other
+    /// anything else a block device node. LABEL= and PARTLABEL= stand in for each other
     /// where `boots` says yes.
     fn find(&self, spec: &str, boots: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
         let by_fs = |f: &dyn Fn(&Fs) -> bool| self.devices().into_iter().find(|d| probe(d).is_some_and(|fs| f(&fs)));
@@ -71,7 +71,7 @@ pub trait Disks {
             Some(("PARTUUID", v)) => {
                 by_part(&|e| e.uuid.eq_ignore_ascii_case(v)).or_else(|| self.mbr(v).filter(|d| probe(d).is_some()))
             }
-            _ => Some(PathBuf::from(spec)).filter(|d| d.exists()),
+            _ => Some(PathBuf::from(spec)).filter(|d| is_block(d)),
         }
     }
 
@@ -101,6 +101,12 @@ pub trait Disks {
                 .find(|d| boots(d))
         })
     }
+}
+
+/// Whether `p` is a block device: a node named on a command line may be any file.
+pub fn is_block(p: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    fs::metadata(p).is_ok_and(|m| m.file_type().is_block_device())
 }
 
 /// Linux: /sys/class/block and /dev. NVMe last.
@@ -214,5 +220,19 @@ mod tests {
         fs::File::options().write(true).open(&img).unwrap().write_all_at(&[0x4d, 0x3c, 0x2b, 0x1a], 440).unwrap();
         assert_eq!(d.mbr("1a2b3c4d-01"), None);
         fs::remove_file(img).unwrap();
+    }
+
+    #[test]
+    fn a_node_is_a_block_device() {
+        let d = Image(PathBuf::from("/nonexistent"));
+        let file = std::env::temp_dir().join(format!("psboot-node-{}", std::process::id()));
+        fs::write(&file, "").unwrap();
+        for not in ["/dev/null", "/tmp", file.to_str().unwrap(), "/nonexistent"] {
+            assert_eq!(d.find(not, &|_| true), None, "{not}");
+        }
+        if Path::new("/dev/loop0").exists() {
+            assert_eq!(d.find("/dev/loop0", &|_| true), Some(PathBuf::from("/dev/loop0")));
+        }
+        fs::remove_file(file).unwrap();
     }
 }
