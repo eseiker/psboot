@@ -7,6 +7,8 @@ const END_NODE: u32 = 2;
 const PROP: u32 = 3;
 const NOP: u32 = 4;
 const END: u32 = 9;
+/// How deep nodes may nest, as Linux unflattens them (FDT_MAX_DEPTH): writing and dropping a tree recurse.
+const MAX_DEPTH: usize = 64;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Node {
@@ -69,6 +71,9 @@ impl Fdt {
                 BEGIN_NODE => {
                     let name = cstr(b, at)?.to_string();
                     at = (at + name.len() + 1).next_multiple_of(4);
+                    if stack.len() == MAX_DEPTH {
+                        return Err(bad("nodes nested too deep"));
+                    }
                     stack.push(Node { name, ..Node::default() });
                 }
                 END_NODE => {
@@ -208,5 +213,14 @@ mod tests {
         assert_eq!(back, t);
         assert_eq!(back.root.child("chosen").unwrap().prop("bootargs"), Some(&b"quiet\0"[..]));
         assert!(Fdt::read(&b[..20]).is_err());
+        // Nested as deep as Linux takes, and one deeper.
+        let nested = |depth: usize| {
+            let mut root = Node::default();
+            for _ in 1..depth {
+                root = Node { name: "n".into(), children: vec![root], ..Node::default() };
+            }
+            Fdt { reserved: vec![], boot_cpu: 0, root }.write()
+        };
+        assert!(Fdt::read(&nested(MAX_DEPTH)).is_ok() && Fdt::read(&nested(MAX_DEPTH + 1)).is_err());
     }
 }

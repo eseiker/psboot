@@ -47,11 +47,11 @@ fn ram(iomem: &str) -> Vec<(u64, u64)> {
 /// pages: the lowest place they all fit.
 fn place(ram: &[(u64, u64)], offset: u64, sizes: &[u64]) -> Option<Vec<u64>> {
     ram.iter().find_map(|&(s, e)| {
-        let mut at = s.next_multiple_of(MIB2) + offset;
+        let mut at = s.checked_next_multiple_of(MIB2)?.checked_add(offset)?;
         let mut v = vec![];
         for &n in sizes {
             v.push(at);
-            at = (at + n).next_multiple_of(PAGE);
+            at = at.checked_add(n)?.checked_next_multiple_of(PAGE)?;
         }
         (at <= e).then_some(v)
     })
@@ -153,7 +153,7 @@ mod tests {
         assert_eq!(at, [0x4000_0000, 0x4030_0000, 0x4030_2000, 0x4030_3000]);
         let at = place(&ram(iomem), 0, &[0x50_0000, 5000, 100, PAGE]).unwrap();
         assert_eq!(at, [0x4060_0000, 0x40b0_0000, 0x40b0_2000, 0x40b0_3000]);
-        assert!(place(&ram(iomem), 0, &[0x8000_0000]).is_none());
+        assert!(place(&ram(iomem), 0, &[0x8000_0000]).is_none() && place(&ram(iomem), u64::MAX, &[1]).is_none());
         assert_eq!(purgatory(1, 2).len(), 40);
     }
 

@@ -202,6 +202,10 @@ pub fn build(stub: &[u8], parts: &[(&str, &[u8])]) -> io::Result<Vec<u8>> {
     let (count, opt) = (u16_at(stub, pe + 6) as usize, pe + 24);
     let table = opt + u16_at(stub, pe + 20) as usize;
     let (salign, falign, headers) = (field(opt + 32)?, field(opt + 36)?, field(opt + 60)?);
+    // Up to the security directory (its certificates), which must be empty.
+    if table < opt + 152 || salign == 0 || falign == 0 {
+        return Err(bad("stub's optional header is short, or has no alignment"));
+    }
     if table + (count + parts.len()) * 40 > headers || field(opt + 144)? != 0 {
         return Err(bad("no room in the stub's headers, or the stub is signed"));
     }
@@ -301,6 +305,12 @@ pub(crate) mod tests {
         assert!(build(&uki, &parts).is_err(), "no room for three more");
         // Cut short: in its headers, where the new sections' entries go, and in its own section.
         assert!(build(&stub[..0x1c0], &parts).is_err() && build(&stub[..0x5ff], &parts).is_err());
+        let mut odd = stub.clone();
+        odd[0x58 + 36..0x58 + 40].fill(0);
+        assert!(build(&odd, &parts).is_err(), "no file alignment");
+        odd = stub.clone();
+        odd[0x54] = 0x40;
+        assert!(build(&odd, &parts).is_err(), "an optional header without a security directory");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -309,9 +319,9 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("psboot-uki-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let rel = b"NAME=Fedora\nPRETTY_NAME=\"Fedora Linux 44\"\nVERSION_ID=44\n";
-        let p = fake(&dir, &[(".osrel", rel), (".cmdline", b"composefs=abc rw\n\0"), (".linux", b"KERNEL")]);
+        let p = fake(&dir, &[(".osrel", rel), (".cmdline", b"root=LABEL=os rw\n\0"), (".linux", b"KERNEL")]);
         let i = info(&p).unwrap();
-        assert_eq!(i.cmdline, "composefs=abc rw");
+        assert_eq!(i.cmdline, "root=LABEL=os rw");
         assert_eq!(osrel(&i.osrel, "PRETTY_NAME"), Some("Fedora Linux 44"));
         assert_eq!(osrel(&i.osrel, "NAME"), Some("Fedora"));
         let (k, r) = split(&p, &dir.join("out")).unwrap();
