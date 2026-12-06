@@ -3,10 +3,11 @@
 //! U-Boot bzImage shim gets as its initrd. U-Boot keeps its variables in
 //! ubootefi.var on that ESP and starts /vmlinuz with /initrd.img and the
 //! command line the shim was given. The booted system writes its VarToFile
-//! variable back to DIR/ubootefi.var at shutdown: the uefi plugin's EFIVARS,
-//! added to the initrd, has systemd do that. A root's own DIR/init is used
+//! variable back to ubootefi.var in the root's psboot directory
+//! ([`psboot_core::config::dir`]) at shutdown: the uefi plugin's EFIVARS, added
+//! to the initrd, has systemd do that. A root's own psboot/init is used
 //! instead, as init=, when it has one (an initrd without systemd, the root
-//! file system then /). The system finds the file system with DIR by its UUID.
+//! file system then /). The system finds that file system by its UUID.
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -17,8 +18,6 @@ use psboot_blk::gpt;
 use psboot_blk::root::{Disks, Sysfs};
 use psboot_core::cpio::{self, Entry};
 
-/// Where a root keeps ubootefi.var, init and maybe its own uboot-shim.
-pub use psboot_core::config::DIR;
 /// The uefi plugin's shim, for kernels that no UEFI (or only U-Boot's) started.
 pub const BUILTIN: &str = "/usr/lib/psboot/uboot-shim";
 /// The uefi plugin's script that saves the variables (psboot-build's sets/uefi).
@@ -43,7 +42,9 @@ pub fn wrap(
     cmdline: &str,
     tmp: &Path,
 ) -> io::Result<Option<Boot>> {
-    let dir = root.join(DIR);
+    // Where a root keeps ubootefi.var, init and maybe its own uboot-shim.
+    let rel = psboot_core::config::dir(root);
+    let dir = root.join(&rel);
     let fw = firmware();
     let own = dir.join("uboot-shim");
     let shim = if own.is_file() {
@@ -57,12 +58,17 @@ pub fn wrap(
     } else {
         return Ok(None);
     };
-    let path = format!("/{DIR}");
+    let path = format!("/{rel}");
     let (cmdline, more) = if dir.join("init").is_file() {
         (with_init(cmdline, &path), vec![])
     } else {
         // The file system psboot read DIR from, wherever the system has it mounted (an ESP maybe not at all).
-        let seen = fs_uuid(dev).map_or(path, |uuid| format!("{DIR} {uuid}"));
+        // In a btrfs subvolume (the default one, which psboot mounts), named for the save to mount the same one.
+        let seen = match (fs_uuid(dev), fs_root(root)) {
+            (Some(uuid), Some(sub)) => format!("{rel} {uuid} {sub}"),
+            (Some(uuid), None) => format!("{rel} {uuid}"),
+            (None, _) => path,
+        };
         let saver = fs::read(EFIVARS).map(|s| saver(&s, &seen, fs::metadata(initrd).map_or(0, |m| m.len())));
         (cmdline.to_string(), saver.unwrap_or_default())
     };
@@ -86,6 +92,19 @@ pub fn wrap(
     let out = tmp.join("esp.img");
     esp(&files, &out)?;
     Ok(Some(Boot { kernel: shim, initrd: out, cmdline, shim: true }))
+}
+
+/// The directory of its file system mounted on `at` when that is not its top: a btrfs subvolume.
+fn fs_root(at: &Path) -> Option<String> {
+    let info = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    fs_root_in(&info, at)
+}
+
+fn fs_root_in(info: &str, at: &Path) -> Option<String> {
+    let at = at.to_str()?;
+    let root = info.lines().filter_map(|l| l.split(' ').nth(3).zip(l.split(' ').nth(4))).rfind(|(_, m)| *m == at)?.0;
+    // Escaped (a space, say) it is no word of the unit's command line.
+    (root != "/" && !root.contains('\\')).then(|| root.to_string())
 }
 
 /// UUID= of the file system on `dev`.
@@ -538,6 +557,14 @@ mod tests {
         let b = with_var(&b, "B", g, 7, None);
         assert_eq!(names(&b), [("A".into(), b"\x07\0\0\0three".to_vec())]);
         assert_eq!(with_var(b"not U-Boot's", "A", g, 7, None).len(), 24);
+    }
+
+    #[test]
+    fn the_subvolume_mounted() {
+        let info = "22 1 0:21 / /sys rw - sysfs sysfs rw\n40 1 0:33 /@ /mnt ro - btrfs /dev/vda2 ro\n";
+        assert_eq!(fs_root_in(info, Path::new("/mnt")).as_deref(), Some("/@"));
+        assert_eq!(fs_root_in(info, Path::new("/sys")), None);
+        assert_eq!(fs_root_in("41 1 0:33 /a\\040b /mnt ro - btrfs x ro\n", Path::new("/mnt")), None);
     }
 
     #[test]
