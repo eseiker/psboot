@@ -396,11 +396,13 @@ mod tests {
             # The file before its link, and after it.
             tar --format=gnu -C low -cf - ./usr ./opt ./var ./etc/d ./etc/g ./etc/f ./etc/hard | gzip > low.tgz
             tar --format=gnu -C low -cf - ./usr ./opt ./var ./etc/d ./etc/g ./etc/hard ./etc/f | gzip > low2.tgz
+            # Two gzip members, as pigz or cat a.gz b.gz make.
+            gzip -dc low.tgz > low.tar; head -c 3000 low.tar | gzip > low3.tgz; tail -c +3001 low.tar | gzip >> low3.tgz
             mkdir -p up/etc up/opt/o up/usr
             echo new > up/etc/f; touch up/etc/.wh.g up/opt/o/.wh..wh..opq; echo b > up/opt/o/b
             tar --format=pax -C up -cf - etc opt usr | zstd -q > up.tzst",
         );
-        for low in ["low.tgz", "low2.tgz"] {
+        for low in ["low.tgz", "low2.tgz", "low3.tgz"] {
             check(&dir, low);
         }
         std::fs::remove_dir_all(dir).unwrap();

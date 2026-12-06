@@ -173,7 +173,16 @@ impl Read for Tar {
                 let r = miniz_oxide::inflate::stream::inflate(state, input, out, MZFlush::None);
                 b.consume(r.bytes_consumed);
                 match r.status {
-                    Ok(MZStatus::StreamEnd) => *done = true,
+                    // A member's end: its CRC and size, then maybe another member (RFC 1952, 2.2).
+                    Ok(MZStatus::StreamEnd) => {
+                        b.skip(8)?;
+                        if b.peek(2)? == [0x1f, 0x8b] {
+                            gzip_header(b)?;
+                            state.reset(DataFormat::Raw);
+                        } else {
+                            *done = true;
+                        }
+                    }
                     Ok(_) => {}
                     Err(e) => return Err(format!("gzip: {e:?}")),
                 }
