@@ -45,7 +45,7 @@ pub fn wrap(
     } else if fw == Firmware::None && Path::new(BUILTIN).is_file() {
         BUILTIN.into()
     } else if fw == Firmware::UBoot {
-        restore(&dir.join("ubootefi.var"), &OWN);
+        restore(&dir.join("ubootefi.var"), &taken());
         set_loader_part(dev);
         PathBuf::new()
     } else {
@@ -161,9 +161,13 @@ fn firmware() -> Firmware {
     }
 }
 
-/// What psboot sets itself, or took already, of the Boot Loader Interface: [`restore`] at the boot does not
-/// put these back from the file.
-const OWN: [&str; 4] = ["LoaderEntryOneShot", "LoaderConfigTimeoutOneShot", "LoaderEntries", "LoaderEntrySelected"];
+/// What psboot sets itself, or took already, of the Boot Loader Interface and its own, as efivarfs names them:
+/// [`restore`] at the boot does not put these back from the file, so the next save has no one-shot one.
+fn taken() -> Vec<String> {
+    let loader = ["LoaderEntryOneShot", "LoaderConfigTimeoutOneShot", "LoaderEntries", "LoaderEntrySelected"];
+    let own = efivar::name(efivar::OPTIONS_ONE_SHOT, efivar::PSBOOT);
+    loader.into_iter().map(efivar::loader).chain([own]).collect()
+}
 
 /// [`restore`] from the root on `dev` as soon as psboot found it, under U-Boot: before psboot reads what
 /// bootctl and systemctl asked of this boot.
@@ -182,14 +186,13 @@ pub fn restore_from(dev: &Path) {
 /// U-Boot keeps its variables in memory only. Started from an ESP that does
 /// not have the root's ubootefi.var (a loader's), it does not know them: the
 /// non-volatile ones that the runtime can set go back through efivarfs, but
-/// the Boot Loader Interface's named in `skip`.
-fn restore(file: &Path, skip: &[&str]) {
+/// those `skip` names.
+fn restore(file: &Path, skip: &[String]) {
     let Ok(b) = psboot_core::read_file(file, VAR_FILE_MAX) else {
         return;
     };
     let (mut set, mut failed) = (0, 0);
-    let skipped: Vec<String> = skip.iter().map(|n| efivar::loader(n)).collect();
-    for (name, value) in saved_vars(&b).into_iter().filter(|(n, _)| !skipped.contains(n)) {
+    for (name, value) in saved_vars(&b).into_iter().filter(|(n, _)| !skip.contains(n)) {
         let path = efivar::path(&name);
         if fs::read(&path).is_ok_and(|v| v == value) {
             continue;

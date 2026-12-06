@@ -34,9 +34,15 @@ editor or shell.
 ## Options
 
 Options are read from its kernel command line, then `config` in its directory (the command line's `set`, `unset`
-and `save` write it), then a root's `boot/psboot/once`, removed once read; later ones win. Other words are kernel
-arguments for every entry. Its directory is the one `psboot.efi` was started from, then `psboot/` at the top of
-that file system: psboot reads its config, plugins, themes and `connection.json` only there.
+and `save` write it), then the EFI variable `PsbootOptionsOneShot`, removed once read (without EFI variables
+there is none); later ones win. Other words are kernel arguments for every entry. Its directory is the one
+`psboot.efi` was started from, then `psboot/` at the top of that file system: psboot reads its config, plugins,
+themes and `connection.json` only there. Options for the next boot only, from Linux:
+
+```sh
+{ printf '\7\0\0\0'; printf '%s\0' 'psboot.entry=fedora.conf quiet' | iconv -t UTF-16LE; } | sudo dd bs=4k \
+    iflag=fullblock of=/sys/firmware/efi/efivars/PsbootOptionsOneShot-db576f29-6644-409e-b03d-2342b173d529
+```
 
 | Option | |
 |---|---|

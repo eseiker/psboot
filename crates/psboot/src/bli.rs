@@ -1,5 +1,6 @@
 //! systemd's Boot Loader Interface: the EFI variables bootctl and systemctl set for the next boot, and loader.conf,
-//! as systemd-boot takes them; under U-Boot, also the entries there are and the one booted.
+//! as systemd-boot takes them; under U-Boot, also the entries there are and the one booted. And psboot's own
+//! PsbootOptionsOneShot.
 use crate::{Opts, log, scratch};
 use psboot_core::bls::{self, Entry};
 use psboot_core::{disk, efivar};
@@ -25,6 +26,8 @@ struct Asked {
     menu: Option<u64>,
     /// LoaderEntryLastBooted.
     last: Option<String>,
+    /// PsbootOptionsOneShot's kernel arguments ([`crate::one_shot`]).
+    args: Vec<String>,
 }
 
 /// loader.conf's, and the Secure Boot keys beside it.
@@ -123,23 +126,25 @@ fn asked() -> &'static Asked {
         if !efivar::there() {
             return Asked::default();
         }
-        let once = |name: &str| {
-            let v = efivar::text(name)?;
-            if let Err(e) = efivar::unset(&efivar::path(&efivar::loader(name))) {
+        let once = |name: &str, guid: &str| {
+            let var = efivar::name(name, guid);
+            let v = efivar::text_of(&var)?;
+            if let Err(e) = efivar::unset(&efivar::path(&var)) {
                 log!("cannot remove {name} ({e}); not using it");
                 return None;
             }
             Some(v)
         };
         let a = Asked {
-            entry: once("LoaderEntryOneShot"),
+            entry: once("LoaderEntryOneShot", efivar::LOADER),
             // It shows the menu: with no time, the menu waits.
-            menu_once: once("LoaderConfigTimeoutOneShot")
+            menu_once: once("LoaderConfigTimeoutOneShot", efivar::LOADER)
                 .and_then(|t| timeout(&t))
                 .map(|t| if t == 0 { FOREVER } else { t }),
             default: efivar::text("LoaderEntryDefault"),
             menu: efivar::text("LoaderConfigTimeout").and_then(|t| timeout(&t)),
             last: efivar::text("LoaderEntryLastBooted"),
+            args: once(efivar::OPTIONS_ONE_SHOT, efivar::PSBOOT).map(|w| crate::one_shot(&w)).unwrap_or_default(),
         };
         if let Some(e) = &a.entry {
             log!("booting {e} once, as LoaderEntryOneShot asks");
@@ -148,8 +153,19 @@ fn asked() -> &'static Asked {
     })
 }
 
+/// What was asked of this boot, before the options are read again: loader.conf on `dev`, and the variables.
+pub fn read(dev: &Path) {
+    read_conf(dev);
+    asked();
+}
+
+/// PsbootOptionsOneShot's kernel arguments, for the entry booted.
+pub fn one_shot_args() -> &'static [String] {
+    &asked().args
+}
+
 /// loader.conf on `dev`, the root the menu starts on, read once: on an ESP or XBOOTLDR, or in a root's /boot.
-pub fn read_conf(dev: &Path) {
+fn read_conf(dev: &Path) {
     CONF.get_or_init(|| {
         if dev.is_dir()
             || !dev.exists()
@@ -329,6 +345,7 @@ mod tests {
             default: default.map(String::from),
             menu,
             last: Some("last.conf".into()),
+            args: vec![],
         };
         let none = Conf::default();
         let mut x = o(Some("cmdline"), Some(3));

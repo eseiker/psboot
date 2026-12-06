@@ -205,7 +205,7 @@ fn look(e: &bls::Entry, dev: &Path, seen: &mut Looks) -> icon::Look {
 }
 
 /// On every file system of a disk: nothing on it is run, and its device nodes are not psboot's.
-pub(crate) const KEPT: libc::c_ulong = libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC;
+const KEPT: libc::c_ulong = libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC;
 
 /// mount(2).
 pub(crate) fn sys_mount(

@@ -6,6 +6,11 @@ use std::path::{Path, PathBuf};
 
 /// The Boot Loader Interface's vendor GUID.
 pub const LOADER: &str = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+/// psboot's own vendor GUID, PsbootChain's too.
+pub const PSBOOT: &str = psboot_chain::GUID;
+/// Words for psboot's next boot only, as its command line takes them: text as the Boot Loader Interface's,
+/// removed when read.
+pub const OPTIONS_ONE_SHOT: &str = "PsbootOptionsOneShot";
 /// Non-volatile, for boot and runtime services: all U-Boot's runtime sets.
 pub const NV_BS_RT: u32 = 7;
 /// U-Boot's variable holding all the others.
@@ -15,9 +20,14 @@ pub fn path(name: &str) -> PathBuf {
     Path::new(crate::text(crate::EFIVARS)).join(name)
 }
 
+/// A variable's efivarfs name.
+pub fn name(name: &str, guid: &str) -> String {
+    format!("{name}-{guid}")
+}
+
 /// A Boot Loader Interface variable's efivarfs name.
 pub fn loader(name: &str) -> String {
-    format!("{name}-{LOADER}")
+    self::name(name, LOADER)
 }
 
 /// Whether there are EFI variables, efivarfs mounted.
@@ -36,7 +46,12 @@ pub fn uboot() -> bool {
 
 /// A Boot Loader Interface variable's text.
 pub fn text(name: &str) -> Option<String> {
-    decode(&fs::read(path(&loader(name))).ok()?)
+    text_of(&loader(name))
+}
+
+/// The text of the variable with efivarfs name `var`.
+pub fn text_of(var: &str) -> Option<String> {
+    decode(&fs::read(path(var)).ok()?)
 }
 
 /// An efivarfs file's text: UTF-16 up to its NUL, after the attributes. None when empty.

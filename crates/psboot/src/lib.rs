@@ -60,7 +60,7 @@ pub(crate) struct Policy {
     pub console: bool,
     /// psboot.shell, sh, and modules loaded by hand.
     pub shell: bool,
-    /// Kernel arguments from psboot's command line, psboot/config and psboot/once.
+    /// Kernel arguments from psboot's command line, psboot/config and PsbootOptionsOneShot.
     pub extra_args: bool,
     /// A kernel typed at the command line or handed over by a plugin.
     pub typed_boot: bool,
@@ -545,10 +545,11 @@ fn no_menu(o: &Opts) -> bool {
     o.menu == Some(0) || o.entry.is_some() || o.shell || plugins().iter().any(|p| p.no_menu())
 }
 
-/// The options again, with the config found on the way and what bootctl and systemctl asked of this boot.
+/// The options again, with the config found on the way and what bootctl, systemctl and PsbootOptionsOneShot
+/// asked of this boot.
 fn reread(dev: &Path) -> Opts {
+    bli::read(dev);
     let mut o = opts();
-    bli::read_conf(dev);
     bli::apply(&mut o);
     o
 }
@@ -711,8 +712,7 @@ fn signed(uki: &Path, profile: u32) -> Result<(PathBuf, PathBuf, Option<Vec<Stri
 
 /// Boots `b`: the plugins change it, one may boot it its own way, else it is kexec'd.
 pub(crate) fn launch(mut b: Boot) -> ! {
-    // First: a plugin's psboot.<key> in once is for this boot too.
-    let more = once(&psboot_core::config::take_once(Path::new(MNT)).unwrap_or_default());
+    let more = bli::one_shot_args().to_vec();
     each(|p| p.prepare(&mut b));
     let at = b.options.iter().position(|a| a == "--").unwrap_or(b.options.len());
     b.options.splice(at..at, more);
@@ -765,16 +765,14 @@ pub(crate) fn arguments(o: &Opts, args: &[String], dev: &Path, mut options: Vec<
     (options, extra)
 }
 
-/// The root's psboot/once ([`psboot_core::config::take_once`]): all its words join the command line for this
-/// boot, so the plugins and a psboot it boots through see them; returns the ones for the kernel, which are not
-/// psboot's and, locked down, none.
-fn once(args: &str) -> Vec<String> {
-    if !args.is_empty() {
-        log!("{}/once for this boot: {args}", psboot_core::config::dir(Path::new(MNT)));
-    }
-    args.split_whitespace().for_each(psboot_core::config::once);
+/// PsbootOptionsOneShot's words ([`bli`]): psboot's join its command line for this boot, so the options and the
+/// plugins see them; returns the others, kernel arguments for the entry booted: locked down, none.
+pub(crate) fn one_shot(args: &str) -> Vec<String> {
+    log!("{} for this boot: {args}", psboot_core::efivar::OPTIONS_ONE_SHOT);
     let key = psboot_core::config::key;
-    let more: Vec<String> = args.split_whitespace().filter(|a| own(key(a)).is_none()).map(String::from).collect();
+    let (mine, more): (Vec<&str>, Vec<&str>) = args.split_whitespace().partition(|a| own(key(a)).is_some());
+    mine.into_iter().for_each(psboot_core::config::once);
+    let more: Vec<String> = more.into_iter().map(String::from).collect();
     if !policy().extra_args && !more.is_empty() {
         log!("Secure Boot: {} left out", more.join(" "));
         return vec![];
@@ -799,13 +797,13 @@ mod tests {
     }
 
     #[test]
-    fn once_words() {
-        let more = once("psboot.hop=0 psboot.uefi=0 quiet loglevel=7");
+    fn one_shot_words() {
+        let more = one_shot("psboot.hop=0 quiet psboot.uefi=0 loglevel=7");
         if policy().extra_args {
             assert_eq!(more, ["quiet", "loglevel=7"]);
         }
         let line = psboot_core::config::once_words().join(" ");
-        assert_eq!(line, "psboot.hop=0 psboot.uefi=0 quiet loglevel=7");
+        assert_eq!(line, "psboot.hop=0 psboot.uefi=0");
         // Locked down, the kernel's own words win.
         let kernel = psboot_core::kernel_cmdline();
         match policy().locked {

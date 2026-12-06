@@ -115,10 +115,11 @@ fn option_in(s: &str, key: &str) -> Option<String> {
 }
 
 /// The kernel command line (PSBOOT_CMDLINE stands in for it in tests), then the words of psboot's config,
-/// then a root's psboot/once's. Locked down the kernel's come last, so they win: the disk's are not signed.
+/// then PsbootOptionsOneShot's psboot ones. Locked down the kernel's come last, so they win: the others are not
+/// signed.
 pub fn cmdline() -> String {
-    let disk = [config::words(), config::once_words()].concat().join(" ");
-    let words = if kexec::locked_down() { [disk, kernel_cmdline()] } else { [kernel_cmdline(), disk] };
+    let other = [config::words(), config::once_words()].concat().join(" ");
+    let words = if kexec::locked_down() { [other, kernel_cmdline()] } else { [kernel_cmdline(), other] };
     words.join(" ").trim().to_string()
 }
 

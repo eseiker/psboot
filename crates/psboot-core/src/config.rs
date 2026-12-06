@@ -1,16 +1,15 @@
 //! `config` in the first of psboot's directories ([`crate::home`]) that has one: kernel command line words
 //! that come after the kernel's own, so they win. The menu's `set` and `unset` change them for this boot,
 //! `save` writes them.
-use crate::disk::{KEPT, mount_at, sys_mount, umount};
+use crate::disk::{mount_at, umount};
 use crate::text;
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Below a root's /boot: what a booted system leaves for psboot, `once` here.
+/// Below a root's /boot: what a booted system leaves for psboot (ubootefi.var).
 pub const DIR: &str = "psboot";
 
 /// [`DIR`] below the file system on `root`: in its boot directory. That is the file system itself on any
@@ -30,11 +29,11 @@ struct Config {
 }
 
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
-/// Words for this boot only, from the root's [`DIR`]/once; after the file's, so they win.
+/// Words for this boot only, from PsbootOptionsOneShot; after the file's, so they win.
 static ONCE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 const NONE: &str = "psboot's directory was not found";
-/// The most bytes of config or once.
+/// The most bytes of config.
 const FILE_MAX: u64 = 64 << 10;
 
 /// Where its file system is mounted to write the file.
@@ -133,38 +132,6 @@ fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
     fs::File::open(dir)?.sync_all()
 }
 
-/// [`dir`]/once: arguments for one boot only, which the booted system can write
-/// when the boot loader's command line is out of its reach. Removed (and
-/// synced) before they are used, so a boot they break is not tried again.
-pub fn take_once(root: &Path) -> Option<String> {
-    let path = root.join(dir(root)).join("once");
-    let args = crate::read_text(&path, FILE_MAX).ok()?;
-    if let Err(e) = writable(root, || fs::remove_file(&path)) {
-        crate::log!("cannot remove {} ({e}); not using it", path.display());
-        return None;
-    }
-    unsafe { libc::sync() };
-    Some(args.split_whitespace().collect::<Vec<_>>().join(" "))
-}
-
-/// Runs `f` with `root` mounted read-write, when it is mounted read-only.
-fn writable(root: &Path, f: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-    let at = CString::new(root.as_os_str().as_bytes())?;
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(at.as_ptr(), &mut st) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if st.f_flag & libc::ST_RDONLY == 0 {
-        return f();
-    }
-    // A remount without them would take them off.
-    let remount = |flags| sys_mount(None, &at, None, libc::MS_REMOUNT | KEPT | flags, None);
-    remount(0)?;
-    let r = f();
-    remount(libc::MS_RDONLY)?;
-    r
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,16 +163,6 @@ mod tests {
         assert_eq!(crate::option_in("psboot.menu=3 menu=4 psboot.menu", "menu").as_deref(), Some("3"));
         assert_eq!(crate::option_in("psboot.menu=3 psboot.menu=", "menu").as_deref(), Some(""));
         assert_eq!(crate::option_in("psboot.menus=3 psboot.shell", "shell"), None);
-    }
-
-    #[test]
-    fn once_is_used_once() {
-        let d = std::env::temp_dir().join(format!("psboot-once-{}", std::process::id()));
-        fs::create_dir_all(d.join("psboot")).unwrap();
-        fs::write(d.join("psboot/once"), "psboot.uefi=1\n uboot.stop=efi\n").unwrap();
-        assert_eq!(take_once(&d).as_deref(), Some("psboot.uefi=1 uboot.stop=efi"));
-        assert_eq!(take_once(&d), None);
-        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
