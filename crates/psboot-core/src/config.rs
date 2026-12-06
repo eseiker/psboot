@@ -26,6 +26,8 @@ struct Config {
     dev: PathBuf,
     file: PathBuf,
     words: Vec<String>,
+    /// Why the file there was not read: `save` does not write over it.
+    unread: Option<String>,
 }
 
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
@@ -56,8 +58,20 @@ pub fn found(dev: &Path, root: &Path, dirs: &[PathBuf]) {
     let files = || dirs.iter().map(|d| d.join("config"));
     let there = |f: &PathBuf| fs::symlink_metadata(root.join(f)).is_ok_and(|m| m.is_file());
     if let (None, Some(file)) = (&*c, files().find(there).or_else(|| files().next())) {
-        let text = crate::read_text(root.join(&file), FILE_MAX).unwrap_or_default();
-        *c = Some(Config { dev: dev.into(), file, words: text.split_whitespace().map(String::from).collect() });
+        let (words, unread) = read(&root.join(&file));
+        if let Some(why) = &unread {
+            crate::log!("{}: not read: {why}", file.display());
+        }
+        *c = Some(Config { dev: dev.into(), file, words, unread });
+    }
+}
+
+/// The file's words, none when there is no file; and why not when it is there but was not read.
+fn read(file: &Path) -> (Vec<String>, Option<String>) {
+    match crate::read_text(file, FILE_MAX) {
+        Ok(t) => (t.split_whitespace().map(String::from).collect(), None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (vec![], None),
+        Err(e) => (vec![], Some(e.to_string())),
     }
 }
 
@@ -99,7 +113,10 @@ pub fn unset(k: &str) -> bool {
 /// Writes the file; returns it and its device.
 pub fn save() -> io::Result<(PathBuf, PathBuf)> {
     let c = CONFIG.lock().unwrap();
-    let Config { dev, file, words } = c.as_ref().ok_or_else(|| io::Error::other(NONE))?;
+    let Config { dev, file, words, unread } = c.as_ref().ok_or_else(|| io::Error::other(NONE))?;
+    if let Some(why) = unread {
+        return Err(io::Error::other(format!("{} was not read ({why}): not written over", file.display())));
+    }
     fs::create_dir_all(text(AT))?;
     mount_at(dev, text(AT), 0)?;
     let r = replace(&Path::new(text(AT)).join(file), (words.join(" ") + "\n").as_bytes());
@@ -150,6 +167,18 @@ mod tests {
         set("amdgpu.dc=1").unwrap();
         assert!(unset("quiet") && !unset("quiet"));
         assert_eq!(super::words(), ["psboot.menu=5", "amdgpu.dc=1"]);
+    }
+
+    #[test]
+    fn a_file_not_read_is_not_an_empty_one() {
+        let d = std::env::temp_dir().join(format!("psboot-config-read-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        assert_eq!(read(&d.join("config")), (vec![], None));
+        fs::write(d.join("config"), "psboot.menu=3 quiet\n").unwrap();
+        assert_eq!(read(&d.join("config")), (vec!["psboot.menu=3".into(), "quiet".into()], None));
+        fs::write(d.join("config"), [b'a', 0xff]).unwrap();
+        assert!(read(&d.join("config")).1.is_some());
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

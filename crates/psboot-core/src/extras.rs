@@ -1,6 +1,7 @@
 //! What systemd-stub adds to a UKI it starts, which psboot adds to the UKIs it boots: the credentials and
 //! extensions beside it as initrds under /.extra, and the SMBIOS OEM strings' kernel arguments.
 use crate::cpio::{self, DIR, FILE};
+use crate::log;
 use crate::tpm::{KERNEL_CONFIG, SYSEXTS};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -50,8 +51,10 @@ pub fn initrd(uki: &Path) -> Vec<(u32, Vec<u8>)> {
         let head = [cpio::Entry::new(".extra", DIR | 0o555, &[]), cpio::Entry::new(t.dir, DIR | t.dir_mode, &[])];
         let names: Vec<_> = found.iter().map(|(name, _)| format!("{}/{name}", t.dir)).collect();
         let files = found.iter().zip(&names).map(|((_, d), n)| cpio::Entry::new(n, FILE | t.mode, d));
-        let Ok(b) = cpio::write(head.into_iter().chain(files)) else { continue };
-        v.push((t.pcr, b));
+        match cpio::write(head.into_iter().chain(files)) {
+            Ok(b) => v.push((t.pcr, b)),
+            Err(e) => log!("{}: not passed on: {e}", t.dir),
+        }
     }
     v
 }

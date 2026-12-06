@@ -222,12 +222,11 @@ fn with_uki(mut e: Entry, info: Option<uki::Info>) -> Entry {
 
 /// The type 1 files of `dir` that are entries, as they are written.
 fn confs(dir: &Path) -> impl Iterator<Item = (PathBuf, Entry)> {
-    files(dir, "conf").into_iter().filter_map(|p| match parse(&crate::read_text(&p, ENTRY_MAX).ok()?) {
-        Ok(e) => Some((p, e?)),
-        Err(err) => {
-            log!("skipping {}: {err}", p.display());
-            None
-        }
+    files(dir, "conf").into_iter().filter_map(|p| {
+        let skip = |why: String| log!("skipping {}: {why}", p.display());
+        let text = crate::read_text(&p, ENTRY_MAX).map_err(|e| skip(e.to_string())).ok()?;
+        let e = parse(&text).map_err(|e| skip(e.to_string())).ok()??;
+        Some((p, e))
     })
 }
 
