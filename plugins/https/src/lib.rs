@@ -22,6 +22,8 @@ const LINE: usize = 8192;
 const HEADERS: usize = 100;
 const RECORD: usize = 18 << 10;
 const CERTS: &str = "/etc/psboot/certs";
+const REDIRECTS: usize = 3;
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Https;
 
@@ -50,6 +52,10 @@ fn download(url: &str, to: &str, max: u64, headers: &[String]) -> Result<u64, St
 /// `https://host[:port]/path` split up.
 fn parse(url: &str) -> Result<(String, u16, String), String> {
     let rest = url.strip_prefix("https://").ok_or("not https://")?;
+    // They would end the request line.
+    if rest.bytes().any(|c| c <= b' ' || c == 0x7f) {
+        return Err("a URL with spaces or control characters".into());
+    }
     let (hostport, path) = rest.split_once('/').map_or((rest, "/".to_string()), |(h, p)| (h, format!("/{p}")));
     let (host, port) = match hostport.rsplit_once(':') {
         Some((h, p)) => (h, p.parse().map_err(|_| "a bad port")?),
@@ -71,19 +77,19 @@ fn join(base: &str, to: &str) -> String {
     format!("{}{to}", &base[..dir])
 }
 
-/// The body of `url` into `out`, `max` bytes at most, asked with `headers` (not on another host); follows up to three
-/// redirects, to https only.
+/// The body of `url` into `out`, `max` bytes at most, asked with `headers` (only of the same host and port);
+/// follows REDIRECTS redirects, to https only.
 fn fetch(url: &str, out: &OwnedFd, max: u64, headers: &[String]) -> Result<u64, String> {
     let mut url = url.to_string();
-    let first = parse(&url)?.0;
-    for _ in 0..4 {
+    let (first, first_port, _) = parse(&url)?;
+    for _ in 0..=REDIRECTS {
         let (host, port, path) = parse(&url)?;
         let mut c = Conn::open(&host, port)?;
         // RFC 9110, 7.2: the port too when it is not the scheme's.
         let authority = if port == 443 { host.clone() } else { format!("{host}:{port}") };
         let mut ask =
             format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: psboot\r\nConnection: close\r\n");
-        for h in headers.iter().filter(|_| host == first) {
+        for h in headers.iter().filter(|_| (&host, port) == (&first, first_port)) {
             ask += &format!("{h}\r\n");
         }
         c.send(format!("{ask}\r\n").as_bytes())?;
@@ -203,7 +209,7 @@ impl Conn {
         };
         let fd = net::socket(AddressFamily::INET, SocketType::STREAM, None).map_err(err)?;
         for t in [sockopt::Timeout::Recv, sockopt::Timeout::Send] {
-            sockopt::set_socket_timeout(&fd, t, Some(Duration::from_secs(30))).map_err(err)?;
+            sockopt::set_socket_timeout(&fd, t, Some(TIMEOUT)).map_err(err)?;
         }
         net::connect(&fd, &SocketAddrV4::new(ip, port)).map_err(|e| format!("{host}: {e}"))?;
         let name = ServerName::try_from(host.to_string()).map_err(err)?;
@@ -392,6 +398,7 @@ mod tests {
     fn urls() {
         assert_eq!(parse("https://boot.lan:8443/a/b").unwrap(), ("boot.lan".into(), 8443, "/a/b".into()));
         assert_eq!(parse("https://boot.lan").unwrap(), ("boot.lan".into(), 443, "/".into()));
+        assert!(parse("https://a/b\r\nX: y").is_err());
         assert_eq!(join("https://a/b/c.txt", "d"), "https://a/b/d");
         assert_eq!(join("https://a/b/c.txt", "/d"), "https://a/d");
         assert_eq!(join("https://a/b", "http://x/"), "http://x/");
