@@ -293,6 +293,11 @@ pub fn remount_rw_at(at: &CStr) -> bool {
     sys_mount(None, at, None, libc::MS_REMOUNT | KEPT, None).is_ok()
 }
 
+/// Back to read-only, what was written on its disk.
+pub fn remount_ro_at(at: &CStr) -> bool {
+    sys_mount(None, at, None, libc::MS_REMOUNT | libc::MS_RDONLY | KEPT, None).is_ok()
+}
+
 pub struct Root {
     pub dev: PathBuf,
     /// How psboot.root= names it.

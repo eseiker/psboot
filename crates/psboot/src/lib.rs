@@ -754,6 +754,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     };
     let spec = roots.iter().find(|r| r.dev == dev).map_or_else(|| dev.display().to_string(), |r| r.spec.clone());
     let (id, title) = (bls::entry_id(conf, e), bls::title(conf, e));
+    bli::count(conf);
     launch(Boot { spec, id, title, dev, kernel, initrd, options, extra, file: conf.clone() })
 }
 
