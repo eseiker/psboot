@@ -5,9 +5,12 @@ use uefi_raw::protocol::device_path::DevicePathProtocol;
 use uefi_raw::table::boot::{AllocateType, BootServices, MemoryType};
 use uefi_raw::table::runtime::VariableVendor;
 use uefi_raw::table::system::SystemTable;
-use uefi_raw::{Boolean, Guid, Handle, Status};
+use uefi_raw::{Boolean, Guid, Handle, Status, guid};
 
 pub const PAGE: usize = 4096;
+
+/// psboot's vendor GUID, for its own variables (psboot-chain's).
+pub const PSBOOT: Guid = guid!("db576f29-6644-409e-b03d-2342b173d529");
 
 pub fn ok(s: Status) -> Result<(), Status> {
     if s == Status::SUCCESS { Ok(()) } else { Err(s) }

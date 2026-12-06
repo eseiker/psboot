@@ -1,5 +1,6 @@
 //! The boot loader interface's EFI variables, as systemd-stub sets them (and systemd-boot, where no loader did);
-//! StubDevicePartMBR names an MBR partition, as Linux's PARTUUID does, where StubDevicePartUUID cannot.
+//! StubDevicePartMBR, psboot's own (under its vendor GUID), names an MBR partition as Linux's PARTUUID does, where
+//! StubDevicePartUUID cannot.
 use crate::Role;
 use crate::addon::file_path;
 use crate::devpath::Node;
@@ -114,11 +115,16 @@ unsafe fn url<'a>(bs: &BootServices, li: &LoadedImageProtocol, out: &'a mut [u16
 /// Sets `name` (with its NUL) to `value` for this boot; unless `always`, only when it is not set. Whether
 /// it did.
 unsafe fn set<T>(rt: &RuntimeServices, name: &[u16], value: &[T], always: bool) -> bool {
+    unsafe { set_in(rt, &LOADER, name, value, always) }
+}
+
+/// [`set`], under `vendor`.
+unsafe fn set_in<T>(rt: &RuntimeServices, vendor: &Guid, name: &[u16], value: &[T], always: bool) -> bool {
     unsafe {
         let (mut n, mut attr) = (0, VariableAttributes::empty());
-        if always || (rt.get_variable)(name.as_ptr(), &LOADER, &mut attr, &mut n, null_mut()) == Status::NOT_FOUND {
+        if always || (rt.get_variable)(name.as_ptr(), vendor, &mut attr, &mut n, null_mut()) == Status::NOT_FOUND {
             let attr = VariableAttributes::BOOTSERVICE_ACCESS | VariableAttributes::RUNTIME_ACCESS;
-            return (rt.set_variable)(name.as_ptr(), &LOADER, attr, size_of_val(value), value.as_ptr().cast())
+            return (rt.set_variable)(name.as_ptr(), vendor, attr, size_of_val(value), value.as_ptr().cast())
                 == Status::SUCCESS;
         }
         false
@@ -251,7 +257,7 @@ pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtoc
         let mut image = Path::new();
         let image = file_path(li.file_path, &mut image).then(|| image.get());
         if mbr {
-            set(rt, &b"StubDevicePartMBR\0".map(u16::from), part, true);
+            set_in(rt, &efi::PSBOOT, &b"StubDevicePartMBR\0".map(u16::from), part, true);
         } else {
             set(rt, &b"StubDevicePartUUID\0".map(u16::from), part, true);
             set(rt, &b"LoaderDevicePartUUID\0".map(u16::from), part, false);

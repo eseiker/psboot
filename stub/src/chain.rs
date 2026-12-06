@@ -2,7 +2,7 @@
 //! firmware's El Torito driver takes, or a FAT disk of files (vfat.rs). Under Secure Boot only once someone at the
 //! console said yes.
 use crate::devpath::{self, Node};
-use crate::efi::{self, Handles, ok, pages};
+use crate::efi::{self, Handles, PSBOOT, ok, pages};
 use crate::text::{Text, Ucs2};
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
@@ -13,9 +13,8 @@ use uefi_raw::protocol::device_path::{DevicePathProtocol, DeviceSubType, DeviceT
 use uefi_raw::table::boot::{BootServices, InterfaceType};
 use uefi_raw::table::runtime::VariableAttributes;
 use uefi_raw::table::system::SystemTable;
-use uefi_raw::{Boolean, Guid, Handle, Status, guid};
+use uefi_raw::{Boolean, Handle, Status};
 
-const PSBOOT: Guid = guid!("db576f29-6644-409e-b03d-2342b173d529");
 const CD: u64 = 2048;
 #[cfg(target_arch = "x86_64")]
 const FILE: &str = "\\EFI\\BOOT\\BOOTX64.EFI";
