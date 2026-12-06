@@ -226,7 +226,8 @@ const LOADER_FEATURES: u64 = 1 << 0 // LoaderConfigTimeout
     | 1 << 16 // uki
     | 1 << 17 // uki-url
     | 1 << 18 // LoaderTpm2ActivePcrBanks
-    | 1 << 20; // LoaderKeyboardLayout
+    | 1 << 20 // LoaderKeyboardLayout
+    | 1 << 21; // SMBIOS into PCR 1 (crates/psboot/src/measure.rs)
 
 /// systemd-stub's (efivars.h) that this stub has: LoaderDevicePartUUID, .cmdline and .dtb addons, and
 /// StubDevicePartUUID with StubImageIdentifier; and that psboot has for the UKIs it boots (crates/psboot-core/
@@ -234,6 +235,7 @@ const LOADER_FEATURES: u64 = 1 << 0 // LoaderConfigTimeout
 const STUB_FEATURES: u64 = 1 << 0 // LoaderDevicePartUUID
     | 1 << 1 // credentials
     | 1 << 2 // sysexts
+    | 1 << 3 // PCRs 11, 12 and 13
     | 1 << 4 // random seed
     | 1 << 5 // .cmdline addons
     | 1 << 6 // SMBIOS command line
@@ -241,7 +243,8 @@ const STUB_FEATURES: u64 = 1 << 0 // LoaderDevicePartUUID
     | 1 << 8 // confexts
     | 1 << 9 // "@<n>" chooses a profile
     | 1 << 10 // StubDevicePartUUID
-    | 1 << 11; // StubDeviceURL
+    | 1 << 11 // StubDeviceURL
+    | 1 << 12; // SMBIOS into PCR 1
 
 /// Sets them; whether this stub is the boot loader (no other set LoaderInfo).
 pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtocol, profile: usize) -> bool {
@@ -259,6 +262,11 @@ pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtoc
                 let attr = VariableAttributes::BOOTSERVICE_ACCESS | VariableAttributes::RUNTIME_ACCESS;
                 let name = b"ShimRetainProtocol\0".map(u16::from);
                 let _ = (rt.set_variable)(name.as_ptr(), &SHIM_LOCK, attr, 1, [1u8].as_ptr().cast());
+            }
+            // psboot measures what it boots as systemd-boot and systemd-stub do (crates/psboot/src/measure.rs),
+            // in Linux, when these can no longer be set.
+            if tpm::find(bs).is_some() {
+                measured(st, true, true, true);
             }
         }
         let banks = *Text::new().ascii(b"0x").hex(tpm::active_banks(bs));
@@ -296,5 +304,22 @@ pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtoc
             set(rt, &b"LoaderImageIdentifier\0".map(u16::from), image, false);
         }
         loader
+    }
+}
+
+/// The PCRs measured into, as systemd-stub (and its boot loader, for SMBIOS) tell them once they did.
+pub unsafe fn measured(st: &SystemTable, image: bool, params: bool, smbios: bool) {
+    unsafe {
+        let rt = &*st.runtime_services;
+        let pcr = |n| *Text::new().num(n, 1);
+        if image {
+            set(rt, &b"StubPcrKernelImage\0".map(u16::from), pcr(11).get(), true);
+        }
+        if params {
+            set(rt, &b"StubPcrKernelParameters\0".map(u16::from), pcr(12).get(), true);
+        }
+        if smbios {
+            set(rt, &b"LoaderPcrSMBIOS\0".map(u16::from), pcr(1).get(), true);
+        }
     }
 }

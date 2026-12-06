@@ -510,6 +510,10 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
         kli.load_options = w.as_ptr() as *const c_void;
         kli.load_options_size = ((n + 1) * 2) as u32;
     }
+    if !loader {
+        let (image, params) = unsafe { measure(bs, this, profile, machine, given, &extra) };
+        unsafe { vars::measured(table, image, params, false) };
+    }
     step(5);
     if let Some(entry) = handover {
         return unsafe { handover_boot(bs, kernel, st, kli, linux, entry) };
@@ -598,4 +602,74 @@ unsafe fn handover_boot(
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {}
+}
+
+/// The sections systemd-stub measures, in its order: its unified sections but .pcrsig.
+const MEASURED: [&[u8]; 14] = [
+    b".linux",
+    b".osrel",
+    b".cmdline",
+    b".initrd",
+    b".ucode",
+    b".splash",
+    b".dtb",
+    b".uname",
+    b".sbat",
+    b".pcrpkey",
+    b".profile",
+    b".dtbauto",
+    b".hwids",
+    b".efifw",
+];
+
+/// What systemd-stub measures of a UKI it starts: the profile's number unless 0 (PCR 12), the profile's sections,
+/// each its name with a NUL and then its data (PCR 11), the arguments it was given and then the addons' (PCR 12),
+/// as UCS-2 with a NUL. Whether it measured the image, and the parameters.
+unsafe fn measure<'a, I: Iterator<Item = &'a [u8]>>(
+    bs: &BootServices,
+    this: Pe,
+    profile: usize,
+    machine: Option<&[u8]>,
+    given: &[u16],
+    extra: &dyn Fn() -> I,
+) -> (bool, bool) {
+    if unsafe { tpm::find(bs) }.is_none() {
+        return (false, false);
+    }
+    let words = |w: &[u16]| unsafe { core::slice::from_raw_parts(w.as_ptr().cast::<u8>(), w.len() * 2) };
+    let mut params = None;
+    let mut add = |ok: bool| params = Some(params.unwrap_or(true) && ok);
+    if profile > 0 {
+        let mut n = [0u16; 11];
+        let len = (profile.ilog10() + 1) as usize;
+        let mut p = profile;
+        for i in (0..len).rev() {
+            n[i] = b'0' as u16 + (p % 10) as u16;
+            p /= 10;
+        }
+        add(unsafe { tpm::measure(bs, 12, words(&n[..=len]), b"Profile") });
+    }
+    let mut image = None;
+    for name in MEASURED {
+        let auto = || this.sections(name).find(|d| machine.is_some() && dt::compatible(d) == machine);
+        let Some(data) = (if name == b".dtbauto" { auto() } else { this.section(name) }) else { continue };
+        let mut z = [0u8; 9];
+        z[..name.len()].copy_from_slice(name);
+        let ok = unsafe { tpm::measure(bs, 11, &z[..=name.len()], name) && tpm::measure(bs, 11, data, name) };
+        image = Some(image.unwrap_or(true) && ok);
+    }
+    let len = given.len().max(extra().map(|t| t.len() + 1).sum());
+    if let Ok(p) = unsafe { pages(bs, (len + 1) * 2) } {
+        let w = unsafe { core::slice::from_raw_parts_mut(p as *mut u16, len + 1) };
+        if !given.is_empty() {
+            let n = arguments(w, given, &[], core::iter::empty());
+            add(unsafe { tpm::measure(bs, 12, words(&w[..=n]), b"Load options") });
+        }
+        let n = arguments(w, &[], &[], extra());
+        if n > 0 {
+            add(unsafe { tpm::measure(bs, 12, words(&w[..=n]), b"Addon load options") });
+        }
+        let _ = unsafe { (bs.free_pages)(p as u64, (len + 1).div_ceil(2048).max(1)) };
+    }
+    (image == Some(true), params == Some(true))
 }

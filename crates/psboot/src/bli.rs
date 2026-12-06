@@ -35,6 +35,8 @@ struct Conf {
     default: Option<String>,
     menu: Option<u64>,
     enroll: Enroll,
+    /// As read, which systemd-boot measures.
+    text: Option<String>,
 }
 
 /// loader.conf's secure-boot-enroll, -action and -timeout-sec, and loader/keys/: as systemd-boot reads them.
@@ -97,6 +99,11 @@ pub fn enroll() -> &'static Enroll {
     &CONF.get_or_init(Conf::default).enroll
 }
 
+/// loader.conf as read.
+pub fn loader_conf() -> Option<&'static str> {
+    CONF.get_or_init(Conf::default).text.as_deref()
+}
+
 static ASKED: OnceLock<Asked> = OnceLock::new();
 static CONF: OnceLock<Conf> = OnceLock::new();
 
@@ -144,7 +151,8 @@ pub fn read_conf(dev: &Path) {
         }
         let at = ["loader", "boot/loader"].iter().map(|d| Path::new(AT).join(d)).find(|d| d.is_dir());
         let text = at.as_ref().and_then(|d| psboot_core::read_text(d.join("loader.conf"), 64 << 10).ok());
-        let mut c = text.map(|t| conf(&t)).unwrap_or_default();
+        let mut c = text.as_deref().map(conf).unwrap_or_default();
+        c.text = text;
         if c.enroll.mode != Mode::Off {
             c.enroll.keys = at.map(|d| keys(&d.join("keys"))).unwrap_or_default();
         }

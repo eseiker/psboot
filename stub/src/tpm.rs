@@ -60,3 +60,27 @@ pub unsafe fn active_banks(bs: &BootServices) -> u32 {
         banks
     }
 }
+
+/// EFI_TCG2_EVENT: its size, a header (its size, version, the PCR, the event type) and what is logged.
+#[repr(C, packed)]
+struct Event {
+    size: u32,
+    header_size: u32,
+    header_version: u16,
+    pcr: u32,
+    kind: u32,
+    what: [u8; 64],
+}
+
+/// Extends PCR `pcr` with `data` in every active bank and logs it as an EV_IPL event described by `what`, as
+/// systemd's tpm_log_ipl_event; whether it did.
+pub unsafe fn measure(bs: &BootServices, pcr: u32, data: &[u8], what: &[u8]) -> bool {
+    unsafe {
+        let Some((t, _)) = find(bs) else { return false };
+        let n = what.len().min(64);
+        let mut e = Event { size: (18 + n) as u32, header_size: 14, header_version: 1, pcr, kind: 0xd, what: [0; 64] };
+        e.what[..n].copy_from_slice(&what[..n]);
+        let data_at = data.as_ptr() as u64;
+        ((*t).hash_log_extend)(t, 0, data_at, data.len() as u64, (&raw const e).cast()) == Status::SUCCESS
+    }
+}
