@@ -3,7 +3,7 @@
 mod pattern;
 mod version;
 
-use crate::{MNT, log, uki};
+use crate::{MNT, log, rooted, uki};
 use pattern::glob;
 use std::cmp::Ordering;
 use std::fs;
@@ -340,8 +340,8 @@ impl Root<'_> {
     pub fn entries(self) -> Vec<(PathBuf, Entry)> {
         let mut v = self.entries_dir().map(|d| self.type1(&d)).unwrap_or_default();
         let mut seen = vec![];
-        for d in UKI_DIRS {
-            v.extend(self.type2(&self.0.join(d), &mut seen));
+        for d in UKI_DIRS.iter().filter_map(|d| self.real(d)) {
+            v.extend(self.type2(&d, &mut seen));
         }
         sort(&mut v);
         v
@@ -349,12 +349,23 @@ impl Root<'_> {
 
     /// Whether it has entries: the first one says so, and no more of them is read.
     pub fn found(self) -> bool {
-        let ukis = |d: &str| files(&self.0.join(d), "efi").iter().any(|p| uki::info(p).is_ok());
-        self.entries_dir().is_some_and(|d| confs(&d).next().is_some()) || UKI_DIRS.into_iter().any(ukis)
+        let ukis = |d: PathBuf| files(&d, "efi").iter().filter_map(|p| self.uki(p)).any(|p| uki::info(&p).is_ok());
+        self.entries_dir().is_some_and(|d| confs(&d).next().is_some())
+            || UKI_DIRS.iter().filter_map(|d| self.real(d)).any(ukis)
     }
 
     fn entries_dir(self) -> Option<PathBuf> {
-        ENTRY_DIRS.iter().map(|d| self.0.join(d)).find(|d| d.is_dir())
+        ENTRY_DIRS.iter().filter_map(|d| self.real(d)).find(|d| d.is_dir())
+    }
+
+    /// `rel` on the root, through no link that leads out of it ([`rooted::real`]).
+    fn real(self, rel: impl AsRef<Path>) -> Option<PathBuf> {
+        rooted::real(self.0, rel).ok()
+    }
+
+    /// The file a UKI `listed` in its directory is, a link followed as the root has it.
+    fn uki(self, listed: &Path) -> Option<PathBuf> {
+        self.real(listed.strip_prefix(self.0).ok()?).filter(|f| f.is_file())
     }
 
     fn type1(self, dir: &Path) -> Vec<(PathBuf, Entry)> {
@@ -374,17 +385,18 @@ impl Root<'_> {
         let mut v = vec![];
         for p in files(dir, "efi") {
             let Some(efi) = p.strip_prefix(self.0).ok().map(|r| format!("/{}", r.to_string_lossy())) else { continue };
-            let Some(file) = file_id(&p).filter(|f| !seen.contains(f)) else { continue };
-            seen.push(file);
-            let Ok(own) = uki::info(&p) else { continue };
+            let Some(file) = self.uki(&p) else { continue };
+            let Some(id) = file_id(&file).filter(|f| !seen.contains(f)) else { continue };
+            seen.push(id);
+            let Ok(own) = uki::info(&file) else { continue };
             let tries = counter(&p.file_name().unwrap_or_default().to_string_lossy()).1;
             for n in 0..own.profiles {
                 let shown = |i: &uki::Info| shown(&i.profile) && first(&i.osrel, &NAME).is_some();
-                let Some(i) = info_of(&p, n).filter(shown) else { continue };
+                let Some(i) = info_of(&file, n).filter(shown) else { continue };
                 let sort_key = first(&i.osrel, &SORT_KEY).map(String::from);
                 let e = Entry {
                     efi: Some(efi.clone()),
-                    file: Some(p.clone()),
+                    file: Some(file.clone()),
                     sort_key,
                     profile: n,
                     tries,
@@ -448,10 +460,10 @@ impl Root<'_> {
     /// as it does (an ESP's and an XBOOTLDR's).
     fn namesake(self, file: &Path) -> bool {
         let plain = |p: &Path| counter(&p.file_name().unwrap_or_default().to_string_lossy()).0.to_lowercase();
-        file.parent() == Some(&self.0.join(UKI_DIRS[1]))
-            && files(&self.0.join(UKI_DIRS[0]), "efi")
-                .iter()
-                .any(|o| plain(o) == plain(file) && file_id(o) != file_id(file))
+        let id = |p: &Path| self.uki(p).as_deref().and_then(file_id);
+        let [boot, top] = UKI_DIRS.map(|d| self.real(d));
+        file.parent().is_some_and(|d| Some(d) == top.as_deref())
+            && files(&boot.unwrap_or_default(), "efi").iter().any(|o| plain(o) == plain(file) && id(o) != id(file))
     }
 
     /// psboot.entry=: the entry of `list`, the root's, that `want` names ([`named`]); else the first.
@@ -472,14 +484,14 @@ impl Root<'_> {
     }
 
     /// A file an entry names, relative to /boot, which may be a directory of the root, as it is or as a
-    /// [`crate::fslayout`] moves it; never one above the root.
+    /// [`crate::fslayout`] moves it; found as the root sees it ([`rooted::real`]), never out of it.
     pub fn resolve(self, p: &str) -> Option<PathBuf> {
         let p = p.trim_start_matches('/');
         if Path::new(p).components().any(|c| c == std::path::Component::ParentDir) {
             return None;
         }
-        let at = |p: &str| [self.0.join("boot").join(p), self.0.join(p)];
-        crate::fslayout::paths(p).flat_map(at).find(|f| f.is_file())
+        let at = |p: &str| [Path::new("boot").join(p), p.into()];
+        crate::fslayout::paths(p).flat_map(at).filter_map(|p| self.real(p)).find(|f| f.is_file())
     }
 }
 
@@ -853,6 +865,46 @@ mod tests {
         fs::remove_file(uki).unwrap();
         assert!(!Root(&d).found() && Root(&d).entries().is_empty());
         fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn never_a_file_out_of_the_root() {
+        let out = root("out", &[("vmlinuz", "OUT"), ("entries/x.conf", "linux /vmlinuz\n")]);
+        uki::tests::fake(&out, &[(".osrel", b"NAME=Out"), (".linux", b"OUT")]);
+        let link = |to: &str| format!("-> {}", out.join(to).display());
+        let d = root(
+            "in",
+            &[
+                ("boot/vmlinuz-1", "IN"),
+                ("boot/vmlinuz-out", &link("vmlinuz")),
+                ("boot/vmlinuz-up", "-> ../../../../../../../../../vmlinuz"),
+                // An absolute link is the root's own path, not psboot's.
+                ("boot/vmlinuz-abs", "-> /boot/vmlinuz-1"),
+                ("boot/loader/entries/out.conf", "linux /vmlinuz-out\n"),
+                ("boot/loader/entries/abs.conf", "linux /vmlinuz-abs\n"),
+                ("EFI/Linux/out.efi", &link("test.efi")),
+            ],
+        );
+        let r = Root(&d);
+        assert_eq!([r.resolve("/vmlinuz-out"), r.resolve("vmlinuz-up")], [None, None]);
+        assert_eq!(r.resolve("/vmlinuz-abs"), Some(d.join("boot/vmlinuz-1")));
+        let list = r.entries();
+        let got: Vec<_> = list.iter().map(|(p, e)| (loader_id(p, e), r.boot_files(p, e).map(|(k, _)| k))).collect();
+        let conf = d.join("boot/loader/entries/out.conf");
+        assert_eq!(
+            got,
+            [
+                ("out.conf".to_string(), Err(format!("kernel of {} not found", conf.display()))),
+                ("abs.conf".into(), Ok(d.join("boot/vmlinuz-1")))
+            ],
+            "no UKI by a link out"
+        );
+        // Entries in a directory out of the root, by a link: none.
+        fs::remove_dir_all(d.join("boot/loader")).unwrap();
+        std::os::unix::fs::symlink(&out, d.join("boot/loader")).unwrap();
+        assert!(r.entries().is_empty() && !r.found());
+        fs::remove_dir_all(d).unwrap();
+        fs::remove_dir_all(out).unwrap();
     }
 
     #[test]

@@ -61,8 +61,12 @@ fn extra_dir(uki: &Path) -> PathBuf {
     uki.with_file_name(format!("{name}.extra.d"))
 }
 
-/// The files of `dir` named `*<suffix>` but not `*<not>`, by name, with their bytes.
+/// The files of `dir` named `*<suffix>` but not `*<not>`, by name, with their bytes. Not through a link: the
+/// UKI's path has none ([`crate::rooted::real`]), so one in `dir`'s may lead out of its root.
 fn picked(dir: &Path, suffix: &str, not: Option<&str>) -> Vec<(String, Vec<u8>)> {
+    if dir.canonicalize().ok().as_deref() != Some(dir) {
+        return vec![];
+    }
     let Ok(d) = fs::read_dir(dir) else { return vec![] };
     let mut v: Vec<_> = d
         .flatten()
@@ -187,6 +191,13 @@ mod tests {
         assert_eq!(got, want);
         assert!(!initrd(&d.join("EFI/Linux/other.efi")).is_empty(), "the global ones");
         fs::remove_dir_all(d.join("loader")).unwrap();
+        // Not through a link, which may lead out of the root.
+        std::os::unix::fs::symlink(&own, d.join("EFI/Linux/other.efi.extra.d")).unwrap();
+        std::os::unix::fs::symlink(d.join("EFI/Linux"), d.join("loader")).unwrap();
+        fs::create_dir_all(d.join("EFI/Linux/credentials")).unwrap();
+        fs::write(d.join("EFI/Linux/credentials/g.cred"), "G").unwrap();
+        assert!(initrd(&d.join("EFI/Linux/other.efi")).is_empty());
+        fs::remove_file(d.join("loader")).unwrap();
         assert!(initrd(&d.join("EFI/Linux/other.efi")).is_empty());
         fs::remove_dir_all(d).unwrap();
     }
