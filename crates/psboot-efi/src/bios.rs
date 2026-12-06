@@ -23,7 +23,7 @@ pub fn place(disk: &File) -> io::Result<(u64, u64)> {
     let mut mbr = [0; 512];
     disk.read_exact_at(&mut mbr, 0)?;
     if mbr[0x1c2] == 0xee {
-        let e = gpt::table_at(disk, 1, 512).ok_or_else(|| bad("no GPT".into()))?;
+        let e = gpt::read(disk, 512).ok_or_else(|| bad("no GPT".into()))?;
         let p = e.iter().find(|e| e.kind == BIOS_BOOT).ok_or_else(|| bad("no BIOS boot partition".into()))?;
         return Ok((p.first_lba, p.last_lba + 1 - p.first_lba));
     }

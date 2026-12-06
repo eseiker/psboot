@@ -57,12 +57,39 @@ pub struct Entry {
     pub last_lba: u64,
 }
 
-/// Where a header says its entries are: their LBA, how many, the size of one.
-fn header(h: &[u8]) -> Option<(u64, usize, usize)> {
-    let there = h.len() >= 92 && &h[..8] == SIGNATURE;
-    there
-        .then(|| (le(h, 72, 8), le(h, 80, 4).min(256) as usize, le(h, 84, 4) as usize))
-        .filter(|h| (128..=4096).contains(&h.2))
+/// The most bytes of entries read: 8192 of the usual 128 bytes.
+const ENTRIES_MAX: usize = 1 << 20;
+
+/// What a header says of its entries.
+struct Header {
+    /// The LBA it says it is at.
+    lba: u64,
+    /// Its entries' LBA, how many, the size of one.
+    at: u64,
+    n: usize,
+    size: usize,
+    /// The entries' CRC32, when the header's own is right.
+    crc: Option<u32>,
+}
+
+fn header(h: &[u8]) -> Option<Header> {
+    if h.len() < 92 || &h[..8] != SIGNATURE {
+        return None;
+    }
+    let len = le(h, 12, 4) as usize;
+    let crc = h.get(..len).filter(|_| len >= 92).is_some_and(|own| {
+        let mut own = own.to_vec();
+        own[16..20].fill(0);
+        crc32(&own) as u64 == le(h, 16, 4)
+    });
+    let (n, size) = (le(h, 80, 4) as usize, le(h, 84, 4) as usize);
+    (128..=4096).contains(&size).then(|| Header {
+        lba: le(h, 24, 8),
+        at: le(h, 72, 8),
+        n: n.min(ENTRIES_MAX / size),
+        size,
+        crc: crc.then(|| le(h, 88, 4) as u32).filter(|_| n * size <= ENTRIES_MAX),
+    })
 }
 
 fn used(entries: &[u8], size: usize) -> Vec<Entry> {
@@ -93,36 +120,65 @@ pub fn also_at(lba: u64) {
     ALSO_AT.store(lba, Ordering::Relaxed);
 }
 
-/// The used entries of the GPT whose header is at `lba`.
-pub fn table_at(f: &File, lba: u64, sector: u64) -> Option<Vec<Entry>> {
+/// The used entries of the GPT whose header is at `lba`, as UEFI checks them when `checked`: the CRC32s, and
+/// that the header says it is at `lba`.
+fn read_at(f: &File, lba: u64, sector: u64, checked: bool) -> Option<Vec<Entry>> {
     // Whole sectors: some disk devices read nothing less.
     let mut h = vec![0; sector as usize];
-    f.read_exact_at(&mut h, lba * sector).ok()?;
-    let (at, n, size) = header(&h)?;
-    let mut e = vec![0; (n * size).next_multiple_of(sector as usize)];
-    f.read_exact_at(&mut e, at.checked_mul(sector)?).ok()?;
-    Some(used(&e[..n * size], size))
+    f.read_exact_at(&mut h, lba.checked_mul(sector)?).ok()?;
+    let h = header(&h)?;
+    if checked && (h.crc.is_none() || h.lba != lba) {
+        return None;
+    }
+    let mut e = vec![0; (h.n * h.size).next_multiple_of(sector as usize)];
+    f.read_exact_at(&mut e, h.at.checked_mul(sector)?).ok()?;
+    let e = &e[..h.n * h.size];
+    if checked && h.crc != Some(crc32(e)) {
+        return None;
+    }
+    Some(used(e, h.size))
 }
 
-/// The used entries of a disk's GPT.
+/// The used entries of the GPT whose header is at `lba`, CRC32s unchecked: for headers where UEFI puts none.
+pub fn table_at(f: &File, lba: u64, sector: u64) -> Option<Vec<Entry>> {
+    read_at(f, lba, sector, false)
+}
+
+/// The used entries of the GPT on `f`: its primary header's, else its backup's at the last LBA, each checked as
+/// UEFI does.
+pub fn read(f: &File, sector: u64) -> Option<Vec<Entry>> {
+    let last = (f.metadata().ok()?.len().max(seek_end(f)) / sector).checked_sub(1);
+    read_at(f, 1, sector, true).or_else(|| read_at(f, last?, sector, true))
+}
+
+/// A block device's size: its metadata says 0.
+fn seek_end(f: &File) -> u64 {
+    use std::io::Seek;
+    let mut f = f;
+    f.seek(std::io::SeekFrom::End(0)).unwrap_or(0)
+}
+
+/// The used entries of a disk's GPT ([`read`]), else of the header [`also_at`] names.
 pub fn table(disk: &Path, sector: u64) -> Vec<Entry> {
     let Ok(f) = File::open(disk) else { return vec![] };
     let also = ALSO_AT.load(Ordering::Relaxed);
-    [1, also].into_iter().filter(|&l| l != 0).find_map(|lba| table_at(&f, lba, sector)).unwrap_or_default()
+    read(&f, sector).or_else(|| (also != 0).then(|| table_at(&f, also, sector)).flatten()).unwrap_or_default()
 }
 
 /// The used entries of the GPT at the start of a disk image with 512-byte
 /// sectors. None: no GPT, or its entries are not within `start`.
 pub fn in_image(start: &[u8]) -> Option<Vec<Entry>> {
-    let (at, n, size) = header(start.get(512..1024)?)?;
-    let at = usize::try_from(at).ok()?.checked_mul(512)?;
-    Some(used(start.get(at..at.checked_add(n * size)?)?, size))
+    let h = header(start.get(512..1024)?).filter(|h| h.lba == 1)?;
+    let at = usize::try_from(h.at).ok()?.checked_mul(512)?;
+    let e = start.get(at..at.checked_add(h.n * h.size)?)?;
+    (h.crc? == crc32(e)).then(|| used(e, h.size))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::os::unix::fs::FileExt;
     use std::process::{Command, Stdio};
 
     #[test]
@@ -153,9 +209,27 @@ mod tests {
         assert!(in_image(&start[..1024]).is_none());
         assert!(in_image(&[0; 4096]).is_none());
         let mut h = start[512..1024].to_vec();
-        assert_eq!(header(&h).map(|h| (h.1, h.2)), Some((128, 128)));
+        assert_eq!(header(&h).map(|h| (h.n, h.size, h.crc.is_some())), Some((128, 128, true)));
         put(&mut h, 84, 0xffff_ffff, 4);
         assert!(header(&h).is_none());
+
+        // A primary header or entries that fail their CRC32: the backup's, at the last LBA.
+        let f = File::options().read(true).write(true).open(&img).unwrap();
+        let names = || table(&img, 512).iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        f.write_all_at(b"X", 2 * 512 + 56).unwrap();
+        assert!(in_image(&std::fs::read(&img).unwrap()[..1 << 20]).is_none());
+        assert_eq!(names(), ["root1", "esp"]);
+        f.write_all_at(&start[2 * 512..3 * 512], 2 * 512).unwrap();
+        f.write_all_at(b"X", 512 + 40).unwrap();
+        assert_eq!(names(), ["root1", "esp"]);
+        let last = (8 << 20) - 512;
+        f.write_all_at(b"X", last + 40).unwrap();
+        assert!(names().is_empty());
+        // Whatever is at the LBA also_at names, as it is.
+        f.write_all_at(&start[512..1024], 100 * 512).unwrap();
+        also_at(100);
+        assert_eq!(names(), ["root1", "esp"]);
+        also_at(0);
         let _ = std::fs::remove_file(&img);
     }
 }
