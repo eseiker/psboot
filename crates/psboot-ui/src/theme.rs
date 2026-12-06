@@ -1,8 +1,5 @@
-//! Themes: `psboot.theme=` or the name in /etc/psboot/theme picks
-//! /usr/share/psboot/themes/<name>/theme.toml; what it leaves out is the
-//! built-in theme's. Icons for an entry's ids come from the theme's
-//! `icons/`, then the packs it names in /usr/share/psboot/icons, then the
-//! built-in ones (network, wired, wifi, bluetooth, refresh/restart, power, locked, warning).
+//! Themes: `psboot.theme=` or /etc/psboot/theme names /usr/share/psboot/themes/<name>/theme.toml, over the
+//! built-in one. Icons come from the theme's `icons/`, the packs in /usr/share/psboot/icons, then icons/ here.
 use psboot_core::{SHARE, log, option};
 use std::collections::HashMap;
 use std::fs;
@@ -154,60 +151,46 @@ impl Theme {
                 }
             }
             if let Some(b) = builtin(id) {
-                return Some(b.as_bytes().to_vec());
+                return Some(b);
             }
         }
         None
     }
 }
 
-/// psboot's own icons, white on a soft disc like a Mac's.
-fn builtin(id: &str) -> Option<&'static str> {
-    Some(match id {
-        "network" => {
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4aa3df"/><stop offset="1" stop-color="#1f5f9e"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><g fill="none" stroke="#fff" stroke-width="5"><circle cx="64" cy="64" r="38"/><ellipse cx="64" cy="64" rx="16" ry="38"/><path d="M26 64h76M32 44h64M32 84h64"/></g></svg>"##
-        }
-        "wifi" => {
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5ab0f0"/><stop offset="1" stop-color="#2463b5"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><g fill="none" stroke="#fff" stroke-width="8" stroke-linecap="round"><path d="M30 56a48 48 0 0 1 68 0"/><path d="M41 68a32 32 0 0 1 46 0"/><path d="M52 80a16 16 0 0 1 24 0"/></g><circle cx="64" cy="92" r="6" fill="#fff"/></svg>"##
-        }
-        "bluetooth" => {
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5ab0f0"/><stop offset="1" stop-color="#2463b5"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><path d="M44 46l40 36-20 18V28l20 18-40 36" fill="none" stroke="#fff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/></svg>"##
-        }
-        "wired" => {
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5ab0f0"/><stop offset="1" stop-color="#2463b5"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><path d="M38 44h52v34H78v10H50V78H38z" fill="#fff"/><path d="M48 52v10M56 52v10M64 52v10M72 52v10M80 52v10" stroke="#2463b5" stroke-width="4"/></svg>"##
-        }
-        "power" => {
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8b929c"/><stop offset="1" stop-color="#4b5058"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><g fill="none" stroke="#fff" stroke-width="8" stroke-linecap="round"><path d="M46 44a28 28 0 1 0 36 0"/><path d="M64 32v30"/></g></svg>"##
-        }
-        "refresh" | "restart" => {
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8b929c"/><stop offset="1" stop-color="#4b5058"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><path d="M88 52a28 28 0 1 0 4 22" fill="none" stroke="#fff" stroke-width="8" stroke-linecap="round"/><path d="M96 34v24H72z" fill="#fff"/></svg>"##
-        }
-        "locked" => {
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8b929c"/><stop offset="1" stop-color="#4b5058"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><path d="M48 58V46a16 16 0 0 1 32 0v12" fill="none" stroke="#fff" stroke-width="7"/><rect x="38" y="56" width="52" height="40" rx="7" fill="#fff"/><circle cx="64" cy="74" r="5" fill="#4b5058"/><rect x="62" y="74" width="4" height="12" fill="#4b5058"/></svg>"##
-        }
-        "warning" => {
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><path d="M64 16l54 94H10z" fill="#f5b400" stroke="#fff" stroke-width="12" stroke-linejoin="round"/><path d="M64 16l54 94H10z" fill="#f5b400"/><path d="M64 52v28" stroke="#1f1f1f" stroke-width="11" stroke-linecap="round"/><circle cx="64" cy="96" r="6.5" fill="#1f1f1f"/></svg>"##
-        }
-        "advanced" => {
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8b929c"/><stop offset="1" stop-color="#4b5058"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><g fill="none" stroke="#fff" stroke-width="8" stroke-linecap="round"><path d="M40 44h48M40 64h48M40 84h48"/></g><g fill="#fff"><circle cx="54" cy="44" r="8"/><circle cx="76" cy="64" r="8"/><circle cx="50" cy="84" r="8"/></g></svg>"##
-        }
-        "terminal" => {
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8b929c"/><stop offset="1" stop-color="#4b5058"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><rect x="32" y="38" width="64" height="52" rx="6" fill="#fff"/><path d="M42 54l10 8-10 8" fill="none" stroke="#4b5058" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><path d="M58 72h16" stroke="#4b5058" stroke-width="5" stroke-linecap="round"/></svg>"##
-        }
-        "folder" => {
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5ab0f0"/><stop offset="1" stop-color="#2463b5"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><path d="M34 46a4 4 0 0 1 4-4h16l6 6h30a4 4 0 0 1 4 4v32a4 4 0 0 1-4 4H38a4 4 0 0 1-4-4z" fill="#fff"/></svg>"##
-        }
-        "file" => {
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8b929c"/><stop offset="1" stop-color="#4b5058"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><path d="M46 32h26l14 14v46a4 4 0 0 1-4 4H46a4 4 0 0 1-4-4V36a4 4 0 0 1 4-4z" fill="#fff"/><path d="M72 32v14h14" fill="none" stroke="#4b5058" stroke-width="4"/></svg>"##
-        }
-        "disk" => {
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8b929c"/><stop offset="1" stop-color="#4b5058"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><rect x="30" y="48" width="68" height="32" rx="6" fill="#fff"/><circle cx="84" cy="64" r="5" fill="#4b5058"/><path d="M40 64h28" stroke="#4b5058" stroke-width="4"/></svg>"##
-        }
-        "kernel" => {
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5ab0f0"/><stop offset="1" stop-color="#2463b5"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/><path d="M64 30l28 16v36L64 98 36 82V46z" fill="#fff"/><path d="M64 30v34l28-18M64 64L36 46" fill="none" stroke="#2463b5" stroke-width="4"/></svg>"##
-        }
-        _ => return None,
-    })
+/// A disc's colours, top to bottom.
+type Gradient = (&'static str, &'static str);
+
+const BLUE: Gradient = ("#5ab0f0", "#2463b5");
+const GREY: Gradient = ("#8b929c", "#4b5058");
+
+/// psboot's own icons, white on a soft disc like a Mac's: their ids, the disc's gradient and the picture on it.
+const BUILTIN: &[(&[&str], Option<Gradient>, &str)] = &[
+    (&["network"], Some(("#4aa3df", "#1f5f9e")), include_str!("../icons/network.svg")),
+    (&["wifi"], Some(BLUE), include_str!("../icons/wifi.svg")),
+    (&["bluetooth"], Some(BLUE), include_str!("../icons/bluetooth.svg")),
+    (&["wired"], Some(BLUE), include_str!("../icons/wired.svg")),
+    (&["folder"], Some(BLUE), include_str!("../icons/folder.svg")),
+    (&["kernel"], Some(BLUE), include_str!("../icons/kernel.svg")),
+    (&["power"], Some(GREY), include_str!("../icons/power.svg")),
+    (&["refresh", "restart"], Some(GREY), include_str!("../icons/refresh.svg")),
+    (&["locked"], Some(GREY), include_str!("../icons/locked.svg")),
+    (&["advanced"], Some(GREY), include_str!("../icons/advanced.svg")),
+    (&["terminal"], Some(GREY), include_str!("../icons/terminal.svg")),
+    (&["file"], Some(GREY), include_str!("../icons/file.svg")),
+    (&["disk"], Some(GREY), include_str!("../icons/disk.svg")),
+    (&["warning"], None, include_str!("../icons/warning.svg")),
+];
+
+fn builtin(id: &str) -> Option<Vec<u8>> {
+    let &(_, disc, svg) = BUILTIN.iter().find(|b| b.0.contains(&id))?;
+    let Some((top, bottom)) = disc else { return Some(svg.as_bytes().to_vec()) };
+    // The disc goes under the picture: first after the <svg> tag.
+    let at = svg.find('>')? + 1;
+    let disc = format!(
+        r##"<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="{top}"/><stop offset="1" stop-color="{bottom}"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/>"##
+    );
+    Some(format!("{}{disc}{}", &svg[..at], &svg[at..]).into_bytes())
 }
 
 #[cfg(test)]
