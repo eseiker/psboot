@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 
 pub mod bios;
 
+use psboot_blk::gpt;
+use psboot_blk::root::{Disks, Sysfs};
 use psboot_core::cpio::{self, Entry};
 
 /// Where a root keeps ubootefi.var, init and maybe its own uboot-shim.
@@ -23,6 +25,8 @@ pub const BUILTIN: &str = "/usr/lib/psboot/uboot-shim";
 pub const EFIVARS: &str = "/usr/lib/psboot/efivars";
 /// U-Boot's variable holding all the others.
 const VAR_TO_FILE: &str = "VarToFile-b2ac5fc9-92b7-4acd-aeac-11e818c3130c";
+/// The Boot Loader Interface's vendor GUID.
+const LOADER: &str = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
 /// First sector of the ESP in the image.
 const START: u64 = 2048;
 
@@ -48,6 +52,7 @@ pub fn wrap(
         BUILTIN.into()
     } else if fw == Firmware::UBoot {
         restore(&dir.join("ubootefi.var"));
+        loader_part(dev);
         PathBuf::new()
     } else {
         return Ok(None);
@@ -169,6 +174,39 @@ fn restore(file: &Path) {
     }
 }
 
+/// LoaderDevicePartUUID names the ESP the system boots from, for systemd's
+/// gpt-auto and bootctl: the one on `dev`'s disk (`dev` when it is one), not
+/// the memory psboot came from. U-Boot's runtime only sets non-volatile
+/// variables, so it is saved with the others and set again every boot; a disk
+/// without an ESP has none.
+fn loader_part(dev: &Path) {
+    let path = Path::new("/sys/firmware/efi/efivars").join(format!("LoaderDevicePartUUID-{LOADER}"));
+    let Some(uuid) = esp_of(&Sysfs, dev) else {
+        if path.exists() && unset_var(&path).is_err() {
+            psboot_core::log!("cannot unset LoaderDevicePartUUID");
+        }
+        return;
+    };
+    let mut value = 7u32.to_le_bytes().to_vec();
+    uuid.encode_utf16().chain([0]).for_each(|c| value.extend(c.to_le_bytes()));
+    if !fs::read(&path).is_ok_and(|v| v == value)
+        && let Err(e) = set_var(&path, &value)
+    {
+        psboot_core::log!("cannot set LoaderDevicePartUUID: {e}");
+    }
+}
+
+/// The PARTUUID of `dev` if it is an ESP, else of the first ESP on its disk.
+fn esp_of(disks: &dyn Disks, dev: &Path) -> Option<String> {
+    disks.disks().into_iter().find_map(|(disk, sector)| {
+        let parts: Vec<_> =
+            gpt::table(&disk, sector).into_iter().filter_map(|e| Some((disks.partition(&disk, e.n)?, e))).collect();
+        let on = parts.iter().find(|(d, _)| d == dev)?;
+        let esp = |(_, e): &&(PathBuf, gpt::Entry)| e.kind == gpt::ESP;
+        Some([on].into_iter().find(esp).or_else(|| parts.iter().find(esp)).map(|(_, e)| e.uuid.clone()))
+    })?
+}
+
 /// U-Boot's variable file (struct efi_var_file): each variable that the
 /// runtime can set, as its efivarfs name and file (attributes, then data).
 fn saved_vars(b: &[u8]) -> Vec<(String, Vec<u8>)> {
@@ -214,18 +252,29 @@ fn set_var(path: &Path, value: &[u8]) -> io::Result<()> {
     let write = || File::options().write(true).create(true).truncate(false).open(path)?.write(value).map(|_| ());
     match write() {
         Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
-            let f = File::open(path)?;
-            let mut flags: libc::c_long = 0;
-            unsafe {
-                use std::os::fd::AsRawFd;
-                libc::ioctl(f.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags);
-                flags &= !0x10; // FS_IMMUTABLE_FL
-                libc::ioctl(f.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags);
-            }
+            mutable(path)?;
             write()
         }
         r => r,
     }
+}
+
+fn unset_var(path: &Path) -> io::Result<()> {
+    mutable(path)?;
+    fs::remove_file(path)
+}
+
+/// Clears what efivarfs sets on variables not to delete by accident.
+fn mutable(path: &Path) -> io::Result<()> {
+    let f = File::open(path)?;
+    let mut flags: libc::c_long = 0;
+    unsafe {
+        use std::os::fd::AsRawFd;
+        libc::ioctl(f.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags);
+        flags &= !0x10; // FS_IMMUTABLE_FL
+        libc::ioctl(f.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags);
+    }
+    Ok(())
 }
 
 /// `cmdline` with `seen`/init as its init=, the entry's own init= kept as
@@ -314,6 +363,45 @@ impl Seek for Part {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Command, Stdio};
+
+    struct Image(PathBuf);
+
+    impl Disks for Image {
+        fn disks(&self) -> Vec<(PathBuf, u64)> {
+            vec![(self.0.clone(), 512)]
+        }
+        fn partition(&self, _: &Path, n: u32) -> Option<PathBuf> {
+            Some(PathBuf::from(format!("/fake/p{n}")))
+        }
+        fn devices(&self) -> Vec<PathBuf> {
+            vec![]
+        }
+    }
+
+    #[test]
+    fn the_esp_on_the_disk() {
+        let img = std::env::temp_dir().join(format!("psboot-efi-esp-{}", std::process::id()));
+        let uuid = |n| format!("01234567-89ab-cdef-0123-45678900000{n}");
+        let disk = |kinds: &[&str]| {
+            File::create(&img).unwrap().set_len(64 << 20).unwrap();
+            let mut c = Command::new("sfdisk").arg("--quiet").arg(&img).stdin(Stdio::piped()).spawn().unwrap();
+            let mut table = "label: gpt\n".to_string();
+            for (n, k) in kinds.iter().enumerate() {
+                table += &format!("size=8MiB, type={k}, uuid={}\n", uuid(n + 1));
+            }
+            c.stdin.take().unwrap().write_all(table.as_bytes()).unwrap();
+            assert!(c.wait().unwrap().success());
+            Image(img.clone())
+        };
+        let p = |n: u32| PathBuf::from(format!("/fake/p{n}"));
+        let d = disk(&[gpt::ROOT, gpt::ESP, gpt::ESP]);
+        assert_eq!(esp_of(&d, &p(1)), Some(uuid(2)));
+        assert_eq!(esp_of(&d, &p(3)), Some(uuid(3)));
+        assert_eq!(esp_of(&d, Path::new("/fake/other")), None);
+        assert_eq!(esp_of(&disk(&[gpt::ROOT]), &p(1)), None);
+        fs::remove_file(img).unwrap();
+    }
 
     #[test]
     fn esp_has_the_files() {

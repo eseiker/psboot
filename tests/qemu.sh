@@ -815,5 +815,10 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
     esp=$(sfdisk -d "$W/bootc.img" | awk -F'[ ,=]+' '/C12A7328-F81F-11D2-BA4B-00A0C93EC93B/ {for (i = 1; i < NF; i++) if ($i == "start") print $(i + 1)}')
     mdir -i "$W/bootc.img@@$((esp * 512))" ::/boot/psboot/ubootefi.var ||
         { echo "uboot-bootc: no ubootefi.var on the ESP"; grep -a "psboot-efivars\|efivars" "$OUT/uboot-bootc.log"; exit 1; }
-    rm -f "$W/bootc.img"
+    # psboot named that ESP in LoaderDevicePartUUID, which was saved with the rest.
+    uuid=$(sfdisk -d "$W/bootc.img" | awk -F'[ ,=]+' '/C12A7328-F81F-11D2-BA4B-00A0C93EC93B/ {for (i = 1; i < NF; i++) if ($i == "uuid") print $(i + 1)}')
+    mcopy -i "$W/bootc.img@@$((esp * 512))" ::/boot/psboot/ubootefi.var "$W/vars"
+    tr -d '\0' < "$W/vars" | grep -aqi "LoaderDevicePartUUID$uuid" ||
+        { echo "uboot-bootc: LoaderDevicePartUUID is not $uuid"; grep -a LoaderDevicePartUUID "$OUT/uboot-bootc.log"; exit 1; }
+    rm -f "$W/bootc.img" "$W/vars"
 fi
