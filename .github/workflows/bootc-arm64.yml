@@ -32,4 +32,6 @@ jobs:
           cargo build --locked -q -p psboot-test
           cd web && npm ci --no-audit --no-fund
       - name: bootc install, then psboot boots it to a login prompt
-        run: sudo env "PATH=$PATH" bash web/bootc.sh ${{ matrix.image }} ostree target/aarch64-unknown-linux-musl/release/psboot 20
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: sudo env "PATH=$PATH" bash web/bootc.sh "$IMAGE" ostree target/aarch64-unknown-linux-musl/release/psboot 20

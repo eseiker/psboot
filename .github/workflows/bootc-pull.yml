@@ -33,4 +33,6 @@ jobs:
           cargo build --locked -q -p psboot-test
           cd web && npm ci --no-audit --no-fund
       - name: Pulled onto a disk, then psboot boots it to a login prompt
-        run: node web/login.mjs target/aarch64-unknown-linux-musl/release/psboot ${{ matrix.image }} 50
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: node web/login.mjs target/aarch64-unknown-linux-musl/release/psboot "$IMAGE" 50

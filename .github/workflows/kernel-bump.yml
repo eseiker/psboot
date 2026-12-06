@@ -50,9 +50,11 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
-      - run: |
+      - env:
+          V: ${{ needs.version.outputs.v }}
+        run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq build-essential bison flex bc libelf-dev >/dev/null
-          bash build/kernel.sh update "${{ needs.version.outputs.v }}"
+          bash build/kernel.sh update "$V"
           git diff --stat
       - uses: actions/upload-artifact@v4
         with:
@@ -88,10 +90,10 @@ jobs:
           git commit -qam "Linux $V"
           git push -f origin HEAD:refs/heads/kernel-bump
           body="build/kernel.sh update $V, on each arch's runner. Lines gone from a config were dropped or renamed by this release."
-          if [ -z "$(gh api "repos/$GITHUB_REPOSITORY/pulls?head=$GITHUB_REPOSITORY_OWNER:kernel-bump&state=open" --jq '.[].number')" ]; then
+          n="$(gh api "repos/$GITHUB_REPOSITORY/pulls?head=$GITHUB_REPOSITORY_OWNER:kernel-bump&state=open" --jq '.[0].number // empty')"
+          if [ -z "$n" ]; then
             gh api "repos/$GITHUB_REPOSITORY/pulls" -f title="Linux $V" -f head=kernel-bump -f base=main -f body="$body" --jq .html_url
           else
-            n="$(gh api "repos/$GITHUB_REPOSITORY/pulls?head=$GITHUB_REPOSITORY_OWNER:kernel-bump&state=open" --jq '.[0].number')"
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$n" -f title="Linux $V" --jq .html_url
           fi
           # Pushes and pull requests made with this token start no workflows; a dispatch does.
