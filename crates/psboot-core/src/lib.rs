@@ -107,7 +107,7 @@ pub fn hushed() -> bool {
     !LOUD.load(Ordering::Relaxed) && kernel_option("quiet").as_deref().and_then(boolean) == Some(true)
 }
 
-/// [`log!`] on the console from now on: the menu is up, or something failed.
+/// [`log!`] on the console from now on: a shell has it, or something failed.
 pub fn loud() {
     LOUD.store(true, Ordering::Relaxed);
 }
