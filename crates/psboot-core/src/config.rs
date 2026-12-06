@@ -10,8 +10,17 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Below a root (its /boot/psboot): what a booted system leaves for psboot, `once` here.
-pub const DIR: &str = "boot/psboot";
+/// Below a root's /boot: what a booted system leaves for psboot, `once` here.
+pub const DIR: &str = "psboot";
+
+/// [`DIR`] below the file system on `root`: in its boot directory. That is the file system itself on any
+/// partition mounted as /boot (an ESP, an XBOOTLDR, a distribution's own): one with no boot directory of its
+/// own (a `boot -> .` link is none), or with EFI or loader at the top.
+pub fn dir(root: &Path) -> String {
+    let boot = fs::symlink_metadata(root.join("boot")).is_ok_and(|m| m.is_dir());
+    let part = !boot || ["EFI", "loader"].iter().any(|d| root.join(d).is_dir());
+    if part { DIR.into() } else { format!("boot/{DIR}") }
+}
 
 /// The file system's device, the file on it, and the words.
 static CONFIG: Mutex<Option<(PathBuf, PathBuf, Vec<String>)>> = Mutex::new(None);
@@ -93,11 +102,11 @@ pub fn save() -> io::Result<(PathBuf, PathBuf)> {
     r.map(|()| (file.clone(), dev.clone()))
 }
 
-/// [`DIR`]/once: arguments for one boot only, which the booted system can write
+/// [`dir`]/once: arguments for one boot only, which the booted system can write
 /// when the boot loader's command line is out of its reach. Removed (and
 /// synced) before they are used, so a boot they break is not tried again.
 pub fn take_once(root: &Path) -> Option<String> {
-    let path = root.join(DIR).join("once");
+    let path = root.join(dir(root)).join("once");
     let args = crate::read_text(&path, 64 << 10).ok()?;
     if let Err(e) = writable(root, || fs::remove_file(&path)) {
         crate::log!("cannot remove {} ({e}); not using it", path.display());
@@ -162,10 +171,27 @@ mod tests {
     #[test]
     fn once_is_used_once() {
         let d = std::env::temp_dir().join(format!("psboot-once-{}", std::process::id()));
-        fs::create_dir_all(d.join(DIR)).unwrap();
-        fs::write(d.join(DIR).join("once"), "psboot.uefi=1\n uboot.stop=efi\n").unwrap();
+        fs::create_dir_all(d.join("psboot")).unwrap();
+        fs::write(d.join("psboot/once"), "psboot.uefi=1\n uboot.stop=efi\n").unwrap();
         assert_eq!(take_once(&d).as_deref(), Some("psboot.uefi=1 uboot.stop=efi"));
         assert_eq!(take_once(&d), None);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn in_the_boot_directory() {
+        let d = std::env::temp_dir().join(format!("psboot-dir-{}", std::process::id()));
+        fs::create_dir_all(d.join("boot")).unwrap();
+        assert_eq!(dir(&d), "boot/psboot");
+        // An ESP that has entries, and a psboot directory from before.
+        fs::create_dir_all(d.join("loader/entries")).unwrap();
+        assert_eq!(dir(&d), "psboot");
+        fs::remove_dir_all(&d).unwrap();
+        // A /boot partition of its own, with the link some distributions put there.
+        fs::create_dir_all(&d).unwrap();
+        assert_eq!(dir(&d), "psboot");
+        std::os::unix::fs::symlink(".", d.join("boot")).unwrap();
+        assert_eq!(dir(&d), "psboot");
         fs::remove_dir_all(&d).unwrap();
     }
 }
