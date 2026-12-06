@@ -105,45 +105,84 @@ const ARCH: &str = if cfg!(target_arch = "x86_64") {
     "loongarch32"
 };
 
-/// Type 1: `uki` is read as `efi`, the last of a key that is given twice counts, `initrd`, `options` and
-/// `devicetree-overlay` add up. A `uki-url` of ":<name>" is <name> beside the URL psboot came from
-/// (LoaderDeviceURL), and without one the entry is left out, as systemd-boot has it. None: an entry for another
-/// architecture.
+/// The keys that say what an entry boots: an entry has one of them, maybe more than once.
+const LOADERS: [&str; 5] = ["linux", "uki", "uki-url", "efi", "efi-next-boot"];
+
+/// Type 1, as systemd-boot reads it (boot_entry_add_type1): `uki` is read as `efi`, the last of a key that is
+/// given twice counts, `initrd`, `options` and `devicetree-overlay` add up. Two of [`LOADERS`] (`linux` and
+/// `uki`, say) make a bad entry. A `uki-url` of ":<name>" is <name> beside the URL psboot came from
+/// (LoaderDeviceURL). None: an entry for another architecture, or one beside a URL when psboot came from none.
 fn parse(text: &str) -> Result<Option<Entry>, String> {
     let mut e = Entry::default();
-    for line in text.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
-        let Some((k, v)) = line.split_once(char::is_whitespace) else { continue };
-        let v = v.trim().to_string();
+    let mut boots: Option<&str> = None;
+    for (k, v) in key_values(text) {
+        if LOADERS.contains(&k) {
+            if let Some(was) = boots.filter(|was| *was != k) {
+                return Err(format!("both {was} and {k}"));
+            }
+            boots = Some(k);
+        }
+        let v = v.to_string();
         match k {
             "title" => e.title = Some(v),
             "version" => e.version = Some(v),
-            "machine-id" | "machine_id" => e.machine_id = Some(v),
-            "sort-key" | "sort_key" => e.sort_key = Some(v),
+            "machine-id" => e.machine_id = Some(v),
+            "sort-key" => e.sort_key = Some(v),
             "linux" => e.linux = v,
             "initrd" => e.initrd.push(v),
             "efi" | "uki" => e.efi = Some(v),
             "options" => e.options.push(v),
-            "profile" => e.profile = v.parse().unwrap_or_default(),
-            "uki-url" => e.uki_url = Some(beside(&v, crate::efivar::text("LoaderDeviceURL").as_deref())?),
+            "profile" => match number(&v) {
+                Some(n) => e.profile = n,
+                None => log!("profile {v}: not a number, ignored"),
+            },
+            "uki-url" => match beside(&v, crate::efivar::text("LoaderDeviceURL").as_deref()) {
+                Some(u) => e.uki_url = Some(u),
+                None => return Ok(None),
+            },
             "devicetree" => e.devicetree = Some(v),
             "devicetree-overlay" => e.overlays.extend(v.split_whitespace().map(String::from)),
             "architecture" if !v.eq_ignore_ascii_case(ARCH) => return Ok(None),
             _ => {}
         }
     }
-    if e.linux.is_empty() && e.efi.is_none() && e.uki_url.is_none() {
-        Err("neither linux nor efi nor uki-url".into())
-    } else {
-        Ok(Some(e))
+    match boots {
+        None => Err("neither linux nor uki nor efi nor uki-url".into()),
+        Some("efi-next-boot") => Err("efi-next-boot is for the firmware's boot manager".into()),
+        Some(_) => Ok(Some(e)),
     }
 }
 
-/// `url`, or for ":<name>" <name> beside `origin`.
-fn beside(url: &str, origin: Option<&str>) -> Result<String, String> {
-    let Some(name) = url.strip_prefix(':') else { return Ok(url.into()) };
-    let origin = origin.ok_or("a uki-url beside where psboot came from, and it came from no URL")?;
+/// An entry file's keys and values as systemd-boot's line_get_key_value reads them: lines end at a CR or LF;
+/// the key ends at a space or tab; a value is what follows those, without the quotes around it.
+fn key_values(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    let blank = |c: char| c == ' ' || c == '\t';
+    text.split(['\n', '\r']).map(move |l| l.trim_matches(blank)).filter(|l| !l.starts_with('#')).filter_map(move |l| {
+        let (k, v) = l.split_once(blank)?;
+        let v = v.trim_start_matches(blank);
+        Some((k, unquote(v)))
+    })
+}
+
+fn unquote(v: &str) -> &str {
+    match v.chars().next() {
+        Some(q @ ('"' | '\'')) if v.ends_with(q) => v.get(1..v.len() - 1).unwrap_or_default(),
+        _ => v,
+    }
+}
+
+/// A `profile`: digits only, below u32::MAX.
+fn number(v: &str) -> Option<u32> {
+    let digits = !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+    digits.then(|| v.parse().ok()).flatten().filter(|n| *n < u32::MAX)
+}
+
+/// `url`, or for ":<name>" <name> beside `origin`; None without one.
+fn beside(url: &str, origin: Option<&str>) -> Option<String> {
+    let Some(name) = url.strip_prefix(':') else { return Some(url.into()) };
+    let origin = origin?;
     let dir = &origin[..origin.rfind('/').map_or(origin.len(), |i| i + 1)];
-    Ok(format!("{dir}{name}"))
+    Some(format!("{dir}{name}"))
 }
 
 /// The first of `keys` an os-release has: systemd-boot's name, version and sort-key of a UKI.
@@ -203,12 +242,16 @@ fn shown(profile: &str) -> bool {
         .all(|k| uki::osrel(profile, k).and_then(crate::boolean).is_none_or(|want| want == state(k)))
 }
 
+/// The entry files of `dir` as systemd-boot takes them: ending in .`ext`, the case aside, and not hidden or
+/// `auto-` (its own entries' names).
 fn files(dir: &Path, ext: &str) -> Vec<PathBuf> {
+    let named = |p: &Path| {
+        let n = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        n.strip_suffix(ext).is_some_and(|s| s.ends_with('.')) && !n.starts_with('.') && !n.starts_with("auto-")
+    };
     // Files only: a link may lead to a device that opening is enough to start (a watchdog).
     fs::read_dir(dir)
-        .map(|d| {
-            d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == ext) && p.is_file()).collect()
-        })
+        .map(|d| d.flatten().map(|e| e.path()).filter(|p| named(p) && p.is_file()).collect())
         .unwrap_or_default()
 }
 
@@ -491,7 +534,7 @@ pub fn loader_id(file: &Path, e: &Entry) -> String {
 }
 
 fn profile(file: &Path, e: &Entry) -> String {
-    if e.profile == 0 || file.extension().is_none_or(|x| x != "efi") {
+    if e.profile == 0 || file.extension().is_none_or(|x| !x.eq_ignore_ascii_case("efi")) {
         return String::new();
     }
     format!("@{}", e.profile_id.clone().unwrap_or_else(|| e.profile.to_string()))
@@ -515,7 +558,8 @@ mod tests {
     fn uki_url_and_devicetree() {
         assert_eq!(beside(":b.efi", Some("http://h/d/a.efi")).unwrap(), "http://h/d/b.efi");
         assert_eq!(beside("https://x/y.efi", None).unwrap(), "https://x/y.efi");
-        assert!(beside(":b.efi", None).is_err());
+        assert_eq!(beside(":b.efi", None), None);
+        assert_eq!(parse("uki-url :b.efi\n"), Ok(None), "hidden, as systemd-boot hides it");
         let e = parse("uki-url http://h/a.efi\ndevicetree /dtb/x.dtb\ndevicetree-overlay /a.dtbo /b.dtbo")
             .unwrap()
             .unwrap();
@@ -548,7 +592,7 @@ mod tests {
         assert_eq!(e.sort_key.as_deref(), Some("fedora-0"));
         assert!(e.linux.is_empty());
         // The last of a key, every initrd and options line; neither linux nor efi is no entry.
-        let e = parse("linux /a\nlinux\t/k\ninitrd /i1\ninitrd /i2\noptions a#b\noptions c\nmachine_id m\n")
+        let e = parse("linux /a\nlinux\t/k\ninitrd /i1\ninitrd /i2\noptions a#b\noptions c\nmachine-id m\n")
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -556,11 +600,66 @@ mod tests {
             ("/k", 2, vec!["a#b".to_string(), "c".into()], Some("m"))
         );
         assert!(parse("title x\noptions y\n").is_err() && parse("linux\n").is_err());
+        // Only systemd-boot's spellings of a key.
+        let e = parse("linux /k\nmachine_id m\nsort_key s\nTitle T\n").unwrap().unwrap();
+        assert_eq!((e.machine_id, e.sort_key, e.title), (None, None, None));
         // An entry for another architecture is hidden; one for this one, or for any, is not.
         let other = if ARCH == "x64" { "aa64" } else { "x64" };
         assert_eq!(parse(&format!("linux /k\narchitecture {other}\n")), Ok(None));
         let here = parse(&format!("linux /k\narchitecture {}\n", ARCH.to_uppercase())).unwrap();
         assert!(here.is_some() && parse("linux /k\n").unwrap().is_some());
+    }
+
+    #[test]
+    fn lines_as_systemd_boot_reads_them() {
+        let e = parse("title \"A title\"\r\nversion 'v1'\rlinux \t /k\t \noptions \"a b\" c\"\nsort-key \"\n").unwrap();
+        let e = e.unwrap();
+        assert_eq!((e.title.as_deref(), e.version.as_deref(), e.linux.as_str()), (Some("A title"), Some("v1"), "/k"));
+        // The first and last character go when they are the same quote, inner ones or not; one alone is empty.
+        assert_eq!((options(&e), e.sort_key.as_deref()), (vec!["a".to_string(), "b\"".into(), "c".into()], Some("")));
+        assert_eq!(parse("title 'mixed\"\nlinux /k\n").unwrap().unwrap().title.as_deref(), Some("'mixed\""));
+        // A key without a value is no line; a profile that is not a number leaves the one before.
+        let e = parse("linux /k\ntitle\ntitle   \nprofile 2\nprofile x\nprofile -1\nprofile 4294967295\n").unwrap();
+        assert_eq!(e.map(|e| (e.title, e.profile)), Some((None, 2)));
+    }
+
+    #[test]
+    fn what_boots_it_once() {
+        // Two keys that say what boots it: a bad entry, whichever comes first; the same key twice: the last.
+        for two in [
+            "linux /k\nuki /u.efi\n",
+            "uki /u.efi\nlinux /k\n",
+            "efi /a.efi\nuki /u.efi\n",
+            "linux /k\nuki-url http://h/u.efi\n",
+        ] {
+            assert!(parse(two).is_err(), "{two}");
+        }
+        assert_eq!(parse("linux /k\nefi-next-boot /x.efi\n"), Err("both linux and efi-next-boot".into()));
+        assert!(parse("efi-next-boot /x.efi\n").is_err());
+        assert_eq!(parse("uki /a.efi\nuki /b.efi\n").unwrap().unwrap().efi.as_deref(), Some("/b.efi"));
+        // Hidden for another architecture whatever came before; bad when the second loader comes first.
+        let other = if ARCH == "x64" { "aa64" } else { "x64" };
+        assert_eq!(parse(&format!("linux /k\narchitecture {other}\nuki /u.efi\n")), Ok(None));
+        assert!(parse(&format!("linux /k\nuki /u.efi\narchitecture {other}\n")).is_err());
+    }
+
+    #[test]
+    fn entry_file_names() {
+        let d = root(
+            "names",
+            &[
+                ("loader/entries/a.CONF", "linux /k\n"),
+                ("loader/entries/.hidden.conf", "linux /k\n"),
+                ("loader/entries/auto-windows.conf", "linux /k\n"),
+                ("loader/entries/Auto-x.conf", "linux /k\n"),
+                ("loader/entries/conf", "linux /k\n"),
+                ("loader/entries/b.conf", "linux /k\n"),
+            ],
+        );
+        let mut names: Vec<_> = Root(&d).entries().iter().map(|(p, e)| loader_id(p, e)).collect();
+        names.sort();
+        assert_eq!(names, ["a.conf", "b.conf"]);
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
