@@ -1,7 +1,7 @@
 //! `config` in the first of psboot's directories ([`crate::home`]) that has one: kernel command line words
 //! that come after the kernel's own, so they win. The menu's `set` and `unset` change them for this boot,
 //! `save` writes them.
-use crate::disk::{mount_at, sys_mount, umount};
+use crate::disk::{KEPT, mount_at, sys_mount, umount};
 use crate::text;
 use std::ffi::{CStr, CString};
 use std::fs;
@@ -151,8 +151,7 @@ fn writable(root: &Path, f: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         return f();
     }
     // A remount without them would take them off.
-    const KEPT: libc::c_ulong = libc::MS_REMOUNT | libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC;
-    let remount = |flags| sys_mount(None, &at, None, KEPT | flags, None);
+    let remount = |flags| sys_mount(None, &at, None, libc::MS_REMOUNT | KEPT | flags, None);
     remount(0)?;
     let r = f();
     remount(libc::MS_RDONLY)?;

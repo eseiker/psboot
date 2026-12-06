@@ -51,16 +51,11 @@ pub fn gpt_auto_root(dev: &Path) -> Option<String> {
 }
 
 pub fn mount(dev: &Path, flags: libc::c_ulong) -> io::Result<()> {
-    mount_with(dev, MNT_C, flags, None, kind(dev))
+    mount_as(dev, MNT_C, flags, kind(dev))
 }
 
 pub fn mount_at(dev: &Path, at: &str, flags: libc::c_ulong) -> io::Result<()> {
-    mount_with(dev, &c(at)?, flags, None, kind(dev))
-}
-
-/// The file system on `dev`, as mount(2) names it.
-fn kind(dev: &Path) -> Option<&'static str> {
-    probe(dev).map(|f| f.kind)
+    mount_as(dev, &c(at)?, flags, kind(dev))
 }
 
 /// Read-only on /mnt without replaying a journal or log: looking at every
@@ -75,21 +70,75 @@ pub fn peek_at(dev: &Path, at: &str, top: bool) -> io::Result<()> {
     peek_as(dev, &c(at)?, top, kind(dev))
 }
 
+/// The file system on `dev`, as [`probe`] names it.
+fn kind(dev: &Path) -> Option<&'static str> {
+    probe(dev).map(|f| f.kind)
+}
+
+/// How a file system [`probe`] names is mounted.
+#[derive(Clone, Copy)]
+struct FsKind {
+    /// Its name for mount(2).
+    name: &'static str,
+    /// The option that keeps it from replaying a journal or log, which writes.
+    no_replay: Option<&'static str>,
+    /// Subvolumes, of which the one with the entries is mounted (btrfs).
+    subvolumes: bool,
+}
+
+const FS_KINDS: [(&str, FsKind); 4] = [
+    ("ext4", FsKind { name: "ext4", no_replay: Some("noload"), subvolumes: false }),
+    ("xfs", FsKind { name: "xfs", no_replay: Some("norecovery"), subvolumes: false }),
+    ("btrfs", FsKind { name: "btrfs", no_replay: Some("rescue=nologreplay"), subvolumes: true }),
+    ("ntfs", FsKind { name: "ntfs3", no_replay: None, subvolumes: false }),
+];
+
+impl FsKind {
+    /// None, not probed: ext4.
+    fn of(probed: Option<&'static str>) -> FsKind {
+        let name = probed.unwrap_or("ext4");
+        let plain = FsKind { name, no_replay: None, subvolumes: false };
+        FS_KINDS.iter().find(|(p, _)| *p == name).map_or(plain, |(_, k)| *k)
+    }
+
+    /// `top`: btrfs' top level; else the subvolume with the entries, when its default one has none.
+    fn subvolume(self, dev: &Path, top: bool) -> Option<String> {
+        if !self.subvolumes || dev.is_dir() {
+            return None;
+        }
+        if top { Some("subvolid=5".into()) } else { boot_subvol(dev).map(|s| format!("subvol={s}")) }
+    }
+}
+
+fn mount_as(dev: &Path, at: &CStr, flags: libc::c_ulong, kind: Option<&'static str>) -> io::Result<()> {
+    let fs = FsKind::of(kind);
+    mount_raw(dev, at, flags, fs, fs.subvolume(dev, false).as_deref())
+}
+
 /// [`peek_at`] of a device that is probed already: `kind` is its file system.
 pub(crate) fn peek_as(dev: &Path, at: &CStr, top: bool, kind: Option<&'static str>) -> io::Result<()> {
-    let keep = match kind {
-        Some("ext4") => Some("noload"),
-        Some("xfs") => Some("norecovery"),
-        Some("btrfs") if top => Some("rescue=nologreplay,subvolid=5"),
-        Some("btrfs") => Some("rescue=nologreplay"),
-        _ => None,
-    };
-    mount_with(dev, at, libc::MS_RDONLY, keep, kind).or_else(|e| {
-        if let Some(k) = keep {
-            log!("{}: no {k} ({e}); mounting it read-only as it is", dev.display());
-        }
-        mount_with(dev, at, libc::MS_RDONLY, top.then_some("subvolid=5").filter(|_| kind == Some("btrfs")), kind)
+    let fs = FsKind::of(kind);
+    peek_raw(dev, at, fs, fs.subvolume(dev, top).as_deref())
+}
+
+/// Read-only without replaying a journal or log, else read-only as it is.
+fn peek_raw(dev: &Path, at: &CStr, fs: FsKind, data: Option<&str>) -> io::Result<()> {
+    let Some(keep) = fs.no_replay else { return mount_raw(dev, at, libc::MS_RDONLY, fs, data) };
+    let with = data.map_or_else(|| keep.to_string(), |d| format!("{keep},{d}"));
+    mount_raw(dev, at, libc::MS_RDONLY, fs, Some(&with)).or_else(|e| {
+        log!("{}: no {keep} ({e}); mounting it read-only as it is", dev.display());
+        mount_raw(dev, at, libc::MS_RDONLY, fs, data)
     })
+}
+
+/// mount(2) of the device `dev`, or a bind mount of the directory.
+fn mount_raw(dev: &Path, at: &CStr, flags: libc::c_ulong, fs: FsKind, data: Option<&str>) -> io::Result<()> {
+    let node = c(dev.to_str().ok_or_else(|| io::Error::other("a name that is not text"))?)?;
+    if dev.is_dir() {
+        return sys_mount(Some(&node), at, None, libc::MS_BIND, None);
+    }
+    let (kind, data) = (c(fs.name)?, data.map(c).transpose()?);
+    sys_mount(Some(&node), at, Some(&kind), flags | KEPT, data.as_deref())
 }
 
 /// A root= value's node: LABEL=, UUID=, PARTUUID=, /dev/disk/by-*,
@@ -156,7 +205,7 @@ fn look(e: &bls::Entry, dev: &Path, seen: &mut Looks) -> icon::Look {
 }
 
 /// On every file system of a disk: nothing on it is run, and its device nodes are not psboot's.
-const KEPT: libc::c_ulong = libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC;
+pub(crate) const KEPT: libc::c_ulong = libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC;
 
 /// mount(2).
 pub(crate) fn sys_mount(
@@ -176,20 +225,6 @@ fn c(s: &str) -> io::Result<CString> {
     CString::new(s).map_err(io::Error::other)
 }
 
-/// `kind`: the file system [`probe`] found on `dev`. On btrfs, unless `data` names a subvolume, the one
-/// [`boot_subvol`] finds.
-fn mount_with(dev: &Path, at: &CStr, flags: libc::c_ulong, data: Option<&str>, kind: Option<&str>) -> io::Result<()> {
-    let sub = (kind == Some("btrfs") && !dev.is_dir() && !data.is_some_and(|d| d.contains("subvol")))
-        .then(|| boot_subvol(dev))
-        .flatten()
-        .map(|s| format!("subvol={s}"));
-    let data = match (data, sub) {
-        (Some(d), Some(s)) => Some(format!("{d},{s}")),
-        (d, s) => s.or(d.map(String::from)),
-    };
-    mount_raw(dev, at, flags, data.as_deref(), kind)
-}
-
 /// Where [`boot_subvol`] looks.
 const TOP: &CStr = c"/tmp/psboot-top";
 
@@ -201,17 +236,13 @@ fn boot_subvol(dev: &Path) -> Option<String> {
         return s.clone();
     }
     let at = Path::new(text(TOP));
-    let peek = |data: &str| {
-        fs::create_dir_all(at).is_ok()
-            && (mount_raw(dev, TOP, libc::MS_RDONLY, Some(&format!("rescue=nologreplay,{data}")), Some("btrfs"))
-                .is_ok()
-                || mount_raw(dev, TOP, libc::MS_RDONLY, Some(data).filter(|d| !d.is_empty()), Some("btrfs")).is_ok())
-    };
+    let btrfs = FsKind::of(Some("btrfs"));
+    let peek = |data| fs::create_dir_all(at).is_ok() && peek_raw(dev, TOP, btrfs, data).is_ok();
     let mut found = None;
-    if peek("") {
+    if peek(None) {
         let default = bls::found_in(at);
         umount(TOP);
-        if !default && peek("subvolid=5") {
+        if !default && peek(Some("subvolid=5")) {
             found = subvol_with_entries(at);
             umount(TOP);
         }
@@ -236,17 +267,6 @@ fn subvol_with_entries(top: &Path) -> Option<String> {
         .collect();
     subs.sort();
     subs.into_iter().find(|n| bls::found_in(&top.join(n)))
-}
-
-fn mount_raw(dev: &Path, at: &CStr, flags: libc::c_ulong, data: Option<&str>, kind: Option<&str>) -> io::Result<()> {
-    let node = c(dev.to_str().ok_or_else(|| io::Error::other("a name that is not text"))?)?;
-    if dev.is_dir() {
-        return sys_mount(Some(&node), at, None, libc::MS_BIND, None);
-    }
-    // Linux's NTFS is ntfs3.
-    let kind = if kind == Some("ntfs") { "ntfs3" } else { kind.unwrap_or("ext4") };
-    let (kind, data) = (c(kind)?, data.map(c).transpose()?);
-    sys_mount(Some(&node), at, Some(&kind), flags | KEPT, data.as_deref())
 }
 
 /// `file` as a read-only block device, /dev/loopN, that goes once nothing has it open or mounted: to keep until
@@ -393,6 +413,36 @@ mod tests {
         assert_eq!(got, [("t", "T"), ("n", "/mnt/loader/entries/n.conf")]);
         assert_eq!((r.dev.as_path(), r.spec, r.name.as_str()), (d.as_path(), d.display().to_string(), "Network"));
         assert!(dir_root(&d.join("loader"), "Network", &look).is_none());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs root and losetup"]
+    fn peeked_read_only_then_mounted() {
+        let sh = |c: &str| {
+            let o = std::process::Command::new("sh").arg("-c").arg(c).output().unwrap();
+            assert!(o.status.success(), "{c}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let d = std::env::temp_dir().join(format!("psboot-peek-{}", std::process::id()));
+        let (tree, img, at) = (d.join("tree"), d.join("img"), d.join("at"));
+        fs::create_dir_all(tree.join("loader/entries")).unwrap();
+        fs::create_dir_all(&at).unwrap();
+        fs::write(tree.join("loader/entries/a.conf"), "linux /k\n").unwrap();
+        sh(&format!("mke2fs -q -F -t ext4 -d {} {} 8M", tree.display(), img.display()));
+        let dev = PathBuf::from(sh(&format!("losetup -f --show {}", img.display())));
+        let at_c = c(at.to_str().unwrap()).unwrap();
+        for (dir, top) in [(&dev, false), (&tree, true)] {
+            peek_at(dir, at.to_str().unwrap(), top).unwrap();
+            assert!(bls::found_in(&at));
+            // A directory is bound as it is.
+            assert_eq!(fs::write(at.join("x"), "").is_err(), !top);
+            umount(&at_c);
+        }
+        mount_at(&dev, at.to_str().unwrap(), 0).unwrap();
+        fs::write(at.join("x"), "").unwrap();
+        umount(&at_c);
+        sh(&format!("losetup -d {}", dev.display()));
         fs::remove_dir_all(d).unwrap();
     }
 }
