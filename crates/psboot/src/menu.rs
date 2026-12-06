@@ -373,6 +373,7 @@ fn edit(o: &Opts, args: &[String], a: &At) -> Option<Files> {
     let (list, at) = match crate::entry_on(dev, &a.name) {
         Ok(found) => found,
         Err(e) => {
+            log!("{e}");
             ui::tell(title(), &format!("Cannot edit {}", a.title), &e);
             return None;
         }
