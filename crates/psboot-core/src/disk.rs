@@ -86,6 +86,7 @@ struct FsKind {
     subvolumes: bool,
 }
 
+/// The file systems [`probe`] names that are mounted with more than their name.
 const FS_KINDS: [(&str, FsKind); 4] = [
     ("ext4", FsKind { name: "ext4", no_replay: Some("noload"), subvolumes: false }),
     ("xfs", FsKind { name: "xfs", no_replay: Some("norecovery"), subvolumes: false }),
@@ -93,12 +94,24 @@ const FS_KINDS: [(&str, FsKind); 4] = [
     ("ntfs", FsKind { name: "ntfs3", no_replay: None, subvolumes: false }),
 ];
 
+const BTRFS: FsKind = FS_KINDS[2].1;
+
+/// What a directory is bound as: its kind does not count.
+const BIND: FsKind = FsKind { name: "", no_replay: None, subvolumes: false };
+
 impl FsKind {
-    /// None, not probed: ext4.
-    fn of(probed: Option<&'static str>) -> FsKind {
-        let name = probed.unwrap_or("ext4");
+    /// How `dev`, of the file system `probed`, is mounted: a directory is bound; a file system that [`probe`]
+    /// does not know is not mounted.
+    fn of(dev: &Path, probed: Option<&'static str>) -> io::Result<FsKind> {
+        if dev.is_dir() {
+            return Ok(BIND);
+        }
+        let Some(name) = probed else {
+            crate::debug!("{}: no file system psboot knows; not mounted", dev.display());
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "no file system psboot knows"));
+        };
         let plain = FsKind { name, no_replay: None, subvolumes: false };
-        FS_KINDS.iter().find(|(p, _)| *p == name).map_or(plain, |(_, k)| *k)
+        Ok(FS_KINDS.iter().find(|(p, _)| *p == name).map_or(plain, |(_, k)| *k))
     }
 
     /// `top`: btrfs' top level; else the subvolume with the entries, when its default one has none.
@@ -111,13 +124,13 @@ impl FsKind {
 }
 
 fn mount_as(dev: &Path, at: &CStr, flags: libc::c_ulong, kind: Option<&'static str>) -> io::Result<()> {
-    let fs = FsKind::of(kind);
+    let fs = FsKind::of(dev, kind)?;
     mount_raw(dev, at, flags, fs, fs.subvolume(dev, false).as_deref())
 }
 
 /// [`peek_at`] of a device that is probed already: `kind` is its file system.
 pub(crate) fn peek_as(dev: &Path, at: &CStr, top: bool, kind: Option<&'static str>) -> io::Result<()> {
-    let fs = FsKind::of(kind);
+    let fs = FsKind::of(dev, kind)?;
     peek_raw(dev, at, fs, fs.subvolume(dev, top).as_deref())
 }
 
@@ -237,8 +250,7 @@ fn boot_subvol(dev: &Path) -> Option<String> {
         return s.clone();
     }
     let at = Path::new(text(TOP));
-    let btrfs = FsKind::of(Some("btrfs"));
-    let peek = |data| fs::create_dir_all(at).is_ok() && peek_raw(dev, TOP, btrfs, data).is_ok();
+    let peek = |data| fs::create_dir_all(at).is_ok() && peek_raw(dev, TOP, BTRFS, data).is_ok();
     let mut found = None;
     if peek(None) {
         let default = bls::Root(at).found();
@@ -416,6 +428,20 @@ mod tests {
         assert_eq!((r.dev.as_path(), r.spec, r.name.as_str()), (d.as_path(), d.display().to_string(), "Network"));
         assert!(dir_root(&d.join("loader"), "Network", &look).is_none());
         fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn what_is_mounted_as_what() {
+        let f = std::env::temp_dir().join(format!("psboot-kinds-{}", std::process::id()));
+        fs::write(&f, "").unwrap();
+        let name = |k| FsKind::of(&f, k).map(|k| k.name);
+        // Every kind probe() names, as mount(2) takes it.
+        let kinds = ["ext4", "btrfs", "xfs", "exfat", "ntfs", "iso9660", "vfat"];
+        let names = kinds.map(|k| name(Some(k)).unwrap());
+        assert_eq!(names, ["ext4", "btrfs", "xfs", "exfat", "ntfs3", "iso9660", "vfat"]);
+        assert_eq!(name(None).unwrap_err().kind(), io::ErrorKind::Unsupported, "not ext4");
+        fs::remove_file(&f).unwrap();
+        assert!(FsKind::of(&std::env::temp_dir(), None).is_ok(), "a directory is bound");
     }
 
     #[test]

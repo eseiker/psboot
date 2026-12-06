@@ -73,6 +73,19 @@ macro_rules! log {
     ($($a:tt)*) => { $crate::say(&format!($($a)*)) };
 }
 
+/// A line for the kernel's log alone (dmesg), at its debug level: what psboot passed over, and why.
+#[macro_export]
+macro_rules! debug {
+    ($($a:tt)*) => { $crate::say_debug(&format!($($a)*)) };
+}
+
+pub fn say_debug(line: &str) {
+    use std::io::Write;
+    if let Ok(mut k) = fs::OpenOptions::new().write(true).open("/dev/kmsg") {
+        let _ = write!(k, "<7>{}: {line}", name());
+    }
+}
+
 static LOUD: AtomicBool = AtomicBool::new(false);
 
 /// A line of [`log!`]: on the console, or with psboot.quiet=1 on the kernel's command line only in the kernel's
