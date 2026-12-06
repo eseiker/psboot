@@ -7,7 +7,7 @@ use crate::so;
 use crate::{Boot, Picked, Place, Root, launch, log, title, ui};
 use psboot_blk::probe::probe;
 use psboot_blk::root::{Disks, Sysfs};
-use psboot_core::{disk, firmware, home, kexec, modules, uki};
+use psboot_core::{disk, firmware, home, modules, uki};
 use psboot_plugin::{self as abi, Answer, DIR, Disk, FromPlugin, Hook, Host, Item, ToPlugin, VERSION};
 use std::alloc::{Layout, alloc, dealloc};
 use std::cell::RefCell;
@@ -533,7 +533,7 @@ fn initrds<'a>(files: impl Iterator<Item = &'a str>) -> Result<PathBuf, String> 
 
 /// Kexecs what a plugin handed over; returns why not.
 fn boot(title: String, kernel: &str, initrd: &str, cmdline: &str, root: &str) -> String {
-    if kexec::locked_down() {
+    if !crate::policy().typed_boot {
         return crate::typed::REFUSED.into();
     }
     let given = PathBuf::from(kernel);

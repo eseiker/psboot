@@ -52,6 +52,34 @@ pub fn fail(msg: impl std::fmt::Display) -> ! {
 const AGAIN: &str = "/tmp/psboot-again";
 const GRAY: u32 = 0x6b7280;
 
+/// What may change what boots. Locked down (Secure Boot) kexec takes only signed kernels, which boot as they
+/// are; loader.conf's `editor no` takes the editor and the command line away, as in systemd-boot.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Policy {
+    pub locked: bool,
+    /// `e`: an entry changed for this boot.
+    pub edit: bool,
+    /// `c`: the command line.
+    pub console: bool,
+    /// psboot.shell, sh, and modules loaded by hand.
+    pub shell: bool,
+    /// Kernel arguments from psboot's command line, psboot/config and psboot/once.
+    pub extra_args: bool,
+    /// A kernel typed at the command line or handed over by a plugin.
+    pub typed_boot: bool,
+}
+
+impl Policy {
+    pub const fn new(locked: bool, editor: bool) -> Policy {
+        let free = !locked;
+        Policy { locked, edit: editor && free, console: editor, shell: free, extra_args: free, typed_boot: free }
+    }
+}
+
+pub(crate) fn policy() -> Policy {
+    Policy::new(kexec::locked_down(), bli::editor())
+}
+
 /// What the kernel command line asks of the boot loader: psboot.root=, .entry=, .menu=, .wait=, .shell;
 /// a plugin reads its own with [`psboot_core::option`], and psboot.dir= is [`psboot_core::home`]'s. `pass` is
 /// for the entry's kernel.
@@ -71,12 +99,12 @@ pub struct Opts {
 }
 
 pub fn opts() -> Opts {
-    let mut o = Opts { menu: 8, ..Default::default() };
+    let (mut o, allowed) = (Opts { menu: 8, ..Default::default() }, policy());
     let all = cmdline();
     // Locked down, the disk's words come first ([`cmdline`]) and add no kernel arguments: only psboot's options.
-    let unsigned = match kexec::locked_down() {
-        true => all.split_whitespace().count() - psboot_core::kernel_cmdline().split_whitespace().count(),
-        false => 0,
+    let unsigned = match allowed.extra_args {
+        false => all.split_whitespace().count() - psboot_core::kernel_cmdline().split_whitespace().count(),
+        true => 0,
     };
     for (n, arg) in all.split_whitespace().enumerate() {
         let (k, v) = psboot_core::config::key_value(arg);
@@ -85,8 +113,7 @@ pub fn opts() -> Opts {
             (Some("entry"), Some(v)) => o.entry = Some(v.into()),
             (Some("menu"), Some(v)) => (o.menu, o.menu_set) = (v.parse().unwrap_or(o.menu), true),
             (Some("wait"), Some(v)) => o.wait = v.parse().ok(),
-            // Locked down there is none.
-            (Some("shell"), None) => o.shell = !kexec::locked_down(),
+            (Some("shell"), None) => o.shell = allowed.shell,
             (Some(_), _) => {}
             // "--" would hand the rest to systemd.
             (None, None) if ["--", "rw", "ro", "rootwait"].contains(&k) => {}
@@ -104,7 +131,7 @@ pub fn opts() -> Opts {
 
 /// `psboot.<key>=` that says where the boot comes from or goes: locked down, only the kernel's command line's.
 pub(crate) fn signed_option(key: &str) -> Option<String> {
-    if kexec::locked_down() { psboot_core::kernel_option(key) } else { psboot_core::option(key) }
+    if policy().locked { psboot_core::kernel_option(key) } else { psboot_core::option(key) }
 }
 
 /// `key` without psboot.: one of psboot's own.
@@ -492,13 +519,13 @@ fn advanced(roots: &[Root]) -> Pick {
 
 /// The command line, when it is built in.
 fn shell() -> Pick {
-    plugins().iter().find(|p| p.name() == "commands").map_or(Pick::Again, |p| Pick::Item(*p, Place::Advanced, 0))
+    let console = plugins().iter().find(|p| p.name() == "commands").filter(|_| policy().console);
+    console.map_or(Pick::Again, |p| Pick::Item(*p, Place::Advanced, 0))
 }
 
 /// The entries of `roots` as a menu shows them, and where each is.
 fn listed<'a>(roots: impl Iterator<Item = &'a Root>) -> (Vec<ui::Item>, Vec<At>) {
-    // Locked down, the kernel's arguments stay as signed.
-    let edit = !kexec::locked_down();
+    let edit = policy().edit;
     let (mut shown, mut at) = (vec![], vec![]);
     for r in roots {
         for (n, e) in r.entries.iter().enumerate() {
@@ -532,7 +559,7 @@ fn waited(a: &At) -> Pick {
 }
 
 fn notes() -> Vec<String> {
-    kexec::locked_down().then(|| "Secure Boot: only signed kernels boot".to_string()).into_iter().collect()
+    policy().locked.then(|| "Secure Boot: only signed kernels boot".to_string()).into_iter().collect()
 }
 
 /// Asks before an entry that is not to be trusted boots.
@@ -667,7 +694,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     // The root of a boot that failed, when the init starts psboot again: the same one does not mount there twice.
     disk::umount(psboot_core::MNT_C);
     let mut o = opts();
-    if kexec::locked_down() {
+    if policy().locked {
         log!("locked down (Secure Boot): kexec boots only signed kernels, and there is no shell");
     }
     let off = |o: &Opts| o.menu == 0 || o.entry.is_some() || o.shell || self::plugins().iter().any(|p| p.no_menu());
@@ -765,7 +792,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
             for p in self::plugins() {
                 p.fetch(&dev, &bls::entry_files(e)).unwrap_or_else(|e| fail(e));
             }
-            let (kernel, initrd, own) = match bls::mounted().uki_file(e).filter(|_| kexec::locked_down()) {
+            let (kernel, initrd, own) = match bls::mounted().uki_file(e).filter(|_| policy().locked) {
                 Some(u) => signed(&u, e.profile).map(|(k, i, own)| (k, i, own.unwrap_or_else(|| bls::options(e)))),
                 None => bls::mounted().boot_files(conf, e).map(|(k, i)| (k, i, bls::options(e))),
             }
@@ -799,7 +826,7 @@ fn devicetree(e: &bls::Entry) {
         },
         _ => return,
     };
-    if !cfg!(target_arch = "aarch64") || kexec::locked_down() {
+    if !cfg!(target_arch = "aarch64") || policy().locked {
         if e.devicetree.is_some() {
             log!("the entry's devicetree is left out: only arm64 kernels take one, and not when locked down");
         }
@@ -890,7 +917,7 @@ pub fn kexec(b: &Boot, kernel: &Path, initrd: &Path, cmdline: &str) -> ! {
         err.raw_os_error(),
         Some(libc::EPERM | libc::EKEYREJECTED | libc::ENOKEY | libc::EBADMSG | libc::ENODATA)
     );
-    if unsigned && kexec::locked_down() {
+    if unsigned && policy().locked {
         fail(format!(
             "kexec refused {} ({err}): the kernel is locked down (Secure Boot) and loads only kernels signed by \
              a key it trusts: built in, in the firmware's db, or in shim's MOK list",
@@ -940,8 +967,9 @@ fn entry_lines(word: &str, files: &[String], now: &str) -> Vec<String> {
 /// Entry `want` on `dev` as changed in its editor, for this boot: the kernel, its initramfs and its arguments;
 /// None to go back to the menu. Under Secure Boot there is nothing to change.
 fn edit(o: &Opts, args: &[String], dev: &Path, want: &str) -> Option<(PathBuf, PathBuf, Vec<String>)> {
-    if kexec::locked_down() {
-        log!("{}", typed::REFUSED);
+    let allowed = policy();
+    if !allowed.edit {
+        log!("{}", if allowed.locked { typed::REFUSED } else { "loader.conf: editor no" });
         return None;
     }
     if let Err(e) = mount(dev) {
@@ -959,7 +987,7 @@ fn edit(o: &Opts, args: &[String], dev: &Path, want: &str) -> Option<(PathBuf, P
         return None;
     };
     log!("editing {title}");
-    let commands = plugins().iter().find(|p| p.name() == "commands");
+    let commands = plugins().iter().find(|p| p.name() == "commands").filter(|_| allowed.console);
     let mut note = "For this boot only".to_string();
     let files = loop {
         let complete = |before: &str| typed::complete(before, Path::new(MNT));
@@ -967,7 +995,7 @@ fn edit(o: &Opts, args: &[String], dev: &Path, want: &str) -> Option<(PathBuf, P
             ui::Edited::Boot(l) => {
                 lines = l;
                 let fetched = plugins().iter().try_for_each(|p| p.fetch(dev, &typed::named(&lines)));
-                match fetched.and_then(|()| typed::lines(Some(dev.into()), &lines, kexec::locked_down())) {
+                match fetched.and_then(|()| typed::lines(Some(dev.into()), &lines, !allowed.typed_boot)) {
                     Ok(files) => break Some(files),
                     Err(e) => note = e,
                 }
@@ -1004,7 +1032,7 @@ fn once(args: &str) -> Vec<String> {
     args.split_whitespace().for_each(psboot_core::config::once);
     let key = psboot_core::config::key;
     let more: Vec<String> = args.split_whitespace().filter(|a| own(key(a)).is_none()).map(String::from).collect();
-    if kexec::locked_down() && !more.is_empty() {
+    if !policy().extra_args && !more.is_empty() {
         log!("Secure Boot: {} left out", more.join(" "));
         return vec![];
     }
@@ -1016,16 +1044,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn policies() {
+        let p = |locked, editor| {
+            let p = Policy::new(locked, editor);
+            (p.edit, p.console, p.shell, p.extra_args, p.typed_boot)
+        };
+        assert_eq!(p(false, true), (true, true, true, true, true));
+        assert_eq!(p(false, false), (false, false, true, true, true));
+        assert_eq!(p(true, true), (false, true, false, false, false));
+        assert_eq!(p(true, false), (false, false, false, false, false));
+    }
+
+    #[test]
     fn once_words() {
         let more = once("psboot.hop=0 psboot.uefi=0 quiet loglevel=7");
-        if !kexec::locked_down() {
+        if policy().extra_args {
             assert_eq!(more, ["quiet", "loglevel=7"]);
         }
         let line = psboot_core::config::once_words().join(" ");
         assert_eq!(line, "psboot.hop=0 psboot.uefi=0 quiet loglevel=7");
         // Locked down, the kernel's own words win.
         let kernel = psboot_core::kernel_cmdline();
-        match kexec::locked_down() {
+        match policy().locked {
             true => assert!(cmdline().starts_with(&line) && cmdline().ends_with(&kernel)),
             false => assert!(cmdline().starts_with(&kernel) && cmdline().ends_with(&line)),
         }

@@ -435,7 +435,7 @@ impl Plugin for Network {
         }
         let uki = crate::bls::Root(&root.dev).entries().get(n).is_some_and(|(_, e)| e.linux.is_empty());
         let (base, named) = self.source(&root.dev).map_or(("the network".into(), false), |s| (s.base, s.named));
-        doubt(&base, named, uki, crate::kexec::locked_down())
+        doubt(&base, named, uki, crate::policy().locked)
     }
 
     fn fetch(&self, root: &Path, files: &[String]) -> Result<(), String> {

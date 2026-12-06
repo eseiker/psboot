@@ -1,10 +1,10 @@
 //! The menu's command line (C), a console as GRUB's: psboot's commands ([`COMMANDS`]), under GRUB's names where
 //! it has them, else sh's.
 use crate::typed::{self, Typed};
-use crate::{Boot, Picked, Place, Plugin, Power, disk, fail, launch, log, mount, title, ui};
+use crate::{Boot, Picked, Place, Plugin, Policy, Power, disk, fail, launch, log, mount, policy, title, ui};
 use psboot_blk::probe::probe;
 use psboot_blk::root::{Disks, Sysfs};
-use psboot_core::{MNT, config, kexec};
+use psboot_core::{MNT, config};
 use std::fs;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
@@ -76,7 +76,7 @@ impl Plugin for Commands {
     }
 
     fn items(&self, place: Place) -> Vec<ui::Item> {
-        if place != Place::Advanced {
+        if place != Place::Advanced || !policy().console {
             return vec![];
         }
         let look = ui::Look::system("terminal", "Command line", 0x6b7280);
@@ -112,14 +112,14 @@ enum Done {
 fn run() {
     let mut con = ui::Console::open(title());
     con.print(NOTE);
-    let (mut t, locked) = (Typed::default(), kexec::locked_down());
+    let (mut t, allowed) = (Typed::default(), policy());
     log!("Command?");
     while let Some(cmd) = con.read(&|before| complete(&t, before)) {
         let cmd = cmd.trim();
         if cmd.is_empty() {
             continue;
         }
-        match exec(&mut t, cmd, locked) {
+        match exec(&mut t, cmd, &allowed) {
             Done::Said(s) if s.is_empty() => {}
             Done::Said(s) => con.print(&s),
             Done::Sh => con.print(&command(cmd)),
@@ -150,23 +150,22 @@ fn run() {
     }
 }
 
-/// Does `cmd` when it is one of psboot's. `locked`: under Secure Boot, when what boots what is typed, loads
-/// code, adds kernel arguments or is a shell's is refused.
-fn exec(t: &mut Typed, cmd: &str, locked: bool) -> Done {
+/// Does `cmd` when it is one of psboot's and `allowed`.
+fn exec(t: &mut Typed, cmd: &str, allowed: &Policy) -> Done {
     let (word, rest) = cmd.split_once(char::is_whitespace).map_or((cmd, ""), |(w, r)| (w, r.trim()));
     let said = |r: Result<String, String>| Done::Said(r.unwrap_or_else(|e| e));
-    if let Some(r) = t.command(word, rest, locked) {
+    if let Some(r) = t.command(word, rest, !allowed.typed_boot) {
         return said(r.map(|()| String::new()));
     }
     match (word, rest) {
         ("ls", "") => Done::Said(disks().iter().map(|d| listed(d, t)).collect::<Vec<_>>().join("\n")),
         ("root", _) => said(root(t, rest)),
         ("search", _) => said(search(t, rest)),
-        ("boot", "") => match t.files(locked) {
+        ("boot", "") => match t.files(!allowed.typed_boot) {
             Ok((kernel, initrd, options)) => Done::Boot(kernel, initrd, options),
             Err(e) => Done::Said(e),
         },
-        ("set", _) => Done::Said(set(rest, locked)),
+        ("set", _) => Done::Said(set(rest, allowed.extra_args)),
         ("unset", _) => {
             let gone: Vec<&str> =
                 rest.split_whitespace().filter(|k| config::unset(&word_of(k)) || config::unset(k)).collect();
@@ -177,18 +176,18 @@ fn exec(t: &mut Typed, cmd: &str, locked: bool) -> Done {
             Err(e) => format!("cannot save the config: {e}"),
         }),
         ("lsmod", "") => said(lsmod()),
-        ("insmod", _) => said(insmod(rest, locked)),
+        ("insmod", _) => said(insmod(rest, allowed.shell)),
         ("cd", _) => said(
             std::env::set_current_dir(if rest.is_empty() { "/" } else { rest })
                 .map(|()| String::new())
                 .map_err(|e| format!("{rest}: {e}")),
         ),
-        ("sh", "") if !locked => Done::Shell,
+        ("sh", "") if allowed.shell => Done::Shell,
         ("reboot", "") => Done::Power(0),
         ("halt", "") => Done::Power(1),
         ("help", _) => Done::Said(help(rest)),
         ("exit" | "normal", "") => Done::Exit,
-        _ if locked => Done::Said(NO_SHELL.into()),
+        _ if !allowed.shell => Done::Said(NO_SHELL.into()),
         _ => Done::Sh,
     }
 }
@@ -275,8 +274,8 @@ fn lsmod() -> Result<String, String> {
     Ok(all.lines().map(|l| l.split(' ').take(4).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n"))
 }
 
-fn insmod(rest: &str, locked: bool) -> Result<String, String> {
-    if locked {
+fn insmod(rest: &str, shell: bool) -> Result<String, String> {
+    if !shell {
         return Err("Secure Boot: no modules loaded by hand".into());
     }
     if rest.is_empty() {
@@ -293,9 +292,9 @@ fn word_of(w: &str) -> String {
     if crate::options().contains(&k) { format!("psboot.{w}") } else { w.into() }
 }
 
-fn set(words: &str, locked: bool) -> String {
+fn set(words: &str, extra_args: bool) -> String {
     for w in words.split_whitespace().map(word_of) {
-        if locked && !w.starts_with("psboot.") {
+        if !extra_args && !w.starts_with("psboot.") {
             return format!("{w}: Secure Boot: no kernel arguments");
         }
         if let Err(e) = config::set(&w) {
@@ -393,6 +392,9 @@ fn command(cmd: &str) -> String {
 mod tests {
     use super::*;
 
+    const LOCKED: Policy = Policy::new(true, true);
+    const FREE: Policy = Policy::new(false, true);
+
     fn said(d: Done) -> String {
         match d {
             Done::Said(s) => s,
@@ -408,30 +410,30 @@ mod tests {
             .into_iter()
             .chain(shell)
         {
-            assert!(said(exec(&mut t, cmd, true)).starts_with("Secure Boot: "), "{cmd}");
+            assert!(said(exec(&mut t, cmd, &LOCKED)).starts_with("Secure Boot: "), "{cmd}");
         }
         // Nothing of it was taken.
-        assert_eq!(said(exec(&mut t, "boot", false)), "no linux yet");
-        assert_eq!(set("quiet menu=3", true), "quiet: Secure Boot: no kernel arguments");
-        assert!(!set("menu=3", true).contains("Secure Boot"));
+        assert_eq!(said(exec(&mut t, "boot", &FREE)), "no linux yet");
+        assert_eq!(set("quiet menu=3", false), "quiet: Secure Boot: no kernel arguments");
+        assert!(!set("menu=3", false).contains("Secure Boot"));
         // The rest is as without it.
-        assert!(matches!(exec(&mut t, "exit", true), Done::Exit));
-        assert!(matches!(exec(&mut t, "halt", true), Done::Power(1)));
-        assert!(said(exec(&mut t, "help insmod", true)).starts_with("insmod <module>"));
+        assert!(matches!(exec(&mut t, "exit", &LOCKED), Done::Exit));
+        assert!(matches!(exec(&mut t, "halt", &LOCKED), Done::Power(1)));
+        assert!(said(exec(&mut t, "help insmod", &LOCKED)).starts_with("insmod <module>"));
     }
 
     #[test]
     fn whose_command() {
         let mut t = Typed::default();
         for sh in ["ls /mnt/boot", "ls -l", "cat /proc/cmdline", "echo 1 > /proc/sysrq-trigger", "reboot -f", "uname"] {
-            assert!(matches!(exec(&mut t, sh, false), Done::Sh), "{sh}");
+            assert!(matches!(exec(&mut t, sh, &FREE), Done::Sh), "{sh}");
         }
-        assert!(matches!(exec(&mut t, "normal", false), Done::Exit));
-        assert!(matches!(exec(&mut t, "sh", false), Done::Shell));
-        assert!(matches!(exec(&mut t, "reboot", false), Done::Power(0)));
-        assert_eq!(said(exec(&mut t, "linux", false)), "linux <file> [<argument>...]");
-        assert_eq!(said(exec(&mut t, "search --label", false)), "search [--file|--label|--fs-uuid] <name>");
-        assert_eq!(said(exec(&mut t, "help uname", false)), "uname is not psboot's: sh runs it");
+        assert!(matches!(exec(&mut t, "normal", &FREE), Done::Exit));
+        assert!(matches!(exec(&mut t, "sh", &FREE), Done::Shell));
+        assert!(matches!(exec(&mut t, "reboot", &FREE), Done::Power(0)));
+        assert_eq!(said(exec(&mut t, "linux", &FREE)), "linux <file> [<argument>...]");
+        assert_eq!(said(exec(&mut t, "search --label", &FREE)), "search [--file|--label|--fs-uuid] <name>");
+        assert_eq!(said(exec(&mut t, "help uname", &FREE)), "uname is not psboot's: sh runs it");
         let all = help("");
         assert!(COMMANDS.iter().all(|c| all.contains(&format!("\n{}", c.0))) && all.contains("cat and echo"));
     }

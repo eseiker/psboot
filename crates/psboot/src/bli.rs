@@ -30,13 +30,25 @@ struct Asked {
 }
 
 /// loader.conf's, and the Secure Boot keys beside it.
-#[derive(Default)]
 struct Conf {
     default: Option<String>,
     menu: Option<u64>,
+    /// `editor`: false takes the editor and the command line away.
+    editor: bool,
     enroll: Enroll,
     /// As read, which systemd-boot measures.
     text: Option<String>,
+}
+
+impl Default for Conf {
+    fn default() -> Self {
+        Conf { default: None, menu: None, editor: true, enroll: Enroll::default(), text: None }
+    }
+}
+
+/// loader.conf's `editor`, once it is read.
+pub fn editor() -> bool {
+    CONF.get().is_none_or(|c| c.editor)
 }
 
 /// loader.conf's secure-boot-enroll, -action and -timeout-sec, and loader/keys/: as systemd-boot reads them.
@@ -167,6 +179,7 @@ fn conf(text: &str) -> Conf {
         match line.split_once(char::is_whitespace).map(|(k, v)| (k, v.trim())) {
             Some(("default", v)) => c.default = Some(v.into()),
             Some(("timeout", v)) => c.menu = timeout(v),
+            Some(("editor", v)) => c.editor = psboot_core::boolean(v).unwrap_or(c.editor),
             Some(("secure-boot-enroll", v)) => {
                 c.enroll.mode = match v {
                     "off" => Mode::Off,
@@ -333,6 +346,7 @@ mod tests {
         assert_eq!(x.menu, FOREVER);
         // loader.conf after the variables; @saved is the entry booted last.
         let c = conf("# c\ntimeout 4\ndefault @saved\neditor no\n");
+        assert!(!c.editor && Conf::default().editor && conf("editor yes").editor);
         let mut x = o(None, None);
         with(&mut x, &asked(None, None, None, None), &c);
         assert_eq!((x.default.as_deref(), x.menu), (Some("last.conf"), 4));
