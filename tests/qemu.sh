@@ -210,7 +210,7 @@ if [ "$ARCH" = aarch64 ]; then
     printf '%s\n' "title DeviceTree entry" "linux /boot/vmlinuz" "initrd /boot/final.img" "devicetree /boot/test.dtb" \
         "options console=$CON psboot-test=dt" > "$W/root/boot/loader/entries/dt.conf"
 fi
-# Under Secure Boot: the same kernel unsigned, and signed with the test's own key; their entries sort after test.conf.
+# Under Secure Boot: the same kernel unsigned, and signed with the test's own key; "old-" sorts them after test.conf.
 if [ -n "${OVMF_SB:-}" ]; then
     openssl req -new -x509 -newkey rsa:2048 -nodes -days 7 -subj /CN=psboot-test \
         -keyout "$W/db.key" -out "$W/db.crt" 2> /dev/null
@@ -219,7 +219,7 @@ if [ -n "${OVMF_SB:-}" ]; then
     sbsign --key "$W/db.key" --cert "$W/db.crt" --output "$W/root/boot/vmlinuz-own" "$W/root/boot/vmlinuz-unsigned" 2> /dev/null
     for k in unsigned own; do
         printf '%s\n' "title $k kernel" "linux /boot/vmlinuz-$k" "initrd /boot/final.img" "options console=$CON psboot-test=$k" \
-            > "$W/root/boot/loader/entries/0-$k.conf"
+            > "$W/root/boot/loader/entries/old-$k.conf"
     done
 fi
 # psboot/ on a file system that is not psboot's own: none of it is read.
@@ -829,13 +829,13 @@ if [ -n "${CRYPT:-}" ] && group misc; then
 fi
 if [ -n "${OVMF_SB:-}" ] && [ -n "${OVMF:-}" ] && group uefi; then
     # Locked down: kexec takes a kernel signed with a key in db and refuses an unsigned one.
-    SB=1 FW=uefi run sb-own "PSBOOT-QEMU-FINAL.*psboot-test=own" "psboot.root=LABEL=kroot psboot.entry=0-own"
+    SB=1 FW=uefi run sb-own "PSBOOT-QEMU-FINAL.*psboot-test=own" "psboot.root=LABEL=kroot psboot.entry=old-own"
     addons sb-own psboot-test.addon=signed
     signed sb-own
     grep -q "psboot: locked down" "$OUT/sb-own.log" || { echo "sb-own: not locked down"; exit 1; }
     # Kernel messages printed from their own thread would split psboot's line.
     SB=1 FW=uefi run sb-unsigned "kexec refused [^ ]*vmlinuz-unsigned" \
-        "psboot.root=LABEL=kroot psboot.entry=0-unsigned loglevel=1"
+        "psboot.root=LABEL=kroot psboot.entry=old-unsigned loglevel=1"
     # A UKI is checked as the firmware checks one: all of it, by its own signature.
     SB=1 FW=uefi run sb-uki "PSBOOT-QEMU-FINAL.*psboot-test=uki-own" "psboot.root=LABEL=KESP psboot.entry=uki-own"
     grep -aqF 'counting this boot of uki-own+3.conf: \loader\entries\uki-own+2-1.conf' "$OUT/sb-uki.log" ||
