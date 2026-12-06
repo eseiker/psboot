@@ -29,6 +29,16 @@ fn uuid(b: &[u8]) -> String {
     format!("{}-{}-{}-{}-{}", h(&b[0..4]), h(&b[4..6]), h(&b[6..8]), h(&b[8..10]), h(&b[10..16]))
 }
 
+/// The volume's modification time, digits as blkid splits them; none when it is not all letters and digits, as
+/// it goes into UUID= on command lines and in unit files.
+fn iso_uuid(d: &[u8]) -> String {
+    if !d.iter().all(u8::is_ascii_alphanumeric) {
+        return String::new();
+    }
+    let t = |r: core::ops::Range<usize>| String::from_utf8_lossy(&d[r]).into_owned();
+    format!("{}-{}-{}-{}-{}-{}-{}", t(0..4), t(4..6), t(6..8), t(8..10), t(10..12), t(12..14), t(14..16))
+}
+
 /// A serial number as FAT and exFAT write it: `XXXX-XXXX`.
 fn serial(id: u64) -> String {
     format!("{:04X}-{:04X}", id >> 16 & 0xffff, id & 0xffff)
@@ -57,11 +67,7 @@ pub fn fs_in(b: &[u8]) -> Option<Fs> {
         return Some(Fs { kind: "ntfs", label: String::new(), uuid: format!("{:016X}", le(b, 0x48, 8)?) });
     }
     if &b[0x8000..0x8006] == b"\x01CD001" {
-        let d = &b[0x832d..0x833d];
-        let t = |r: core::ops::Range<usize>| String::from_utf8_lossy(&d[r]).into_owned();
-        let uuid =
-            format!("{}-{}-{}-{}-{}-{}-{}", t(0..4), t(4..6), t(6..8), t(8..10), t(10..12), t(12..14), t(14..16));
-        return Some(Fs { kind: "iso9660", label: text(&b[0x8028..0x8048]), uuid });
+        return Some(Fs { kind: "iso9660", label: text(&b[0x8028..0x8048]), uuid: iso_uuid(&b[0x832d..0x833d]) });
     }
     if b[0x1fe..0x200] == [0x55, 0xaa] {
         let at = if &b[0x52..0x57] == b"FAT32" {
@@ -243,5 +249,13 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn iso_uuid_is_letters_and_digits() {
+        assert_eq!(iso_uuid(b"2024042312345600"), "2024-04-23-12-34-56-00");
+        assert_eq!(iso_uuid(b"2024042312345\n00"), "");
+        assert_eq!(iso_uuid(b"20240423 ExecSt"), "");
+        assert_eq!(iso_uuid(&[0; 16]), "");
     }
 }
