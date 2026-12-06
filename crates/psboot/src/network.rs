@@ -277,6 +277,19 @@ fn file(url: &str, to: &Path) -> Result<u64, String> {
     download(url, to, u64::MAX, &[])
 }
 
+/// `url` into the file `to`, in memory, the network up for it first: an entry's uki-url.
+pub fn fetch(url: &str, to: &Path) -> Result<u64, String> {
+    if net::lease().is_none() {
+        // What the menu started, else a link now.
+        let _ = NET.fetched(ASKED);
+        if net::lease().is_none() {
+            load_modules("net");
+            net::up(ASKED).ok_or("no network")?;
+        }
+    }
+    file(url, to)
+}
+
 /// `url` into the file `to`, in memory, `max` bytes at most, asked with `headers`: by HTTP or TFTP, else by a
 /// plugin.
 pub fn download(url: &str, to: &Path, max: u64, headers: &[String]) -> Result<u64, String> {

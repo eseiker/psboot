@@ -218,11 +218,13 @@ const LOADER_FEATURES: u64 = 1 << 0 // LoaderConfigTimeout
     | 1 << 7 // drop-in drivers (drivers.rs)
     | 1 << 8 // sort-key
     | 1 << 9 // @saved
+    | 1 << 11 // Secure Boot keys from loader/keys (crates/psboot/src/firmware.rs)
     | 1 << 12 // ShimRetainProtocol
     | 1 << 13 // menu-disabled
     | 1 << 14 // multi-profile UKIs
     | 1 << 15 // LoaderDeviceURL
     | 1 << 16 // uki
+    | 1 << 17 // uki-url
     | 1 << 18 // LoaderTpm2ActivePcrBanks
     | 1 << 20; // LoaderKeyboardLayout
 

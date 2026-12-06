@@ -93,25 +93,40 @@ pub fn smbios_cmdline() -> Option<String> {
     oem_string(&t, "io.systemd.stub.kernel-cmdline-extra=").map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// The first string of the type 11 structures in an SMBIOS table that begins with `prefix`, after it.
-fn oem_string(mut t: &[u8], prefix: &str) -> Option<String> {
-    while t.len() >= 4 {
-        let (kind, len) = (t[0], t[1] as usize);
+/// The structures of an SMBIOS table: each one's formatted part and its strings.
+fn structures(mut t: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    std::iter::from_fn(move || {
+        let (kind, len) = (*t.first()?, *t.get(1)? as usize);
         if kind == 127 || len < 4 || len > t.len() {
             return None;
         }
         // The strings: NUL-terminated, after the formatted part, to a double NUL.
         let rest = &t[len..];
         let end = rest.windows(2).position(|w| w == [0, 0])?;
-        if kind == 11 {
-            let found = rest[..end].split(|&b| b == 0).find_map(|s| s.strip_prefix(prefix.as_bytes()));
-            if let Some(s) = found {
-                return Some(String::from_utf8_lossy(s).into_owned());
-            }
-        }
+        let s = (&t[..len], &rest[..end]);
         t = &rest[end + 2..];
-    }
-    None
+        Some(s)
+    })
+}
+
+/// The first string of the type 11 structures in an SMBIOS table that begins with `prefix`, after it.
+fn oem_string(t: &[u8], prefix: &str) -> Option<String> {
+    structures(t).filter(|(f, _)| f[0] == 11).find_map(|(_, strings)| {
+        let s = strings.split(|&b| b == 0).find_map(|s| s.strip_prefix(prefix.as_bytes()))?;
+        Some(String::from_utf8_lossy(s).into_owned())
+    })
+}
+
+/// Whether this is a virtual machine, as systemd-boot tells: the CPU says it runs under a hypervisor, or the
+/// SMBIOS BIOS information does (its second characteristics extension byte, bit 4).
+pub fn virtual_machine() -> bool {
+    let cpu = fs::read_to_string("/proc/cpuinfo")
+        .is_ok_and(|c| c.lines().any(|l| l.starts_with("flags") && l.split_whitespace().any(|f| f == "hypervisor")));
+    cpu || fs::read("/sys/firmware/dmi/tables/DMI").is_ok_and(|t| smbios_virtual(&t))
+}
+
+fn smbios_virtual(t: &[u8]) -> bool {
+    structures(t).any(|(f, _)| f[0] == 0 && f.get(0x13).is_some_and(|b| b & 1 << 4 != 0))
 }
 
 #[cfg(test)]
@@ -169,5 +184,11 @@ mod tests {
         assert_eq!(oem_string(&t, "io.systemd.stub.kernel-cmdline-extra=").as_deref(), Some("quiet a=b"));
         assert_eq!(oem_string(&t, "none="), None);
         assert_eq!(oem_string(&t[..9], "x"), None);
+        assert!(!smbios_virtual(&t));
+        let mut v = vec![0u8, 0x14];
+        v.extend([0; 0x11]);
+        v.push(1 << 4);
+        v.extend([0, 0]);
+        assert!(smbios_virtual(&v));
     }
 }

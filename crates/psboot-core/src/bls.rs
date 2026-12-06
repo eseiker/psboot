@@ -27,6 +27,12 @@ pub struct Entry {
     pub profile_id: Option<String>,
     /// Its file's boot counter: tries left, and done.
     pub tries: Option<(u32, u32)>,
+    /// The UKI it boots from a URL (`uki-url`), and the file it was fetched to.
+    pub uki_url: Option<String>,
+    pub fetched: Option<PathBuf>,
+    /// A DeviceTree for its kernel, and overlays over it.
+    pub devicetree: Option<String>,
+    pub overlays: Vec<String>,
 }
 
 /// A file name's boot counter, `+LEFT[-DONE]` before its extension, as systemd-boot reads it: the name
@@ -102,8 +108,9 @@ fn vercmp(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// Type 1: `uki` is read as `efi`, the last of a key that is given twice counts, `initrd` and `options` add
-/// up, and other keys (`devicetree`, `uki-url`) are left out.
+/// Type 1: `uki` is read as `efi`, the last of a key that is given twice counts, `initrd`, `options` and
+/// `devicetree-overlay` add up. A `uki-url` of ":<name>" is <name> beside the URL psboot came from
+/// (LoaderDeviceURL), and without one the entry is left out, as systemd-boot has it.
 fn parse(text: &str) -> Result<Entry, String> {
     let mut e = Entry::default();
     for line in text.lines() {
@@ -120,10 +127,25 @@ fn parse(text: &str) -> Result<Entry, String> {
             "efi" | "uki" => e.efi = Some(v),
             "options" => e.options.push(v),
             "profile" => e.profile = v.parse().unwrap_or_default(),
+            "uki-url" => e.uki_url = Some(beside(&v, crate::efivar::text("LoaderDeviceURL").as_deref())?),
+            "devicetree" => e.devicetree = Some(v),
+            "devicetree-overlay" => e.overlays.extend(v.split_whitespace().map(String::from)),
             _ => {}
         }
     }
-    if e.linux.is_empty() && e.efi.is_none() { Err("neither linux nor efi".into()) } else { Ok(e) }
+    if e.linux.is_empty() && e.efi.is_none() && e.uki_url.is_none() {
+        Err("neither linux nor efi nor uki-url".into())
+    } else {
+        Ok(e)
+    }
+}
+
+/// `url`, or for ":<name>" <name> beside `origin`.
+fn beside(url: &str, origin: Option<&str>) -> Result<String, String> {
+    let Some(name) = url.strip_prefix(':') else { return Ok(url.into()) };
+    let origin = origin.ok_or("a uki-url beside where psboot came from, and it came from no URL")?;
+    let dir = &origin[..origin.rfind('/').map_or(origin.len(), |i| i + 1)];
+    Ok(format!("{dir}{name}"))
 }
 
 /// The headers of profile `n` of the UKI `efi` names.
@@ -275,7 +297,7 @@ pub fn boot_files_in(root: &Path, conf: &Path, e: &Entry) -> Result<(PathBuf, Pa
         let initrd = e.initrd.first().and_then(|i| resolve_in(root, i)).ok_or_else(|| missing("initrd"))?;
         return Ok((kernel, initrd));
     }
-    let efi = e.efi.as_ref().and_then(|f| resolve_in(root, f)).ok_or_else(|| missing("UKI"))?;
+    let efi = e.fetched.clone().or_else(|| resolve_in(root, e.efi.as_ref()?)).ok_or_else(|| missing("UKI"))?;
     crate::open_file(&efi, 0)
         .and_then(|mut f| uki::split_at(&mut f, Path::new("/tmp/psboot"), e.profile))
         .map_err(|err| format!("{}: {err}", efi.display()))
@@ -288,6 +310,9 @@ pub fn boot_files(conf: &Path, e: &Entry) -> Result<(PathBuf, PathBuf), String> 
 
 /// The files boot_files() reads, as the entry names them.
 pub fn entry_files(e: &Entry) -> Vec<String> {
+    if e.uki_url.is_some() {
+        return vec![];
+    }
     if e.linux.is_empty() {
         return e.efi.iter().cloned().collect();
     }
@@ -296,7 +321,10 @@ pub fn entry_files(e: &Entry) -> Vec<String> {
 
 /// The entry's UKI, when that is what it boots.
 pub fn uki_file(e: &Entry) -> Option<PathBuf> {
-    resolve(e.efi.as_ref().filter(|_| e.linux.is_empty())?)
+    if !e.linux.is_empty() {
+        return None;
+    }
+    e.fetched.clone().or_else(|| resolve(e.efi.as_ref()?))
 }
 
 /// The words of its options.
@@ -428,6 +456,17 @@ pub fn resolve(p: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uki_url_and_devicetree() {
+        assert_eq!(beside(":b.efi", Some("http://h/d/a.efi")).unwrap(), "http://h/d/b.efi");
+        assert_eq!(beside("https://x/y.efi", None).unwrap(), "https://x/y.efi");
+        assert!(beside(":b.efi", None).is_err());
+        let e = parse("uki-url http://h/a.efi\ndevicetree /dtb/x.dtb\ndevicetree-overlay /a.dtbo /b.dtbo").unwrap();
+        assert_eq!(e.uki_url.as_deref(), Some("http://h/a.efi"));
+        assert_eq!((e.devicetree.as_deref(), e.overlays.len()), (Some("/dtb/x.dtb"), 2));
+        assert!(entry_files(&e).is_empty());
+    }
 
     #[test]
     fn as_systemd_boot_names_them() {

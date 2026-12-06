@@ -343,3 +343,16 @@ index 00000000..aa4b5b42
 +#ifndef __PSBOOT_ARM64_H
 +#define __PSBOOT_ARM64_H
 +#endif
+diff --git a/lib/efi_loader/efi_setup.c b/lib/efi_loader/efi_setup.c
+--- a/lib/efi_loader/efi_setup.c
++++ b/lib/efi_loader/efi_setup.c
+@@ -154,7 +154,8 @@
+  */
+ static efi_status_t efi_init_os_indications(void)
+ {
+-	u64 os_indications_supported = 0;
++	/* psboot is the firmware's setup: it shows its menu and waits. */
++	u64 os_indications_supported = EFI_OS_INDICATIONS_BOOT_TO_FW_UI;
+ 
+ 	if (IS_ENABLED(CONFIG_EFI_HAVE_CAPSULE_SUPPORT))
+ 		os_indications_supported |=
