@@ -44,10 +44,14 @@ struct Bootc;
 
 psboot_plugin::plugin!(Bootc);
 
-/// The image asked for last; `picked` runs on psboot's main thread only.
-struct Last(core::cell::UnsafeCell<String>);
-unsafe impl Sync for Last {}
-static LAST: Last = Last(core::cell::UnsafeCell::new(String::new()));
+/// The image asked for last, for the next prompt to start from: in a file, as the rest of what the plugin holds.
+fn last() -> String {
+    files::text(&files::tmp("last")).unwrap_or_default()
+}
+
+fn remember(r: &str) {
+    let _ = files::write(&files::tmp("last"), r.as_bytes());
+}
 
 impl host::Plugin for Bootc {
     fn items(&self, place: Place) -> Vec<Item> {
@@ -60,10 +64,9 @@ impl host::Plugin for Bootc {
 
     fn picked(&self, _place: Place, _id: &str) -> Picked {
         loop {
-            let last = unsafe { &mut *LAST.0.get() };
             let note = "registry/name:tag, e.g. quay.io/fedora/fedora-bootc:42; http:// for a registry without TLS";
-            let Some(r) = host::ask("Container image", note, last) else { return Picked::Nothing };
-            last.clone_from(&r);
+            let Some(r) = host::ask("Container image", note, &last()) else { return Picked::Nothing };
+            remember(&r);
             if run(&r) {
                 return Picked::Nothing;
             }
@@ -73,7 +76,7 @@ impl host::Plugin for Bootc {
     /// An image's name typed in the Network menu's Other: docker:// in front, or none.
     fn address(&self, text: &str) -> Option<Picked> {
         let r = image(text)?;
-        unsafe { &mut *LAST.0.get() }.clone_from(&r.to_string());
+        remember(r);
         run(r);
         Some(Picked::Nothing)
     }
@@ -446,6 +449,8 @@ mod tests {
         assert_eq!(image("docker://alpine"), Some("alpine"));
         assert_eq!(image("ftp://a/b"), None);
         assert_eq!(image("a b"), None);
+        remember("quay.io/a/b:1");
+        assert_eq!(last(), "quay.io/a/b:1");
     }
 
     #[test]
