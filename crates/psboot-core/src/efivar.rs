@@ -34,10 +34,14 @@ pub fn uboot() -> bool {
     there() && path(VAR_TO_FILE).exists()
 }
 
-/// A Boot Loader Interface variable's text: UTF-16 up to its NUL.
+/// A Boot Loader Interface variable's text.
 pub fn text(name: &str) -> Option<String> {
-    let b = fs::read(path(&loader(name))).ok()?;
-    let w = b.get(4..)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
+    decode(&fs::read(path(&loader(name))).ok()?)
+}
+
+/// An efivarfs file's text: UTF-16 up to its NUL, after the attributes. None when empty.
+pub(crate) fn decode(file: &[u8]) -> Option<String> {
+    let w = file.get(4..)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
     Some(String::from_utf16_lossy(&w.take_while(|&c| c != 0).collect::<Vec<_>>())).filter(|s| !s.is_empty())
 }
 

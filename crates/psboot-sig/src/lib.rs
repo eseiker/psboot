@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 const MAGIC: &[u8] = b"~psboot signature appended~\n";
-const EFI_GLOBAL_DB: &str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f";
+const IMAGE_SECURITY_DATABASE: &str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f";
 const SHIM: &str = "605dab50-e046-4300-abb6-3dd810dd8b23";
 const X509: [u8; 16] = *b"\xa1\x59\xc0\xa5\xe4\x94\xa7\x4a\x87\xb5\xab\x15\x5c\x2b\xf0\x72";
 const SHA256: [u8; 16] = *b"\x26\x16\xc4\xc1\x4c\x50\x92\x40\xac\xa9\x41\xf9\x36\x93\x43\x28";
@@ -75,10 +75,10 @@ pub(crate) fn trust() -> &'static Trust {
 fn firmware() -> Trust {
     psboot_core::efivarfs();
     let var = |name: &str, guid: &str| {
-        let b = fs::read(Path::new("/sys/firmware/efi/efivars").join(format!("{name}-{guid}"))).ok()?;
+        let b = fs::read(psboot_core::efivar::path(&format!("{name}-{guid}"))).ok()?;
         Some((u32::from_le_bytes(*b.first_chunk()?), b[4..].to_vec()))
     };
-    let db = |name: &str| var(name, EFI_GLOBAL_DB).map(|(_, b)| b);
+    let db = |name: &str| var(name, IMAGE_SECURITY_DATABASE).map(|(_, b)| b);
     // shim hands its lists on in a config table; the variables are its copies.
     let mok = |name: &str| {
         let table = fs::read(Path::new("/sys/firmware/efi/mok-variables").join(name)).ok();

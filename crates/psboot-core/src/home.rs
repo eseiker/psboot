@@ -5,13 +5,10 @@
 //! `psboot.dir=<spec>[:<dir>]` names the first instead, and where there are no variables (no UEFI, an image
 //! from memory); it counts on the kernel's own command line only, as a disk would name itself. A machine
 //! that knows better [`set`]s it.
-use crate::{disk, log};
+use crate::{disk, efivar, log};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-
-/// The boot loader interface's variables.
-const LOADER: &str = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
 
 struct Home {
     /// By [`set`]: not looked for.
@@ -87,11 +84,9 @@ fn clean(path: &Path) -> PathBuf {
     path.components().filter(|c| matches!(c, Component::Normal(_))).collect()
 }
 
-/// A variable's text: UTF-16 up to its NUL, after the attributes efivarfs puts first.
+/// A Boot Loader Interface variable's text, from the efivarfs at `vars`.
 fn text(vars: &Path, name: &str) -> Option<String> {
-    let b = fs::read(vars.join(format!("{name}-{LOADER}"))).ok()?;
-    let w = b.get(4..)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
-    Some(String::from_utf16_lossy(&w.take_while(|&c| c != 0).collect::<Vec<_>>())).filter(|s| !s.is_empty())
+    efivar::decode(&fs::read(vars.join(efivar::loader(name))).ok()?)
 }
 
 #[cfg(test)]
@@ -101,7 +96,7 @@ mod tests {
     fn var(vars: &Path, name: &str, text: &str) {
         let mut b = vec![6, 0, 0, 0];
         text.encode_utf16().chain([0]).for_each(|c| b.extend(c.to_le_bytes()));
-        fs::write(vars.join(format!("{name}-{LOADER}")), b).unwrap();
+        fs::write(vars.join(efivar::loader(name)), b).unwrap();
     }
 
     #[test]
