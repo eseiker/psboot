@@ -15,20 +15,12 @@
 use psboot_core::{efivar, extras, log, tpm, uki};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 /// The UKI booted, and the archives made of what is beside it, with their PCRs.
-struct Uki {
-    path: PathBuf,
-    profile: u32,
-    sets: Vec<(u32, Vec<u8>)>,
-}
-
-static UKI: Mutex<Option<Uki>> = Mutex::new(None);
-
-/// That what boots next is the UKI `path` (its profile), with `sets` beside it.
-pub fn uki(path: &Path, profile: u32, sets: Vec<(u32, Vec<u8>)>) {
-    *UKI.lock().unwrap() = Some(Uki { path: path.into(), profile, sets });
+pub struct Uki {
+    pub path: PathBuf,
+    pub profile: u32,
+    pub sets: Vec<(u32, Vec<u8>)>,
 }
 
 /// psboot is the boot loader: not one that started psboot-stub, which measured what it is.
@@ -40,8 +32,7 @@ fn loader() -> bool {
 const ERROR: [u8; 4] = 1u32.to_le_bytes();
 
 /// Measures what boots: `kernel`, `initrd` and `cmdline`, as loaded, and the UKI they came from if they did.
-pub fn boot(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
-    let uki = UKI.lock().unwrap().take();
+pub fn boot(kernel: &Path, initrd: &Path, cmdline: &str, uki: Option<&Uki>) -> io::Result<()> {
     if !tpm::there() {
         return Ok(());
     }
@@ -58,7 +49,7 @@ pub fn boot(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn measure(kernel: &Path, initrd: &Path, cmdline: &str, uki: Option<Uki>, loader: bool) -> io::Result<()> {
+fn measure(kernel: &Path, initrd: &Path, cmdline: &str, uki: Option<&Uki>, loader: bool) -> io::Result<()> {
     let file = |p: &Path| psboot_core::open_file(p, 0);
     if loader {
         for s in extras::smbios_measured() {

@@ -21,6 +21,7 @@ mod plugins;
 mod scratch;
 #[cfg(feature = "plugins")]
 mod so;
+mod stub;
 mod typed;
 #[cfg(feature = "uefi")]
 mod uefi;
@@ -40,6 +41,7 @@ use std::process::exit;
 use std::sync::OnceLock;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
+use stub::Stub;
 
 pub fn fail(msg: impl std::fmt::Display) -> ! {
     ui::quiet(false);
@@ -620,8 +622,8 @@ fn boot_entry(o: &Opts, roots: &[Root], args: &[String], c: menu::Chosen) -> ! {
     let from_disk = !dev.is_dir() && dev.exists() && e.uki_url.is_none();
     let trusted = c.edited.is_none() && from_disk && (!policy().locked || bls::mounted().uki_file(e).is_some());
     let e = &uki_url(e.clone()).unwrap_or_else(|e| fail(e));
-    let (kernel, initrd, options, extra) = match c.edited {
-        Some((kernel, initrd, options)) => (kernel, initrd, options, vec![]),
+    let (kernel, initrd, options, extra, stub) = match c.edited {
+        Some((kernel, initrd, options)) => (kernel, initrd, options, vec![], Stub::entry(None)),
         None => {
             for p in plugins() {
                 p.fetch(&dev, &bls::entry_files(e)).unwrap_or_else(|e| fail(e));
@@ -632,17 +634,16 @@ fn boot_entry(o: &Opts, roots: &[Root], args: &[String], c: menu::Chosen) -> ! {
             }
             .unwrap_or_else(|e| fail(e));
             devicetree(e);
-            let (initrd, own) = match bls::mounted().uki_file(e) {
-                Some(u) => stub_extras(&u, e.profile, initrd, own),
-                None => (initrd, own),
-            };
+            let mut stub = Stub::entry(bls::mounted().uki_file(e).map(|u| (u, e.profile)));
+            let (initrd, own) = stub.files(initrd, own);
             let (options, extra) = arguments(o, args, &dev, own);
-            (kernel, initrd, options, extra)
+            (kernel, initrd, options, extra, stub)
         }
     };
     let spec = roots.iter().find(|r| r.dev == dev).map_or_else(|| dev.display().to_string(), |r| r.spec.clone());
     let (id, title) = (bls::mounted().entry_id(conf, e), bls::title(conf, e));
-    bli::before_boot(&dev, conf);
+    stub.before(&dev, conf);
+    stub.keep();
     launch(Boot { spec, id, title, dev, kernel, initrd, options, extra, file: conf.clone(), trusted })
 }
 
@@ -691,31 +692,6 @@ fn uki_url(e: bls::Entry) -> Result<bls::Entry, String> {
     Err(format!("{url}: psboot is built without the network"))
 }
 
-/// What systemd-stub adds to the UKI `uki` ([`psboot_core::extras`]): the initrd with the credentials and
-/// extensions beside it, and the command line with the SMBIOS one at its end.
-fn stub_extras(uki: &Path, profile: u32, initrd: PathBuf, mut options: Vec<String>) -> (PathBuf, Vec<String>) {
-    use psboot_core::extras;
-    options.extend(extras::smbios_cmdline().iter().flat_map(|x| x.split_whitespace().map(String::from)));
-    let sets = extras::initrd(uki);
-    let more: Vec<u8> = sets.iter().flat_map(|(_, b)| b.iter().copied()).collect();
-    measure::uki(uki, profile, sets);
-    if more.is_empty() {
-        return (initrd, options);
-    }
-    let pad = fs::metadata(&initrd).map_or(0, |m| m.len().next_multiple_of(4) - m.len()) as usize;
-    let out = Path::new(scratch::TMP).join("initrd-extras");
-    match psboot_core::cpio::append_to(&initrd, &[vec![0; pad], more].concat(), &out) {
-        Ok(()) => {
-            log!("with the credentials and extensions beside {}", uki.display());
-            (out, options)
-        }
-        Err(e) => {
-            log!("cannot add what is beside {} ({e}); booting without it", uki.display());
-            (initrd, options)
-        }
-    }
-}
-
 /// A UKI as the firmware starts one under Secure Boot: its kernel and initrd when a Secure Boot key signed it,
 /// and its own command line when it has one, which systemd-stub then takes in place of the entry's options.
 fn signed(uki: &Path, profile: u32) -> Result<(PathBuf, PathBuf, Option<Vec<String>>), String> {
@@ -745,7 +721,8 @@ pub(crate) fn launch(mut b: Boot) -> ! {
 
 /// Kexecs `b` as these files, which a plugin may have made of its own.
 pub(crate) fn exec_boot(b: &Boot, kernel: &Path, initrd: &Path, cmdline: &str) -> ! {
-    let measured = || measure::boot(kernel, initrd, cmdline);
+    let stub = stub::kept();
+    let measured = || stub.loaded(kernel, initrd, cmdline);
     let err = kexec::exec(kernel, initrd, cmdline, &measured, &stop).unwrap_err();
     let unsigned = matches!(
         err.raw_os_error(),
