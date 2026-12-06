@@ -348,10 +348,8 @@ unsafe fn write_combining(pt: *mut u64, a: u64, n: u64) {
     asm!("wrmsr", in("ecx") IA32_PAT, in("eax") lo & !0xff00 | 0x100, in("edx") hi, options(nomem, nostack));
 }
 
-/// The loader's command line (cmdline.txt, then the payload's one-shot part)
-/// for U-Boot: kernel bootargs (as "bootargs=..." for env import) and the
-/// LoaderCmdline variable; the last psboot.uefi.entry= also becomes
-/// LoaderEntryOneShot.
+/// The loader's command line (cmdline.txt, then the payload's one-shot part) for U-Boot: kernel bootargs (as
+/// "bootargs=..." for env import); the last psboot.uefi.entry= also becomes LoaderEntryOneShot.
 unsafe fn cmdline(bp: u64) {
     let cl =
         (rd::<u32>(bp + bp::CMD_LINE_PTR) as u64 | (rd::<u32>(bp + bp::EXT_CMD_LINE_PTR) as u64) << 32) as *const u8;
