@@ -65,7 +65,7 @@ so loader.conf's `timeout` does not shorten it; give psboot-build `psboot.menu=<
 | `psboot.url=` | a list of BLS entry files for network boot (without it, PXE) |
 | `psboot.handoff=vsock:<port>` | a host boots the entry (psboot in a browser) |
 | `psboot.uefi=0` | boot without U-Boot's UEFI |
-| `psboot.quiet=1` | its messages only in the kernel's log until the menu; kernel command line only |
+| `psboot.quiet=1` | its messages and drivers' only in the kernel's log, so a boot logo stays until the menu; on the console again for a shell or a failure; kernel command line only |
 | `psboot.count=always` | count boots (`+3`, systemd-boot's boot counting) without EFI variables too |
 
 An entry whose boot psboot counts gets `psboot.counted=<file system UUID>:<path>`: the entry file as renamed, its

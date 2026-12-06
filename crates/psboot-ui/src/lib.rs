@@ -113,9 +113,12 @@ pub fn hush() {
     }
 }
 
+/// Kernel lines off the console while the menu has it; back on for a shell or what went wrong, and then
+/// psboot's own lines too ([`psboot_core::loud`]).
 pub fn quiet(on: bool) {
-    // The console is the menu's now, or it shows what went wrong.
-    psboot_core::loud();
+    if !on {
+        psboot_core::loud();
+    }
     if QUIET.swap(on, Ordering::Relaxed) != on {
         printk(on);
     }
