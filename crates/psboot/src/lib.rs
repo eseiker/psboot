@@ -466,11 +466,11 @@ pub fn find_root(specs: &[&str], wait: Duration) -> Option<PathBuf> {
     let blocks = || fs::read_dir("/sys/class/block").into_iter().flatten().flatten().map(|e| e.file_name()).collect();
     let (mut seen, mut tried): (Vec<_>, Option<Instant>) = (vec![], None);
     loop {
+        if tried.is_some() && Instant::now() >= until {
+            return None;
+        }
         let now = blocks();
         if now == seen && tried.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
-            if Instant::now() >= until {
-                return None;
-            }
             sleep(Duration::from_millis(100));
             continue;
         }
@@ -489,18 +489,13 @@ pub fn find_root(specs: &[&str], wait: Duration) -> Option<PathBuf> {
     }
 }
 
-/// psboot.root=, else the first root by its partition type; an error when psboot.root= is not found, which no
-/// other root stands in for.
+/// psboot.root=, else the first root by its partition type; an error when there is none: no other root stands
+/// in for psboot.root=.
 fn default_root(o: &Opts) -> Result<PathBuf, String> {
     let wait = o.wait.map_or(ROOT_WAIT, Duration::from_secs);
     let specs: Vec<&str> = o.root.as_deref().into_iter().collect();
-    if let Some(d) = find_root(&specs, wait) {
-        return Ok(d);
-    }
-    match &o.root {
-        Some(r) => Err(format!("psboot.root={r} not found after {}s", wait.as_secs())),
-        None => fail(format!("no root found after {}s", wait.as_secs())),
-    }
+    let what = o.root.as_ref().map_or("no root".into(), |r| format!("psboot.root={r} not"));
+    find_root(&specs, wait).ok_or_else(|| format!("{what} found after {}s", wait.as_secs()))
 }
 
 /// Every root on the disks, the plugins looking on.
