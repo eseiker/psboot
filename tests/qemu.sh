@@ -25,6 +25,7 @@
 #   PSBOOT_WINPE=<psboot-winpe.exe>    with it, PSBOOT_FILES and STUB, Windows Setup from an installer ISO (its boot manager
 #                                      a UKI of the test's, boot.wim made by wimlib)
 #   STUB=<psboot-stub.efi>             psboot's UKIs on it; through U-Boot, one with a cpio appended
+#   GROUP=menu|uefi|misc|pc|bootc      only that group of runs (CI runs them side by side); default: all
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -39,6 +40,7 @@ mkdir -p "$OUT"
 
 ARCH="${ARCH:-$(uname -m)}"
 first() { for f in "$@"; do [ -e "$f" ] && echo "$f" && return; done; }
+group() { [ -z "${GROUP:-}" ] || [ "$GROUP" = "$1" ]; }
 # What psboot said in a run's log: the kernel writes its own lines ("[    3.402587] ...") to the
 # serial port in the middle of psboot's.
 said() { sed -zE 's/\[ *[0-9]+\.[0-9]+\] [^\n]*\n//g' "$OUT/$1.log"; }
@@ -635,11 +637,13 @@ signed() { # <name>
 # arm64 (emulated: GitHub's arm runners have no KVM) only runs what differs
 # by architecture: a UKI's zboot kernel unpacked for kexec, and the pc and
 # board runs below.
-run uki "PSBOOT-QEMU-FINAL.*psboot-test=uki-entry" "psboot.root=LABEL=KESP psboot.dir=LABEL=KESP"
-grep -aq "psboot: plugin test.psb" "$OUT/uki.log" && grep -aq "psboot: plugin other.psb left out: its modules are for 0.0-other" "$OUT/uki.log" ||
-    { echo "uki: plugins"; grep -a "psboot: plugin" "$OUT/uki.log"; exit 1; }
-other uki
-if [ "$ARCH" != aarch64 ]; then
+if group menu; then
+    run uki "PSBOOT-QEMU-FINAL.*psboot-test=uki-entry" "psboot.root=LABEL=KESP psboot.dir=LABEL=KESP"
+    grep -aq "psboot: plugin test.psb" "$OUT/uki.log" && grep -aq "psboot: plugin other.psb left out: its modules are for 0.0-other" "$OUT/uki.log" ||
+        { echo "uki: plugins"; grep -a "psboot: plugin" "$OUT/uki.log"; exit 1; }
+    other uki
+fi
+if [ "$ARCH" != aarch64 ] && group menu; then
     # C opens the command line: Tab completes one of psboot's commands, another line runs by sh, Up brings it back to
     # run again, and what they wrote scrolls; Esc goes back to the menu, which has no countdown then.
     KEYS=c STEPS='psboot: Command?:=lsm,tab,ret,=uname,ret;psboot: $ uname:up,ret,=hel,tab,ret,pgup,pgdn,esc;psboot: $ help:ret' \
@@ -677,7 +681,7 @@ if [ "$ARCH" != aarch64 ]; then
             run written "PSBOOT-QEMU-FINAL console=$CON psboot-test=written boot=casper" "psboot.root=LABEL=kroot"
     fi
 fi
-if [ -n "${HOSTAP:-}" ]; then
+if [ -n "${HOSTAP:-}" ] && group misc; then
     # Wi-Fi: the entries, kernel and initrd from the access point's HTTP server, named by its DHCP's boot file.
     run wifi "PSBOOT-QEMU-FINAL.*psboot-test=wifi-2" "psboot.root=net psboot.entry=wifi-2 psboot-test.wifi"
     grep -aE "psboot: (Wi-Fi|network)" "$OUT/wifi.log"
@@ -692,7 +696,7 @@ if [ -n "${HOSTAP:-}" ]; then
         run wifi-menu "PSBOOT-QEMU-FINAL.*psboot-test=wifi-[12]" "psboot.root=LABEL=kroot psboot-test.wifi=menu"
     grep -aE "psboot: (Wi-Fi|network|Passphrase)" "$OUT/wifi-menu.log"
 fi
-if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ]; then
+if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ] && group uefi; then
     # fb0 and KMS both find virtio-gpu's output unlit after it took over from the firmware's.
     FW=uefi run uefi "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
     addons uefi "psboot-test.addon=signed psboot-test.addon=unsigned"
@@ -744,7 +748,7 @@ if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ]; then
     grep -aE "^\[ +[0-9.]+\] efi: EFI v" "$OUT/uefi.log" | tail -1
     [ "$(grep -acE "^\[ +[0-9.]+\] efi: EFI v" "$OUT/uefi.log")" -ge 2 ] || { echo "uefi: no EFI after the kexec"; exit 1; }
 fi
-[ -n "${SYSLINUX:-}" ] && FW=bios run bios "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
+[ -n "${SYSLINUX:-}" ] && group misc && FW=bios run bios "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
 if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
     # Started without UEFI, with the uefi plugin's shim: U-Boot gives the entry
     # UEFI, and its initrd the unit that would keep its variables.
@@ -752,6 +756,8 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
         "file /usr/lib/psboot/uboot-shim $UBOOT_SHIM 644" \
         "file /usr/lib/psboot/efivars $HERE/../crates/psboot-build/sets/uefi/files/usr/lib/psboot/efivars 644" | t cpio > "$W/uefi.cpio"
     cat "$W/psboot.img" "$W/uefi.cpio" > "$W/psboot-uefi.img"
+fi
+if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ] && group misc; then
     INITRD="$W/psboot-uefi.img" run uboot "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
     grep -aqE "PSBOOT-QEMU-EFIVARS ExecStart=/bin/sh /usr/lib/psboot/efivars setup boot/psboot UUID=[0-9a-f-]{36}" "$OUT/uboot.log" &&
         ! grep -aq "PSBOOT-QEMU-FINAL.* init=" "$OUT/uboot.log" || { echo "uboot: no efivars unit in the initrd"; exit 1; }
@@ -775,7 +781,7 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
     fi
     wrap wrap-uki "$W/wrap-uki.rd"
 fi
-if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" = aarch64 ]; then
+if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" = aarch64 ] && group misc; then
     # A board whose firmware boots a Linux kernel, its DeviceTree in x0 and
     # its initrd in that: the shim, U-Boot, boots the initrd, psboot's UKI,
     # through its UEFI, and psboot the entry, which keeps it.
@@ -784,13 +790,13 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" = aarch64 ]; then
     [ "$(grep -acE "efi: EFI v.* by Das U-Boot" "$OUT/uboot-board.log")" -ge 2 ] ||
         { echo "uboot-board: not booted by psboot under U-Boot's UEFI"; exit 1; }
 fi
-if [ -n "${CRYPT:-}" ]; then
+if [ -n "${CRYPT:-}" ] && group misc; then
     # The root is in the LUKS volume: psboot asks for its passphrase, opens
     # it and the LVs, and hands the passphrase to the entry's initrd.
     TYPE="$PASS" run luks "PSBOOT-QEMU-FINAL.*psboot-test=crypt" "psboot.root=LABEL=croot"
     grep -q "PSBOOT-QEMU-KEY luks-$uuid.key=$PASS" "$OUT/luks.log" || { echo "luks: no passphrase in the entry's initrd"; exit 1; }
 fi
-if [ -n "${OVMF_SB:-}" ] && [ -n "${OVMF:-}" ]; then
+if [ -n "${OVMF_SB:-}" ] && [ -n "${OVMF:-}" ] && group uefi; then
     # Locked down: kexec takes a kernel signed with a key in the firmware's
     # db and refuses an unsigned one. (Ubuntu's own kernel needs its CA from
     # shim's MOK list, which this firmware does not have.)
@@ -812,7 +818,7 @@ if [ -n "${OVMF_SB:-}" ] && [ -n "${OVMF:-}" ]; then
     [ -z "${SHIM:-}" ] || { SB=shim FW=uefi run sb-shim "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot" &&
         addons sb-shim psboot-test.addon=signed && signed sb-shim; }
 fi
-if [ -n "${PSBOOT_OUT:-}" ]; then
+if [ -n "${PSBOOT_OUT:-}" ] && group pc; then
     MINIMAL=psboot-$ARCH-minimal
     [ -e "$PSBOOT_OUT/$MINIMAL.initrd" ] || MINIMAL=psboot-$ARCH
     pc_disk
@@ -910,7 +916,7 @@ if [ -n "${PSBOOT_OUT:-}" ]; then
         kill $!
     fi
 fi
-[ -z "${BOOTC_DISK:-}" ] && exit
+[ -n "${BOOTC_DISK:-}" ] && group bootc || exit
 # psboot passes arguments it does not know on to the entry; the entry has
 # no root=, psboot adds the one gpt-auto would find.
 bootc() { # <name> [<kernel arguments>]
