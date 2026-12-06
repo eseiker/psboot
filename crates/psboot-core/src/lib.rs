@@ -72,8 +72,7 @@ static LOUD: AtomicBool = AtomicBool::new(false);
 /// A line of [`log!`]: on the console, or with psboot.quiet=1 on the kernel's command line only in the kernel's
 /// log (a boot logo stays) until [`loud`]. Not psboot/config's: reading it logs.
 pub fn say(line: &str) {
-    if !LOUD.load(Ordering::Relaxed)
-        && option_in(&kernel_cmdline(), "quiet").as_deref().and_then(boolean) == Some(true)
+    if hushed()
         && let Ok(mut k) = fs::OpenOptions::new().write(true).open("/dev/kmsg")
     {
         use std::io::Write;
@@ -81,6 +80,11 @@ pub fn say(line: &str) {
         return;
     }
     println!("{}: {line}", name());
+}
+
+/// psboot.quiet=1 on the kernel's command line, and no [`loud`] yet.
+pub fn hushed() -> bool {
+    !LOUD.load(Ordering::Relaxed) && option_in(&kernel_cmdline(), "quiet").as_deref().and_then(boolean) == Some(true)
 }
 
 /// [`log!`] on the console from now on: the menu is up, or something failed.
