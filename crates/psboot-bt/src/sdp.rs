@@ -142,9 +142,28 @@ struct Record {
     attrs: Vec<(u16, Vec<u8>)>,
 }
 
+/// Device ID's version, 0xJJMN for JJ.M.N: psboot's.
+const VERSION: u16 = {
+    const fn num(s: &str) -> u16 {
+        let (b, mut n, mut i) = (s.as_bytes(), 0u16, 0);
+        while i < b.len() {
+            n = n * 10 + (b[i] - b'0') as u16;
+            i += 1;
+        }
+        n
+    }
+    let minor = num(env!("CARGO_PKG_VERSION_MINOR"));
+    let patch = num(env!("CARGO_PKG_VERSION_PATCH"));
+    (num(env!("CARGO_PKG_VERSION_MAJOR")) << 8)
+        | (if minor > 15 { 15 } else { minor }) << 4
+        | if patch > 15 { 15 } else { patch }
+};
+
 /// The host's records, as bluetoothd has them: the SDP server and Device
 /// ID (PnP Information). A pad looks here before it opens its HID channels,
-/// and hangs up when nothing answers.
+/// and hangs up when nothing answers. Device ID names the Linux Bluetooth
+/// stack (BlueZ's IDs: psboot has none of its own, and a pad may look at
+/// them) at psboot's version.
 fn records() -> Vec<Record> {
     let rec = |handle: u32, uuids: &'static [u32], class: u16, mut more: Vec<(u16, Vec<u8>)>| {
         let mut attrs = vec![
@@ -165,7 +184,7 @@ fn records() -> Vec<Record> {
                 (0x0200, u16de(0x0103)),
                 (0x0201, u16de(0x1d6b)), // Linux Foundation
                 (0x0202, u16de(0x0246)), // BlueZ
-                (0x0203, u16de(0x0548)),
+                (0x0203, u16de(VERSION)),
                 (0x0204, vec![0x28, 1]),
                 (0x0205, u16de(0x0002)), // USB vendor IDs
             ],
@@ -354,6 +373,8 @@ mod tests {
         assert_eq!(&r[..3], &[0x07, 0, 7]);
         let (d, _) = de(&r[7..]).unwrap();
         assert_eq!(uint(attr(&d, 0x0201)), 0x1d6b);
+        let v: Vec<u16> = env!("CARGO_PKG_VERSION").split('.').map(|n| n.parse().unwrap()).collect();
+        assert_eq!(uint(attr(&d, 0x0203)), (v[0] << 8 | v[1].min(15) << 4 | v[2].min(15)) as u64, "psboot's version");
         assert_eq!(uint(attr(&d, 0x0000)), 0x0001_0000);
         assert_eq!(*r.last().unwrap(), 0);
         // ServiceSearch: SDP server only.
