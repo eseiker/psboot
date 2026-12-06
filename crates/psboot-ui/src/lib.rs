@@ -132,6 +132,8 @@ pub fn on_power(f: fn()) {
 }
 
 pub fn quiet(on: bool) {
+    // The console is the menu's now, or it shows what went wrong.
+    psboot_core::loud();
     if QUIET.swap(on, Ordering::Relaxed) != on {
         let _ = fs::write("/proc/sys/kernel/printk", if on { "1" } else { "7" });
     }
