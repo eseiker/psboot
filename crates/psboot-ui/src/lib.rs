@@ -2,6 +2,7 @@
 //! console; input from evdev (keyboards, game pads by cable or Bluetooth,
 //! mice, touchpads).
 #![allow(clippy::too_many_arguments)]
+use evdev::*;
 use osk::Osk;
 use pointer::{Act, Cursor};
 pub use psboot_core::icon::Look;
@@ -18,6 +19,7 @@ use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
 use turn::Turn;
 
+mod evdev;
 mod fb;
 mod gfx;
 mod icons;
@@ -35,7 +37,6 @@ pub use typing::{Console, Edited, ask, ask_text, edit, edit_entry};
 
 const TTY: &str = "/dev/tty0";
 const KDFONTOP: libc::Ioctl = 0x4b72;
-const EVIOCGRAB: libc::Ioctl = 0x4004_4590;
 
 #[derive(Clone, Default)]
 pub struct Item {
@@ -216,32 +217,28 @@ enum Key {
     Other,
 }
 
-/// Linux input event codes.
+/// What an input event is in the menu.
 fn key(kind: u16, code: u16, value: i32) -> Option<Key> {
     match (kind, code, value) {
-        // EV_ABS ABS_HAT0X and Y: a pad's d-pad.
-        (3, 0x11, -1) => Some(Key::Up),
-        (3, 0x11, 1) => Some(Key::Down),
-        (3, 0x10, -1) => Some(Key::Left),
-        (3, 0x10, 1) => Some(Key::Right),
+        // A pad's d-pad.
+        (EV_ABS, ABS_HAT0Y, -1) => Some(Key::Up),
+        (EV_ABS, ABS_HAT0Y, 1) => Some(Key::Down),
+        (EV_ABS, ABS_HAT0X, -1) => Some(Key::Left),
+        (EV_ABS, ABS_HAT0X, 1) => Some(Key::Right),
         // Mouse buttons click where the cursor is.
-        (1, 0x110..=0x117, _) => None,
-        // EV_KEY, pressed or repeated.
-        (1, _, 1 | 2) => Some(match code {
-            103 | 0x220 => Key::Up,
-            108 | 0x221 => Key::Down,
-            105 | 0x222 => Key::Left,
-            106 | 0x223 => Key::Right,
-            102 | 104 => Key::First,
-            107 | 109 => Key::Last,
-            // Enter, keypad Enter.
-            28 | 96 | pad::SOUTH | pad::START => Key::Boot,
-            // C.
-            46 | pad::WEST => Key::Shell,
-            // E.
-            18 | pad::NORTH => Key::Edit,
-            // Esc, Back.
-            1 | 158 | pad::EAST => Key::Back,
+        (EV_KEY, c, _) if BTN_MOUSE.contains(&c) => None,
+        // Pressed or repeated.
+        (EV_KEY, _, 1 | 2) => Some(match code {
+            KEY_UP | BTN_DPAD_UP => Key::Up,
+            KEY_DOWN | BTN_DPAD_DOWN => Key::Down,
+            KEY_LEFT | BTN_DPAD_LEFT => Key::Left,
+            KEY_RIGHT | BTN_DPAD_RIGHT => Key::Right,
+            KEY_HOME | KEY_PAGEUP => Key::First,
+            KEY_END | KEY_PAGEDOWN => Key::Last,
+            KEY_ENTER | KEY_KPENTER | pad::SOUTH | pad::START => Key::Boot,
+            KEY_C | pad::WEST => Key::Shell,
+            KEY_E | pad::NORTH => Key::Edit,
+            KEY_ESC | KEY_BACK | pad::EAST => Key::Back,
             _ => Key::Other,
         }),
         _ => None,
@@ -250,16 +247,10 @@ fn key(kind: u16, code: u16, value: i32) -> Option<Key> {
 
 /// What a key types on a US keyboard.
 fn typed(code: u16, shift: bool) -> Option<char> {
-    let rows: [(u16, &str, &str); 4] = [
-        (2, "1234567890-=", "!@#$%^&*()_+"),
-        (16, "qwertyuiop[]", "QWERTYUIOP{}"),
-        (30, "asdfghjkl;'`", "ASDFGHJKL:\"~"),
-        (43, "\\zxcvbnm,./", "|ZXCVBNM<>?"),
-    ];
-    if code == 57 {
+    if code == KEY_SPACE {
         return Some(' ');
     }
-    rows.iter().find_map(|&(first, plain, shifted)| {
+    [KEY_1, KEY_Q, KEY_A, KEY_BACKSLASH].into_iter().zip(osk::ROWS).find_map(|(first, (plain, shifted))| {
         let i = usize::from(code.checked_sub(first)?);
         (if shift { shifted } else { plain }).chars().nth(i)
     })
@@ -364,8 +355,7 @@ impl Inputs {
                 continue;
             }
             if let Ok(f) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&p) {
-                // Keys stay out of the console underneath.
-                unsafe { libc::ioctl(f.as_raw_fd(), EVIOCGRAB, 1) };
+                evdev::grab(&f);
                 let (kind, pad) = (pointer::kind(&f), pad::find(&self.profiles, &f));
                 self.devs.push(Dev { path: p, kind, file: f, track: Default::default(), pad });
                 new = true;
@@ -397,18 +387,16 @@ impl Inputs {
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, wait.as_millis() as _) };
         let (mut out, mut acts, profiles) = (vec![], vec![], &self.profiles);
         self.devs.retain_mut(|d| {
-            let mut b = [0u8; 24 * 32];
+            let mut b = [0u8; evdev::EVENT_SIZE * 32];
             match d.file.read(&mut b) {
                 Ok(n) => {
-                    for e in b[..n].chunks_exact(24) {
-                        let u = |i: usize| u16::from_ne_bytes([e[i], e[i + 1]]);
-                        let ev = (u(16), u(18), i32::from_ne_bytes(e[20..24].try_into().unwrap()));
-                        if let (Some(f), (1, 116, 1)) = (POWER.get(), ev) {
+                    for ev in evdev::events(&b[..n]) {
+                        if let (Some(f), (EV_KEY, KEY_POWER, 1)) = (POWER.get(), ev) {
                             f();
                         }
                         acts.extend(cur.event(d.kind, &mut d.track, ev));
                         out.extend(match (d.pad, ev) {
-                            (Some(p), (1, code, v)) => profiles[p].key(code).map(|c| (1, c, v)),
+                            (Some(p), (EV_KEY, code, v)) => profiles[p].key(code).map(|c| (EV_KEY, c, v)),
                             (None, (kind, code, _)) if pad::stray(kind, code) => None,
                             _ => Some(ev),
                         });
@@ -1020,7 +1008,9 @@ pub fn tell(title: &str, label: &str, note: &str) {
     let mut inputs = Inputs::new(None);
     let mut no_cursor = Cursor::new(0, 0);
     let ok = |&(kind, code, v): &(u16, u16, i32)| {
-        kind == 1 && v == 1 && matches!(code, 1 | 28 | 96 | 158 | pad::SOUTH | pad::EAST | pad::START)
+        kind == EV_KEY
+            && v == 1
+            && matches!(code, KEY_ESC | KEY_ENTER | KEY_KPENTER | KEY_BACK | pad::SOUTH | pad::EAST | pad::START)
     };
     let mut shown = false;
     loop {
@@ -1060,7 +1050,7 @@ pub fn confirm(title: &str, label: &str, note: &str) -> bool {
         }
         // A key held since the menu repeats: only one pressed now counts.
         let events = inputs.events(Duration::from_millis(100), &mut no_cursor).0;
-        let pressed = events.into_iter().filter(|e| e.0 != 1 || e.2 == 1).filter_map(|(t, c, v)| key(t, c, v));
+        let pressed = events.into_iter().filter(|e| e.0 != EV_KEY || e.2 == 1).filter_map(|(t, c, v)| key(t, c, v));
         let keys: Vec<Key> = pressed.chain(inputs.term().into_iter().map(term_key)).collect();
         if let Some(k) = keys.iter().find(|k| matches!(k, Key::Boot | Key::Back)) {
             break *k == Key::Boot;
@@ -1092,11 +1082,11 @@ pub fn show(title: &str, head: &str, text: &str) {
         for (kind, code, v) in inputs.events(Duration::from_millis(100), &mut no_cursor).0 {
             let before = first;
             match (kind, code, v) {
-                (1, _, 0) => {}
-                (1, 1 | 28 | 96 | 158 | pad::SOUTH | pad::EAST | pad::START | pad::R2, _) => break 'read,
-                // Page Up, Page Down.
-                (1, 104 | pad::L1, _) => first = first.saturating_sub(per),
-                (1, 109 | pad::R1, _) => first += per,
+                (EV_KEY, _, 0) => {}
+                (EV_KEY, KEY_ESC | KEY_ENTER | KEY_KPENTER | KEY_BACK, _) => break 'read,
+                (EV_KEY, pad::SOUTH | pad::EAST | pad::START | pad::R2, _) => break 'read,
+                (EV_KEY, KEY_PAGEUP | pad::L1, _) => first = first.saturating_sub(per),
+                (EV_KEY, KEY_PAGEDOWN | pad::R1, _) => first += per,
                 _ => match key(kind, code, v) {
                     Some(Key::Up) => first = first.saturating_sub(1),
                     Some(Key::Down) => first += 1,

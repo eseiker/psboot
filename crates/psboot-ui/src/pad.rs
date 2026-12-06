@@ -2,24 +2,23 @@
 //! where a pad's driver gives a button another code than Linux's for its place, it names that code too. A pad
 //! with no profile does nothing: profiles are files in /usr/share/psboot/pads, a plugin's, or [`add`]ed by
 //! the machine's.
-use crate::pointer::{bits, has, ior};
+use crate::evdev::{self, *};
 use psboot_core::SHARE;
 use std::fs::{self, File};
-use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::Mutex;
 
-/// The buttons by their place on the pad, as Linux's codes for them.
-pub const SOUTH: u16 = 0x130;
-pub const EAST: u16 = 0x131;
-pub const NORTH: u16 = 0x133;
-pub const WEST: u16 = 0x134;
-pub const L1: u16 = 0x136;
-pub const R1: u16 = 0x137;
-pub const L2: u16 = 0x138;
-pub const R2: u16 = 0x139;
-pub const SELECT: u16 = 0x13a;
-pub const START: u16 = 0x13b;
+/// The buttons by their place on the pad.
+pub const SOUTH: u16 = BTN_SOUTH;
+pub const EAST: u16 = BTN_EAST;
+pub const NORTH: u16 = BTN_NORTH;
+pub const WEST: u16 = BTN_WEST;
+pub const L1: u16 = BTN_TL;
+pub const R1: u16 = BTN_TR;
+pub const L2: u16 = BTN_TL2;
+pub const R2: u16 = BTN_TR2;
+pub const SELECT: u16 = BTN_SELECT;
+pub const START: u16 = BTN_START;
 
 const PLACES: [(&str, u16); 10] = [
     ("south", SOUTH),
@@ -36,7 +35,7 @@ const PLACES: [(&str, u16); 10] = [
 
 /// A pad's buttons and stick switches, and its d-pad when that is buttons.
 fn of_a_pad(code: u16) -> bool {
-    (0x120..=0x13f).contains(&code) || (0x220..=0x223).contains(&code)
+    BTN_PAD.contains(&code) || BTN_DPAD.contains(&code)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -109,7 +108,7 @@ impl Profile {
     pub fn key(&self, code: u16) -> Option<u16> {
         match self.buttons.iter().find(|b| b.0 == code) {
             Some(b) => Some(b.1),
-            None => (!of_a_pad(code) || code >= 0x220).then_some(code),
+            None => (!of_a_pad(code) || BTN_DPAD.contains(&code)).then_some(code),
         }
     }
 
@@ -125,12 +124,9 @@ impl Profile {
 
 /// The profile, of `all`, for an event device: the closest one that names a button it has.
 pub fn find(all: &[Profile], f: &File) -> Option<usize> {
-    // EVIOCGID: bus, vendor, product, version.
-    let mut id = [0u16; 4];
-    unsafe { libc::ioctl(f.as_raw_fd(), ior(0x02, 8), id.as_mut_ptr()) };
-    // EVIOCGBIT for EV_KEY.
-    let keys = bits(f, 0x21, 96);
-    let fit = |p: &Profile| p.fits(id[1], id[2]).filter(|_| p.buttons.iter().any(|b| has(&keys, b.0.into())));
+    let [_, vendor, product, _] = evdev::id(f);
+    let keys = evdev::bits(f, EV_KEY);
+    let fit = |p: &Profile| p.fits(vendor, product).filter(|_| p.buttons.iter().any(|b| has(&keys, b.0)));
     let best =
         all.iter().enumerate().filter_map(|(i, p)| Some((fit(p)?, i))).max_by_key(|&(fit, i)| (fit, all.len() - i));
     best.map(|(_, i)| i)
@@ -138,7 +134,7 @@ pub fn find(all: &[Profile], f: &File) -> Option<usize> {
 
 /// Whether a device with no profile sent this: nothing of a pad's goes on then.
 pub fn stray(kind: u16, code: u16) -> bool {
-    (kind == 1 && of_a_pad(code)) || (kind == 3 && matches!(code, 0x10 | 0x11))
+    (kind == EV_KEY && of_a_pad(code)) || (kind == EV_ABS && matches!(code, ABS_HAT0X | ABS_HAT0Y))
 }
 
 #[cfg(test)]

@@ -1,8 +1,8 @@
 //! A cursor moved by mice, touchpads (a pad's too), tablets and
 //! touch screens; clicks from their buttons and from taps.
+use crate::evdev::{self, *};
 use crate::turn::Turn;
 use std::fs::File;
-use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
@@ -25,47 +25,27 @@ pub enum Kind {
     Touchpad([Axis; 2]),
 }
 
-const BTN_LEFT: u16 = 0x110;
-const BTN_TOUCH: u16 = 0x14a;
-
-pub(crate) fn ior(nr: u64, len: u64) -> libc::Ioctl {
-    (0x8000_0000 | len << 16 | 0x45 << 8 | nr) as libc::Ioctl
-}
-
-pub(crate) fn bits(f: &File, nr: u64, len: usize) -> Vec<u8> {
-    let mut b = vec![0u8; len];
-    unsafe { libc::ioctl(f.as_raw_fd(), ior(nr, len as u64), b.as_mut_ptr()) };
-    b
-}
-
-pub(crate) fn has(b: &[u8], i: usize) -> bool {
-    b.get(i / 8).is_some_and(|x| x >> (i % 8) & 1 == 1)
-}
-
-fn axis(f: &File, code: u64) -> Axis {
-    let mut a = [0i32; 6];
-    unsafe { libc::ioctl(f.as_raw_fd(), ior(0x40 + code, 24), a.as_mut_ptr()) };
-    Axis { min: a[1], max: a[2].max(a[1] + 1), res: a[5] }
+fn axis(f: &File, code: u16) -> Axis {
+    let [_, min, max, _, _, res] = evdev::abs_info(f, code);
+    Axis { min, max: max.max(min + 1), res }
 }
 
 pub fn kind(f: &File) -> Kind {
-    // EVIOCGBIT for EV_KEY, EV_REL, EV_ABS; EVIOCGPROP.
-    let (keys, rel, abs, props) = (bits(f, 0x21, 96), bits(f, 0x22, 2), bits(f, 0x23, 8), bits(f, 0x09, 4));
-    // BTN_JOYSTICK, BTN_SOUTH; INPUT_PROP_ACCELEROMETER (a pad's motion sensors).
-    if has(&keys, 0x120) || has(&keys, 0x130) || has(&props, 6) {
+    let (keys, rel, abs, props) =
+        (evdev::bits(f, EV_KEY), evdev::bits(f, EV_REL), evdev::bits(f, EV_ABS), evdev::props(f));
+    if has(&keys, BTN_JOYSTICK) || has(&keys, BTN_SOUTH) || has(&props, INPUT_PROP_ACCELEROMETER) {
         return Kind::None;
     }
-    if has(&rel, 0) && has(&rel, 1) {
+    if has(&rel, REL_X) && has(&rel, REL_Y) {
         return Kind::Mouse;
     }
-    if !(has(&abs, 0) && has(&abs, 1)) || !(has(&keys, BTN_LEFT as usize) || has(&keys, BTN_TOUCH as usize)) {
+    if !(has(&abs, ABS_X) && has(&abs, ABS_Y)) || !(has(&keys, BTN_LEFT) || has(&keys, BTN_TOUCH)) {
         return Kind::None;
     }
-    let xy = [axis(f, 0), axis(f, 1)];
-    // INPUT_PROP_DIRECT; BTN_TOOL_FINGER, INPUT_PROP_POINTER.
-    if has(&props, 1) {
+    let xy = [axis(f, ABS_X), axis(f, ABS_Y)];
+    if has(&props, INPUT_PROP_DIRECT) {
         Kind::Touch(xy)
-    } else if has(&keys, 0x145) || has(&props, 0) {
+    } else if has(&keys, BTN_TOOL_FINGER) || has(&props, INPUT_PROP_POINTER) {
         Kind::Touchpad(xy)
     } else {
         Kind::Tablet(xy)
@@ -119,29 +99,29 @@ impl Cursor {
         }
         let s = self.h / 1080.0;
         match (kind, ty, code) {
-            // SYN_REPORT: a click goes where the frame's moves went.
-            (_, 0, 0) if std::mem::take(&mut t.click) => Some(Act::Click),
+            // A click goes where the frame's moves went.
+            (_, EV_SYN, SYN_REPORT) if std::mem::take(&mut t.click) => Some(Act::Click),
             (Kind::None, ..) => None,
-            (_, 1, BTN_LEFT) => {
+            (_, EV_KEY, BTN_LEFT) => {
                 t.pressed |= v == 1;
                 t.click |= v == 1;
                 None
             }
-            (Kind::Mouse, 2, 0 | 1) => {
+            (Kind::Mouse, EV_REL, REL_X | REL_Y) => {
                 let d = v as f32 * s * (1.0 + (v.abs() as f32 / 10.0).min(2.0));
-                Some(if code == 0 { self.go(self.x + d, self.y) } else { self.go(self.x, self.y + d) })
+                Some(if code == REL_X { self.go(self.x + d, self.y) } else { self.go(self.x, self.y + d) })
             }
-            (Kind::Tablet(a) | Kind::Touch(a), 3, 0 | 1) => {
+            (Kind::Tablet(a) | Kind::Touch(a), EV_ABS, ABS_X | ABS_Y) => {
                 let (i, a) = (code as usize, a[code as usize]);
                 let f = (v - a.min) as f32 / (a.max - a.min) as f32;
                 let (i, f) = if matches!(kind, Kind::Touch(_)) { self.turn.touch(i, f) } else { (i, f) };
                 Some(if i == 0 { self.go(f * self.w, self.y) } else { self.go(self.x, f * self.h) })
             }
-            (Kind::Tablet(_) | Kind::Touch(_), 1, BTN_TOUCH) => {
+            (Kind::Tablet(_) | Kind::Touch(_), EV_KEY, BTN_TOUCH) => {
                 t.click |= v == 1;
                 None
             }
-            (Kind::Touchpad(a), 3, 0 | 1) => {
+            (Kind::Touchpad(a), EV_ABS, ABS_X | ABS_Y) => {
                 let i = code as usize;
                 let last = t.last[i].replace(v)?;
                 // 1.5 screen widths across the pad; the same per mm both ways when it says how many units are one.
@@ -152,7 +132,7 @@ impl Cursor {
                 t.moved += d.abs();
                 Some(if i == 0 { self.go(self.x + d, self.y) } else { self.go(self.x, self.y + d) })
             }
-            (Kind::Touchpad(_), 1, BTN_TOUCH) => {
+            (Kind::Touchpad(_), EV_KEY, BTN_TOUCH) => {
                 if v == 1 {
                     (t.down, t.moved, t.pressed) = (Some(Instant::now()), 0.0, false);
                 } else {

@@ -1,5 +1,6 @@
 //! Text typed in the menu, through one line editor ([`crate::line`]): on the screen from a keyboard, a pad's
 //! buttons and the keyboard on the screen; on the serial console from a terminal's keys.
+use crate::evdev::*;
 use crate::line::{self, Decoder, History, Key, Line, Lines};
 use crate::osk::{Osk, Press};
 use crate::pointer::{Act, Cursor};
@@ -71,25 +72,24 @@ impl Keys {
         for (kind, code, v) in events {
             self.shown |= v != 0 && pad::stray(kind, code);
             match (kind, code, v) {
-                // Shift, Ctrl, Alt: held.
-                (1, 42 | 54, _) => self.shift = v != 0,
-                (1, 29 | 97, _) => self.ctrl = v != 0,
-                (1, 56 | 100, _) => self.alt = v != 0,
-                (1, 0x110..=0x117, _) | (1, _, 0) => {}
-                // Back, as Esc.
-                (1, 158 | pad::EAST, _) => keys.push(Key::Esc),
-                (1, pad::WEST, _) => keys.push(Key::Backspace),
-                (1, pad::NORTH, _) => keys.push(Key::Char(' ')),
-                (1, pad::L1, _) => keys.push(pad.l1),
-                (1, pad::R1, _) => keys.push(pad.r1),
-                (1, pad::SELECT, _) => keys.extend(pad.select),
-                (1, pad::START | pad::R2, _) => keys.push(pad.done),
-                (1, pad::SOUTH, _) => press = true,
-                (1, pad::L2, _) => {
+                (EV_KEY, KEY_LEFTSHIFT | KEY_RIGHTSHIFT, _) => self.shift = v != 0,
+                (EV_KEY, KEY_LEFTCTRL | KEY_RIGHTCTRL, _) => self.ctrl = v != 0,
+                (EV_KEY, KEY_LEFTALT | KEY_RIGHTALT, _) => self.alt = v != 0,
+                (EV_KEY, c, _) if BTN_MOUSE.contains(&c) => {}
+                (EV_KEY, _, 0) => {}
+                (EV_KEY, KEY_BACK | pad::EAST, _) => keys.push(Key::Esc),
+                (EV_KEY, pad::WEST, _) => keys.push(Key::Backspace),
+                (EV_KEY, pad::NORTH, _) => keys.push(Key::Char(' ')),
+                (EV_KEY, pad::L1, _) => keys.push(pad.l1),
+                (EV_KEY, pad::R1, _) => keys.push(pad.r1),
+                (EV_KEY, pad::SELECT, _) => keys.extend(pad.select),
+                (EV_KEY, pad::START | pad::R2, _) => keys.push(pad.done),
+                (EV_KEY, pad::SOUTH, _) => press = true,
+                (EV_KEY, pad::L2, _) => {
                     self.osk.shift = !self.osk.shift;
                     dirty = true;
                 }
-                (1, c, _) if let Some(k) = line::keyboard(c, self.shift, self.ctrl, self.alt) => {
+                (EV_KEY, c, _) if let Some(k) = line::keyboard(c, self.shift, self.ctrl, self.alt) => {
                     self.shown = false;
                     keys.push(k);
                 }

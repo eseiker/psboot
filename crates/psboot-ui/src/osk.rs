@@ -2,7 +2,7 @@
 //! layout in rows of key-wide units, and a row of Shift, Space, Delete, Done.
 use crate::Key;
 
-const ROWS: [(&str, &str); 4] = [
+pub(crate) const ROWS: [(&str, &str); 4] = [
     ("1234567890-=", "!@#$%^&*()_+"),
     ("qwertyuiop[]", "QWERTYUIOP{}"),
     ("asdfghjkl;'`", "ASDFGHJKL:\"~"),

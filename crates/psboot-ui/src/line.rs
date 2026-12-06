@@ -1,6 +1,7 @@
 //! A line of text being typed, with the keys GRUB's command line (and readline) has: a state machine, apart
 //! from where its keys come from (a keyboard's events, a terminal's bytes) and from where it is drawn. With it:
 //! the earlier lines, Tab's completion, and the part of a long line a terminal shows.
+use crate::evdev::*;
 
 /// A key of a text field.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,25 +61,24 @@ fn ctrl(c: char) -> Option<Key> {
 pub fn keyboard(code: u16, shift: bool, ctrl_held: bool, alt: bool) -> Option<Key> {
     let word = ctrl_held || alt;
     Some(match code {
-        1 => Key::Esc,
-        14 if alt => Key::KillWord,
-        14 => Key::Backspace,
-        15 => Key::Tab,
-        28 | 96 => Key::Enter,
-        // F2, F10.
-        60 => Key::Shell,
-        68 => Key::Boot,
-        102 => Key::Home,
-        103 => Key::Up,
-        104 => Key::PageUp,
-        105 if word => Key::WordLeft,
-        105 => Key::Left,
-        106 if word => Key::WordRight,
-        106 => Key::Right,
-        107 => Key::End,
-        108 => Key::Down,
-        109 => Key::PageDown,
-        111 => Key::Delete,
+        KEY_ESC => Key::Esc,
+        KEY_BACKSPACE if alt => Key::KillWord,
+        KEY_BACKSPACE => Key::Backspace,
+        KEY_TAB => Key::Tab,
+        KEY_ENTER | KEY_KPENTER => Key::Enter,
+        KEY_F2 => Key::Shell,
+        KEY_F10 => Key::Boot,
+        KEY_HOME => Key::Home,
+        KEY_UP => Key::Up,
+        KEY_PAGEUP => Key::PageUp,
+        KEY_LEFT if word => Key::WordLeft,
+        KEY_LEFT => Key::Left,
+        KEY_RIGHT if word => Key::WordRight,
+        KEY_RIGHT => Key::Right,
+        KEY_END => Key::End,
+        KEY_DOWN => Key::Down,
+        KEY_PAGEDOWN => Key::PageDown,
+        KEY_DELETE => Key::Delete,
         _ if ctrl_held => return ctrl(crate::typed(code, false)?),
         _ => match (alt, crate::typed(code, shift)?) {
             (false, c) => Key::Char(c),
