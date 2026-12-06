@@ -2,7 +2,7 @@
 // HTTP server the host answers for, and hands the one asked for to the host,
 // which boots it; a reboot there comes back to psboot; a kernel no runtime
 // takes is refused; with a display, psboot's menu draws on it. Needs
-// mkfs.ext4, cargo.
+// mkfs.ext4.
 // Usage: node test.mjs <psboot for aarch64, static>
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -11,20 +11,15 @@ import { gzipSync, zstdCompressSync } from "node:zlib";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bundledBoot, fetchRoutes, openDisk } from "unkernel/node";
+import { cpio, stage1 as stage1Of } from "./cpio.mjs";
 import { boot, flatten, within } from "./host.mjs";
 
-const here = fileURLToPath(new URL(".", import.meta.url));
 const w = mkdtempSync(join(tmpdir(), "psboot-unkernel-"));
-const cpio = (lines) =>
-  execFileSync("cargo", ["run", "-q", "--locked", "--manifest-path", join(here, "../Cargo.toml"), "-p", "psboot-test", "--", "cpio"], {
-    input: lines.join("\n"),
-    maxBuffer: 1 << 26,
-  });
 const cat = (...parts) => Buffer.concat(parts);
 
 const wasm = readFileSync(fileURLToPath(import.meta.resolve("unkernel/unkernel.wasm")));
 const kernel = await WebAssembly.compile(wasm);
-const stage1 = cpio(["file psboot-init " + join(here, "psboot-init") + " 755", `file bin/psboot ${process.argv[2]} 755`]);
+const stage1 = stage1Of(process.argv[2]);
 
 // The entries' system: unkernel's base with an init that says what it got.
 writeFileSync(join(w, "test-init"), `#!/bin/busybox sh

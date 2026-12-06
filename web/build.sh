@@ -5,7 +5,7 @@
 # for arm64 with its own kernel (alpine-arm64.sh). Run `npm ci` in web/ first.
 # Usage: web/build.sh <psboot for aarch64, static> <out>
 #   REGISTRY_PROXY=<registry-proxy/'s URL>, GITHUB_REPOSITORY=<owner/repo> for the Source link
-#   (needs sfdisk, mkfs.ext4, curl, node, cargo, podman with arm64 emulation)
+#   (needs sfdisk, mkfs.ext4, curl, node, podman with arm64 emulation)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -27,10 +27,6 @@ node -e 'process.stdout.write(JSON.stringify({ proxy: process.argv[1], source: p
 cp "$UNKERNEL"/dist/*.mjs "$UNKERNEL"/dist/*.wasm "$OUT/unkernel/"
 cp -r "$UNKERNEL/dist/_chunks" "$OUT/unkernel/"
 rm -f "$OUT"/unkernel/{,_chunks/}*.d.mts
-printf 'file psboot-init %s 755\nfile bin/psboot %s 755\n' "$HERE/psboot-init" "$PSBOOT" |
-    cargo run -q --locked --manifest-path "$HERE/../Cargo.toml" -p psboot-test -- cpio > "$OUT/stage1.cpio"
-printf 'file pull %s 755\nfile pull-dhcp %s 755\n' "$HERE/pull" "$HERE/pull-dhcp" |
-    cargo run -q --locked --manifest-path "$HERE/../Cargo.toml" -p psboot-test -- cpio > "$OUT/pull.cpio"
 
 S="$OUT/samples"
 REL="https://github.com/pithings/unkernel/releases/download/v$VERSION"
@@ -38,6 +34,9 @@ curl -sSfL -o "$W/distros.json" "$REL/distros.json"
 (cd "$HERE" && node --input-type=module -e "
 import { bundledBoot } from 'unkernel/node';
 import { readFileSync, writeFileSync } from 'node:fs';
+import { pullStage, stage1 } from './cpio.mjs';
+writeFileSync('$OUT/stage1.cpio', stage1('$PSBOOT'));
+writeFileSync('$OUT/pull.cpio', pullStage());
 writeFileSync('$W/base.cpio', bundledBoot(await WebAssembly.compile(readFileSync('$UNKERNEL/dist/unkernel.wasm'))).initrd);
 ")
 

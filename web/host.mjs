@@ -126,16 +126,19 @@ export function flatten(b) {
   return concat(...parts);
 }
 
-/** A newc cpio of empty files. */
-function cpio(names) {
+/** A newc cpio of `[name, mode, data]`, `mode` with the file's type (0o100644, 0o40755). */
+export function newc(entries) {
   const enc = new TextEncoder();
-  const parts = [...names, "TRAILER!!!"].map((name, i) => {
+  const pad = (n) => n + (-n & 3);
+  const parts = [...entries, ["TRAILER!!!", 0]].map(([name, mode, data = new Uint8Array(0)], i) => {
     const n = enc.encode(`${name}\0`);
-    const head = [i + 1, name === "TRAILER!!!" ? 0 : 0o100644, 0, 0, 1, 0, 0, 0, 0, 0, 0, n.length, 0];
+    const head = [i + 1, mode, 0, 0, 1, 0, data.length, 0, 0, 0, 0, n.length, 0];
     const h = enc.encode(`070701${head.map((x) => x.toString(16).padStart(8, "0")).join("")}`);
-    const out = new Uint8Array((h.length + n.length + 3) & ~3);
+    const at = pad(h.length + n.length);
+    const out = new Uint8Array(pad(at + data.length));
     out.set(h);
     out.set(n, h.length);
+    out.set(data, at);
     return out;
   });
   return concat(...parts);
@@ -144,7 +147,7 @@ function cpio(names) {
 // dracut hooks that end the boot on unkernel's kernel, which has no modules
 // to load: emptied by files of the same name laid over the initramfs.
 // dracut's iscsi hook dies without iscsi_tcp, wanted or not.
-const NO_HOOKS = cpio(["var/lib/dracut/hooks", "lib/dracut/hooks"].map((d) => `${d}/cmdline/90-parse-iscsiroot.sh`));
+const NO_HOOKS = newc(["var/lib/dracut/hooks", "lib/dracut/hooks"].map((d) => [`${d}/cmdline/90-parse-iscsiroot.sh`, 0o100644]));
 
 // An entry's files are anyone's: a part that ends past the initramfs is refused, not walked for ever.
 const cut = () => {

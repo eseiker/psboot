@@ -30,7 +30,6 @@ jobs:
           rustup target add aarch64-unknown-linux-musl
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
             cargo build --locked --release -p psboot --target aarch64-unknown-linux-musl
-          cargo build --locked -q -p psboot-test
           cd web && npm ci --no-audit --no-fund
       - name: Pulled onto a disk, then psboot boots it to a login prompt
         env:

@@ -1,8 +1,7 @@
 // A container image booted the way the page does it, under Node: a registry
 // on localhost serves a two-layer arm64 image (gzip and zstd, with
 // whiteouts), pull unpacks it onto an empty disk, and psboot boots the
-// entry it wrote. What is not what its digest names is refused. Needs tar,
-// cargo.
+// entry it wrote. What is not what its digest names is refused. Needs tar.
 // Usage: node container-test.mjs <psboot for aarch64, static>
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -14,18 +13,13 @@ import { fileURLToPath } from "node:url";
 import { gzipSync, zstdCompressSync } from "node:zlib";
 import { bundledBoot, createImageFromKwsparse, openDisk } from "unkernel/node";
 import { pull, relabel } from "./container.mjs";
+import { cpio, pullStage, stage1 as stage1Of } from "./cpio.mjs";
 import { boot } from "./host.mjs";
 
-const here = fileURLToPath(new URL(".", import.meta.url));
 const w = mkdtempSync(join(tmpdir(), "psboot-container-"));
-const cpio = (lines) =>
-  execFileSync("cargo", ["run", "-q", "--locked", "--manifest-path", join(here, "../Cargo.toml"), "-p", "psboot-test", "--", "cpio"], {
-    input: lines.join("\n"),
-    maxBuffer: 1 << 26,
-  });
 const kernel = await WebAssembly.compile(readFileSync(fileURLToPath(import.meta.resolve("unkernel/unkernel.wasm"))));
-const stage1 = cpio([`file psboot-init ${join(here, "psboot-init")} 755`, `file bin/psboot ${process.argv[2]} 755`]);
-const stage = cpio([`file pull ${join(here, "pull")} 755`, `file pull-dhcp ${join(here, "pull-dhcp")} 755`]);
+const stage1 = stage1Of(process.argv[2]);
+const stage = pullStage();
 
 // The image's initramfs says what its root holds.
 writeFileSync(join(w, "init"), `#!/bin/busybox sh

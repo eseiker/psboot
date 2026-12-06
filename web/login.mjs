@@ -5,21 +5,17 @@
 // and says where the boot's time went.
 // Usage: node login.mjs <psboot for aarch64, static> <disk.img | image> <minutes> [proxy]
 //   (the proxy: REGISTRY_PROXY by default)
-import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, truncateSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { bundledBoot, createImageFromKwsparse, openDisk } from "unkernel/node";
 import { pull, relabel } from "./container.mjs";
+import { pullStage, stage1 as stage1Of } from "./cpio.mjs";
 import { boot } from "./host.mjs";
 
 const [psboot, what, minutes, proxy = process.env.REGISTRY_PROXY] = process.argv.slice(2);
-const here = fileURLToPath(new URL(".", import.meta.url));
 const kernel = await WebAssembly.compile(readFileSync(new URL(import.meta.resolve("unkernel/unkernel.wasm"))));
-const cpio = (files) =>
-  execFileSync(join(here, "../target/debug/psboot-test"), ["cpio"], { input: files.map((f) => `file ${f}\n`).join(""), maxBuffer: 1 << 26 });
-const stage1 = cpio([`psboot-init ${join(here, "psboot-init")} 755`, `bin/psboot ${psboot} 755`]);
+const stage1 = stage1Of(psboot);
 const t0 = Date.now();
 const s = () => ((Date.now() - t0) / 1000).toFixed(0);
 let vm, ok = false;
@@ -40,7 +36,7 @@ else {
   truncateSync(path, 32 * 2 ** 30);
   disk = await openDisk(path);
   await relabel(disk, "psb-login");
-  const stage = cpio([`pull ${join(here, "pull")} 755`, `pull-dhcp ${join(here, "pull-dhcp")} 755`]);
+  const stage = pullStage();
   const digest = await pull({
     kernel, stage, disk, ref: what, proxy, label: "psb-login",
     attach: (v) => ((vm = v), v.onOutput((x) => process.stdout.write(x))),

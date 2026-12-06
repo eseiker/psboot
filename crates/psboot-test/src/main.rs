@@ -1,4 +1,4 @@
-//! Helpers for tests/qemu.sh and web/: `cpio`, `serial-keys`, `qemu-shots`.
+//! Helpers for tests/qemu.sh: `cpio`, `serial-keys`, `qemu-shots`.
 
 mod cpio;
 mod qmp;
