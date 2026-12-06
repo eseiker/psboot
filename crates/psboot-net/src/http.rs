@@ -1,6 +1,6 @@
 //! HTTP/1.0 GET. Servers should answer it without chunks; some chunk anyway.
 //! A server is not trusted with psboot's memory or time: lines, headers, bodies and the whole answer have bounds.
-use std::fs::{self, File};
+
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
@@ -246,13 +246,7 @@ pub fn text(url: &str) -> io::Result<String> {
 
 /// `url` to the file `to`, which is in memory: `max` bytes at most, within half an hour.
 pub fn file(url: &str, to: &Path, max: u64, headers: &[String]) -> io::Result<u64> {
-    if let Some(d) = to.parent() {
-        fs::create_dir_all(d)?;
-    }
-    let mut out = io::BufWriter::new(File::create(to)?);
-    get(url, &mut out, max, Duration::from_secs(1800), headers).and_then(|n| out.flush().map(|_| n)).inspect_err(|_| {
-        let _ = fs::remove_file(to);
-    })
+    crate::save(to, |out| get(url, out, max, Duration::from_secs(1800), headers))
 }
 
 #[cfg(test)]

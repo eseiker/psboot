@@ -47,6 +47,19 @@ fn split<'a>(url: &'a str, scheme: &str, port: u16) -> io::Result<(String, u16, 
     Ok((host.to_string(), port, rest))
 }
 
+/// What `get` writes, into the file `to`; a partial one is removed.
+fn save(to: &Path, get: impl FnOnce(&mut dyn io::Write) -> io::Result<u64>) -> io::Result<u64> {
+    if let Some(d) = to.parent() {
+        fs::create_dir_all(d)?;
+    }
+    let mut out = io::BufWriter::new(fs::File::create(to)?);
+    let r = get(&mut out).and_then(|n| io::Write::flush(&mut out).map(|_| n));
+    if r.is_err() {
+        let _ = fs::remove_file(to);
+    }
+    r
+}
+
 /// The interface and lease once there is one.
 pub fn lease() -> Option<(String, Lease)> {
     LEASE.lock().ok()?.clone()
