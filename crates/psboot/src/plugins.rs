@@ -13,9 +13,10 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::cell::RefCell;
 use std::ffi::CString;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 const COLOR: u32 = 0x2463b5;
 /// Where plugins mount disks.
@@ -75,7 +76,20 @@ unsafe extern "C" fn host_call(p: *const u8, n: usize, len: *mut usize) -> *mut 
     out
 }
 
-static STACK_GUARD: usize = 0x2f8a_51c3_e06d_94b7_u64 as usize;
+static STACK_GUARD: OnceLock<usize> = OnceLock::new();
+
+/// A canary for code built with a stack protector; its low byte 0, as glibc's, ends a string overflow.
+fn stack_guard() -> &'static usize {
+    STACK_GUARD.get_or_init(|| {
+        let mut b = [0u8; 8];
+        if fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).is_err() {
+            log!("no /dev/urandom: the plugins' stack guard is the clock's");
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            b = (now.as_nanos() as u64).to_le_bytes();
+        }
+        u64::from_le_bytes(b) as usize & !0xff
+    })
+}
 
 /// What psboot exports to plugins, besides [`Host`]: what core and alloc call for.
 fn export(name: &str) -> Option<usize> {
@@ -93,7 +107,7 @@ fn export(name: &str) -> Option<usize> {
         "__errno_location" => libc::__errno_location as *const () as usize,
         "getauxval" => libc::getauxval as *const () as usize,
         "__stack_chk_fail" => never as *const () as usize,
-        "__stack_chk_guard" => &STACK_GUARD as *const usize as usize,
+        "__stack_chk_guard" => stack_guard() as *const usize as usize,
         // core's prebuilt landing pads name these; a plugin never unwinds.
         "_Unwind_Resume" | "rust_eh_personality" => never as *const () as usize,
         _ => return None,
