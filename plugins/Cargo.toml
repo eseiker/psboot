@@ -17,6 +17,7 @@ psboot-efiboot = { path = "efiboot" }
 psboot-bootcfg = { path = "../crates/psboot-bootcfg" }
 psboot-json = { path = "../crates/psboot-json" }
 psboot-selinux = { path = "../crates/psboot-selinux" }
+psboot-url = { path = "../crates/psboot-url" }
 
 [profile.release]
 opt-level = "s"

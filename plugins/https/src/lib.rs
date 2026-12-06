@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use core::net::{Ipv4Addr, SocketAddrV4};
 use core::time::Duration;
 use psboot_plugin as host;
+use psboot_url::join;
 use rustix::fd::OwnedFd;
 use rustix::fs::{self, Mode, OFlags};
 use rustix::net::{self, AddressFamily, RecvFlags, SendFlags, SocketType, sockopt};
@@ -49,32 +50,23 @@ fn download(url: &str, to: &str, max: u64, headers: &[String]) -> Result<u64, St
     r
 }
 
-/// `https://host[:port]/path` split up.
+/// `https://host[:port]/path?query` as host, port and request target.
 fn parse(url: &str) -> Result<(String, u16, String), String> {
     let rest = url.strip_prefix("https://").ok_or("not https://")?;
     // They would end the request line.
     if rest.bytes().any(|c| c <= b' ' || c == 0x7f) {
         return Err("a URL with spaces or control characters".into());
     }
-    let (hostport, path) = rest.split_once('/').map_or((rest, "/".to_string()), |(h, p)| (h, format!("/{p}")));
-    let (host, port) = match hostport.rsplit_once(':') {
+    let rest = rest.split('#').next().unwrap_or_default();
+    let (authority, target) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+    let (host, port) = match authority.rsplit_once(':') {
         Some((h, p)) => (h, p.parse().map_err(|_| "a bad port")?),
-        None => (hostport, 443),
+        None => (authority, 443),
     };
-    Ok((host.to_string(), port, path))
-}
-
-/// Where a redirect to `to` from `base` goes.
-fn join(base: &str, to: &str) -> String {
-    if to.contains("://") {
-        return to.into();
+    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)) {
+        return Err("a bad host".into());
     }
-    let host_end = base[8..].find('/').map_or(base.len(), |i| 8 + i);
-    if to.starts_with('/') {
-        return format!("{}{to}", &base[..host_end]);
-    }
-    let dir = base.rfind('/').filter(|&i| i >= host_end).map_or(base.len(), |i| i + 1);
-    format!("{}{to}", &base[..dir])
+    Ok((host.to_string(), port, if target.starts_with('/') { target.into() } else { format!("/{target}") }))
 }
 
 /// The body of `url` into `out`, `max` bytes at most, asked with `headers` (only of the same host and port);
@@ -416,9 +408,14 @@ mod tests {
         assert_eq!(parse("https://boot.lan:8443/a/b").unwrap(), ("boot.lan".into(), 8443, "/a/b".into()));
         assert_eq!(parse("https://boot.lan").unwrap(), ("boot.lan".into(), 443, "/".into()));
         assert!(parse("https://a/b\r\nX: y").is_err());
+        assert_eq!(parse("https://boot.lan?q#f").unwrap(), ("boot.lan".into(), 443, "/?q".into()));
+        assert_eq!(parse("https://h/a?b=c/d#f").unwrap().2, "/a?b=c/d");
+        assert!(parse("https://u@h/").is_err() && parse("https:///x").is_err());
         assert_eq!(join("https://a/b/c.txt", "d"), "https://a/b/d");
         assert_eq!(join("https://a/b/c.txt", "/d"), "https://a/d");
         assert_eq!(join("https://a/b", "http://x/"), "http://x/");
+        assert_eq!(join("https://a/b/c", "/login?next=https://a/b/c"), "https://a/login?next=https://a/b/c");
+        assert_eq!(join("https://a/b/c", "//cdn.a/x"), "https://cdn.a/x");
     }
 
     /// PSBOOT_TEST_URL=https://127.0.0.1:.../file, its CA in /etc/psboot/certs.

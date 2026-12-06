@@ -175,6 +175,7 @@ version = "0.1.0"
 dependencies = [
  "getrandom",
  "psboot-plugin",
+ "psboot-url",
  "rustix",
  "rustls",
  "webpki-roots",
@@ -193,6 +194,10 @@ dependencies = [
 
 [[package]]
 name = "psboot-selinux"
+version = "0.1.0"
+
+[[package]]
+name = "psboot-url"
 version = "0.1.0"
 
 [[package]]
