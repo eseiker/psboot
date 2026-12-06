@@ -137,6 +137,7 @@ const LOADER_FEATURES: u64 = 1 << 0 // LoaderConfigTimeout
     | 1 << 1 // LoaderConfigTimeoutOneShot
     | 1 << 2 // LoaderEntryDefault
     | 1 << 3 // LoaderEntryOneShot
+    | 1 << 4 // boot counting
     | 1 << 5 // XBOOTLDR
     | 1 << 8 // sort-key
     | 1 << 9 // @saved

@@ -153,6 +153,37 @@ pub fn report(list: &[(PathBuf, Entry)], booted: &(PathBuf, Entry)) {
     }
 }
 
+/// Counts the boot of the entry in `file`, on the root on /mnt, when its name has a boot counter: renames it
+/// as systemd-boot does and tells systemd-bless-boot in LoaderBootCountPath, which it then renames to the
+/// name without one once the system is up. Without a counter, a LoaderBootCountPath left is removed.
+pub fn count(file: &Path) {
+    let var = efivar::path(&efivar::loader("LoaderBootCountPath"));
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    if bls::counter(&name).1.is_none() {
+        if var.exists() {
+            let _ = efivar::unset(&var);
+        }
+        return;
+    }
+    // Not without the variable: an entry no one marks good would run out of tries.
+    if !efivar::there() {
+        return log!("not counting the boot of {name}: no EFI variables to tell systemd-bless-boot");
+    }
+    if !disk::remount_rw_at(psboot_core::MNT_C) {
+        return log!("not counting the boot of {name}: its file system is read-only");
+    }
+    match bls::count_boot(Path::new(psboot_core::MNT), file) {
+        Some(Ok(path)) => match efivar::set_loader("LoaderBootCountPath", &efivar::utf16([path.as_str()])) {
+            Ok(()) => log!("counting this boot of {name}: {path}"),
+            Err(e) => log!("cannot set LoaderBootCountPath: {e}"),
+        },
+        Some(Err(e)) => log!("cannot count the boot of {name}: {e}"),
+        None => {}
+    }
+    unsafe { libc::sync() };
+    disk::remount_ro_at(psboot_core::MNT_C);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

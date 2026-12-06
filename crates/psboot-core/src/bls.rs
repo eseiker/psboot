@@ -3,6 +3,7 @@
 use crate::{MNT, log, uki};
 use std::cmp::Ordering;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -24,6 +25,52 @@ pub struct Entry {
     /// The UKI's profile it boots, from 0, and that profile's ID=.
     pub profile: u32,
     pub profile_id: Option<String>,
+    /// Its file's boot counter: tries left, and done.
+    pub tries: Option<(u32, u32)>,
+}
+
+/// A file name's boot counter, `+LEFT[-DONE]` before its extension, as systemd-boot reads it: the name
+/// without it, and the two.
+pub fn counter(name: &str) -> (String, Option<(u32, u32)>) {
+    let none = || (name.to_string(), None);
+    let Some((stem, ext)) = name.rsplit_once('.') else { return none() };
+    let Some((base, c)) = stem.rsplit_once('+') else { return none() };
+    let num = |s: &str| s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse::<u32>().ok()).flatten();
+    let tries = match c.split_once('-') {
+        Some((l, d)) => num(l).zip(num(d)),
+        None => num(c).map(|l| (l, 0)),
+    };
+    match tries {
+        Some(t) => (format!("{base}.{ext}"), Some(t)),
+        None => none(),
+    }
+}
+
+/// The name its file is renamed to when it boots: a try fewer left, one more done.
+fn next(name: &str) -> Option<String> {
+    let (plain, (left, done)) = match counter(name) {
+        (p, Some(t)) => (p, t),
+        _ => return None,
+    };
+    let (base, ext) = plain.rsplit_once('.')?;
+    Some(format!("{base}+{}-{}.{ext}", left.saturating_sub(1), done.saturating_add(1)))
+}
+
+/// Counts a boot of the entry in `file`, on the root mounted on `root`, as systemd-boot does: renames it to
+/// [`next`]; then the path systemd-bless-boot is told (LoaderBootCountPath), from the top of the partition
+/// with `loader`. None when it has no counter, or cannot be renamed.
+pub fn count_boot(root: &Path, file: &Path) -> Option<io::Result<String>> {
+    let name = file.file_name()?.to_str()?;
+    let to = file.with_file_name(next(name)?);
+    if let Err(e) = fs::rename(file, &to) {
+        return Some(Err(e));
+    }
+    let rel = to.strip_prefix(root).ok()?.to_string_lossy().into_owned();
+    let rel = match crate::config::dir(root).strip_suffix(crate::config::DIR) {
+        Some(prefix) => rel.strip_prefix(prefix).map(String::from).unwrap_or(rel),
+        None => rel,
+    };
+    Some(Ok(format!("\\{}", rel.replace('/', "\\"))))
 }
 
 /// UAPI version order: digit runs numerically, the rest bytewise.
@@ -124,7 +171,8 @@ fn confs(dir: &Path) -> impl Iterator<Item = (PathBuf, Entry)> {
 
 fn type1(root: &Path, dir: &Path) -> Vec<(PathBuf, Entry)> {
     confs(dir)
-        .map(|(p, e)| {
+        .map(|(p, mut e)| {
+            e.tries = counter(&p.file_name().unwrap_or_default().to_string_lossy()).1;
             let info = e.efi.as_deref().filter(|_| e.linux.is_empty()).and_then(|f| uki_info(root, f, e.profile));
             (p, with_uki(e, info))
         })
@@ -141,7 +189,8 @@ fn type2(root: &Path, dir: &Path) -> Vec<(PathBuf, Entry)> {
         for n in 0..own.profiles {
             // The file that boots is the one resolve() finds by this name: one in boot/ comes first.
             let Some(i) = uki_info(root, &efi, n).filter(|i| shown(&i.profile)) else { continue };
-            let e = Entry { efi: Some(efi.clone()), sort_key: id.clone(), profile: n, ..Default::default() };
+            let tries = counter(&p.file_name().unwrap_or_default().to_string_lossy()).1;
+            let e = Entry { efi: Some(efi.clone()), sort_key: id.clone(), profile: n, tries, ..Default::default() };
             v.push((p.clone(), with_uki(e, Some(i))));
         }
     }
@@ -177,12 +226,16 @@ fn order(a: &(PathBuf, Entry), b: &(PathBuf, Entry)) -> Ordering {
         e.version.as_deref().unwrap_or("0")
     }
     let (ka, kb) = (&a.1.sort_key, &b.1.sort_key);
-    ka.is_none()
-        .cmp(&kb.is_none())
+    let bad = |e: &Entry| e.tries.is_some_and(|(left, _)| left == 0);
+    let tries = |e: &Entry| e.tries.map(|(left, done)| (std::cmp::Reverse(left), done));
+    bad(&a.1)
+        .cmp(&bad(&b.1))
+        .then_with(|| ka.is_none().cmp(&kb.is_none()))
         .then_with(|| ka.cmp(kb))
         .then_with(|| a.1.machine_id.cmp(&b.1.machine_id))
         .then_with(|| vercmp(ver(&b.1), ver(&a.1)))
-        .then_with(|| vercmp(&b.0.to_string_lossy(), &a.0.to_string_lossy()))
+        .then_with(|| vercmp(&counter(&b.0.to_string_lossy()).0, &counter(&a.0.to_string_lossy()).0))
+        .then_with(|| tries(&a.1).cmp(&tries(&b.1)))
 }
 
 /// Every entry of the root mounted on `root`, in boot order: /boot/loader/entries or
@@ -283,14 +336,15 @@ pub fn trees(top: &Path) -> Vec<PathBuf> {
 /// The same entry after updates: as a [`Layout`] knows it, else the file name.
 pub fn entry_id_in(root: &Path, conf: &Path, e: &Entry) -> String {
     let args: Vec<&str> = words(e).collect();
-    let stem = || conf.file_stem().unwrap_or_default().to_string_lossy().into_owned() + &profile(conf, e);
+    let name = counter(&conf.file_name().unwrap_or_default().to_string_lossy()).0;
+    let stem = || Path::new(&name).file_stem().unwrap_or_default().to_string_lossy().into_owned() + &profile(conf, e);
     layout(|l| l.id(root, &args)).unwrap_or_else(stem)
 }
 
 /// The entry's id as systemd-boot gives it, in LoaderEntries: its file's name, lowercase, and a UKI's profile
 /// after the first, as `@<ID=>` or `@<number>`.
 pub fn loader_id(file: &Path, e: &Entry) -> String {
-    (file.file_name().unwrap_or_default().to_string_lossy().into_owned() + &profile(file, e)).to_lowercase()
+    (counter(&file.file_name().unwrap_or_default().to_string_lossy()).0 + &profile(file, e)).to_lowercase()
 }
 
 fn profile(file: &Path, e: &Entry) -> String {
@@ -551,6 +605,40 @@ mod tests {
         fs::remove_file(boot).unwrap();
         fs::remove_file(uki).unwrap();
         assert!(!found_in(&d) && entries_in(&d).is_empty());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn boot_counting() {
+        assert_eq!(counter("a+3.conf"), ("a.conf".into(), Some((3, 0))));
+        assert_eq!(counter("a-b+0-4.efi"), ("a-b.efi".into(), Some((0, 4))));
+        assert_eq!([counter("a+x.conf").1, counter("a+3-.conf").1, counter("a.conf").1], [None, None, None]);
+        assert_eq!(
+            [next("a+3.conf"), next("a+1-2.conf"), next("a+0-3.conf")].map(Option::unwrap),
+            ["a+2-1.conf", "a+0-3.conf", "a+0-4.conf"]
+        );
+        let d = root(
+            "count",
+            &[
+                ("boot/loader/entries/old+0-3.conf", "title Bad\nversion 9\nlinux /k\n"),
+                ("boot/loader/entries/new+2-1.conf", "title New\nversion 2\nlinux /k\n"),
+                ("boot/loader/entries/plain.conf", "title Plain\nversion 1\nlinux /k\n"),
+            ],
+        );
+        let list = entries_in(&d);
+        let ids: Vec<_> = list.iter().map(|(p, e)| (loader_id(p, e), entry_id_in(&d, p, e), e.tries)).collect();
+        assert_eq!(
+            ids,
+            [
+                ("new.conf".to_string(), "new".to_string(), Some((2, 1))),
+                ("plain.conf".into(), "plain".into(), None),
+                ("old.conf".into(), "old".into(), Some((0, 3))),
+            ]
+        );
+        let path = count_boot(&d, &list[0].0).unwrap().unwrap();
+        assert_eq!(path, "\\loader\\entries\\new+1-2.conf");
+        assert!(d.join("boot/loader/entries/new+1-2.conf").is_file());
+        assert!(count_boot(&d, &list[1].0).is_none());
         fs::remove_dir_all(d).unwrap();
     }
 
