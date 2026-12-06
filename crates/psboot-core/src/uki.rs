@@ -145,6 +145,20 @@ pub fn measured(
     Ok(())
 }
 
+/// Profile `n`'s DeviceTree (.dtb), if it has one.
+pub fn dtb(path: &Path, n: u32) -> io::Result<Option<Vec<u8>>> {
+    let mut f = crate::open_file(path, 0)?;
+    let all = sections(&mut f)?;
+    let Some(x) = find(&profile(&all, n)?, ".dtb") else { return Ok(None) };
+    if x.len > 8 << 20 {
+        return Err(bad("a .dtb that large"));
+    }
+    let mut b = vec![0; x.len as usize];
+    f.seek(SeekFrom::Start(x.at))?;
+    f.read_exact(&mut b)?;
+    Ok(Some(b))
+}
+
 /// The kernel and initrd as files in `dir`. A UKI without an initrd gets an
 /// empty cpio archive: kexec_file_load wants one.
 pub fn split(path: &Path, dir: &Path) -> io::Result<(PathBuf, PathBuf)> {

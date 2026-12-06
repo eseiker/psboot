@@ -762,6 +762,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
                 None => bls::boot_files(conf, e).map(|(k, i)| (k, i, bls::options(e))),
             }
             .unwrap_or_else(|e| fail(e));
+            devicetree(e);
             let (initrd, own) = match bls::uki_file(e) {
                 Some(u) => stub_extras(&u, e.profile, initrd, own),
                 None => (initrd, own),
@@ -774,6 +775,34 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     let (id, title) = (bls::entry_id(conf, e), bls::title(conf, e));
     bli::before_boot(&dev, conf);
     launch(Boot { spec, id, title, dev, kernel, initrd, options, extra, file: conf.clone() })
+}
+
+/// The entry's own DeviceTree for the next kernel, as systemd-boot installs one: its `devicetree`, else its UKI's
+/// .dtb. Only arm64 kernels take one, through kexec_load, which lockdown refuses.
+fn devicetree(e: &bls::Entry) {
+    let tree = match (&e.devicetree, bls::uki_file(e)) {
+        (Some(p), _) => bls::resolve(p)
+            .ok_or_else(|| io::Error::other(format!("{p} not found")))
+            .and_then(|f| psboot_core::read_file(f, 8 << 20)),
+        (None, Some(u)) => match psboot_core::uki::dtb(&u, e.profile) {
+            Ok(Some(d)) => Ok(d),
+            _ => return,
+        },
+        _ => return,
+    };
+    if !cfg!(target_arch = "aarch64") || kexec::locked_down() {
+        if e.devicetree.is_some() {
+            log!("the entry's devicetree is left out: only arm64 kernels take one, and not when locked down");
+        }
+        return;
+    }
+    if !e.overlays.is_empty() {
+        log!("the entry's devicetree-overlay is left out: psboot does not apply overlays");
+    }
+    match tree {
+        Ok(t) => psboot_core::devicetree::set(Some(t)),
+        Err(err) => log!("the entry's DeviceTree: {err}; booting with the firmware's"),
+    }
 }
 
 /// An entry's `uki-url` fetched to a file, which it then boots.

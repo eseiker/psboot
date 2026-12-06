@@ -3,9 +3,11 @@
 pub mod bls;
 pub mod config;
 pub mod cpio;
+pub mod devicetree;
 pub mod disk;
 pub mod efivar;
 pub mod extras;
+pub mod fdt;
 pub mod firmware;
 pub mod home;
 pub mod icon;

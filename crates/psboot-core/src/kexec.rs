@@ -25,6 +25,14 @@ pub fn load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
         return if st.success() { Ok(()) } else { Err(io::Error::other("kexec -l failed")) };
     }
     let kernel = crate::image::plain(kernel, Path::new("/tmp/psboot"))?;
+    if let Some(dtb) = crate::devicetree::take().filter(|_| cfg!(target_arch = "aarch64")) {
+        match crate::devicetree::load(&kernel, initrd, cmdline, &dtb) {
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
+                crate::log!("kexec_load refused the entry's DeviceTree (locked down?): booting with the firmware's")
+            }
+            r => return r,
+        }
+    }
     let (k, i) = (File::open(kernel)?, File::open(initrd)?);
     let c = CString::new(cmdline).map_err(io::Error::other)?;
     let r = unsafe {
