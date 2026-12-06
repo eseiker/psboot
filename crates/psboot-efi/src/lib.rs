@@ -5,9 +5,8 @@
 //! command line the shim was given. The booted system writes its VarToFile
 //! variable back to DIR/ubootefi.var at shutdown: the uefi plugin's EFIVARS,
 //! added to the initrd, has systemd do that. A root's own DIR/init is used
-//! instead, as init=, when it has one (an initrd without systemd). The system
-//! finds the file system with DIR by its UUID: its root, or the ESP that bootc's
-//! composefs backend keeps the entries on.
+//! instead, as init=, when it has one (an initrd without systemd, the root
+//! file system then /). The system finds the file system with DIR by its UUID.
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -53,13 +52,11 @@ pub fn wrap(
     } else {
         return Ok(None);
     };
-    // bootc systems see their root file system at /sysroot.
-    let sysroot = cmdline.split_whitespace().any(|a| a.starts_with("ostree=") || a.starts_with("composefs="));
-    let path = format!("{}/{DIR}", if sysroot { "/sysroot" } else { "" });
+    let path = format!("/{DIR}");
     let (cmdline, more) = if dir.join("init").is_file() {
         (with_init(cmdline, &path), vec![])
     } else {
-        // The file system psboot read DIR from, where the system has it mounted (an ESP maybe not at all).
+        // The file system psboot read DIR from, wherever the system has it mounted (an ESP maybe not at all).
         let seen = fs_uuid(dev).map_or(path, |uuid| format!("{DIR} {uuid}"));
         let saver = fs::read(EFIVARS).map(|s| saver(&s, &seen, fs::metadata(initrd).map_or(0, |m| m.len())));
         (cmdline.to_string(), saver.unwrap_or_default())
@@ -381,7 +378,7 @@ mod tests {
 
     #[test]
     fn saver_follows_the_initrd() {
-        let b = saver(b"script", "/sysroot/boot/psboot", 5);
+        let b = saver(b"script", "boot/psboot UUID=1234-ABCD", 5);
         assert_eq!(&b[..3], &[0; 3]);
         let d = std::env::temp_dir().join(format!("psboot-efi-saver-{}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
@@ -396,7 +393,7 @@ mod tests {
         let unit = file("etc/systemd/system/psboot-efivars-setup.service").unwrap().1;
         assert!(
             String::from_utf8_lossy(unit)
-                .contains("ExecStart=/bin/sh /usr/lib/psboot/efivars setup /sysroot/boot/psboot\n")
+                .contains("ExecStart=/bin/sh /usr/lib/psboot/efivars setup boot/psboot UUID=1234-ABCD\n")
         );
         assert_eq!(
             file("etc/systemd/system/initrd.target.wants/psboot-efivars-setup.service"),
