@@ -121,7 +121,7 @@ fn image(found: &[Found], file: &str, wim: bool) -> String {
             let sdi = sdi(file).ok_or("no boot.sdi next to it or on Windows' partitions")?;
             let (sdi_part, sdi) = on_partition(&sdi)?;
             let (part, wim) = on_partition(file)?;
-            let store = bcd::store(title, &bcd::Dev::Ramdisk(&bcd::Dev::Boot, "\\sources\\boot.wim"));
+            let store = bcd::store(title, &bcd::Dev::Ramdisk(&bcd::Dev::Boot, "\\sources\\boot.wim"))?;
             efi::Files(&[
                 (BOOTMGR, Source::On(&w.part, &mgr)),
                 ("EFI/Microsoft/Boot/BCD", Source::Bytes(&store)),
@@ -136,7 +136,7 @@ fn image(found: &[Found], file: &str, wim: bool) -> String {
                 return Err("Windows starts VHDs only from NTFS".into());
             }
             let path = file.strip_prefix(&mnt).ok_or("not under its mount point")?.replace('/', "\\");
-            let store = bcd::store(title, &bcd::Dev::Vhd(&partition(&dev)?, &path));
+            let store = bcd::store(title, &bcd::Dev::Vhd(&partition(&dev)?, &path))?;
             efi::Files(&[(BOOTMGR, Source::On(&w.part, &mgr)), ("EFI/Microsoft/Boot/BCD", Source::Bytes(&store))])
                 .set(&Vars(VARS))
         }
@@ -214,6 +214,8 @@ const LOADER: &str = "efi/boot/bootx64.efi";
 const LOADER: &str = "efi/boot/bootaa64.efi";
 /// psboot's installer helper (winpe/): psboot-stub makes it boot.wim's winpeshl.exe, which mounts the ISO.
 const HELPER: &str = "/usr/lib/psboot/winpe.exe";
+/// The longest ISO path the helper takes: its buffer of 1024 UTF-16 units holds a drive (`D:`) and a NUL too.
+const HELPER_PATH: usize = 1021;
 
 /// Starts Windows Setup from the installer ISO `file` after a restart: its boot manager, a BCD of the plugin's,
 /// boot.sdi and its boot.wim with the helper in it, on psboot-stub's FAT disk. Returns why it did not.
@@ -246,12 +248,15 @@ fn setup(file: &str) -> String {
         starts(&dev, &wim, b"MSWIM")?;
         let helper = read(HELPER).ok_or("psboot has no installer helper (winpe.exe)")?;
         let path = file.strip_prefix(&mnt).ok_or("not under its mount point")?.replace('/', "\\");
+        if path.encode_utf16().count() > HELPER_PATH {
+            return Err("the ISO's path is too long for Windows Setup's helper".into());
+        }
         let mut params = file_size(file).to_le_bytes().to_vec();
         params.extend(path.encode_utf16().flat_map(u16::to_le_bytes));
         let mut program = helper;
         program.extend(&params);
         program.extend((params.len() as u32).to_le_bytes());
-        let store = bcd::store("Windows Setup", &bcd::Dev::Ramdisk(&bcd::Dev::Boot, "\\sources\\boot.wim"));
+        let store = bcd::store("Windows Setup", &bcd::Dev::Ramdisk(&bcd::Dev::Boot, "\\sources\\boot.wim"))?;
         efi::Files(&[
             (BOOTMGR, Source::On(&part, &loader)),
             ("EFI/Microsoft/Boot/BCD", Source::Bytes(&store)),

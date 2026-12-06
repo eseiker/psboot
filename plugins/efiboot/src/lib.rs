@@ -356,7 +356,8 @@ fn zeros(d: &[u8]) -> Vec<u8> {
 
 /// PsbootChain as `b`, and BootNext to BootCurrent.
 fn request(v: &Vars, b: &[u8]) -> Result<(), String> {
-    // Firmware takes variables of 32 KiB at least, most of the time.
+    // Firmware takes variables of 32 KiB at least, most of the time. Every count and length in `b` is below that
+    // too, so none of their 16- or 32-bit fields wrapped.
     if b.len() > 32 << 10 {
         return Err("the file is in too many pieces".into());
     }

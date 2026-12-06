@@ -69,6 +69,14 @@ impl Dev<'_> {
         }
     }
 
+    /// The length of the paths in it.
+    fn paths(&self) -> usize {
+        match self {
+            Dev::Vhd(on, p) | Dev::Ramdisk(on, p) => p.len() + on.paths(),
+            _ => 0,
+        }
+    }
+
     /// The element: its options' GUID, then the descriptor.
     fn element(&self) -> Vec<u8> {
         let mut e = match self {
@@ -105,8 +113,14 @@ pub fn guid(s: &str) -> [u8; 16] {
     g
 }
 
+/// NT's longest path; with texts no longer, every size in the hive fits its field.
+const MAX_TEXT: usize = 32767;
+
 /// The store: the boot manager starts `title` from `dev` at once.
-pub fn store(title: &str, dev: &Dev) -> Vec<u8> {
+pub fn store(title: &str, dev: &Dev) -> Result<Vec<u8>, String> {
+    if title.len() + dev.paths() > MAX_TEXT {
+        return Err("a name too long for the boot manager".into());
+    }
     let wim = matches!(dev, Dev::Ramdisk(..));
     let el = |id: u32, ty: u32, data: Vec<u8>| Key::new(&hex(id)).value("Element", ty, data);
     let sz = |s: &str| utf16(s);
@@ -158,7 +172,7 @@ pub fn store(title: &str, dev: &Dev) -> Vec<u8> {
         .value("KeyName", SZ, sz("BCD00000000"))
         .value("System", DWORD, 1u32.to_le_bytes().to_vec())
         .value("TreatAsSystem", DWORD, 1u32.to_le_bytes().to_vec());
-    hive(&Key::new("NewStoreRoot").key(description).key(objects))
+    Ok(hive(&Key::new("NewStoreRoot").key(description).key(objects)))
 }
 
 fn hex(n: u32) -> String {
@@ -383,7 +397,10 @@ mod tests {
 
     #[test]
     fn hive_layout() {
-        let h = store("Windows", &Dev::Ramdisk(&Dev::Boot, "\\sources\\boot.wim"));
+        let h = store("Windows", &Dev::Ramdisk(&Dev::Boot, "\\sources\\boot.wim")).unwrap();
+        let long = "x".repeat(MAX_TEXT);
+        assert!(store(&long, &Dev::Boot).is_ok());
+        assert!(store(&long, &Dev::Vhd(&Dev::Boot, "\\a.vhdx")).is_err());
         assert_eq!(&h[..4], b"regf");
         assert_eq!(h.len() % 4096, 0);
         let sum = (0..128).fold(0u32, |x, i| x ^ u32::from_le_bytes(h[4 * i..4 * i + 4].try_into().unwrap()));
