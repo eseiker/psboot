@@ -220,6 +220,7 @@ struct ShimLock {
 
 /// .linux, which the firmware verified with the rest of this image, shim's check, and what checked images before.
 static mut TRUSTED: (*const u8, usize) = (null(), 0);
+static mut TRUSTED_PATH: *const DevicePathProtocol = null();
 static mut SHIM: Option<Verify> = None;
 static mut AUTH: Option<unsafe extern "efiapi" fn(*const Security, u32, *const DevicePathProtocol) -> Status> = None;
 static mut AUTH2: Option<
@@ -227,10 +228,11 @@ static mut AUTH2: Option<
 > = None;
 
 unsafe extern "efiapi" fn auth(this: *const Security, st: u32, file: *const DevicePathProtocol) -> Status {
-    // An image from memory has no file.
-    match unsafe { AUTH } {
-        Some(f) if !file.is_null() => unsafe { f(this, st, file) },
-        _ => Status::SUCCESS,
+    // Security has no buffer to compare: only the trusted image's own path passes.
+    match unsafe { (TRUSTED, TRUSTED_PATH, AUTH) } {
+        ((t, _), p, _) if !t.is_null() && file == p => Status::SUCCESS,
+        (.., Some(f)) => unsafe { f(this, st, file) },
+        _ => Status::SECURITY_VIOLATION,
     }
 }
 
@@ -275,6 +277,7 @@ unsafe fn load(
         let (mut s1, mut s2): (*mut c_void, *mut c_void) = (null_mut(), null_mut());
         if sb || trusted {
             TRUSTED = if trusted { (data.as_ptr(), data.len()) } else { (null(), 0) };
+            TRUSTED_PATH = path;
             let mut shim: *mut c_void = null_mut();
             if (bs.locate_protocol)(&SHIM_LOCK, null_mut(), &mut shim) == Status::SUCCESS {
                 SHIM = Some((*(shim as *const ShimLock)).verify);
@@ -298,7 +301,7 @@ unsafe fn load(
         if let Some(f) = AUTH2 {
             (*(s2 as *mut Security2)).auth = f;
         }
-        (AUTH, AUTH2, SHIM, TRUSTED) = (None, None, None, (null(), 0));
+        (AUTH, AUTH2, SHIM, TRUSTED, TRUSTED_PATH) = (None, None, None, (null(), 0), null());
         if r.is_err() && !kernel.is_null() {
             let _ = (bs.unload_image)(kernel);
         }
