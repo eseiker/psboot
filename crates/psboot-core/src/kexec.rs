@@ -25,14 +25,14 @@ pub enum Loader {
 }
 
 impl Loader {
-    /// The stand-in, never one when the kernel is locked down; else the DeviceTree set for this boot, on arm64;
-    /// else kexec_file_load.
-    pub fn pick() -> Loader {
+    /// The stand-in, never one when the kernel is locked down; else the entry's DeviceTree `tree`, on arm64; else
+    /// kexec_file_load.
+    pub fn pick(tree: Option<&[u8]>) -> Loader {
         if let Some(k) = std::env::var("PSBOOT_KEXEC").ok().filter(|_| !locked_down()) {
             return Loader::StandIn(k);
         }
-        match crate::devicetree::take().filter(|_| cfg!(target_arch = "aarch64")) {
-            Some(dtb) => Loader::Tree(dtb),
+        match tree.filter(|_| cfg!(target_arch = "aarch64")) {
+            Some(dtb) => Loader::Tree(dtb.into()),
             None => Loader::File,
         }
     }
@@ -104,9 +104,9 @@ fn file_load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
     if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
-/// Loads the next kernel as [`Loader::pick`] chooses.
+/// Loads the next kernel, with the running one's DeviceTree.
 pub fn load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
-    Loader::pick().load(kernel, initrd, cmdline)
+    Loader::pick(None).load(kernel, initrd, cmdline)
 }
 
 /// Whether psboot is locked down: the kernel is, or the firmware enforces Secure Boot, whatever the kernel
@@ -153,16 +153,17 @@ fn locks(cmdline: &str) -> bool {
     cmdline.split_whitespace().any(|a| matches!(a, "lockdown=integrity" | "lockdown=confidentiality"))
 }
 
-/// Does not return when it works. `loaded` runs once the kernel is loaded (its error unloads it), then `before`
-/// once the root is unmounted.
+/// Does not return when it works. `tree`: the entry's own DeviceTree. `loaded` runs once the kernel is loaded
+/// (its error unloads it), then `before` once the root is unmounted.
 pub fn exec(
     kernel: &Path,
     initrd: &Path,
     cmdline: &str,
+    tree: Option<&[u8]>,
     loaded: &dyn Fn() -> io::Result<()>,
     before: &dyn Fn(),
 ) -> io::Result<()> {
-    let l = Loader::pick();
+    let l = Loader::pick(tree);
     l.load(kernel, initrd, cmdline)?;
     if let Err(e) = loaded() {
         l.unload();

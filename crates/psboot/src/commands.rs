@@ -135,7 +135,8 @@ fn run() {
                 let title = format!("{} (typed)", kernel.display());
                 let file = kernel.clone();
                 let (id, extra, trusted) = (String::new(), vec![], false);
-                launch(Boot { dev, spec, id, title, kernel, initrd, options, extra, file, trusted })
+                let stub = crate::stub::Stub::other();
+                launch(Boot { dev, spec, id, title, kernel, initrd, options, extra, file, trusted, stub })
             }
             Done::Power(p) => {
                 drop(con);

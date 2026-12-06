@@ -6,7 +6,6 @@ use psboot_core::extras;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 /// One of them, in the order they run.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -23,23 +22,27 @@ pub enum Step {
 
 const UKI: &[Step] = &[Step::SmbiosCmdline, Step::Extras, Step::Seed, Step::Measure];
 const ENTRY: &[Step] = &[Step::Seed, Step::Measure];
-/// A kernel typed or handed over by a plugin.
 const OTHER: &[Step] = &[Step::Measure];
 
 pub struct Stub {
     steps: &'static [Step],
     uki: Option<measure::Uki>,
+    /// The entry's own DeviceTree for its kernel.
+    pub tree: Option<Vec<u8>>,
 }
-
-/// The entry's, until its kernel is loaded.
-static KEPT: Mutex<Option<Stub>> = Mutex::new(None);
 
 impl Stub {
     /// A disk's entry: a UKI (its file and profile) gets what systemd-stub adds; else a Type #1 entry, or one
     /// edited.
     pub fn entry(uki: Option<(PathBuf, u32)>) -> Stub {
         let uki = uki.map(|(path, profile)| measure::Uki { path, profile, sets: vec![] });
-        Stub { steps: if uki.is_some() { UKI } else { ENTRY }, uki }
+        Stub { steps: if uki.is_some() { UKI } else { ENTRY }, uki, tree: None }
+    }
+
+    /// A kernel typed or handed over by a plugin.
+    #[cfg_attr(not(any(feature = "commands", feature = "plugins")), allow(dead_code))]
+    pub fn other() -> Stub {
+        Stub { steps: OTHER, uki: None, tree: None }
     }
 
     /// The entry's files are read: its initrd and options, as the steps change them.
@@ -74,11 +77,6 @@ impl Stub {
         Some(arg)
     }
 
-    /// Keeps it for [`kept`].
-    pub fn keep(self) {
-        *KEPT.lock().unwrap() = Some(self);
-    }
-
     /// `kernel`, `initrd` and `cmdline` are loaded: an error refuses them.
     pub fn loaded(&self, kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
         match self.steps.contains(&Step::Measure) {
@@ -86,11 +84,6 @@ impl Stub {
             false => Ok(()),
         }
     }
-}
-
-/// The entry's [`Stub`] kept, else one for a kernel typed or handed over.
-pub fn kept() -> Stub {
-    KEPT.lock().unwrap().take().unwrap_or(Stub { steps: OTHER, uki: None })
 }
 
 /// `initrd` with `sets`, what is beside the UKI `uki`, after it.

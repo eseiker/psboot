@@ -164,6 +164,7 @@ pub struct Boot {
     /// passphrases. Not one typed, edited, from a network or handed over by a plugin.
     #[cfg_attr(not(feature = "luks"), allow(dead_code))]
     pub(crate) trusted: bool,
+    pub(crate) stub: Stub,
 }
 
 /// Where in the menu a plugin's items go.
@@ -643,8 +644,8 @@ fn boot_entry(o: &Opts, roots: &[Root], args: &[String], c: menu::Chosen) -> ! {
                 None => bls::mounted().boot_files(conf, e).map(|(k, i)| (k, i, bls::options(e))),
             }
             .unwrap_or_else(|e| fail(e));
-            devicetree(e);
             let mut stub = Stub::entry(bls::mounted().uki_file(e).map(|u| (u, e.profile)));
+            stub.tree = devicetree(e);
             let (initrd, own) = stub.files(initrd, own);
             let (options, extra) = arguments(o, args, &dev, own);
             (kernel, initrd, options, extra, stub)
@@ -656,15 +657,14 @@ fn boot_entry(o: &Opts, roots: &[Root], args: &[String], c: menu::Chosen) -> ! {
         options.push(a.clone());
         extra.push(a);
     }
-    stub.keep();
-    launch(Boot { spec, id, title, dev, kernel, initrd, options, extra, file: conf.clone(), trusted })
+    launch(Boot { spec, id, title, dev, kernel, initrd, options, extra, file: conf.clone(), trusted, stub })
 }
 
 const DTB_MAX: u64 = 8 << 20;
 
 /// The entry's own DeviceTree for the next kernel, as systemd-boot installs one: its `devicetree`, else its UKI's
 /// .dtb. Only arm64 kernels take one, through kexec_load, which lockdown refuses.
-fn devicetree(e: &bls::Entry) {
+fn devicetree(e: &bls::Entry) -> Option<Vec<u8>> {
     let tree = match (&e.devicetree, bls::mounted().uki_file(e)) {
         (Some(p), _) => bls::mounted()
             .resolve(p)
@@ -672,23 +672,20 @@ fn devicetree(e: &bls::Entry) {
             .and_then(|f| psboot_core::read_file(f, DTB_MAX)),
         (None, Some(u)) => match psboot_core::uki::dtb(&u, e.profile) {
             Ok(Some(d)) => Ok(d),
-            _ => return,
+            _ => return None,
         },
-        _ => return,
+        _ => return None,
     };
     if !cfg!(target_arch = "aarch64") || policy().locked {
         if e.devicetree.is_some() {
             log!("the entry's devicetree is left out: only arm64 kernels take one, and not when locked down");
         }
-        return;
+        return None;
     }
     if !e.overlays.is_empty() {
         log!("the entry's devicetree-overlay is left out: psboot does not apply overlays");
     }
-    match tree {
-        Ok(t) => psboot_core::devicetree::set(Some(t)),
-        Err(err) => log!("the entry's DeviceTree: {err}; booting with the firmware's"),
-    }
+    tree.inspect_err(|err| log!("the entry's DeviceTree: {err}; booting with the firmware's")).ok()
 }
 
 /// An entry's `uki-url` fetched to a file, which it then boots.
@@ -734,9 +731,8 @@ pub(crate) fn launch(mut b: Boot) -> ! {
 
 /// Kexecs `b` as these files, which a plugin may have made of its own.
 pub(crate) fn exec_boot(b: &Boot, kernel: &Path, initrd: &Path, cmdline: &str) -> ! {
-    let stub = stub::kept();
-    let measured = || stub.loaded(kernel, initrd, cmdline);
-    let err = kexec::exec(kernel, initrd, cmdline, &measured, &stop).unwrap_err();
+    let measured = || b.stub.loaded(kernel, initrd, cmdline);
+    let err = kexec::exec(kernel, initrd, cmdline, b.stub.tree.as_deref(), &measured, &stop).unwrap_err();
     let unsigned = matches!(
         err.raw_os_error(),
         Some(libc::EPERM | libc::EKEYREJECTED | libc::ENOKEY | libc::EBADMSG | libc::ENODATA)

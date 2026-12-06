@@ -4,21 +4,9 @@ use crate::fdt::{Fdt, Node};
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::sync::Mutex;
 
 const PAGE: u64 = 4096;
 const MIB2: u64 = 2 << 20;
-
-static TREE: Mutex<Option<Vec<u8>>> = Mutex::new(None);
-
-/// The tree the next kexec boots with; none: the running kernel's.
-pub fn set(dtb: Option<Vec<u8>>) {
-    *TREE.lock().unwrap() = dtb;
-}
-
-pub fn take() -> Option<Vec<u8>> {
-    TREE.lock().unwrap().take()
-}
 
 /// RAM as /proc/iomem tells it: its System RAM less what is reserved in it (the UEFI memory map, the tables).
 fn ram(iomem: &str) -> Vec<(u64, u64)> {

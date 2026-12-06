@@ -553,5 +553,6 @@ fn boot(title: String, kernel: &str, initrd: &str, cmdline: &str, root: &str) ->
     let options = cmdline.split_whitespace().map(String::from).collect();
     let (dev, spec) = (root.into(), root.into());
     let (id, extra, trusted) = (String::new(), vec![], false);
-    launch(Boot { dev, spec, id, title, kernel, initrd, options, extra, file: given, trusted })
+    let stub = crate::stub::Stub::other();
+    launch(Boot { dev, spec, id, title, kernel, initrd, options, extra, file: given, trusted, stub })
 }
