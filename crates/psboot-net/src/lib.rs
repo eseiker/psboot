@@ -4,6 +4,7 @@ mod dhcp;
 pub mod dns;
 pub mod http;
 pub mod tftp;
+pub mod wpa;
 
 pub use dhcp::Lease;
 

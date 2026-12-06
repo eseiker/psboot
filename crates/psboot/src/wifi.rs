@@ -5,6 +5,7 @@
 use crate::connection::texts;
 use crate::{Picked, Place, Plugin, Root, has_modules, log, network, title, ui};
 use psboot_json::Json;
+use psboot_net::wpa;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -72,22 +73,14 @@ fn known(text: &str) -> Vec<Known> {
     j.list("networks").iter().filter_map(net).collect()
 }
 
-/// wpa_supplicant's configuration for them: SAE (WPA3) where a passphrase allows, else WPA2; hidden ones too.
+/// wpa_supplicant's configuration for them; one it cannot take is left out.
 fn conf(known: &[Known]) -> String {
     let mut s = format!("ctrl_interface={CTRL}\n");
     for k in known {
-        let ssid = hex(&k.ssid);
-        let key = match &k.psk {
-            None => "key_mgmt=NONE".to_string(),
-            Some(p) if p.len() == 64 && p.bytes().all(|b| b.is_ascii_hexdigit()) => {
-                format!("psk={p}\n\tkey_mgmt=WPA-PSK WPA-PSK-SHA256")
-            }
-            Some(p) if (8..=63).contains(&p.len()) && !p.contains('\n') => {
-                format!("psk=\"{p}\"\n\tkey_mgmt=WPA-PSK WPA-PSK-SHA256 SAE\n\tieee80211w=1")
-            }
-            Some(_) => continue,
-        };
-        s += &format!("network={{\n\tssid={ssid}\n\tscan_ssid=1\n\t{key}\n}}\n");
+        match wpa::network(&k.ssid, k.psk.as_deref()) {
+            Ok(n) => s += &n,
+            Err(e) => log!("Wi-Fi: {}: {e}", name(&k.ssid)),
+        }
     }
     s
 }
@@ -204,10 +197,6 @@ fn unescape(s: &str) -> Vec<u8> {
         i += 1;
     }
     out
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A network a scan found: "WPA3", "WPA2", or open (None).
@@ -357,17 +346,16 @@ impl Wifi {
                         let label = format!("Passphrase for {n}");
                         log!("{label}?");
                         let Some(p) = ui::ask(title, &label, &note) else { break };
-                        if !(8..=63).contains(&p.len()) {
-                            note = "A passphrase has 8 to 63 characters".into();
-                            continue;
+                        match wpa::key(Some(&p)) {
+                            Ok(k) => k,
+                            Err(e) => {
+                                let e = e.to_string();
+                                note = e[..1].to_uppercase() + &e[1..];
+                                continue;
+                            }
                         }
-                        vec![
-                            ("psk", format!("\"{p}\"")),
-                            ("key_mgmt", "WPA-PSK WPA-PSK-SHA256 SAE".into()),
-                            ("ieee80211w", "1".into()),
-                        ]
                     }
-                    None => vec![("key_mgmt", "NONE".into())],
+                    None => wpa::key(None).unwrap_or_default(),
                 };
                 let i = match id.take() {
                     Some(i) => i,
@@ -376,7 +364,7 @@ impl Wifi {
                         c.ask("ADD_NETWORK").trim().to_string()
                     }
                 };
-                let ok = c.set(&i, "ssid", &hex(&s.ssid))
+                let ok = wpa::ssid(&s.ssid).is_ok_and(|x| c.set(&i, "ssid", &x))
                     && (!s.hidden || c.set(&i, "scan_ssid", "1"))
                     && key.iter().all(|(k, v)| c.set(&i, k, v));
                 id = Some(i);
@@ -538,11 +526,8 @@ mod tests {
         let j = r#"{"version": 2, "devices": [], "networks": [{"ssid": "Home Net", "psk": "correct horse"}, {"ssid": "Hi"}, {"psk": "x"}]}"#;
         assert_eq!(known(j), [k("Home Net", Some("correct horse")), k("Hi", None)]);
         let c = conf(&[k("Home Net", Some("correct horse")), k("Hi", None), k("Bad", Some("short"))]);
-        assert!(c.contains(
-            "ssid=486f6d65204e6574\n\tscan_ssid=1\n\tpsk=\"correct horse\"\n\tkey_mgmt=WPA-PSK WPA-PSK-SHA256 SAE"
-        ));
-        assert!(c.contains("ssid=4869\n\tscan_ssid=1\n\tkey_mgmt=NONE"));
-        assert!(!c.contains("426164"));
+        assert!(c.starts_with("ctrl_interface=/run/wpa_supplicant\nnetwork={\n\tssid=486f6d65204e6574\n"));
+        assert!(c.contains("ssid=4869\n") && !c.contains("426164"));
     }
 
     #[test]
