@@ -5,7 +5,7 @@
 //! mode: an entry for each, and "auto" by itself where that is safe (a virtual machine), or forced. Not under
 //! U-Boot, which takes authenticated variables only before an OS starts.
 use crate::bli::{self, Mode};
-use crate::{GRAY, Picked, Place, Plugin, fail, log, power, title, ui};
+use crate::{GRAY, Picked, Place, Plugin, Power, fail, log, reboot, title, ui};
 use psboot_core::efivar;
 use std::fs;
 
@@ -65,7 +65,7 @@ fn enroll(k: &bli::Keys) -> String {
     }
     let off = bli::enroll().shut_down;
     log!("Secure Boot keys of {} enrolled; {}", k.name, if off { "shutting down" } else { "restarting" });
-    power(off)
+    reboot(if off { Power::Off } else { Power::Restart })
 }
 
 /// The keys named "auto", enrolled before the menu when it is safe or forced; asked about for the seconds
@@ -127,7 +127,7 @@ impl Plugin for Firmware {
     fn picked(&self, place: Place, n: usize) -> Picked {
         if place == Place::Power {
             match set_indications(number("OsIndications") | BOOT_TO_FW_UI) {
-                Ok(()) => fail(power(false)),
+                Ok(()) => fail(reboot(Power::Restart)),
                 Err(e) => ui::tell(title(), "Cannot boot into the firmware's setup", &e.to_string()),
             }
             return Picked::Nothing;

@@ -451,7 +451,7 @@ fn answer(m: FromPlugin) -> ToPlugin {
         FromPlugin::Boot { title: what, kernel, initrd, cmdline, root } => {
             ToPlugin::Error(boot(what, &kernel, &initrd, &cmdline, &root))
         }
-        FromPlugin::Restart => ToPlugin::Error(crate::power(false)),
+        FromPlugin::Restart => ToPlugin::Error(crate::power(crate::Power::Restart)),
         FromPlugin::Open(file) => {
             let n = PLUGINS.lock().unwrap().len();
             let took = (0..n)

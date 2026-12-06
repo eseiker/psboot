@@ -104,8 +104,7 @@ enum Done {
     Shell,
     /// A kernel, its initramfs and its arguments.
     Boot(PathBuf, PathBuf, Vec<String>),
-    /// One of [`Power`]'s items.
-    Power(usize),
+    Power(Power),
 }
 
 /// Commands typed until Esc or `exit`.
@@ -138,10 +137,9 @@ fn run() {
                 let (id, extra, trusted) = (String::new(), vec![], false);
                 launch(Boot { dev, spec, id, title, kernel, initrd, options, extra, file, trusted })
             }
-            Done::Power(n) => {
+            Done::Power(p) => {
                 drop(con);
-                Power.picked(Place::Power, n);
-                return;
+                fail(crate::power(p))
             }
         }
         log!("$ {cmd}");
@@ -184,8 +182,8 @@ fn exec(t: &mut Typed, cmd: &str, allowed: &Policy) -> Done {
                 .map_err(|e| format!("{rest}: {e}")),
         ),
         ("sh", "") if allowed.shell => Done::Shell,
-        ("reboot", "") => Done::Power(0),
-        ("halt", "") => Done::Power(1),
+        ("reboot", "") => Done::Power(Power::Restart),
+        ("halt", "") => Done::Power(Power::Off),
         ("help", _) => Done::Said(help(rest)),
         ("exit" | "normal", "") => Done::Exit,
         _ if !allowed.shell => Done::Said(NO_SHELL.into()),
@@ -419,7 +417,7 @@ mod tests {
         assert!(!set("menu=3", false).contains("Secure Boot"));
         // The rest is as without it.
         assert!(matches!(exec(&mut t, "exit", &LOCKED), Done::Exit));
-        assert!(matches!(exec(&mut t, "halt", &LOCKED), Done::Power(1)));
+        assert!(matches!(exec(&mut t, "halt", &LOCKED), Done::Power(Power::Off)));
         assert!(said(exec(&mut t, "help insmod", &LOCKED)).starts_with("insmod <module>"));
     }
 
@@ -431,7 +429,7 @@ mod tests {
         }
         assert!(matches!(exec(&mut t, "normal", &FREE), Done::Exit));
         assert!(matches!(exec(&mut t, "sh", &FREE), Done::Shell));
-        assert!(matches!(exec(&mut t, "reboot", &FREE), Done::Power(0)));
+        assert!(matches!(exec(&mut t, "reboot", &FREE), Done::Power(Power::Restart)));
         assert_eq!(said(exec(&mut t, "linux", &FREE)), "linux <file> [<argument>...]");
         assert_eq!(said(exec(&mut t, "search --label", &FREE)), "search [--file|--label|--fs-uuid] <name>");
         assert_eq!(said(exec(&mut t, "help uname", &FREE)), "uname is not psboot's: sh runs it");

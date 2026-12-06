@@ -313,6 +313,12 @@ pub trait Plugin: Sync {
 
     /// The entry's kernel is loaded; the kexec is next.
     fn stop(&self) {}
+
+    /// Restarts or shuts down the machine its own way: true when it took it, and then it returns only when that
+    /// failed.
+    fn power(&self, _p: Power) -> bool {
+        false
+    }
 }
 
 static SETUP: OnceLock<(&'static str, Vec<&'static dyn Plugin>)> = OnceLock::new();
@@ -350,9 +356,9 @@ pub fn stop() {
 }
 
 /// Restart and Shut down behind the power icon.
-pub struct Power;
+struct PowerMenu;
 
-impl Plugin for Power {
+impl Plugin for PowerMenu {
     fn name(&self) -> &'static str {
         "power"
     }
@@ -367,15 +373,29 @@ impl Plugin for Power {
     }
 
     fn picked(&self, _place: Place, n: usize) -> Picked {
-        fail(power(n != 0))
+        fail(power(if n == 0 { Power::Restart } else { Power::Off }))
     }
 }
 
-/// Stops every plugin and restarts the machine, or shuts it down; returns why it did not.
-pub fn power(off: bool) -> String {
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Power {
+    Restart,
+    Off,
+}
+
+/// Restarts or shuts down: the first plugin whose [`Plugin::power`] takes it, else [`reboot`]. Returns why not.
+pub fn power(p: Power) -> String {
+    match plugins().iter().find(|x| x.power(p)) {
+        Some(x) => format!("the {} plugin did not {}", x.name(), if p == Power::Off { "shut down" } else { "restart" }),
+        None => reboot(p),
+    }
+}
+
+/// Stops every plugin and has the kernel restart the machine or shut it down; returns why it did not.
+pub(crate) fn reboot(p: Power) -> String {
     stop();
     unsafe { libc::sync() };
-    unsafe { libc::reboot(if off { libc::RB_POWER_OFF } else { libc::RB_AUTOBOOT }) };
+    unsafe { libc::reboot(if p == Power::Off { libc::RB_POWER_OFF } else { libc::RB_AUTOBOOT }) };
     format!("cannot restart or shut down: {}", io::Error::last_os_error())
 }
 
@@ -401,7 +421,7 @@ pub fn builtin() -> Vec<&'static dyn Plugin> {
         #[cfg(feature = "bootc")]
         &bootc::Bootc,
         &firmware::Firmware,
-        &Power,
+        &PowerMenu,
     ]
 }
 
@@ -693,7 +713,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     self::plugins().iter().filter_map(|p| p.layout()).for_each(bls::add_layout);
     ui::on_power(|| {
         log!("power button: shutting down");
-        Power.picked(Place::Power, 1);
+        fail(power(Power::Off));
     });
     // The root of a boot that failed, when the init starts psboot again: the same one does not mount there twice.
     disk::umount(psboot_core::MNT_C);
