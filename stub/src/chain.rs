@@ -1,12 +1,14 @@
 //! The image PsbootChain names, started once after a restart: a CD image file as a block device, which the
-//! firmware's El Torito driver takes, or a FAT disk of files (vfat.rs).
+//! firmware's El Torito driver takes, or a FAT disk of files (vfat.rs). Under Secure Boot only once someone at the
+//! console said yes.
 use crate::devpath::{self, Node};
 use crate::efi::{self, Handles, ok, pages};
-use crate::text::Text;
+use crate::text::{Text, Ucs2};
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use psboot_chain::{Part, Request};
 use uefi_raw::protocol::block::{BlockIoMedia, BlockIoProtocol, Lba};
+use uefi_raw::protocol::console::InputKey;
 use uefi_raw::protocol::device_path::{DevicePathProtocol, DeviceSubType, DeviceType};
 use uefi_raw::table::boot::{BootServices, InterfaceType};
 use uefi_raw::table::runtime::VariableAttributes;
@@ -185,7 +187,17 @@ pub unsafe fn take(st: &SystemTable, bs: &'static BootServices, image: Handle) -
     // Once, whatever comes of it.
     let _ = unsafe { (rt.set_variable)(name.as_ptr(), &PSBOOT, attr, 0, null()) };
     let v = unsafe { core::slice::from_raw_parts(v, len) };
-    let r = match psboot_chain::decode(v) {
+    let r = psboot_chain::decode(v);
+    // Root in the OS can set it: under Secure Boot only someone at the console starts what it names.
+    if let Ok(q) = &r
+        && efi::secure_boot(st)
+        && !efi::setup_mode(st)
+        && !unsafe { allowed(st, bs, q) }
+    {
+        print(st, Text::new().ascii(b"psboot-stub: not started; booting as usual\r\n").get());
+        return None;
+    }
+    let r = match r {
         Ok(Request::Cd { part, size, file, extents }) => unsafe { cd(bs, image, &part, size, file, extents) },
         Ok(Request::Files(files)) => unsafe { crate::vfat::start(bs, image, files) },
         Err(_) => Err(BAD),
@@ -199,9 +211,54 @@ fn say(st: &SystemTable, e: &str, s: Status) {
     if s != Status::SUCCESS {
         t.ascii(b" (status 0x").hex(s.0 as u64, 16).ascii(b")");
     }
-    let t = t.ascii(b"\r\n");
+    print(st, t.ascii(b"\r\n").get());
+}
+
+/// `t`, with its NUL, on the console.
+fn print(st: &SystemTable, t: &[u16]) {
     if !st.stdout.is_null() {
-        let _ = unsafe { ((*st.stdout).output_string)(st.stdout, t.get().as_ptr()) };
+        let _ = unsafe { ((*st.stdout).output_string)(st.stdout, t.as_ptr()) };
+    }
+}
+
+/// Whether the person at the console lets `r` start: Enter or y within 10 s.
+unsafe fn allowed(st: &SystemTable, bs: &BootServices, r: &Request) -> bool {
+    let mut t = Ucs2::<240>::new();
+    t.ascii(b"psboot-stub: start ");
+    describe(r, &mut t);
+    t.ascii(b"?\r\nEnter or y starts it; another key, or none for 10 s, boots as usual.\r\n");
+    print(st, t.get());
+    let input = st.stdin;
+    if input.is_null() {
+        return false;
+    }
+    // Not a key pressed before the question.
+    let _ = unsafe { ((*input).reset)(input, Boolean(0)) };
+    for _ in 0..1000 {
+        let mut k = InputKey::default();
+        if unsafe { ((*input).read_key_stroke)(input, &mut k) } == Status::SUCCESS {
+            return b"\r\nyY".map(u16::from).contains(&k.unicode_char);
+        }
+        let _ = unsafe { (bs.stall)(10_000) };
+    }
+    false
+}
+
+/// What `r` starts, in one line: of printable ASCII only, as root wrote the paths.
+fn describe<const N: usize>(r: &Request, t: &mut Ucs2<N>) {
+    match r {
+        Request::Cd { part, size, file, .. } => {
+            t.ascii(if file.1 > 0 { b"the EFI program" } else { b"the El Torito image" });
+            t.ascii(b" of a CD image of ").num(size.div_ceil(1 << 20), 1).ascii(b" MiB on partition ");
+            t.num(part.n as u64, 1);
+        }
+        Request::Files(files) => {
+            for (i, f) in files.clone().enumerate() {
+                let Ok(f) = f else { break };
+                t.ascii([&b""[..], b" from a disk with ", b", "][i.min(2)])
+                    .extend(f.path.iter().map(|&c| if (0x20..0x7f).contains(&c) { c as u16 } else { b'?' as u16 }));
+            }
+        }
     }
 }
 

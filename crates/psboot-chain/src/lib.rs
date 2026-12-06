@@ -82,7 +82,7 @@ pub enum Source<'a> {
     Wim(Part, Extents<'a>, u64, Runs<'a>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Files<'a> {
     left: u32,
     rest: Cursor<'a>,

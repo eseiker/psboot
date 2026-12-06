@@ -49,7 +49,16 @@ pub unsafe fn device_path<'a>(bs: &BootServices, h: Handle) -> Option<&'a [u8]> 
 }
 
 pub fn secure_boot(st: &SystemTable) -> bool {
-    let name = b"SecureBoot\0".map(u16::from);
+    flag(st, &b"SecureBoot\0".map(u16::from))
+}
+
+#[cfg(feature = "chain")]
+pub fn setup_mode(st: &SystemTable) -> bool {
+    flag(st, &b"SetupMode\0".map(u16::from))
+}
+
+/// Whether the global variable `name` (with its NUL) is the byte 1.
+fn flag(st: &SystemTable, name: &[u16]) -> bool {
     let (mut v, mut n, mut attr) = (0u8, 1, Default::default());
     let rt = unsafe { &*st.runtime_services };
     let s = unsafe { (rt.get_variable)(name.as_ptr(), &VariableVendor::GLOBAL_VARIABLE.0, &mut attr, &mut n, &mut v) };
