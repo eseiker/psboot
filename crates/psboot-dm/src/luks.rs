@@ -7,6 +7,7 @@ use psboot_blk::root::{Disks, Sysfs};
 use psboot_core::cpio::{self, Entry};
 use psboot_json::Json;
 use sha2::Digest;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
 use std::ops::RangeInclusive;
@@ -270,9 +271,8 @@ fn b64(v: Option<&str>) -> io::Result<Vec<u8>> {
 fn unlock2(j: &Json, f: &File, pass: &[u8], sectors: u64, dev: &Path) -> io::Result<Option<dm::Target>> {
     let slots = j.obj("keyslots").ok_or_else(|| bad("keyslots"))?;
     // LUKS2 has 32 at most.
-    for (id, s) in slots.iter().take(32) {
-        // Priority 0: only when asked for by number.
-        if s.str("type") != Some("luks2") || s.num("priority") == Some(0.0) {
+    for (id, s) in order(slots).into_iter().take(32) {
+        if s.str("type") != Some("luks2") {
             continue;
         }
         let Some(digest) = j
@@ -287,6 +287,14 @@ fn unlock2(j: &Json, f: &File, pass: &[u8], sectors: u64, dev: &Path) -> io::Res
         }
     }
     Ok(None)
+}
+
+/// The keyslots as cryptsetup tries them: priority 2 (prefer) before 1 (normal, the default), each by number (in
+/// cryptsetup the header's order, mostly that); 0 (ignore) only when asked for by number, as psboot never is.
+fn order(slots: &BTreeMap<String, Json>) -> Vec<(&String, &Json)> {
+    let mut o: Vec<_> = slots.iter().filter(|(_, s)| s.num("priority") != Some(0.0)).collect();
+    o.sort_by_key(|(id, s)| (s.num("priority") != Some(2.0), id.parse::<u64>().unwrap_or(u64::MAX)));
+    o
 }
 
 /// What the keyslot `s` holds, decrypted with `pass`: the volume key if that is its passphrase.
@@ -431,6 +439,17 @@ pub fn with_keys(initrd: &Path, dev: &Path) -> io::Result<PathBuf> {
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn keyslot_order() {
+        let j = Json::parse(
+            r#"{"10": {}, "2": {"priority": 1}, "1": {"priority": 2}, "0": {"priority": 0}, "3": {"priority": 2}}"#,
+        )
+        .unwrap();
+        let Json::Obj(slots) = j else { panic!() };
+        let ids: Vec<&str> = order(&slots).into_iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["1", "3", "2", "10"]);
+    }
 
     /// Headers made to open with any passphrase, or to ask for more than there is.
     #[test]
