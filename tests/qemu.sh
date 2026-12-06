@@ -3,7 +3,7 @@
 # there. Screenshots and serial logs land in <out>.
 # Usage: tests/qemu.sh <psboot, static> <dir with boot/vmlinuz-* or (usr/)lib/modules/*/vmlinuz, and the modules> <out>
 # More runs, by what is set:
-#   ARCH=aarch64                          default: this machine's; no BIOS, Secure Boot or LUKS runs
+#   ARCH=aarch64                          default: this machine's; no BIOS, Secure Boot, LUKS, Wi-Fi or bootc disk runs
 #   KVM=1                                 /dev/kvm
 #   OVMF=<OVMF_CODE.fd>                   the firmware starts psboot as a UKI from an ESP
 #   OVMF_SB=<OVMF_CODE secboot.fd>        Secure Boot with the test's key: signed and unsigned kernels, UKIs, plugins
@@ -20,6 +20,7 @@
 #   STUB=<psboot-stub.efi>                psboot's UKIs on it, with systemd-stub's addons and profiles
 #   DRIVER=<EFI driver>                   tests/driver's, a drop-in driver the stub starts
 #   GROUP=menu|uefi|misc|pc|bootc         only that group of runs (CI runs them side by side); default: all
+# A run left out for what is not set is named ("skipped: ..."); with CI set that fails at the end.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -41,6 +42,20 @@ group() { [ -z "${GROUP:-}" ] || [ "$GROUP" = "$1" ]; }
 # What psboot and the entries' systems said in a run's log, without the kernel's own lines in the middle of theirs.
 said() { t said "$OUT/$1.log"; }
 told() { said "$1" | grep -a "${@:2}" > /dev/null; } # <name> <grep arguments>: whether they said it
+SKIPPED=()
+skipped() { # <runs> <why>
+    echo "skipped: $1: $2"
+    SKIPPED+=("$1")
+    return 1
+}
+have() { # <runs> <variable>...: whether each is set; the runs are skipped without one
+    local v
+    for v in "${@:2}"; do [ -n "${!v:-}" ] || skipped "$1" "no $v" || return 1; done
+}
+finish() {
+    [ -z "${CI:-}" ] || [ ${#SKIPPED[@]} = 0 ] || { (IFS=';' && echo "CI: runs were skipped: ${SKIPPED[*]}"); exit 1; }
+    exit 0
+}
 VMLINUZ="$(first "$TREE"/boot/vmlinuz-* "$TREE"/usr/lib/modules/*/vmlinuz)"
 KVER="$(basename "$(first "$TREE"/usr/lib/modules/* "$TREE"/lib/modules/*)")"
 # GPT partition types.
@@ -707,7 +722,7 @@ if [ "$ARCH" != aarch64 ] && group menu; then
     told uki-type2 "PSBOOT-QEMU-CRED beside" && told uki-type2 -E "psboot: random seed (made|used and replaced)" ||
         { echo "uki-type2: no credential or random seed"; grep -a "CRED\|seed" "$OUT/uki-type2.log"; exit 1; }
     # Advanced, File systems, the root, /boot, its kernel, its initrd, more kernel arguments.
-    if [ -n "${PSBOOT_FILES:-}" ]; then
+    if have "files, iso, written" PSBOOT_FILES; then
         KEYS=end,left,ret STEPS="psboot: Advanced:ret;psboot: File systems:ret;psboot: kroot: /:ret;psboot: kroot: /boot:right,right,ret;psboot: Initrd for vmlinuz:ret;psboot: Kernel arguments for vmlinuz?:= psboot-test=files,ret" \
             run files "PSBOOT-QEMU-FINAL console=$CON psboot-test=files" "psboot.root=LABEL=kroot"
         # Advanced, ISO images, the image, its entry, its arguments.
@@ -719,7 +734,7 @@ if [ "$ARCH" != aarch64 ] && group menu; then
             run written "PSBOOT-QEMU-FINAL console=$CON psboot-test=written boot=casper" "psboot.root=LABEL=kroot"
     fi
 fi
-if [ -n "${HOSTAP:-}" ] && group misc; then
+if [ "$ARCH" != aarch64 ] && group misc && have "wifi, wifi-menu" HOSTAP; then
     # Wi-Fi: the entries, kernel and initrd from the access point's HTTP server, named by its DHCP's boot file.
     run wifi "PSBOOT-QEMU-FINAL.*psboot-test=wifi-2" "psboot.root=net psboot.entry=wifi-2 psboot-test.wifi"
     said wifi | grep -aE "psboot: (Wi-Fi|network)"
@@ -730,14 +745,14 @@ if [ -n "${HOSTAP:-}" ] && group misc; then
         run wifi-menu "PSBOOT-QEMU-FINAL.*psboot-test=wifi-[12]" "psboot.root=LABEL=kroot psboot-test.wifi=menu"
     said wifi-menu | grep -aE "psboot: (Wi-Fi|network|Passphrase)"
 fi
-if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ] && group uefi; then
+if [ "$ARCH" != aarch64 ] && group uefi && have "uefi, uefi-kms, windows, wim, chain, setup" OVMF; then
     # fb0 and KMS both find virtio-gpu's output unlit after it took over from the firmware's.
     FW=uefi run uefi "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
     addons uefi "psboot-test.addon=signed psboot-test.addon=unsigned"
     # As systemd-boot: the drop-in driver started, the TPM's banks (none here) reported, the first profile.
-    if [ -n "${STUB:-}" ]; then
+    if have "uefi: psboot-stub's addons, variables and plugin" STUB; then
         for v in "PsbootTestDriver=started" "LoaderTpm2ActivePcrBanks=0x00000000" "StubProfile=0"; do
-            [ "$v" = PsbootTestDriver=started ] && [ -z "${DRIVER:-}" ] && continue
+            [ "$v" = PsbootTestDriver=started ] && ! have "uefi: the drop-in driver" DRIVER && continue
             told uefi "PSBOOT-QEMU-VAR $v" || { echo "uefi: no $v"; grep -a "PSBOOT-QEMU-VAR" "$OUT/uefi.log"; exit 1; }
         done
     fi
@@ -750,13 +765,13 @@ if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ] && group uefi; then
     [ -z "${STUB:-}" ] || told uefi-kms "psboot: plugin boot.psb" ||
         { echo "uefi-kms: not the plugin next to psboot.efi"; grep -aE "psboot: (plugin|its directory|no )" "$OUT/uefi-kms.log"; exit 1; }
     # Windows, the menu's first with no entries: BootNext to a Boot#### the plugin makes, then a restart.
-    if [ -n "${PSBOOT_WINDOWS:-}" ]; then
+    if have windows PSBOOT_WINDOWS; then
         win_disk
         WIN="$W/win.img" KEYS=ret FW=uefi run windows "PSBOOT-QEMU-FINAL console=$CON psboot-test=windows" "psboot.root=LABEL=WIN"
         told windows -E "psboot: booting Windows on /dev/vd[a-z]1: Boot[0-9A-F]{4} next" ||
             { echo "windows: not by BootNext"; grep -a "psboot: \(windows\|booting\)" "$OUT/windows.log"; exit 1; }
         # A WIM in the file browser: after a restart psboot-stub serves boot manager, BCD, boot.sdi and WIM on FAT.
-        if [ -n "${PSBOOT_FILES:-}" ] && [ -n "${STUB:-}" ]; then
+        if have wim PSBOOT_FILES STUB; then
             head -c 3170304 /dev/zero > "$W/boot.sdi"
             head -c 1048576 /dev/urandom > "$W/boot.wim"
             mcopy -i "$W/win.img@@1M" "$W/boot.sdi" "$W/boot.wim" ::/
@@ -767,13 +782,13 @@ if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ] && group uefi; then
         fi
     fi
     # An ISO psboot cannot boot: after a restart psboot-stub starts its EFI/BOOT loader from a CD made of the file.
-    if [ -n "${PSBOOT_FILES:-}" ] && [ -n "${STUB:-}" ]; then
+    if have "chain, setup" PSBOOT_FILES STUB; then
         efi_iso_disk
         EXTRA="$W/isodisk.img" KEYS=end,left,ret STEPS="psboot: Advanced:down,ret;psboot: ISO images:down,ret;psboot: win.iso:ret" \
             FW=uefi run chain "PSBOOT-QEMU-FINAL console=$CON psboot-test=chain" "psboot.root=LABEL=kroot"
         told chain "psboot: booting win.iso through the firmware" || { echo "chain: not by psboot"; exit 1; }
         # Install Windows: psboot-stub serves boot.wim with the helper as its winpeshl.exe.
-        if [ -n "${PSBOOT_WINDOWS:-}" ] && [ -n "${PSBOOT_WINPE:-}" ]; then
+        if have setup PSBOOT_WINDOWS PSBOOT_WINPE; then
             setup_iso_disk
             EXTRA="$W/setupdisk.img" KEYS=end,left,ret STEPS="psboot: Advanced:down,ret;psboot: ISO images:down,ret;psboot: setup.iso:ret" \
                 FW=uefi run setup "PSBOOT-QEMU-FINAL console=$CON psboot-test=setup" "psboot.root=LABEL=kroot"
@@ -785,7 +800,9 @@ if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ] && group uefi; then
     grep -aE "^\[ +[0-9.]+\] efi: EFI v" "$OUT/uefi.log" | tail -1
     [ "$(grep -acE "^\[ +[0-9.]+\] efi: EFI v" "$OUT/uefi.log")" -ge 2 ] || { echo "uefi: no EFI after the kexec"; exit 1; }
 fi
-[ -n "${SYSLINUX:-}" ] && group misc && FW=bios run bios "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
+if [ "$ARCH" != aarch64 ] && group misc && have bios SYSLINUX; then
+    FW=bios run bios "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
+fi
 if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
     # Without UEFI, with the uefi plugin: U-Boot gives the entry UEFI, its initrd the unit that keeps the variables.
     printf '%s\n' "dir /usr 755" "dir /usr/lib 755" "dir /usr/lib/psboot 755" \
@@ -793,7 +810,7 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
         "file /usr/lib/psboot/efivars $HERE/../crates/psboot-build/sets/uefi/files/usr/lib/psboot/efivars 644" | t cpio > "$W/uefi.cpio"
     cat "$W/psboot.img" "$W/uefi.cpio" > "$W/psboot-uefi.img"
 fi
-if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ] && group misc; then
+if [ "$ARCH" != aarch64 ] && group misc && have "uboot, wrap, wrap-uki" UBOOT_SHIM; then
     INITRD="$W/psboot-uefi.img" run uboot "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
     told uboot -E "PSBOOT-QEMU-EFIVARS ExecStart=/bin/sh /usr/lib/psboot/efivars setup boot/psboot UUID=[0-9a-f-]{36}" &&
         ! told uboot "PSBOOT-QEMU-FINAL.* init=" || { echo "uboot: no efivars unit in the initrd"; exit 1; }
@@ -819,7 +836,7 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ] && group misc; then
     [ -z "${STUB:-}" ] || told wrap-uki "PSBOOT-QEMU-VAR StubProfile=1" && ! grep -aq "Command line: @1" "$OUT/wrap-uki.log" ||
         { echo "wrap-uki: not its second profile"; grep -a "PSBOOT-QEMU-VAR\|Command line:" "$OUT/wrap-uki.log"; exit 1; }
 fi
-if [ -n "${OVMF:-}" ] && [ -n "${STUB:-}" ] && [ "$ARCH" != aarch64 ] && group uefi; then
+if [ "$ARCH" != aarch64 ] && group uefi && have tpm OVMF STUB; then
     # A TPM: psboot measures the UKI it boots as systemd-stub does, so PCR 11 is what systemd-measure predicts.
     TPM=1 FW=uefi run tpm "PSBOOT-QEMU-FINAL.*psboot-test=uki-type2" "psboot.root=LABEL=KESP psboot.entry=test.efi"
     want=$(pcr11 "$W/type2.efi")
@@ -832,19 +849,19 @@ if [ -n "${OVMF:-}" ] && [ -n "${STUB:-}" ] && [ "$ARCH" != aarch64 ] && group u
         { echo "tpm-counted: not counted, or PCR 11 is not $want"; grep -a "PSBOOT-QEMU-PCR\|count\|measure" "$OUT/tpm-counted.log"; exit 1; }
     mdel -i "$W/esp.img" "::/EFI/Linux/counted+2-1.efi"
 fi
-if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" = aarch64 ] && group misc; then
+if [ "$ARCH" = aarch64 ] && group misc && have uboot-board UBOOT_SHIM; then
     # A board that boots a Linux kernel: the shim's U-Boot boots its initrd, psboot's UKI, and the entry keeps UEFI.
     ukify build --efi-arch $EFI ${STUB:+--stub "$STUB"} --linux "$PE" --initrd "$W/psboot.img" --output "$W/board.efi" > /dev/null
     KERNEL="$UBOOT_SHIM" INITRD="$W/board.efi" run uboot-board "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
     [ "$(grep -acE "efi: EFI v.* by Das U-Boot" "$OUT/uboot-board.log")" -ge 2 ] ||
         { echo "uboot-board: not booted by psboot under U-Boot's UEFI"; exit 1; }
 fi
-if [ -n "${CRYPT:-}" ] && group misc; then
+if [ "$ARCH" != aarch64 ] && group misc && have luks CRYPT; then
     # The root in LUKS: the passphrase typed in the menu goes on to the entry's initrd.
     TYPE="$PASS" run luks "PSBOOT-QEMU-FINAL.*psboot-test=crypt" "psboot.root=LABEL=croot"
     told luks "PSBOOT-QEMU-KEY luks-$uuid.key=$PASS" || { echo "luks: no passphrase in the entry's initrd"; exit 1; }
 fi
-if [ -n "${OVMF_SB:-}" ] && [ -n "${OVMF:-}" ] && group uefi; then
+if [ "$ARCH" != aarch64 ] && group uefi && have "sb-own, sb-unsigned, sb-uki, sb-uki-changed, sb-enroll" OVMF_SB OVMF; then
     # Locked down: kexec takes a kernel signed with a key in db and refuses an unsigned one.
     SB=1 FW=uefi run sb-own "PSBOOT-QEMU-FINAL.*psboot-test=own" "psboot.root=LABEL=kroot psboot.entry=old-own"
     addons sb-own psboot-test.addon=signed
@@ -860,8 +877,11 @@ if [ -n "${OVMF_SB:-}" ] && [ -n "${OVMF:-}" ] && group uefi; then
     SB=1 FW=uefi run sb-uki-changed "Secure Boot refused [^ ]*bad.efi: it is not what was signed" \
         "psboot.root=LABEL=KESP psboot.entry=uki-bad loglevel=1"
     # Through shim, psboot boots the distribution's kernel, whose CA shim hands on.
-    [ -z "${SHIM:-}" ] || { SB=shim FW=uefi run sb-shim "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot" &&
-        addons sb-shim psboot-test.addon=signed && signed sb-shim; }
+    if have sb-shim SHIM; then
+        SB=shim FW=uefi run sb-shim "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
+        addons sb-shim psboot-test.addon=signed
+        signed sb-shim
+    fi
     # In setup mode the keys in loader/keys/auto are enrolled (by efitools: OVMF refuses a PK sbvarsign signed).
     cert-to-efi-sig-list -g $KEY_OWNER "$W/db.crt" "$W/db.esl"
     mmd -i "$W/esp.img" ::/loader/keys ::/loader/keys/auto
@@ -871,12 +891,12 @@ if [ -n "${OVMF_SB:-}" ] && [ -n "${OVMF:-}" ] && group uefi; then
     done
     SB=setup FW=uefi run sb-enroll "psboot: Secure Boot keys of auto enrolled; restarting" "psboot.root=LABEL=KESP psboot.entry=test.efi"
 fi
-if [ -n "${PSBOOT_OUT:-}" ] && group pc; then
+if group pc && have "pc, bios-pc, board, board-locked, net, net-menu, pxe, https, bootc" PSBOOT_OUT; then
     MINIMAL=psboot-$ARCH-minimal
     [ -e "$PSBOOT_OUT/$MINIMAL.initrd" ] || MINIMAL=psboot-$ARCH
     pc_disk
-    [ -z "${OVMF:-}" ] || FW=pc run pc "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
-    if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
+    ! have pc OVMF || FW=pc run pc "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
+    if [ "$ARCH" != aarch64 ] && have bios-pc UBOOT_SHIM; then
         # A BIOS PC: the MBR starts the shim, whose U-Boot boots the ESP's psboot.efi, which keeps its UEFI.
         FW=bios-pc run bios-pc "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" "psboot.entry=pc-1"
         grep -aq "Booting /\\\\EFI\\\\BOOT\\\\$BOOTEFI" "$OUT/bios-pc.log" &&
@@ -939,7 +959,7 @@ if [ -n "${PSBOOT_OUT:-}" ] && group pc; then
     told pxe "psboot: network: entries from tftp://10.0.2.2/pxe/pxelinux.cfg/default" ||
         { echo "pxe: no entries by PXE"; grep -a "psboot: \(plugin\|network\)" "$OUT/pxe.log"; exit 1; }
     # The same over HTTPS, by the plugin.
-    if [ -e "$W/https.crt" ]; then
+    if [ -e "$W/https.crt" ] || skipped https "no psboot-$ARCH-https.psb in PSBOOT_OUT"; then
         (cd "$W/http" && exec timeout 600 openssl s_server -quiet -WWW -accept 8443 -cert "$W/https.crt" -key "$W/https.key") &
         BG+=("$!")
         NET=https://10.0.2.2:8443/entries.txt FW=board run https "PSBOOT-QEMU-FINAL.*psboot-test=net-1" \
@@ -949,7 +969,7 @@ if [ -n "${PSBOOT_OUT:-}" ] && group pc; then
             { echo "https: no entries"; grep -a "psboot: \(plugin\|network\|https\)" "$OUT/https.log"; exit 1; }
     fi
     # A bootc image from a registry, run in memory: Advanced, Container image, its name, its kernel arguments.
-    if [ -e "$PSBOOT_OUT/psboot-$ARCH-bootc.psb" ]; then
+    if [ -e "$PSBOOT_OUT/psboot-$ARCH-bootc.psb" ] || skipped bootc "no psboot-$ARCH-bootc.psb in PSBOOT_OUT"; then
         # Advanced, Network (no entries), Container image, then a user with a password and SELinux permissive.
         registry "$W/registry"
         "$BUSYBOX" httpd -f -p 127.0.0.1:8089 -h "$W/registry" &
@@ -965,7 +985,7 @@ if [ -n "${PSBOOT_OUT:-}" ] && group pc; then
         kill $!
     fi
 fi
-[ -n "${BOOTC_DISK:-}" ] && group bootc || exit 0
+[ "$ARCH" != aarch64 ] && group bootc && have "bootc, uefi-bootc, uboot-bootc" BOOTC_DISK || finish
 # Arguments psboot does not know go on to the entry; with no root= in it, psboot adds the one gpt-auto would find.
 bootc() { # <name> [<kernel arguments>]
     run "$1" "Welcome to .*Fedora" "psboot.root=LABEL=EFI-SYSTEM ${2:-systemd.unit=poweroff.target}"
@@ -977,8 +997,8 @@ bootc() { # <name> [<kernel arguments>]
     grep -aq "Finished bootc-root-setup" <<<"$log" || { echo "$1: bootc-root-setup did not finish"; return 1; }
 }
 bootc bootc
-[ -z "${OVMF:-}" ] || FW=uefi bootc uefi-bootc
-if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
+! have uefi-bootc OVMF || FW=uefi bootc uefi-bootc
+if have uboot-bootc UBOOT_SHIM; then
     # Through U-Boot's UEFI: at shutdown the system saves U-Boot's variables in psboot/ on its ESP.
     cp --sparse=always "$BOOTC_DISK" "$W/bootc.img"
     BOOTC_DISK="$W/bootc.img" SNAPSHOT=off INITRD="$W/psboot-uefi.img" bootc uboot-bootc psboot-test.poweroff
@@ -995,3 +1015,4 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
         { echo "uboot-bootc: LoaderDevicePartUUID is not $uuid"; grep -a LoaderDevicePartUUID "$OUT/uboot-bootc.log"; exit 1; }
     rm -f "$W/bootc.img" "$W/vars"
 fi
+finish
