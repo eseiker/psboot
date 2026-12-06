@@ -744,6 +744,10 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
                 None => bls::boot_files(conf, e).map(|(k, i)| (k, i, bls::options(e))),
             }
             .unwrap_or_else(|e| fail(e));
+            let (initrd, own) = match bls::uki_file(e) {
+                Some(u) => stub_extras(&u, initrd, own),
+                None => (initrd, own),
+            };
             let (options, extra) = arguments(&o, &args, &dev, own);
             (kernel, initrd, options, extra)
         }
@@ -751,6 +755,29 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     let spec = roots.iter().find(|r| r.dev == dev).map_or_else(|| dev.display().to_string(), |r| r.spec.clone());
     let (id, title) = (bls::entry_id(conf, e), bls::title(conf, e));
     launch(Boot { spec, id, title, dev, kernel, initrd, options, extra, file: conf.clone() })
+}
+
+/// What systemd-stub adds to the UKI `uki` ([`psboot_core::extras`]): the initrd with the credentials and
+/// extensions beside it, and the command line with the SMBIOS one at its end.
+fn stub_extras(uki: &Path, initrd: PathBuf, mut options: Vec<String>) -> (PathBuf, Vec<String>) {
+    use psboot_core::extras;
+    options.extend(extras::smbios_cmdline().iter().flat_map(|x| x.split_whitespace().map(String::from)));
+    let more = extras::initrd(uki);
+    if more.is_empty() {
+        return (initrd, options);
+    }
+    let pad = fs::metadata(&initrd).map_or(0, |m| m.len().next_multiple_of(4) - m.len()) as usize;
+    let out = PathBuf::from("/tmp/psboot/initrd-extras");
+    match psboot_core::cpio::append_to(&initrd, &[vec![0; pad], more].concat(), &out) {
+        Ok(()) => {
+            log!("with the credentials and extensions beside {}", uki.display());
+            (out, options)
+        }
+        Err(e) => {
+            log!("cannot add what is beside {} ({e}); booting without it", uki.display());
+            (initrd, options)
+        }
+    }
 }
 
 /// A UKI as the firmware starts one under Secure Boot: its kernel and initrd when a Secure Boot key signed it,

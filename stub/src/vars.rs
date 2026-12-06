@@ -145,8 +145,16 @@ const LOADER_FEATURES: u64 = 1 << 0 // LoaderConfigTimeout
     | 1 << 16; // uki
 
 /// systemd-stub's (efivars.h) that this stub has: LoaderDevicePartUUID, .cmdline and .dtb addons, and
-/// StubDevicePartUUID with StubImageIdentifier.
-const STUB_FEATURES: u64 = 1 << 0 | 1 << 5 | 1 << 7 | 1 << 10;
+/// StubDevicePartUUID with StubImageIdentifier; and that psboot has for the UKIs it boots (crates/psboot-core/
+/// src/extras.rs): credentials, system and configuration extensions beside them, the SMBIOS command line.
+const STUB_FEATURES: u64 = 1 << 0 // LoaderDevicePartUUID
+    | 1 << 1 // credentials
+    | 1 << 2 // sysexts
+    | 1 << 5 // .cmdline addons
+    | 1 << 6 // SMBIOS command line
+    | 1 << 7 // .dtb addons
+    | 1 << 8 // confexts
+    | 1 << 10; // StubDevicePartUUID
 
 pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtocol) {
     unsafe {
