@@ -38,21 +38,8 @@ fn hex(bytes: &[u8], dashes: &[usize]) -> [u16; 37] {
 /// number.
 unsafe fn partition(bs: &BootServices, li: &LoadedImageProtocol) -> Option<([u16; 37], bool)> {
     unsafe {
-        let mut dp: *mut c_void = null_mut();
-        if li.device_handle.is_null()
-            || (bs.handle_protocol)(li.device_handle, &DevicePathProtocol::GUID, &mut dp) != Status::SUCCESS
-        {
-            return None;
-        }
-        let mut dp = dp as *const u8;
         // The hard drive node (media, 1): the partition's number at 4, its signature at 24, that one's kind at 41.
-        while !(*dp == 4 && *dp.add(1) == 1 && rd::<u16>(dp.add(2)) >= 42) {
-            let len = rd::<u16>(dp.add(2)) as usize;
-            if *dp == 0x7f || len < 4 {
-                return None;
-            }
-            dp = dp.add(len);
-        }
+        let dp = node(bs, li, 4, 1, 42)?;
         let (n, g): (u32, [u8; 16]) = (rd(dp.add(4)), rd(dp.add(24)));
         match *dp.add(41) {
             2 => Some((
@@ -62,6 +49,44 @@ unsafe fn partition(bs: &BootServices, li: &LoadedImageProtocol) -> Option<([u16
             1 if g[..4] != [0; 4] && n < 256 => Some((hex(&[g[3], g[2], g[1], g[0], n as u8], &[4]), true)),
             _ => None,
         }
+    }
+}
+
+/// The first node of `kind` and `sub`, `min` bytes long at least, on the path of the device the image came from.
+unsafe fn node(bs: &BootServices, li: &LoadedImageProtocol, kind: u8, sub: u8, min: u16) -> Option<*const u8> {
+    unsafe {
+        let mut dp: *mut c_void = null_mut();
+        if li.device_handle.is_null()
+            || (bs.handle_protocol)(li.device_handle, &DevicePathProtocol::GUID, &mut dp) != Status::SUCCESS
+        {
+            return None;
+        }
+        let mut dp = dp as *const u8;
+        while !(*dp == kind && *dp.add(1) == sub && rd::<u16>(dp.add(2)) >= min) {
+            let len = rd::<u16>(dp.add(2)) as usize;
+            if *dp == 0x7f || len < 4 {
+                return None;
+            }
+            dp = dp.add(len);
+        }
+        Some(dp)
+    }
+}
+
+/// The URL it was loaded from over HTTP: the URI node (messaging, 24), as UCS-2 with its NUL in `out`. None
+/// when there is none, or it does not fit.
+unsafe fn url<'a>(bs: &BootServices, li: &LoadedImageProtocol, out: &'a mut [u16; 1024]) -> Option<&'a [u16]> {
+    unsafe {
+        let dp = node(bs, li, 3, 24, 5)?;
+        let len = rd::<u16>(dp.add(2)) as usize - 4;
+        if len >= out.len() {
+            return None;
+        }
+        for (i, o) in out.iter_mut().take(len).enumerate() {
+            *o = *dp.add(4 + i) as u16;
+        }
+        out[len] = 0;
+        Some(&out[..=len])
     }
 }
 
@@ -144,6 +169,7 @@ const LOADER_FEATURES: u64 = 1 << 0 // LoaderConfigTimeout
     | 1 << 9 // @saved
     | 1 << 13 // menu-disabled
     | 1 << 14 // multi-profile UKIs
+    | 1 << 15 // LoaderDeviceURL
     | 1 << 16; // uki
 
 /// systemd-stub's (efivars.h) that this stub has: LoaderDevicePartUUID, .cmdline and .dtb addons, and
@@ -157,15 +183,25 @@ const STUB_FEATURES: u64 = 1 << 0 // LoaderDevicePartUUID
     | 1 << 6 // SMBIOS command line
     | 1 << 7 // .dtb addons
     | 1 << 8 // confexts
-    | 1 << 10; // StubDevicePartUUID
+    | 1 << 10 // StubDevicePartUUID
+    | 1 << 11; // StubDeviceURL
 
 pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtocol) {
     unsafe {
         let rt = &*st.runtime_services;
         // bootc's composefs backend reads which boot loader it has here: psboot boots
         // what systemd-boot would, and without this bootc takes it for GRUB.
-        if set(rt, &b"LoaderInfo\0".map(u16::from), &b"psboot (systemd-boot compatible)\0".map(u16::from), false) {
+        let loader =
+            set(rt, &b"LoaderInfo\0".map(u16::from), &b"psboot (systemd-boot compatible)\0".map(u16::from), false);
+        if loader {
             set(rt, &b"LoaderFeatures\0".map(u16::from), &[LOADER_FEATURES], true);
+        }
+        let mut buf = [0; 1024];
+        if let Some(u) = url(bs, li, &mut buf) {
+            set(rt, &b"StubDeviceURL\0".map(u16::from), u, true);
+            if loader {
+                set(rt, &b"LoaderDeviceURL\0".map(u16::from), u, true);
+            }
         }
         let stub = *Text::new().ascii(b"psboot-stub ").ascii(env!("CARGO_PKG_VERSION").as_bytes());
         set(rt, &b"StubInfo\0".map(u16::from), stub.get(), true);
