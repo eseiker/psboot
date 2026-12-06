@@ -315,6 +315,24 @@ diff --git a/lib/efi_loader/efi_gop.c b/lib/efi_loader/efi_gop.c
  	gopobj->mode.fb_size = fb_size;
  
  	gopobj->info.version = 0;
+diff --git a/lib/efi_loader/efi_memory.c b/lib/efi_loader/efi_memory.c
+index c3da7c20..7263410d 100644
+--- a/lib/efi_loader/efi_memory.c
++++ b/lib/efi_loader/efi_memory.c
+@@ -290,6 +290,13 @@ efi_status_t efi_update_memory_map(u64 start, u64 pages, int memory_type,
+ 	case EFI_MMAP_IO:
+ 		newlist->desc.attribute = EFI_MEMORY_RUNTIME;
+ 		break;
++	case EFI_ACPI_RECLAIM_MEMORY:
++		/*
++		 * Runtime too, so it stays in the memory map Linux hands on
++		 * across kexec: the BGRT's logo is there.
++		 */
++		newlist->desc.attribute = EFI_MEMORY_WB | EFI_MEMORY_RUNTIME;
++		break;
+ 	default:
+ 		newlist->desc.attribute = EFI_MEMORY_WB;
+ 		break;
 diff --git a/include/configs/psboot-arm64.h b/include/configs/psboot-arm64.h
 new file mode 100644
 index 00000000..aa4b5b42
