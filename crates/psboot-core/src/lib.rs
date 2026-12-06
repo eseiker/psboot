@@ -31,6 +31,9 @@ pub const MNT_C: &CStr = c"/mnt";
 /// [`MNT_C`] as text.
 pub const MNT: &str = text(MNT_C);
 
+/// Where psboot writes the files it boots (a kernel split out of a UKI, joined initrds).
+pub const SCRATCH: &str = "/tmp/psboot";
+
 /// Where efivarfs is.
 pub(crate) const EFIVARS: &CStr = c"/sys/firmware/efi/efivars";
 

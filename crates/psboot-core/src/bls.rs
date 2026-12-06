@@ -3,7 +3,7 @@
 use crate::{MNT, log, uki};
 use std::cmp::Ordering;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -360,18 +360,42 @@ pub fn found_in(root: &Path) -> bool {
         || ["boot/EFI/Linux", "EFI/Linux"].into_iter().any(ukis)
 }
 
-/// The kernel and initrd to kexec: the entry's on `root`, or split out of its UKI.
+/// The kernel and initrd to kexec: the entry's on `root`, its initrds joined in order, or split out of its UKI.
 pub fn boot_files_in(root: &Path, conf: &Path, e: &Entry) -> Result<(PathBuf, PathBuf), String> {
     let missing = |what: &str| format!("{what} of {} not found", conf.display());
+    let scratch = Path::new(crate::SCRATCH);
     if !e.linux.is_empty() {
         let kernel = resolve_in(root, &e.linux).ok_or_else(|| missing("kernel"))?;
-        let initrd = e.initrd.first().and_then(|i| resolve_in(root, i)).ok_or_else(|| missing("initrd"))?;
+        let initrds: Vec<PathBuf> = e
+            .initrd
+            .iter()
+            .map(|i| resolve_in(root, i).ok_or_else(|| missing(&format!("initrd {i}"))))
+            .collect::<Result<_, _>>()?;
+        let initrd = match &initrds[..] {
+            [one] => one.clone(),
+            all => joined(all, &scratch.join("initrds")).map_err(|err| format!("{}: {err}", conf.display()))?,
+        };
         return Ok((kernel, initrd));
     }
     let efi = e.fetched.clone().or_else(|| resolve_in(root, e.efi.as_ref()?)).ok_or_else(|| missing("UKI"))?;
     crate::open_file(&efi, 0)
-        .and_then(|mut f| uki::split_at(&mut f, Path::new("/tmp/psboot"), e.profile))
+        .and_then(|mut f| uki::split_at(&mut f, scratch, e.profile))
         .map_err(|err| format!("{}: {err}", efi.display()))
+}
+
+/// `files` one after the other in `to`, each padded to 4 bytes, as the kernel reads concatenated cpio archives;
+/// none is an empty archive, which kexec_file_load takes for no initrd.
+fn joined(files: &[PathBuf], to: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(to.parent().unwrap_or(to))?;
+    let mut out = fs::File::create(to)?;
+    if files.is_empty() {
+        out.write_all(crate::cpio::EMPTY)?;
+    }
+    for f in files {
+        let n = io::copy(&mut crate::open_file(f, 0)?, &mut out)?;
+        out.write_all(&[0; 3][..(n.next_multiple_of(4) - n) as usize])?;
+    }
+    Ok(to.to_path_buf())
 }
 
 /// [`boot_files_in`] the root on /mnt.
@@ -387,7 +411,7 @@ pub fn entry_files(e: &Entry) -> Vec<String> {
     if e.linux.is_empty() {
         return e.efi.iter().cloned().collect();
     }
-    [&e.linux].into_iter().chain(e.initrd.first()).chain(e.devicetree.as_ref()).cloned().collect()
+    [&e.linux].into_iter().chain(&e.initrd).chain(e.devicetree.as_ref()).cloned().collect()
 }
 
 /// The entry's UKI, when that is what it boots.
@@ -699,6 +723,7 @@ mod tests {
                 ("loader/entries/esp.conf", "linux /vmlinuz-6.2\n"),
                 ("boot/vmlinuz-6.2", "kernel"),
                 ("boot/initrd-6.2", "initrd"),
+                ("boot/ucode", "UC"),
                 ("vmlinuz-6.10", "kernel"),
             ],
         );
@@ -715,7 +740,14 @@ mod tests {
         // /boot is a directory of the root, or the root itself.
         assert_eq!(boot_files_in(&d, a, ea), Ok((d.join("boot/vmlinuz-6.2"), d.join("boot/initrd-6.2"))));
         assert_eq!(resolve_in(&d, "/vmlinuz-6.10"), Some(d.join("vmlinuz-6.10")));
-        assert_eq!(boot_files_in(&d, b, eb), Err(format!("initrd of {} not found", b.display())));
+        // Every initrd, in order, each padded to 4 bytes; none is an empty one.
+        let two = Entry { initrd: vec!["/initrd-6.2".into(), "/ucode".into()], ..ea.clone() };
+        let (_, joined) = boot_files_in(&d, a, &two).unwrap();
+        assert_eq!(fs::read(joined).unwrap(), b"initrd\0\0UC\0\0");
+        let (k, none) = boot_files_in(&d, b, eb).unwrap();
+        assert_eq!((k, fs::read(none).unwrap()), (d.join("vmlinuz-6.10"), crate::cpio::EMPTY.to_vec()));
+        let gone = Entry { initrd: vec!["/initrd-6.2".into(), "/gone".into()], ..two };
+        assert_eq!(boot_files_in(&d, a, &gone), Err(format!("initrd /gone of {} not found", a.display())));
         assert_eq!(boot_files_in(&d, c, ec), Err(format!("kernel of {} not found", c.display())));
         // A number from 1, an id, and the first for an id that is not there.
         let pick = |want| pick_in(&d, &list, want).map(|(p, _)| p);
