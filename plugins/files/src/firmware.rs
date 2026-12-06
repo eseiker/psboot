@@ -3,7 +3,7 @@
 //! psboot cannot boot itself; real UEFI only.
 use super::*;
 use psboot_efiboot::{self as efi, Chain, VARS, Vars};
-use rustix::ioctl::{Updater, ioctl};
+use rustix::ioctl::{Getter, Updater, ioctl};
 
 #[cfg(target_arch = "x86_64")]
 const LOADER: [&str; 3] = ["efi", "boot", "bootx64.efi"];
@@ -29,9 +29,11 @@ pub fn boot(d: &Disk, iso: &str, mnt: &str) -> String {
         let (part, _) = efi::partition(&d.dev).ok_or("not on a partition")?;
         let extents = extents(iso)?;
         let file = block(&loader(mnt).ok_or("no EFI boot loader")?)?;
+        check(&d.dev, iso, &extents, file.0)?;
         Chain { part: &part, size: size_of(iso), file, extents: &extents }.set(&Vars(VARS))
     };
     if let Err(e) = set() {
+        host::log(&format!("cannot start {} through the firmware: {e}", name(iso)));
         return e;
     }
     host::log(&format!("booting {} through the firmware, after a restart", name(iso)));
@@ -94,24 +96,58 @@ fn push(out: &mut Vec<(u64, u64)>, at: u64, len: u64) {
     }
 }
 
-/// [`extents`] by FIBMAP, one block of `size` at a time, where there is no FIEMAP (exFAT).
-fn bmap(fd: &rustix::fd::OwnedFd, len: u64, size: u64) -> Result<Vec<(u64, u64)>, String> {
+/// Whether the boot loader starts at `file` in `iso`, and there on `dev` through `extents`.
+fn check(dev: &str, iso: &str, extents: &[(u64, u64)], file: u64) -> Result<(), String> {
+    let mz = |p: &str, at: u64| {
+        let fd = fs::open(p, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).ok()?;
+        let mut b = [0; 2];
+        (rustix::io::pread(&fd, &mut b, at).ok()? == 2 && b == *b"MZ").then_some(())
+    };
+    mz(iso, file).ok_or(format!("{}: no EFI program at {file}", name(iso)))?;
+    let mut at = file;
+    let &(on, _) = extents
+        .iter()
+        .find(|&&(_, len)| {
+            at < len || {
+                at -= len;
+                false
+            }
+        })
+        .ok_or("past the image's end")?;
+    mz(dev, on + at).ok_or(format!("{dev}: the image is not where its file system says ({})", on + at))
+}
+
+/// [`extents`] by FIBMAP where there is no FIEMAP (FAT, exFAT), a cluster (statfs' block size) at a time.
+fn bmap(fd: &rustix::fd::OwnedFd, len: u64, cluster: u64) -> Result<Vec<(u64, u64)>, String> {
+    let size = block_size(fd)?;
+    let step = if cluster > size && cluster.is_multiple_of(size) { cluster } else { size };
     let mut out = vec![];
-    for i in 0..len.div_ceil(size) {
-        let mut b = i as i32;
+    for i in 0..len.div_ceil(step) {
+        let mut b = (i * step / size) as i32;
         unsafe { ioctl(fd, Updater::<1, i32>::new(&mut b)) }.map_err(|e| format!("FIBMAP: {e}"))?;
         if b <= 0 {
             return Err("a block not on the disk".into());
         }
-        push(&mut out, b as u64 * size, size.min(len - i * size));
+        push(&mut out, b as u64 * size, step.min(len - i * step));
+        if out.len() > 2000 {
+            return Err("in too many pieces".into());
+        }
     }
     Ok(out)
+}
+
+/// The unit of FIBMAP's block numbers (FIGETBSZ): FAT's sector, not the cluster size statfs gives.
+fn block_size(fd: &rustix::fd::OwnedFd) -> Result<u64, String> {
+    match unsafe { ioctl(fd, Getter::<2, i32>::new()) } {
+        Ok(n) if n > 0 => Ok(n as u64),
+        _ => Err("FIGETBSZ failed".into()),
+    }
 }
 
 /// Where a file of the image (ISO 9660: in one piece) is in it: offset and length.
 fn block(p: &str) -> Result<(u64, u64), String> {
     let fd = fs::open(p, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).map_err(|e| format!("{p}: {e}"))?;
-    let size = fs::fstatfs(&fd).map_err(|e| e.to_string())?.f_bsize as u64;
+    let size = block_size(&fd)?;
     let mut b = 0i32;
     unsafe { ioctl(&fd, Updater::<1, i32>::new(&mut b)) }.map_err(|e| format!("FIBMAP: {e}"))?;
     Ok((b as u64 * size, size_of(p)))
