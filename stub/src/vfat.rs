@@ -3,6 +3,7 @@
 //! come from PsbootChain (runs of zeros expanded) or from its extents on a partition.
 use crate::chain::{self, Extents, Fail, num, word};
 use crate::pages;
+use crate::wim::Wim;
 use core::ffi::c_void;
 use core::ptr::null;
 use uefi_raw::Status;
@@ -25,6 +26,7 @@ enum Src {
     Dir,
     Mem(*const u8),
     On(Extents),
+    Wim(Wim),
 }
 
 #[derive(Clone, Copy)]
@@ -87,6 +89,19 @@ pub unsafe fn start(bs: &'static BootServices, image: uefi_raw::Handle, v: &'sta
                 at += 37 + 16 * n;
                 Src::On(Extents { parent, list, n })
             }
+            Some(2) => {
+                let parent = unsafe { chain::partition_of(bs, v.get(at + 9..at + 33).ok_or(bad)?) }?;
+                let n = word(v, at + 33).ok_or(bad)? as usize;
+                let list = v.get(at + 37..at + 37 + 16 * n).ok_or(bad)?.as_ptr();
+                at += 37 + 16 * n;
+                let len = num(v, at).ok_or(bad)?;
+                let k = word(v, at + 8).ok_or(bad)? as usize;
+                let runs = v.get(at + 12..at + 12 + k).ok_or(bad)?;
+                at += 12 + k;
+                let program = unsafe { expand(bs, runs, len) }?;
+                let program = unsafe { core::slice::from_raw_parts(program, len as usize) };
+                Src::Wim(unsafe { Wim::new(bs, Extents { parent, list, n }, size, program) }?)
+            }
             _ => return Err(bad),
         };
         let mut dir = 0;
@@ -101,6 +116,7 @@ pub unsafe fn start(bs: &'static BootServices, image: uefi_raw::Handle, v: &'sta
                 Some(i) if !last => i,
                 _ if f.n == MAX => return Err(("too many files", Status::SUCCESS)),
                 _ => {
+                    let size = if let Src::Wim(w) = src { w.size() } else { size };
                     let (size, src) = if last { (size, src) } else { (0, Src::Dir) };
                     f.nodes[f.n] = Node { parent: dir, name, size, first: 0, clusters: 0, src };
                     f.n += 1;
@@ -158,6 +174,7 @@ impl Fat {
         let n = &self.nodes[i];
         match n.src {
             Src::On(e) => unsafe { e.read(&*self.bs, at, buf) },
+            Src::Wim(w) => unsafe { w.read(&*self.bs, at, buf) },
             Src::Mem(p) => {
                 buf.fill(0);
                 let len = (n.size.saturating_sub(at) as usize).min(buf.len());

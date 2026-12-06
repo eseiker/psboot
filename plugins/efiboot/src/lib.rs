@@ -288,6 +288,8 @@ impl Chain<'_> {
 pub enum Source<'a> {
     Bytes(&'a [u8]),
     On(&'a Part, &'a [(u64, u64)]),
+    /// A WIM on a partition whose boot image's winpeshl.exe psboot-stub swaps for a program (psboot-stub's wim.rs).
+    Wim(&'a Part, &'a [(u64, u64)], &'a [u8]),
 }
 
 /// A read-only FAT disk psboot-stub makes of files after a restart, through the boot option psboot was started by;
@@ -310,14 +312,20 @@ impl Files<'_> {
                     b.extend((z.len() as u32).to_le_bytes());
                     b.extend(z);
                 }
-                Source::On(part, extents) => {
+                Source::On(part, extents) | Source::Wim(part, extents, _) => {
                     b.extend(extents.iter().map(|e| e.1).sum::<u64>().to_le_bytes());
-                    b.push(1);
+                    b.push(if let Source::Wim(..) = from { 2 } else { 1 });
                     b.extend(part.id());
                     b.extend((extents.len() as u32).to_le_bytes());
                     for (at, len) in *extents {
                         b.extend(at.to_le_bytes());
                         b.extend(len.to_le_bytes());
+                    }
+                    if let Source::Wim(.., program) = from {
+                        let z = zeros(program);
+                        b.extend((program.len() as u64).to_le_bytes());
+                        b.extend((z.len() as u32).to_le_bytes());
+                        b.extend(z);
                     }
                 }
             }

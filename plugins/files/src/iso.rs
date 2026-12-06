@@ -97,7 +97,8 @@ pub fn boot(d: &Disk, top: &str, iso: &str) -> Option<String> {
     };
     let list = entries(&mnt, &rel, &d.uuid);
     let fw = !rel.is_empty() && firmware::can(&mnt);
-    if list.is_empty() && !fw {
+    let setup = !rel.is_empty() && firmware::windows_setup(&mnt);
+    if list.is_empty() && !fw && !setup {
         folder(title, d, &mnt, &mnt);
         return None;
     }
@@ -113,26 +114,27 @@ pub fn boot(d: &Disk, top: &str, iso: &str) -> Option<String> {
                 ..Default::default()
             })
             .collect();
-        if fw {
-            let sub = "Its own boot loader, after a restart".into();
-            items.push(Item {
-                title: "Start with the firmware".into(),
-                sub,
-                icon: "disk".into(),
-                ..Default::default()
-            });
-        }
-        if list.is_empty() {
-            items.push(Item { title: "Browse files".into(), icon: "folder".into(), ..Default::default() });
+        let extras = [
+            (setup, "Install Windows", "Windows Setup, after a restart", "windows"),
+            (fw, "Start with the firmware", "Its own boot loader, after a restart", "disk"),
+            (list.is_empty(), "Browse files", "", "folder"),
+        ];
+        let extras: Vec<_> = extras.into_iter().filter(|e| e.0).collect();
+        for &(_, title, sub, icon) in &extras {
+            items.push(Item { title: title.into(), sub: sub.into(), icon: icon.into(), ..Default::default() });
         }
         let n = host::choose(title, items, last)?;
         last = n;
         if n >= list.len() {
-            if fw && n == list.len() {
-                return Some(firmware::boot(d, iso, &mnt));
-            }
-            folder(title, d, &mnt, &mnt);
-            return None;
+            return match extras[n - list.len()].1 {
+                "Install Windows" if host::open(iso) => None,
+                "Install Windows" => Some("installing Windows needs psboot's windows plugin".into()),
+                "Start with the firmware" => Some(firmware::boot(d, iso, &mnt)),
+                _ => {
+                    folder(title, d, &mnt, &mnt);
+                    None
+                }
+            };
         }
         let e = &list[n];
         let missing = core::iter::once(&e.kernel).chain(&e.initrd).find(|f| !is_file(&file(f)));

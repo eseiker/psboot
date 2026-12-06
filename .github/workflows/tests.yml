@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@v5
       - name: The crates, on files, loop devices and dm
         run: |
-          sh .github/apt.sh install e2fsprogs fdisk dosfstools cryptsetup-bin lvm2 exfatprogs ntfs-3g xorriso squashfs-tools
+          sh .github/apt.sh install e2fsprogs fdisk dosfstools cryptsetup-bin lvm2 exfatprogs ntfs-3g xorriso squashfs-tools wimtools
           cargo test --workspace --locked -- --include-ignored
           cargo test --locked --manifest-path plugins/Cargo.toml
           # Each built-in plugin builds without the others.
@@ -54,7 +54,7 @@ jobs:
           sh .github/apt.sh install qemu-system-x86 busybox-static e2fsprogs btrfs-progs zstd kmod xorriso \
             cpio systemd-ukify systemd-boot-efi dosfstools mtools ovmf syslinux syslinux-common \
             cryptsetup-bin lvm2 sbsigntool python3-virt-firmware shim-signed libnl-3-dev libnl-genl-3-dev libssl-dev libzstd-dev zlib1g-dev \
-            pkg-config bison flex bc libelf-dev libgnutls28-dev uuid-dev
+            pkg-config bison flex bc libelf-dev libgnutls28-dev uuid-dev wimtools
           image="$(apt-cache depends linux-image-generic | awk '/Depends: linux-image-[0-9]/ {print $2}')"
           mkdir -p work/debs work/kernel && cd work/debs
           sh ../../.github/apt.sh download "$image" "${image/image/modules}"
@@ -83,7 +83,9 @@ jobs:
           rustup target add x86_64-unknown-none x86_64-unknown-uefi
           sh uefi/build.sh work/uboot-shim
           cargo build -q --locked --release --manifest-path stub/Cargo.toml --target x86_64-unknown-uefi
-          export PSBOOT_FILES=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_files.so PSBOOT_BOOTC=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_bootc.so PSBOOT_LIVE=target/x86_64-unknown-linux-gnu/release/psboot-live PSBOOT_HTTPS=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_https.so PSBOOT_WINDOWS=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_windows.so WPA_SUPPLICANT=work/hostap/wpa_supplicant UBOOT_SHIM=work/uboot-shim STUB=stub/target/x86_64-unknown-uefi/release/psboot-stub.efi
+          rustup target add x86_64-pc-windows-msvc
+          cargo build -q --locked --release --manifest-path winpe/Cargo.toml --target x86_64-pc-windows-msvc
+          export PSBOOT_FILES=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_files.so PSBOOT_BOOTC=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_bootc.so PSBOOT_LIVE=target/x86_64-unknown-linux-gnu/release/psboot-live PSBOOT_HTTPS=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_https.so PSBOOT_WINDOWS=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_windows.so PSBOOT_WINPE=winpe/target/x86_64-pc-windows-msvc/release/psboot-winpe.exe WPA_SUPPLICANT=work/hostap/wpa_supplicant UBOOT_SHIM=work/uboot-shim STUB=stub/target/x86_64-unknown-uefi/release/psboot-stub.efi
           # Minimal (the base, and every feature as a plugin), then the default (bt, net, pad and wifi in it).
           NAME=psboot-x86_64-minimal cargo run -q --locked -p psboot-build -- target/x86_64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
           WITH=bt,net,pad,wifi cargo run -q --locked -p psboot-build -- target/x86_64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
@@ -93,6 +95,7 @@ jobs:
           KVM=1 HOSTAP=work/hostap UBOOT_SHIM=work/uboot-shim STUB=stub/target/x86_64-unknown-uefi/release/psboot-stub.efi BOOTC_DISK=work/bootc.img OVMF=/usr/share/OVMF/OVMF_CODE_4M.fd SYSLINUX=/usr/lib/syslinux CRYPT=1 \
             OVMF_SB=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd SHIM=/usr/lib/shim/shimx64.efi.signed.latest \
             PSBOOT_OUT=work/psboot PSBOOT_FILES=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_files.so PSBOOT_WINDOWS=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_windows.so \
+            PSBOOT_WINPE=winpe/target/x86_64-pc-windows-msvc/release/psboot-winpe.exe \
             bash tests/qemu.sh target/x86_64-unknown-linux-gnu/release/psboot work/kernel work/shots
       - uses: actions/upload-artifact@v4
         if: always()
@@ -137,9 +140,11 @@ jobs:
           RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release -p psboot -p psboot-live --target aarch64-unknown-linux-gnu
           cargo build --locked --release --manifest-path plugins/Cargo.toml --target aarch64-unknown-linux-gnu
           bash build/hostap.sh work/hostap
-          export PSBOOT_FILES=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_files.so PSBOOT_BOOTC=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_bootc.so PSBOOT_LIVE=target/aarch64-unknown-linux-gnu/release/psboot-live PSBOOT_HTTPS=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_https.so PSBOOT_WINDOWS=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_windows.so WPA_SUPPLICANT=work/hostap/wpa_supplicant STUB=stub/target/aarch64-unknown-uefi/release/psboot-stub.efi
+          export PSBOOT_FILES=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_files.so PSBOOT_BOOTC=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_bootc.so PSBOOT_LIVE=target/aarch64-unknown-linux-gnu/release/psboot-live PSBOOT_HTTPS=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_https.so PSBOOT_WINDOWS=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_windows.so PSBOOT_WINPE=winpe/target/aarch64-pc-windows-msvc/release/psboot-winpe.exe WPA_SUPPLICANT=work/hostap/wpa_supplicant STUB=stub/target/aarch64-unknown-uefi/release/psboot-stub.efi
           rustup target add aarch64-unknown-uefi
           cargo build -q --locked --release --manifest-path stub/Cargo.toml --target aarch64-unknown-uefi
+          rustup target add aarch64-pc-windows-msvc
+          cargo build -q --locked --release --manifest-path winpe/Cargo.toml --target aarch64-pc-windows-msvc
           sh uefi/build.sh work/uboot-shim aarch64
           NAME=psboot-aarch64-minimal cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
           WITH=bt,net,pad,wifi cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
