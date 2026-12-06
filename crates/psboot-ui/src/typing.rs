@@ -177,11 +177,8 @@ pub enum Edited {
     Back,
 }
 
-/// An entry to change as GRUB's editor shows one, a command a line, starting as `lines`: on the screen when
-/// there is one, else on the serial console. Up and Down go from line to line, Tab completes the word before
-/// the caret to what `complete` finds for the line up to there, Ctrl-x or F10 boots, Ctrl-c or F2 asks for the
-/// command line when there is one (`shell`), Esc leaves it all. `note` is under the lines until Tab has more
-/// than one word to show there.
+/// An entry's `lines` to change, as GRUB's editor has them: Ctrl-x or F10 boots, Ctrl-c or F2 asks for the
+/// command line (with `shell`), Esc leaves, Tab completes with what `complete` finds for the line so far.
 pub fn edit_entry(
     title: &str,
     head: &str,

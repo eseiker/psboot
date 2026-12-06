@@ -1,9 +1,5 @@
-//! psboot's plugins: shared objects in plugins (.psb), under `usr/lib/psboot/plugins/<name>.so`, that psboot loads
-//! into itself as GRUB loads its modules. A plugin is `no_std` and has the hooks of psboot's own plugins
-//! ([`Plugin`]), which psboot calls in JSON ([`Hook`], [`Answer`]); what it needs from psboot, it asks for through
-//! [`Host::call`]. psboot draws everything: once one of its items is picked, a plugin asks psboot to show lists and
-//! prompts, until it returns or asks for a boot. Hooks run on psboot's main thread, [`Plugin::thread`] on one
-//! [`spawn`] started, [`Plugin::get`] on any. [`plugin!`] makes one.
+//! The ABI of psboot's plugins: no_std shared objects that psboot loads and calls with JSON lines; they ask psboot
+//! for what they need through [`Host::call`]. [`plugin!`] makes one.
 #![no_std]
 extern crate alloc;
 use alloc::collections::BTreeMap;
@@ -112,7 +108,8 @@ pub enum Picked {
     Rescan,
 }
 
-/// A plugin: every hook has a default that does nothing.
+/// A plugin; every hook defaults to doing nothing. Hooks run on psboot's main thread, [`Plugin::thread`] on its
+/// own, [`Plugin::get`] on any.
 pub trait Plugin: Sync {
     /// First thing, before the disks are looked for; for one that comes in a plugin file, as psboot loads it.
     fn early(&self) {}
@@ -142,9 +139,8 @@ pub trait Plugin: Sync {
     fn stop(&self) {}
     /// On its own thread, from [`spawn`].
     fn thread(&self, _id: &str) {}
-    /// `url` into the file `to`, `max` bytes at most, asked with `headers` ("Name: value", not sent on to another
-    /// host), when it takes URLs like it (an https:// one); its size. Another answer than 200 is the error
-    /// `HTTP <code>`, `HTTP 401: <WWW-Authenticate>` when the server asks for one. May run on a thread of psboot's.
+    /// `url` into the file `to` if it takes such URLs (https://): `max` bytes at most, `headers` to its host only.
+    /// The size, or an error such as `HTTP 404` or `HTTP 401: <WWW-Authenticate>`.
     fn get(&self, _url: &str, _to: &str, _max: u64, _headers: &[String]) -> Option<Result<u64, String>> {
         None
     }
@@ -160,7 +156,6 @@ pub trait Plugin: Sync {
     }
 }
 
-/// psboot calling a hook.
 #[derive(Debug, PartialEq)]
 pub enum Hook {
     Early,
@@ -179,7 +174,6 @@ pub enum Hook {
     Open(String),
 }
 
-/// A hook's answer.
 #[derive(Debug, PartialEq)]
 pub enum Answer {
     Done,
@@ -442,7 +436,6 @@ impl Hook {
         })
     }
 
-    /// Runs the hook on `p`.
     pub fn call(self, p: &dyn Plugin) -> Answer {
         match self {
             Hook::Early => p.early(),

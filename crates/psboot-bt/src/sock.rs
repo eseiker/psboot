@@ -71,7 +71,6 @@ pub mod mgmt {
     pub const AUTH_FAILED: u16 = 0x0011;
 }
 
-/// The management interface.
 pub struct Mgmt {
     pub fd: OwnedFd,
 }
@@ -139,7 +138,6 @@ pub fn listen(psm: u16, level: Option<u8>) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-/// An L2CAP channel to `peer`.
 pub fn connect(psm: u16, peer: [u8; 6]) -> io::Result<OwnedFd> {
     let fd = sock(libc::SOCK_SEQPACKET, BTPROTO_L2CAP)?;
     timeout(&fd, 5);

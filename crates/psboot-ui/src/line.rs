@@ -1,6 +1,5 @@
-//! A line of text being typed, with the keys GRUB's command line (and readline) has: a state machine, apart
-//! from where its keys come from (a keyboard's events, a terminal's bytes) and from where it is drawn. With it:
-//! the earlier lines, Tab's completion, and the part of a long line a terminal shows.
+//! A line being typed with GRUB's (and readline's) keys, apart from where the keys come from and where it is
+//! drawn; with history, Tab completion and a terminal's window on a long line.
 use crate::evdev::*;
 
 /// A key of a text field.
@@ -318,7 +317,6 @@ impl Lines {
         Lines { line: Line::new(&lines[0]), lines, cur: 0 }
     }
 
-    /// Every line as it is now.
     pub fn text(&self) -> Vec<String> {
         let mut lines = self.lines.clone();
         lines[self.cur] = self.line.text();

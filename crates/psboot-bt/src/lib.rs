@@ -1,8 +1,5 @@
-//! A Bluetooth game pad for the menu, without bluetoothd: the link keys go
-//! to the kernel over the management socket, the adapter takes
-//! connections, and the pad's two HID channels go to hidp, where its HID
-//! driver picks it up. The pad connects on its own when it is woken, as to
-//! any host that has its keys.
+//! A paired Bluetooth game pad for the menu, without bluetoothd: link keys go to the kernel over mgmt, and the
+//! pad's HID channels to hidp.
 mod hid;
 mod keys;
 mod kmsg;
@@ -77,17 +74,14 @@ pub fn start<F: Fn() -> Vec<String> + Send + Copy + 'static>(keys: Vec<Key>, loa
     });
 }
 
-/// How many pads have pairings.
 pub fn paired() -> usize {
     PEERS.lock().map_or(0, |p| p.len())
 }
 
-/// How many pads are connected.
 pub fn pads() -> usize {
     PADS.lock().map_or(0, |p| p.len())
 }
 
-/// The adapter's address.
 fn address(m: &Mgmt, index: u16) -> Option<[u8; 6]> {
     m.cmd(mgmt::READ_INFO, index, &[]).ok()?.get(..6)?.try_into().ok()
 }
@@ -125,7 +119,6 @@ fn adapters(sys: &Path) -> BTreeSet<(u32, u32)> {
     found
 }
 
-/// A USB port reset of each of `adapters`.
 fn usb_reset(adapters: &BTreeSet<(u32, u32)>) {
     for (bus, dev) in adapters {
         if let Ok(f) = fs::OpenOptions::new().write(true).open(format!("/dev/bus/usb/{bus:03}/{dev:03}")) {
@@ -249,7 +242,6 @@ fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
     }
 }
 
-/// A paired pad's name.
 fn name(peer: [u8; 6]) -> Option<String> {
     PEERS.lock().unwrap().iter().find(|p| p.0 == peer).map(|p| p.1.clone())
 }

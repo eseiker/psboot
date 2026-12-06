@@ -213,7 +213,6 @@ impl Out {
         true
     }
 
-    /// A cursor for the picture's size.
     pub(crate) fn cursor(&self) -> Cursor {
         self.pic.as_ref().map_or(Cursor::new(0, 0), |p| Cursor::new(p.c.w, p.c.h).turned(p.turn))
     }
@@ -483,7 +482,6 @@ pub(crate) fn safe(s: &str) -> String {
         .collect()
 }
 
-/// The byte offset of char `at`.
 fn byte(s: &str, at: usize) -> usize {
     s.char_indices().nth(at).map_or(s.len(), |(b, _)| b)
 }

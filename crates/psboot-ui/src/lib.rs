@@ -1,6 +1,5 @@
-//! The boot menu: icons on the framebuffer or through KMS, else text on the
-//! console; input from evdev (keyboards, game pads by cable or Bluetooth,
-//! mice, touchpads).
+//! The boot menu: a picture through fbdev or KMS, else text on the console; input from evdev and the serial
+//! console.
 #![allow(clippy::too_many_arguments)]
 pub use psboot_core::icon::Look;
 use psboot_core::log;

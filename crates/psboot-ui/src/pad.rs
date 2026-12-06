@@ -1,7 +1,5 @@
-//! Game pads. A profile says which pads it is for and what their buttons are called, so the hints show them;
-//! where a pad's driver gives a button another code than Linux's for its place, it names that code too. A pad
-//! with no profile does nothing: profiles are files in /usr/share/psboot/pads, a plugin's, or [`add`]ed by
-//! the machine's.
+//! Game pad profiles: which pads each fits and what their buttons are called (and coded, where a driver differs).
+//! A pad no profile fits is ignored.
 use crate::evdev::{self, *};
 use psboot_core::SHARE;
 use std::fs::{self, File};

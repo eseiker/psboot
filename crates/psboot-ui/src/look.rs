@@ -1,6 +1,5 @@
-//! The menu as a picture, in the theme's colours: big icons in a row (rows
-//! when many), the picked one on a tile with a round button under it that
-//! counts down; laid out for [`crate::gfx::LINES`] lines, scaled to the mode.
+//! The menu as a picture in the theme's colours: big icons in rows, the picked one on a tile with a button that
+//! counts down.
 use crate::Item;
 use crate::gfx::{Canvas, Fonts, Rect};
 use crate::icons::{self, Sprite};
@@ -254,7 +253,6 @@ fn hints(c: &mut Canvas, f: &mut Fonts, cache: &mut Cache, t: &Theme, mid: f32, 
     draw(Some(c), f, mid - w / 2.0);
 }
 
-/// `s` centred on `cx`.
 fn centre(c: &mut Canvas, f: &mut Fonts, bold: bool, size: f32, cx: f32, y: f32, color: u32, s: &str, max: f32) {
     let s = f.fit(bold, size, s, max);
     let w = f.width(bold, size, &s);
@@ -452,13 +450,11 @@ pub const TYPING: &[Hint] = &[("south", "", "type"), ("r2|start", "Enter", "OK")
 /// The same for text to change, with a caret to move.
 pub const EDITING: &[Hint] =
     &[("south", "", "type"), ("l1 r1", "← →", "move"), ("r2|start", "Enter", "OK"), ("east", "Esc", "back")];
-/// Text to read.
 pub const READING: &[Hint] = &[("dpad", "↑ ↓", "scroll"), ("l1 r1", "", "page"), ("south", "Enter", "OK")];
 /// A message to read.
 pub const TELL: &[Hint] = &[("south", "Enter", "OK"), ("east", "Esc", "back")];
 /// A question before something boots.
 pub const CONFIRM: &[Hint] = &[("south", "Enter", "boot"), ("east", "Esc", "back")];
-/// The command line.
 pub const CONSOLE: &[Hint] = &[
     ("south", "", "type"),
     ("select", "Tab", "complete"),
@@ -481,7 +477,6 @@ pub fn entry_keys(shell: bool) -> Vec<Hint<'static>> {
     keys
 }
 
-/// `text` in rows of `max` wide.
 fn wrap(f: &mut Fonts, size: f32, text: &str, max: f32) -> Vec<String> {
     let mut rows = vec![];
     for l in text.lines() {
@@ -584,9 +579,8 @@ pub fn rows(c: &Canvas, f: &mut Fonts, text: &str) -> Vec<String> {
     wrap(f, size, text, bw)
 }
 
-/// The command line: as many of `rows` as fit, the last one `back` rows from the end; under them the line
-/// being typed (its prompt, the text, the caret), none while a command runs; and the keyboard on the screen
-/// with `osk`. Returns the rows a page holds and the keyboard's keys' boxes.
+/// The command line: `rows` up to `back` from the end, the line being typed under them, and the keyboard on
+/// the screen with `osk`. Returns the rows a page holds and the keyboard's keys' boxes.
 pub fn console(
     c: &mut Canvas,
     f: &mut Fonts,
@@ -629,9 +623,8 @@ pub fn console(
     (per, osk.map(|o| keyboard(c, f, cache, t, o, keys_top, unit)).unwrap_or_default())
 }
 
-/// An entry's `lines` to change, as GRUB's editor shows one: the line the caret is in (`at.0`, at char
-/// `at.1`) in a field, as many of the others as fit round it; `note` under them, and the keyboard on the
-/// screen with `osk`. Returns the keyboard's keys' boxes.
+/// An entry's `lines`, the one with the caret (line `at.0`, char `at.1`) in a field, `note` under them and the
+/// keyboard on the screen with `osk`. Returns the keyboard's keys' boxes.
 pub fn entry(
     c: &mut Canvas,
     f: &mut Fonts,
@@ -675,9 +668,8 @@ pub fn entry(
     osk.map(|o| keyboard(c, f, cache, t, o, keys_top, unit)).unwrap_or_default()
 }
 
-/// What is being typed (a passphrase as dots), and a keyboard on the screen
-/// with `osk`; with `typed` None, `label` and `note` alone. `keys`
-/// along the bottom. Returns the keyboard's keys' boxes.
+/// What is being typed (a passphrase as dots) and the keyboard on the screen with `osk`; with `typed` None, a
+/// message. Returns the keyboard's keys' boxes.
 pub fn prompt(
     c: &mut Canvas,
     f: &mut Fonts,

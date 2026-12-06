@@ -1,6 +1,5 @@
-//! The /init of the initrd the bootc plugin builds: loads the modules it brought, mounts /root.squashfs (the
-//! image) read-only under an overlay in memory, and starts the image's init there; a user or root's password first,
-//! when psboot was asked for them.
+//! /init of the bootc plugin's live initrd: loads its modules, mounts /root.squashfs under an overlay in memory,
+//! sets up the logins psboot was asked for, and starts the image's init.
 use psboot_core::disk;
 use std::ffi::CString;
 use std::fs;

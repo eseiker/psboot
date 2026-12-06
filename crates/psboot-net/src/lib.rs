@@ -1,7 +1,5 @@
-//! Networking for a boot loader: links up, an address by DHCP, files by
-//! HTTP or TFTP. Wired links, and wireless ones once something (wpa_supplicant)
-//! has associated them. HTTPS comes from a plugin; the entries' kernels are checked by
-//! kexec's signature check under Secure Boot, not by the transport.
+//! Networking for a boot loader: links up, DHCP, and files by HTTP or TFTP. Kernels are verified by kexec under
+//! Secure Boot, not by the transport.
 mod dhcp;
 pub mod dns;
 pub mod http;
@@ -171,7 +169,6 @@ fn index(i: &str) -> io::Result<i32> {
     fs::read_to_string(format!("/sys/class/net/{i}/ifindex"))?.trim().parse().map_err(io::Error::other)
 }
 
-/// The MAC address of `i`.
 pub fn mac(i: &str) -> io::Result<[u8; 6]> {
     let s = fs::read_to_string(format!("/sys/class/net/{i}/address"))?;
     let b: Vec<u8> = s.trim().split(':').filter_map(|x| u8::from_str_radix(x, 16).ok()).collect();
@@ -197,7 +194,6 @@ fn ioctl(req: libc::Ioctl, arg: *mut libc::c_void) -> io::Result<()> {
     if r < 0 { Err(e) } else { Ok(()) }
 }
 
-/// Whether `i` has an IPv4 address.
 fn addressed(i: &str) -> bool {
     let mut r = ifreq(i);
     ioctl(libc::SIOCGIFADDR as _, (&raw mut r).cast()).is_ok()
