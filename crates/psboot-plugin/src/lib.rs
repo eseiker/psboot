@@ -64,11 +64,13 @@ const PLACES: [(Place, &str); 5] = [
 ];
 
 impl Place {
-    fn name(self) -> &'static str {
+    /// As the hooks name it: "entries", "network"...
+    pub fn name(self) -> &'static str {
         PLACES.iter().find(|p| p.0 == self).map_or("", |p| p.1)
     }
 
-    fn from(s: &str) -> Option<Place> {
+    /// The place `s` names.
+    pub fn from(s: &str) -> Option<Place> {
         PLACES.iter().find(|p| p.1 == s).map(|p| p.0)
     }
 }
