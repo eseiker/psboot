@@ -1,6 +1,6 @@
 //! A keyboard on the screen, for typing with a game pad (or a mouse): a US
 //! layout in rows of key-wide units, and a row of Shift, Space, Delete, Done.
-use crate::Key;
+use crate::input::Key;
 
 pub(crate) const ROWS: [(&str, &str); 4] = [
     ("1234567890-=", "!@#$%^&*()_+"),

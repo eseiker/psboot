@@ -1,0 +1,162 @@
+//! The boot menu.
+use crate::input::{Inputs, Key, Term, key, term_key};
+use crate::out::{Out, menu_tty};
+use crate::pointer::Act;
+use crate::{quiet, serial};
+use psboot_core::icon::Look;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Default)]
+pub struct Item {
+    pub title: String,
+    pub root: String,
+    pub look: Look,
+    /// One of [`choose`]'s small icons in the corner.
+    pub tool: bool,
+    /// Grey: not connected.
+    pub off: bool,
+    /// Triangle or E returns [`Choice::Edit`] for it.
+    pub edit: bool,
+    /// A warning in the corner of its icon: not to be trusted.
+    pub warn: bool,
+}
+
+pub enum Choice {
+    Boot(usize),
+    /// The menu's seconds went by: the entry picked then.
+    Waited(usize),
+    /// One of the small icons in the corner.
+    Tool(usize),
+    Shell,
+    /// Esc, or a pad's button for it, when [`choose`] was asked to go back.
+    Back,
+    /// An entry's options, to change before it boots.
+    Edit(usize),
+    /// [`Menu::news`] said so: what was picked then, and the seconds left of the countdown.
+    News(usize, Option<u64>),
+}
+
+/// What [`choose`] shows.
+pub struct Menu<'a> {
+    pub title: &'a str,
+    pub entries: &'a [Item],
+    /// Small icons for the corner (Wi-Fi, Bluetooth), asked again each second.
+    pub tools: &'a dyn Fn() -> Vec<Item>,
+    /// The entry picked at first.
+    pub default: usize,
+    /// Seconds without input until the picked entry is taken; none: no countdown.
+    pub secs: Option<u64>,
+    /// Lines under the corner's icons, asked again each second.
+    pub notes: &'a dyn Fn() -> Vec<String>,
+    /// Esc returns [`Choice::Back`].
+    pub back: bool,
+    /// Asked each second: true ends the menu with [`Choice::News`], for one with other entries.
+    pub news: &'a dyn Fn() -> bool,
+}
+
+impl Default for Menu<'_> {
+    fn default() -> Self {
+        Menu {
+            title: "",
+            entries: &[],
+            tools: &Vec::new,
+            default: 0,
+            secs: None,
+            notes: &Vec::new,
+            back: false,
+            news: &|| false,
+        }
+    }
+}
+
+thread_local! {
+    /// The menu's screen while it is drawn again with what came.
+    static KEPT: std::cell::RefCell<Option<Out>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Shows the entries until one is picked, or the menu's seconds go by without input.
+pub fn choose(menu: Menu) -> Choice {
+    let Menu { title, entries, tools, default, secs, notes, back, news } = menu;
+    let n = entries.len();
+    let mut items = entries.to_vec();
+    let pick = |i: usize| if i < n { Choice::Boot(i) } else { Choice::Tool(i - n) };
+    let Some((tty, screen)) = menu_tty() else { return Choice::Boot(default) };
+    // The screen the menu had when it went for news: shown again without going back to the console.
+    let mut out = KEPT.with(|k| k.borrow_mut().take()).unwrap_or_else(|| Out::new(tty, screen));
+    let mut cur = out.cursor();
+    let mut inputs = Inputs::new(serial().then(Term::open).flatten());
+    inputs.scan();
+    out.pad(inputs.pad());
+    let (start, mut sel, mut counting) = (Instant::now(), default, secs.is_some());
+    let mut shown = None;
+    let choice = loop {
+        let left = counting.then(|| secs.unwrap_or(0).saturating_sub(start.elapsed().as_secs()));
+        if left == Some(0) {
+            break if sel < n { Choice::Waited(sel) } else { pick(sel) };
+        }
+        // Each second too, for the notes and icons.
+        let now = (sel, left, start.elapsed().as_secs());
+        if shown != Some(now) {
+            if news() {
+                break Choice::News(sel, left);
+            }
+            items.truncate(n);
+            items.extend(tools().into_iter().map(|t| Item { tool: true, ..t }));
+            sel = sel.min(items.len().saturating_sub(1));
+            out.draw(title, &items, sel, left.map(|l| (l, secs.unwrap_or(0))), &notes(), back, &cur);
+            shown = Some(now);
+        }
+        // A pad that just connected counts as input.
+        if inputs.scan() {
+            counting = false;
+        }
+        if out.pad(inputs.pad()) {
+            shown = None;
+        }
+        let mut picked = None;
+        let (events, acts) = inputs.events(Duration::from_millis(100), &mut cur);
+        if !acts.is_empty() {
+            counting = false;
+            // Pointing picks the entry under the cursor, clicking boots it.
+            match out.hit(&cur) {
+                Some(i) if acts.iter().any(|a| matches!(a, Act::Click)) => picked = Some(pick(i)),
+                Some(i) if i != sel => sel = i,
+                _ => out.point(&cur),
+            }
+        }
+        let typed = inputs.term().into_iter().map(term_key);
+        for k in events.into_iter().filter_map(|(t, c, v)| key(t, c, v)).chain(typed) {
+            counting = false;
+            match k {
+                Key::Up => sel = out.step(sel, items.len(), false),
+                Key::Down => sel = out.step(sel, items.len(), true),
+                Key::Left => sel = sel.saturating_sub(1),
+                Key::Right => sel = (sel + 1).min(items.len() - 1),
+                Key::First => sel = 0,
+                Key::Last => sel = items.len() - 1,
+                Key::Boot => picked = Some(pick(sel)),
+                Key::Shell => picked = Some(Choice::Shell),
+                Key::Back if back => picked = Some(Choice::Back),
+                Key::Back => {}
+                Key::Edit if sel < n && items[sel].edit => picked = Some(Choice::Edit(sel)),
+                Key::Edit | Key::Other => {}
+            }
+        }
+        if let Some(p) = picked {
+            break p;
+        }
+    };
+    if matches!(choice, Choice::News(..)) {
+        KEPT.with(|k| *k.borrow_mut() = Some(out));
+        return choice;
+    }
+    out.done();
+    quiet(false);
+    choice
+}
+
+/// The one corner icon of a list of what was found: look again.
+pub fn again() -> Vec<Item> {
+    let look = Look::system("refresh", "Search again", 0x6b7280);
+    vec![Item { title: "Search again".into(), look, ..Default::default() }]
+}

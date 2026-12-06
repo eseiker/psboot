@@ -1,10 +1,12 @@
 //! Text typed in the menu, through one line editor ([`crate::line`]): on the screen from a keyboard, a pad's
 //! buttons and the keyboard on the screen; on the serial console from a terminal's keys.
 use crate::evdev::*;
+use crate::input::{self, Inputs, Raw, Term};
 use crate::line::{self, Decoder, History, Key, Line, Lines};
 use crate::osk::{Osk, Press};
+use crate::out::{OnScreen, Out, menu_tty, safe, size};
 use crate::pointer::{Act, Cursor};
-use crate::{CONSOLE, Inputs, OnScreen, Out, QUIET, Raw, Term, look, menu_tty, pad, quiet, safe, serial, size};
+use crate::{CONSOLE, QUIET, look, pad, quiet, serial};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Write};
@@ -95,7 +97,7 @@ impl Keys {
                 }
                 // A pad's d-pad.
                 _ => {
-                    if let Some(k) = crate::key(kind, code, v) {
+                    if let Some(k) = input::key(kind, code, v) {
                         self.osk.step(&k);
                         dirty = true;
                     }
@@ -158,8 +160,8 @@ fn ask_screen(mut out: OnScreen, title: &str, label: &str, note: &str, shown: bo
                 Key::Enter => break 'ask Some(line.text()),
                 Key::Esc => break 'ask None,
                 // With one line, a keyboard's arrows move on the keyboard on the screen as a pad's do.
-                Key::Up => keys.osk.step(&crate::Key::Up),
-                Key::Down => keys.osk.step(&crate::Key::Down),
+                Key::Up => keys.osk.step(&input::Key::Up),
+                Key::Down => keys.osk.step(&input::Key::Down),
                 k => drop(line.key(k)),
             }
         }

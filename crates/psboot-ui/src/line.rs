@@ -79,8 +79,8 @@ pub fn keyboard(code: u16, shift: bool, ctrl_held: bool, alt: bool) -> Option<Ke
         KEY_DOWN => Key::Down,
         KEY_PAGEDOWN => Key::PageDown,
         KEY_DELETE => Key::Delete,
-        _ if ctrl_held => return ctrl(crate::typed(code, false)?),
-        _ => match (alt, crate::typed(code, shift)?) {
+        _ if ctrl_held => return ctrl(crate::input::typed(code, false)?),
+        _ => match (alt, crate::input::typed(code, shift)?) {
             (false, c) => Key::Char(c),
             (true, 'b') => Key::WordLeft,
             (true, 'f') => Key::WordRight,
