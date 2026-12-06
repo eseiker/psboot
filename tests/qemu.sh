@@ -580,7 +580,7 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
     grep -q "psboot: no fb menu: No such file" "$W/serial" && [ "$ui" = fb ] && menu="psboot: menu through kms"
     [[ "$args" == *psboot.entry=* ]] || grep -q "$menu" "$W/serial" ||
         { echo "$name: the menu did not use $ui"; grep -a "psboot: \(no \|menu\)" "$W/serial"; return 1; }
-    grep -qE "$want" "$W/serial" || { echo "$name: no '$want'"; grep -a "psboot:" "$W/serial"; tail -40 "$W/serial"; return 1; }
+    grep -qE "$want" "$W/serial" || { echo "$name: no '$want'"; grep -aE "psboot(-stub)?:|BdsDxe" "$W/serial"; tail -40 "$W/serial"; return 1; }
     echo "$name: $(grep -oE "$want" "$W/serial" | tail -1)"
 }
 

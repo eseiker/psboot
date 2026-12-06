@@ -146,7 +146,8 @@ unsafe fn read_parent(d: &Disk, at: u64, buf: &mut [u8]) -> Status {
     s
 }
 
-/// Starts the image when psboot asked for one: what it returned; None for none, or when it cannot start.
+/// Starts the image when psboot asked for one: what it returned; None for none, or when it cannot start (said on
+/// the console).
 pub unsafe fn take(st: &SystemTable, bs: &'static BootServices, image: Handle) -> Option<Status> {
     let rt = unsafe { &*st.runtime_services };
     let name = b"PsbootChain\0".map(u16::from);
@@ -159,14 +160,33 @@ pub unsafe fn take(st: &SystemTable, bs: &'static BootServices, image: Handle) -
     ok(unsafe { (rt.get_variable)(name.as_ptr(), &PSBOOT, &mut attr, &mut len, v) }).ok()?;
     // Once, whatever comes of it.
     let _ = unsafe { (rt.set_variable)(name.as_ptr(), &PSBOOT, attr, 0, null()) };
-    let v = unsafe { core::slice::from_raw_parts(v, len) };
-    let num = |at: usize| v.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()));
-    let n = u32::from_le_bytes(v.get(64..68)?.try_into().ok()?) as usize;
-    if v.get(..12)? != b"PSBCHAIN\x01\0\0\0" || v.len() < 68 + 16 * n {
-        return None;
+    let r = unsafe { start(bs, image, core::slice::from_raw_parts(v, len)) };
+    r.map_err(|e| say(st, e)).ok()
+}
+
+fn say(st: &SystemTable, e: &str) {
+    let mut w = [0u16; 128];
+    let msg = b"psboot-stub: cannot start the image: ".iter().chain(e.as_bytes()).chain(b"\r\n");
+    msg.take(w.len() - 1).enumerate().for_each(|(i, &b)| w[i] = b as u16);
+    if !st.stdout.is_null() {
+        let _ = unsafe { ((*st.stdout).output_string)(st.stdout, w.as_ptr()) };
     }
-    let (size, file, file_len) = (num(40)?, num(48)?, num(56)?);
-    let parent = unsafe { partition(bs, &v[12..36]) }?;
+}
+
+unsafe fn start(bs: &'static BootServices, image: Handle, v: &'static [u8]) -> Result<Status, &'static str> {
+    let num = |at: usize| v.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()));
+    let n = v.get(64..68).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or_default()) as usize);
+    let (Some(size), Some(file), Some(file_len)) = (num(40), num(48), num(56)) else { return Err("bad PsbootChain") };
+    if v.get(..12) != Some(b"PSBCHAIN\x01\0\0\0") || v.len() < 68 + 16 * n || size == 0 {
+        return Err("bad PsbootChain");
+    }
+    let parent = match unsafe { partition(bs, &v[12..36]) } {
+        Some(p) => p,
+        None => {
+            unsafe { connect_all(bs) };
+            unsafe { partition(bs, &v[12..36]) }.ok_or("no partition with the file")?
+        }
+    };
     unsafe {
         let d = &raw mut DISK;
         (*d).bs = bs;
@@ -174,28 +194,38 @@ pub unsafe fn take(st: &SystemTable, bs: &'static BootServices, image: Handle) -
         (*d).extents = v.as_ptr().add(68);
         (*d).n = n;
         (*d).media.io_align = (*(*parent).media).io_align;
-        (*d).media.last_block = size.div_ceil(CD).checked_sub(1)?;
+        (*d).media.last_block = size.div_ceil(CD) - 1;
         (*d).io.media = &raw const (*d).media;
         let mut h: Handle = null_mut();
         let path = PATH.as_ptr() as *const c_void;
         ok((bs.install_protocol_interface)(&mut h, &DevicePathProtocol::GUID, InterfaceType::NATIVE_INTERFACE, path))
-            .ok()?;
+            .map_err(|_| "cannot add the CD")?;
         let io = &raw const (*d).io as *const c_void;
         ok((bs.install_protocol_interface)(&mut h, &BlockIoProtocol::GUID, InterfaceType::NATIVE_INTERFACE, io))
-            .ok()?;
+            .map_err(|_| "cannot add the CD")?;
         let _ = (bs.connect_controller)(h, null_mut(), null(), Boolean(1));
-        let at = image_path(bs)?;
+        let at = image_path(bs).ok_or("no device path for the CD")?;
         let mut started: Handle = null_mut();
         let (buf, n) = if file_len > 0 {
-            let b = pages(bs, file_len as usize).ok()?;
+            let b = pages(bs, file_len as usize).map_err(|_| "out of memory")?;
             let s = read_at(&*d, file, core::slice::from_raw_parts_mut(b, file_len as usize));
-            ok(s).ok()?;
+            ok(s).map_err(|_| "cannot read the CD")?;
             (b as *const u8, file_len as usize)
         } else {
             (null(), 0)
         };
-        ok((bs.load_image)(Boolean(0), image, at, buf, n, &mut started)).ok()?;
-        Some((bs.start_image)(started, null_mut(), null_mut()))
+        ok((bs.load_image)(Boolean(0), image, at, buf, n, &mut started)).map_err(|_| "the firmware refused it")?;
+        Ok((bs.start_image)(started, null_mut(), null_mut()))
+    }
+}
+
+/// Connects every handle, as a firmware's fast boot may have left the disk with the file unconnected.
+unsafe fn connect_all(bs: &BootServices) {
+    let (mut n, mut list): (usize, *mut Handle) = (0, null_mut());
+    if unsafe { (bs.locate_handle_buffer)(0, null(), null(), &mut n, &mut list) } == Status::SUCCESS {
+        for i in 0..n {
+            let _ = unsafe { (bs.connect_controller)(*list.add(i), null_mut(), null(), Boolean(1)) };
+        }
     }
 }
 
