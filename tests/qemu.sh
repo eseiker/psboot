@@ -825,6 +825,12 @@ if [ -n "${OVMF:-}" ] && [ -n "${STUB:-}" ] && [ "$ARCH" != aarch64 ] && group u
     want=$(pcr11 "$W/type2.efi")
     grep -aqi "PSBOOT-QEMU-PCR 11=$want" "$OUT/tpm.log" && grep -aq "PSBOOT-QEMU-VAR StubPcrKernelImage=11" "$OUT/tpm.log" ||
         { echo "tpm: PCR 11 is not $want"; grep -a "PSBOOT-QEMU-PCR\|PSBOOT-QEMU-VAR\|TPM\|measure" "$OUT/tpm.log"; exit 1; }
+    # A UKI whose boot is counted has a new name by then, and is measured the same.
+    mcopy -i "$W/esp.img" "$W/type2.efi" "::/EFI/Linux/counted+3.efi"
+    TPM=1 FW=uefi run tpm-counted "PSBOOT-QEMU-FINAL.*psboot-test=uki-type2" "psboot.root=LABEL=KESP psboot.entry=counted.efi"
+    told tpm-counted -F 'counting this boot of counted+3.efi' && grep -aqi "PSBOOT-QEMU-PCR 11=$want" "$OUT/tpm-counted.log" ||
+        { echo "tpm-counted: not counted, or PCR 11 is not $want"; grep -a "PSBOOT-QEMU-PCR\|count\|measure" "$OUT/tpm-counted.log"; exit 1; }
+    mdel -i "$W/esp.img" "::/EFI/Linux/counted+2-1.efi"
 fi
 if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" = aarch64 ] && group misc; then
     # A board that boots a Linux kernel: the shim's U-Boot boots its initrd, psboot's UKI, and the entry keeps UEFI.

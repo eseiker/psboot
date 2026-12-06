@@ -5,6 +5,7 @@ use crate::{bli, log, measure, scratch};
 use psboot_core::extras;
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// One of them, in the order they run.
@@ -64,12 +65,20 @@ impl Stub {
     }
 
     /// It is about to boot from root `dev` on /mnt, its entry in `file`: a kernel argument for it, naming the
-    /// entry whose boot was counted. A signed UKI's command line is left as it is, locked down.
-    pub fn before(&self, dev: &Path, file: &Path) -> Option<String> {
+    /// entry whose boot was counted; a signed UKI's command line is left as it is, locked down. A UKI counted is
+    /// measured under its new name.
+    pub fn before(&mut self, dev: &Path, file: &Path) -> Option<String> {
         if !self.steps.contains(&Step::Seed) {
             return None;
         }
-        bli::before_boot(dev, file, !(self.uki.is_some() && crate::policy().locked))?.arg
+        let arg_ok = !(self.uki.is_some() && crate::policy().locked);
+        let id = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        let entry = self.uki.as_mut().filter(|u| id(&u.path).is_some_and(|i| Some(i) == id(file)));
+        let counted = bli::before_boot(dev, file, arg_ok)?;
+        if let Some(u) = entry {
+            u.path = counted.file;
+        }
+        counted.arg
     }
 
     /// `kernel`, `initrd` and `cmdline` are loaded: an error refuses them.
