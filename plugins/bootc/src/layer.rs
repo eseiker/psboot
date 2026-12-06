@@ -203,22 +203,48 @@ fn data(
     Ok(())
 }
 
-/// Hard links of a layer whose file it did not keep (an upper layer has or hid its path): (file, links).
-pub type Links = Vec<(String, Vec<String>)>;
+/// Files and their hard links: (file, links).
+type Links = Vec<(String, Vec<String>)>;
 
-/// One layer from `r` into `w`, under what `gone` holds; then adds its own whiteouts to `gone`. Returns the links
+fn link(l: &mut Links, file: &str, path: &str) {
+    match l.iter_mut().find(|l| l.0 == file) {
+        Some(l) => l.1.push(path.into()),
+        None => l.push((file.into(), vec![path.into()])),
+    }
+}
+
+/// The links of the file `e` is.
+fn of<'a>(l: &'a Links, e: &Entry) -> &'a [String] {
+    l.iter().find(|l| e.file() && l.0 == e.path).map_or(&[], |l| &l.1)
+}
+
+/// What [`links`] reads a layer again for: hard links whose file the layer did not keep (an upper layer has or
+/// hid its path), and hard links kept aside, their data gone by with their file.
+#[derive(Default)]
+pub struct Later {
+    links: Links,
+    keep: Links,
+}
+
+impl Later {
+    pub fn is_empty(&self) -> bool {
+        self.links.is_empty() && self.keep.is_empty()
+    }
+}
+
+/// One layer from `r` into `w`, under what `gone` holds; then adds its own whiteouts to `gone`. Returns what
 /// [`links`] reads the layer again for.
 pub fn unpack<O: Out>(
     r: &mut dyn Read,
     w: &mut Writer<O>,
     gone: &mut Gone,
     keep: &mut dyn Keep,
-) -> Result<Links, String> {
+) -> Result<Later, String> {
     let mut own = Gone::default();
     let mut entries = Entries::default();
     let mut buf = vec![0u8; 64 << 10];
     let mut left_out = BTreeSet::new();
-    let mut later: Links = vec![];
+    let mut later = Later::default();
     while let Some(e) = entries.next(r)? {
         let node = put(w, gone, &mut own, &e)?;
         match node {
@@ -235,12 +261,13 @@ pub fn unpack<O: Out>(
                 }
                 continue;
             }
-            Some(Put::Link(to)) if left_out.contains(&to) => match later.iter_mut().find(|l| l.0 == to) {
-                Some(l) => l.1.push(e.path),
-                None => later.push((to, vec![e.path])),
-            },
             Some(Put::Link(to)) => {
-                if let (Some(n), Some((dir, base))) = (w.find(&to), split(w, &e.path)) {
+                if keep.wants(&e.path) {
+                    link(&mut later.keep, &to, &e.path);
+                }
+                if left_out.contains(&to) {
+                    link(&mut later.links, &to, &e.path);
+                } else if let (Some(n), Some((dir, base))) = (w.find(&to), split(w, &e.path)) {
                     w.link(dir, base, n)?;
                 }
             }
@@ -256,15 +283,12 @@ pub fn unpack<O: Out>(
     Ok(later)
 }
 
-/// The files of `later` from the layer `r` again, under their links' paths.
-pub fn links<O: Out>(r: &mut dyn Read, w: &mut Writer<O>, later: &Links) -> Result<(), String> {
+/// The files of `later` from the layer `r` again: into the image under their links' paths, and to `keep`.
+pub fn links<O: Out>(r: &mut dyn Read, w: &mut Writer<O>, later: &Later, keep: &mut dyn Keep) -> Result<(), String> {
     let mut entries = Entries::default();
     let mut buf = vec![0u8; 64 << 10];
     while let Some(e) = entries.next(r)? {
-        let Some((_, paths)) = later.iter().find(|l| e.file() && l.0 == e.path) else {
-            data(r, e.size, &mut buf, &mut |_| Ok(()))?;
-            continue;
-        };
+        let (paths, wanted) = (of(&later.links, &e), of(&later.keep, &e));
         let mut first = None;
         for p in paths {
             let Some((d, base)) = split(w, p) else { continue };
@@ -273,8 +297,17 @@ pub fn links<O: Out>(r: &mut dyn Read, w: &mut Writer<O>, later: &Links) -> Resu
                 None => first = Some(w.add(d, base, Kind::File { start: 0, size: 0, blocks: vec![] }, &e.m)?),
             }
         }
+        let mut kept = (!wanted.is_empty()).then(Vec::new);
         // The data after the links: it goes to the file last added.
-        data(r, e.size, &mut buf, &mut |b| if first.is_some() { w.data(b) } else { Ok(()) })?;
+        data(r, e.size, &mut buf, &mut |b| {
+            if let Some(k) = &mut kept {
+                k.extend_from_slice(b);
+            }
+            if first.is_some() { w.data(b) } else { Ok(()) }
+        })?;
+        if let Some(k) = kept {
+            wanted.iter().for_each(|p| keep.got(p, k.clone()));
+        }
     }
     Ok(())
 }
@@ -408,6 +441,38 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// As an ostree layer has it: the file in the repository, the kernel's path a hard link to it; kept too when
+    /// an upper layer has the repository's path.
+    #[test]
+    fn hard_links_kept() {
+        let dir = std::env::temp_dir().join(format!("psboot-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        sh(
+            &dir,
+            "o=sysroot/ostree/repo/objects/aa; mkdir -p low/$o low/usr/lib/modules/6.9 low/usr/bin up/$o
+            echo kernel > low/$o/k.file; ln low/$o/k.file low/usr/lib/modules/6.9/vmlinuz
+            echo tool > low/$o/t.file; ln low/$o/t.file low/usr/bin/tool
+            tar --format=pax -C low -cf low.tar ./sysroot ./usr
+            echo other > up/$o/k.file; tar --format=pax -C up -cf up.tar ./sysroot",
+        );
+        for layers in [&["low.tar"][..], &["up.tar", "low.tar"]] {
+            let mut w = Writer::new(vec![], 0);
+            let (mut gone, mut kept) = (Gone::default(), Kept::default());
+            for f in layers {
+                let open = || Blob::new(crate::files::open(dir.join(f).to_str().unwrap()).unwrap());
+                let later = unpack(&mut Tar::new("tar", open()).unwrap(), &mut w, &mut gone, &mut kept).unwrap();
+                assert_eq!(later.is_empty(), *f == "up.tar");
+                links(&mut Tar::new("tar", open()).unwrap(), &mut w, &later, &mut kept).unwrap();
+            }
+            assert_eq!(kept.0, ["usr/lib/modules/6.9/vmlinuz=kernel\n"], "{layers:?}");
+            let same = w.find("usr/lib/modules/6.9/vmlinuz") == w.find("sysroot/ostree/repo/objects/aa/k.file");
+            assert_eq!(same, layers.len() == 1);
+            assert_eq!(w.find("usr/bin/tool"), w.find("sysroot/ostree/repo/objects/aa/t.file"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn check(dir: &std::path::Path, low: &str) {
         let mut w = Writer::new(vec![], 0);
         let mut gone = Gone::default();
@@ -419,7 +484,7 @@ mod tests {
             let sum = Command::new("sha256sum").arg(dir.join(f)).output().unwrap();
             let sum = String::from_utf8_lossy(&sum.stdout).split_whitespace().next().unwrap().to_string();
             assert_eq!(tar.blob().digest().unwrap(), format!("sha256:{sum}"));
-            links(&mut Tar::new(media, open()).unwrap(), &mut w, &later).unwrap();
+            links(&mut Tar::new(media, open()).unwrap(), &mut w, &later, &mut kept).unwrap();
         }
         assert_eq!(kept.0, ["usr/lib/modules/6.9/vmlinuz=kernel\n"]);
         let (out, size) = w.finish(0).unwrap();

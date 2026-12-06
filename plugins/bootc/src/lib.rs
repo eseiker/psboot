@@ -272,7 +272,7 @@ fn build(
         }
         if !later.is_empty() {
             let mut tar = blob::Tar::new(&l.media, blob::Blob::new(files::open(&at)?))?;
-            layer::links(&mut tar, &mut w, &later)?;
+            layer::links(&mut tar, &mut w, &later, &mut kept)?;
         }
         files::remove(&at);
     }
