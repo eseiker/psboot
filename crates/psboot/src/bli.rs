@@ -90,13 +90,7 @@ fn keys(at: &Path) -> Vec<Keys> {
         .filter_map(|d| {
             let vars: Vec<_> = ["db", "dbx", "KEK", "PK"]
                 .into_iter()
-                .filter_map(|v| {
-                    Some((
-                        v,
-                        psboot_core::read_all(fs::File::open(d.path().join(format!("{v}.auth"))).ok()?, AUTH_MAX)
-                            .ok()?,
-                    ))
-                })
+                .filter_map(|v| Some((v, psboot_core::read_file(d.path().join(format!("{v}.auth")), AUTH_MAX).ok()?)))
                 .collect();
             let have = |n| vars.iter().any(|(v, _)| *v == n);
             (have("db") && have("KEK") && have("PK"))

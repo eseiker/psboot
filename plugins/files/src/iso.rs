@@ -117,7 +117,7 @@ pub fn boot(d: &Disk, top: &str, iso: &str) -> Option<String> {
         folder(title, d, &mnt, &mnt);
         return None;
     }
-    let file = |p: &str| join(&mnt, p.trim_start_matches('/'));
+    let file = |p: &str| inside(&mnt, &join(&mnt, p.trim_start_matches('/'))).filter(|p| is_file(p));
     // An entry that names the image's path, which a kernel argument cannot carry: see [`SPACED`].
     let cut = |e: &Entry| spaced(&rel) && e.options.contains(rel.as_str());
     let mut last = 0;
@@ -159,8 +159,8 @@ pub fn boot(d: &Disk, top: &str, iso: &str) -> Option<String> {
             host::tell(&format!("Cannot boot {}", e.title), &format!("{rel}: {SPACED}"));
             continue;
         }
-        let missing = core::iter::once(&e.kernel).chain(&e.initrd).find(|f| !is_file(&file(f)));
-        if let Some(f) = missing {
+        let files: Vec<String> = core::iter::once(&e.kernel).chain(&e.initrd).map_while(|f| file(f)).collect();
+        if let Some(f) = core::iter::once(&e.kernel).chain(&e.initrd).nth(files.len()) {
             return Some(format!("{f}: not in the image"));
         }
         let mut options = e.options.clone();
@@ -168,8 +168,7 @@ pub fn boot(d: &Disk, top: &str, iso: &str) -> Option<String> {
             options = format!("{options} {}", consoles()).trim().into();
         }
         let Some(args) = arguments(&e.title, &options) else { continue };
-        let initrd: Vec<String> = e.initrd.iter().map(|i| file(i)).collect();
-        return Some(host::boot(&e.title, &file(&e.kernel), &initrd.join("\n"), &args, &d.dev));
+        return Some(host::boot(&e.title, &files[0], &files[1..].join("\n"), &args, &d.dev));
     }
 }
 
@@ -183,7 +182,7 @@ fn spaced(p: &str) -> bool {
 /// The image's Linux entries, from the first of its menus that has some; `iso` is empty for a disk it was written to.
 pub fn entries(mnt: &str, iso: &str, uuid: &str) -> Vec<Entry> {
     let vars = [("iso_path", iso)];
-    let read = |c: &str| text(&join(mnt, c.trim_start_matches('/')));
+    let read = |c: &str| text(&inside(mnt, &join(mnt, c.trim_start_matches('/')))?);
     let from = |e: grub::Entry| Entry { title: e.title, kernel: e.kernel, initrd: e.initrd, options: e.options };
     if let Some(t) = read(LOOPBACK).filter(|_| !iso.is_empty()) {
         let l = grub::entries(&t, &vars, uuid);

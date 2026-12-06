@@ -8,7 +8,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use psboot_efiboot::list;
 use psboot_plugin::{self as host, Disk, Item, Picked, Place};
-use rustix::fs::{self as fs, FileType, Mode, OFlags};
+use rustix::fd::{AsRawFd, OwnedFd};
+use rustix::fs::{self as fs, FileType, Mode, OFlags, ResolveFlags};
 
 mod firmware;
 mod iso;
@@ -104,9 +105,36 @@ fn size_of(p: &str) -> u64 {
     stat(p).map_or(0, |s| s.st_size as u64)
 }
 
+/// `p` under the file system mounted on `top`, as that file system has it: `top` joined with a path through no
+/// link. None when a link or `..` leads out of it.
+fn inside(top: &str, p: &str) -> Option<String> {
+    let rel = p.strip_prefix(top)?.trim_start_matches('/');
+    let path = OFlags::PATH | OFlags::CLOEXEC;
+    let dir = fs::open(top, path | OFlags::DIRECTORY, Mode::empty()).ok()?;
+    let f = match fs::openat2(&dir, rel, path, Mode::empty(), ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS) {
+        // A kernel before 5.6: links followed, then the same check.
+        Err(rustix::io::Errno::NOSYS) => fs::open(join(top, rel), path, Mode::empty()),
+        f => f,
+    };
+    let at = |fd: &OwnedFd| {
+        let link = format!("/proc/self/fd/{}", fd.as_raw_fd());
+        fs::readlinkat(fs::CWD, link, Vec::new()).ok()?.into_string().ok()
+    };
+    let (top_at, at) = (at(&dir)?, at(&f.ok()?)?);
+    let rest = at.strip_prefix(&top_at)?;
+    (rest.is_empty() || rest.starts_with('/')).then(|| format!("{}{rest}", top.trim_end_matches('/')))
+}
+
+/// A regular file opened to read: a link may lead to a FIFO or a device, which is no file, not a wait.
+fn open(p: &str) -> Option<OwnedFd> {
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let fd = fs::open(p, flags, Mode::empty()).ok()?;
+    (FileType::from_raw_mode(fs::fstat(&fd).ok()?.st_mode) == FileType::RegularFile).then_some(fd)
+}
+
 /// Up to `max` bytes from its start.
 fn head(p: &str, max: usize) -> Vec<u8> {
-    let Ok(fd) = fs::open(p, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()) else { return vec![] };
+    let Some(fd) = open(p) else { return vec![] };
     let mut b = vec![0; max];
     let mut n = 0;
     while n < max {
@@ -204,12 +232,17 @@ fn folder(title: &str, d: &Disk, top: &str, dir: &str) {
         last = n;
         let (p, k) = &found[n];
         let n = name(p);
+        if *k == Kind::Dir {
+            folder(title, d, top, p);
+            continue;
+        }
+        let Some(p) = &inside(top, p) else {
+            host::tell(&format!("Cannot open {n}"), "It is a link that leads out of its file system");
+            continue;
+        };
         let err = match k {
-            Kind::Dir => {
-                folder(title, d, top, p);
-                continue;
-            }
-            Kind::Kernel => kernel(n, dev, p),
+            Kind::Dir => None,
+            Kind::Kernel => kernel(n, dev, top, p),
             Kind::Uki => {
                 let given = host::uki(p).unwrap_or_default();
                 arguments(n, &given).map(|a| host::boot(n, p, "", &a, dev))
@@ -240,7 +273,7 @@ fn consoles() -> String {
 }
 
 /// A kernel: an initrd from its folder, or none, then its arguments; the error, or None for Esc.
-fn kernel(n: &str, dev: &str, k: &str) -> Option<String> {
+fn kernel(n: &str, dev: &str, top: &str, k: &str) -> Option<String> {
     let dir = parent(k);
     let mut initrds: Vec<String> = list(dir)
         .into_iter()
@@ -248,10 +281,11 @@ fn kernel(n: &str, dev: &str, k: &str) -> Option<String> {
             let l = f.to_lowercase();
             l.contains("initr") || l.ends_with(".img") || l.contains(".cpio")
         })
-        .map(|f| join(dir, &f))
+        .filter_map(|f| inside(top, &join(dir, &f)))
         .filter(|p| p != k && is_file(p))
         .collect();
     initrds.sort();
+    initrds.dedup();
     let mut items: Vec<Item> = initrds
         .iter()
         .map(|p| Item { title: name(p).into(), sub: size(size_of(p)), icon: "file".into(), ..Default::default() })
@@ -287,12 +321,12 @@ fn entry(p: &str) -> Option<Entry> {
     (!e.linux.is_empty()).then_some(e)
 }
 
-/// A file an entry names: from the file system's top, or the folder its loader/ is in.
+/// A file an entry names: from the file system's top, or the folder its loader/ is in; never out of the file system.
 fn named(top: &str, conf: &str, f: &str) -> Option<String> {
     let rel = f.trim_start_matches('/');
     let base = parent(parent(parent(conf)));
     let base = (base.starts_with(top) && base.len() >= top.len()).then_some(base);
-    [Some(top), base].into_iter().flatten().map(|b| join(b, rel)).find(|p| is_file(p))
+    [Some(top), base].into_iter().flatten().filter_map(|b| inside(top, &join(b, rel))).find(|p| is_file(p))
 }
 
 fn boot_entry(dev: &str, top: &str, conf: &str) -> Option<String> {
@@ -343,6 +377,18 @@ mod tests {
         assert_eq!((e.title.as_str(), e.options.as_str()), ("A", "root=x quiet"));
         // /boot on the root: the entry's paths are below boot/.
         assert_eq!(named(d, &conf, &e.linux), Some(join(d, "boot/vmlinuz-6")));
+        // A path or a link out of the file system names no file; a FIFO is not waited for.
+        let out = std::env::temp_dir().join(format!("psboot-files-out-{}", std::process::id()));
+        std::fs::write(&out, b"S").unwrap();
+        let up = format!("/../{}", out.file_name().unwrap().to_str().unwrap());
+        assert!(is_file(&join(d, &up)) && named(d, &conf, &up).is_none());
+        std::os::unix::fs::symlink(&out, dir.join("boot/out")).unwrap();
+        assert!(is_file(&join(d, "boot/out")) && named(d, &conf, "/out").is_none());
+        std::os::unix::fs::symlink("/boot/vmlinuz-6", dir.join("boot/abs")).unwrap();
+        assert_eq!(inside(d, &join(d, "boot/abs")), Some(join(d, "boot/vmlinuz-6")));
+        fs::mknodat(fs::CWD, join(d, "fifo"), FileType::Fifo, Mode::RUSR, 0).unwrap();
+        assert!(head(&join(d, "fifo"), 4).is_empty());
+        std::fs::remove_file(out).unwrap();
         assert_eq!((size(3 << 20), size(1536 << 20)), ("3.0 MiB".into(), "1.5 GiB".into()));
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -2,9 +2,8 @@
 //! system, as macOS and rEFInd have it; else the theme's icon for one of its
 //! ids; else its os-release LOGO from the entry's hicolor icon theme or
 //! pixmaps; else none, and the menu draws a letter in its ANSI_COLOR.
-use crate::{MNT, uki::osrel};
-use std::fs;
-use std::path::{Component, Path, PathBuf};
+use crate::{MNT, rooted, uki::osrel};
+use std::path::Path;
 use std::sync::Arc;
 
 #[derive(Clone, Default)]
@@ -71,38 +70,10 @@ fn logo(tree: &Path, name: &str) -> Option<Vec<u8>> {
         .find_map(|f| read(tree, &f))
 }
 
-/// `rel` in `tree`, following links as if `tree` were /.
+/// `rel` in `tree`, links followed as if `tree` were / ([`rooted::real`]).
 fn read(tree: &Path, rel: &str) -> Option<Vec<u8>> {
-    let mut p = PathBuf::from(rel);
-    for _ in 0..8 {
-        let full = tree.join(&p);
-        match fs::read_link(&full) {
-            Ok(to) => {
-                let base = if to.is_absolute() { PathBuf::new() } else { p.parent()?.to_path_buf() };
-                p = inside(&base.join(to));
-            }
-            Err(_) => {
-                let m = fs::metadata(&full).ok()?;
-                return (m.is_file() && m.len() <= MAX).then(|| fs::read(&full).ok())?;
-            }
-        }
-    }
-    None
-}
-
-/// A path made relative, `..` kept from leaving the top.
-fn inside(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::Normal(n) => out.push(n),
-            Component::ParentDir => {
-                out.pop();
-            }
-            _ => {}
-        }
-    }
-    out
+    let f = crate::open_file(&rooted::real(tree, rel).ok()?, 0).ok()?;
+    crate::read_all(f, MAX).ok()
 }
 
 /// "0;38;2;R;G;B" or a plain ANSI colour such as "1;34".
@@ -119,6 +90,7 @@ fn ansi(s: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn colors() {
@@ -129,7 +101,8 @@ mod tests {
 
     #[test]
     fn theme_links_stay_in_the_tree() {
-        let t = std::env::temp_dir().join(format!("psboot-icon-{}", std::process::id()));
+        let top = std::env::temp_dir().join(format!("psboot-icon-{}", std::process::id()));
+        let t = top.join("tree");
         let apps = t.join("usr/share/icons/hicolor/256x256/apps");
         fs::create_dir_all(&apps).unwrap();
         fs::create_dir_all(t.join("usr/share/pixmaps")).unwrap();
@@ -138,6 +111,12 @@ mod tests {
         std::os::unix::fs::symlink("../../../../../../../../etc/passwd", apps.join("bad.png")).unwrap();
         assert_eq!(logo(&t, "distro-logo").as_deref(), Some(&b"png"[..]));
         assert_eq!(logo(&t, "bad"), None);
-        fs::remove_dir_all(&t).unwrap();
+        // A folder that is a link out of the tree.
+        let out = top.join("out");
+        fs::create_dir_all(out.join("apps")).unwrap();
+        fs::write(out.join("apps/secret.png"), b"S").unwrap();
+        std::os::unix::fs::symlink(&out, t.join("usr/share/icons/hicolor/512x512")).unwrap();
+        assert_eq!(logo(&t, "secret"), None);
+        fs::remove_dir_all(&top).unwrap();
     }
 }
