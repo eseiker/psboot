@@ -197,7 +197,7 @@ the networks around; a passphrase typed there is for that boot only.
 
 With the `net` plugin psboot takes an address by DHCP and fetches a list of
 BLS entry files, one a line, from `psboot.url=` (or the DHCP boot file when
-it is a URL). In the menu they are behind one Network item, left of
+it is a URL). In the menu they are behind one Network item, the last in
 Advanced; `linux` and `initrd` are relative to the list and fetched when
 the entry boots. `psboot.root=net` boots one without the disks' menu, and
 with a menu the countdown is in Network. URLs are http://, tftp:// or one a
