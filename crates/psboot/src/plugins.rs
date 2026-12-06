@@ -13,7 +13,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 type Start = unsafe extern "C" fn(*const Host) -> u32;
 type HookFn = unsafe extern "C" fn(*const u8, usize, *mut usize) -> *mut u8;
@@ -25,7 +25,9 @@ struct Object {
 
 static PLUGINS: Mutex<Vec<Object>> = Mutex::new(vec![]);
 /// The disks are scanned: every .psb's plugins are loaded.
-static SCANNED: AtomicBool = AtomicBool::new(false);
+static SCANNED: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+/// How long a fetch waits for that.
+const SCAN_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// The items shown last, by place: their plugin and id.
 static SHOWN: Mutex<Vec<(Place, usize, String)>> = Mutex::new(vec![]);
 static MOUNTED: Mutex<Vec<String>> = Mutex::new(vec![]);
@@ -149,7 +151,8 @@ impl crate::Plugin for Files {
             load();
         }
         all(|| Hook::Scanned(roots.iter().map(info).collect()));
-        SCANNED.store(true, Ordering::Relaxed);
+        *SCANNED.0.lock().unwrap() = true;
+        SCANNED.1.notify_all();
     }
 
     fn roots(&self) -> Vec<Root> {
@@ -280,12 +283,7 @@ fn call(k: usize, picked: bool, h: Hook) -> Answer {
 /// plugins of .psb files first.
 #[cfg_attr(not(feature = "net"), allow(dead_code))]
 pub fn get(url: &str, to: &Path, max: u64, headers: &[String]) -> Option<Result<u64, String>> {
-    for _ in 0..600 {
-        if SCANNED.load(Ordering::Relaxed) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    drop(SCANNED.1.wait_timeout_while(SCANNED.0.lock().unwrap(), SCAN_WAIT, |scanned| !*scanned));
     let n = PLUGINS.lock().unwrap().len();
     (0..n).find_map(|k| {
         let to = to.display().to_string();
