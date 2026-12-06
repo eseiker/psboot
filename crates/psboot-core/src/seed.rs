@@ -15,14 +15,14 @@ const SIZE: usize = 32;
 const ADD_ENTROPY: libc::c_ulong = 0x4008_5203;
 
 /// Uses and replaces the seed on the partition whose top is `top`, mounted writable; creates one where its
-/// `loader` directory is and there is none. True when the kernel got one.
-pub fn refresh(top: &Path) -> io::Result<bool> {
+/// `loader` directory is and there is none. Whether the kernel got one (true) or one was made (false).
+pub fn refresh(top: &Path) -> io::Result<Option<bool>> {
     let file = top.join("loader/random-seed");
     let old = match fs::symlink_metadata(&file) {
-        Ok(m) if !m.is_file() || m.permissions().readonly() => return Ok(false),
+        Ok(m) if !m.is_file() || m.permissions().readonly() => return Ok(None),
         Ok(_) => Some(crate::read_file(&file, 1 << 20)?),
         Err(e) if e.kind() == io::ErrorKind::NotFound && top.join("loader").is_dir() => None,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     let token = efivar::there().then(|| fs::read(efivar::path(&efivar::loader("LoaderSystemToken"))).ok()).flatten();
@@ -40,7 +40,7 @@ pub fn refresh(top: &Path) -> io::Result<bool> {
     let mut f = File::options().write(true).create(true).truncate(true).open(&file)?;
     f.write_all(&new)?;
     f.sync_all()?;
-    Ok(old.is_some())
+    Ok(Some(old.is_some()))
 }
 
 /// Mixes `seed` into the pool, crediting it: as the kernel credits a boot loader's.
@@ -71,18 +71,18 @@ mod tests {
     #[test]
     fn replaced_and_left_alone() {
         let d = std::env::temp_dir().join(format!("psboot-seed-{}", std::process::id()));
-        assert!(!refresh(&d).unwrap(), "no partition there");
+        assert_eq!(refresh(&d).unwrap(), None, "no partition there");
         fs::create_dir_all(d.join("loader")).unwrap();
-        assert!(!refresh(&d).unwrap(), "made, nothing used");
+        assert_eq!(refresh(&d).unwrap(), Some(false), "made, nothing used");
         let first = fs::read(d.join("loader/random-seed")).unwrap();
         assert_eq!(first.len(), SIZE);
-        assert!(refresh(&d).unwrap());
+        assert_eq!(refresh(&d).unwrap(), Some(true));
         let second = fs::read(d.join("loader/random-seed")).unwrap();
         assert!(second.len() == SIZE && second != first);
         let mut p = fs::metadata(d.join("loader/random-seed")).unwrap().permissions();
         p.set_readonly(true);
         fs::set_permissions(d.join("loader/random-seed"), p).unwrap();
-        assert!(!refresh(&d).unwrap());
+        assert_eq!(refresh(&d).unwrap(), None);
         assert_eq!(fs::read(d.join("loader/random-seed")).unwrap(), second);
         fs::remove_dir_all(d).unwrap();
     }

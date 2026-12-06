@@ -170,7 +170,8 @@ pub fn before_boot(file: &Path) {
         return count(root, file, false);
     }
     match seed.as_ref().map(|_| psboot_core::seed::refresh(root)) {
-        Some(Ok(true)) => log!("random seed used and replaced"),
+        Some(Ok(Some(true))) => log!("random seed used and replaced"),
+        Some(Ok(Some(false))) => log!("random seed made"),
         Some(Err(e)) => log!("cannot use the random seed: {e}"),
         _ => {}
     }

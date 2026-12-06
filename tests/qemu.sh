@@ -153,6 +153,7 @@ done
 [ -e /usr/lib/psboot/efivars ] &&
     echo "PSBOOT-QEMU-EFIVARS $(/bin/busybox grep ExecStart= /etc/systemd/system/psboot-efivars-setup.service)"
 [ -e /psboot-test-extra ] && echo PSBOOT-QEMU-EXTRA
+[ -e /.extra/credentials/psboot.cred ] && echo "PSBOOT-QEMU-CRED $(/bin/busybox cat /.extra/credentials/psboot.cred)"
 echo "PSBOOT-QEMU-FINAL $(/bin/busybox cat /proc/cmdline)"
 # poweroff -f does not wait for the serial port to send it.
 /bin/busybox sleep 1
@@ -246,6 +247,10 @@ mkfs.vfat -n KESP "$W/esp.img" > /dev/null
 mmd -i "$W/esp.img" ::/EFI ::/EFI/Linux ::/EFI/bootc ::/loader ::/loader/entries
 mcopy -i "$W/esp.img" "$W/entry.efi" ::/EFI/bootc/entry.efi
 mcopy -i "$W/esp.img" "$W/type2.efi" ::/EFI/Linux/test.efi
+# A credential beside it, which psboot hands over in /.extra as systemd-stub does.
+echo beside > "$W/psboot.cred"
+mmd -i "$W/esp.img" ::/EFI/Linux/test.efi.extra.d
+mcopy -i "$W/esp.img" "$W/psboot.cred" ::/EFI/Linux/test.efi.extra.d/
 mcopy -i "$W/esp.img" "$W/bootc.conf" ::/loader/entries/bootc_psboottest-1-0.conf
 # Addons: one to unpack, one for another kernel to leave out. The runs QEMU starts name the ESP as psboot's
 # own file system (psboot.dir=).
@@ -267,8 +272,10 @@ if [ -n "${OVMF_SB:-}" ]; then
     for k in own bad; do
         echo "uki /EFI/bootc/$k.efi" > "$W/uki-$k.conf"
         mcopy -i "$W/esp.img" "$W/$k.efi" ::/EFI/bootc/
-        mcopy -i "$W/esp.img" "$W/uki-$k.conf" ::/loader/entries/
     done
+    # The signed one's entry counts its boots.
+    mcopy -i "$W/esp.img" "$W/uki-own.conf" "::/loader/entries/uki-own+3.conf"
+    mcopy -i "$W/esp.img" "$W/uki-bad.conf" ::/loader/entries/
 fi
 mcopy -i "$W/esp.img" "$HERE/../themes/classic/theme.toml" ::/psboot/themes/classic/
 
@@ -533,7 +540,7 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
     [ -z "${NET:-}" ] || disks+=(-nic "user,model=virtio-net-pci,bootfile=$NET${TFTP:+,tftp=$TFTP}")
     [[ "$args" != *psboot-test.wifi* ]] || disks+=(-nic none)
     "${QEMU[@]}" -m 2048 -smp 2 "${reboot[@]}" -display none "${gpu[@]}" -device virtio-tablet-pci "${disks[@]}" "${boot[@]}" \
-        "${serial[@]}" -qmp "unix:$W/qmp,server,nowait" -pidfile "$W/pid" -daemonize
+        ${SMBIOS:+-smbios "$SMBIOS"} "${serial[@]}" -qmp "unix:$W/qmp,server,nowait" -pidfile "$W/pid" -daemonize
     # An entry given on the command line skips the menu.
     if [[ "$args" == *psboot.entry=* ]]; then
         :
@@ -602,7 +609,11 @@ if [ "$ARCH" != aarch64 ]; then
     POINT=1 run pointer "PSBOOT-QEMU-FINAL.*psboot-test=(own|unsigned|uki-entry|uki-type2)" \
         "psboot.root=LABEL=kroot psboot.theme=classic psboot.dir=LABEL=KESP"
     grep -aq "psboot: themes: classic" "$OUT/pointer.log" || { echo "pointer: no theme from the ESP"; exit 1; }
-    run uki-type2 "PSBOOT-QEMU-FINAL.*psboot-test=uki-type2" "psboot.root=LABEL=KESP psboot.entry=2"
+    # As systemd-stub: the credential beside the UKI, the SMBIOS command line; and the ESP gets a random seed.
+    SMBIOS="type=11,value=io.systemd.stub.kernel-cmdline-extra=psboot-test.smbios=1" \
+        run uki-type2 "PSBOOT-QEMU-FINAL.*psboot-test=uki-type2.* psboot-test.smbios=1" "psboot.root=LABEL=KESP psboot.entry=2"
+    grep -aq "PSBOOT-QEMU-CRED beside" "$OUT/uki-type2.log" && grep -aq "psboot: random seed made" "$OUT/uki-type2.log" ||
+        { echo "uki-type2: no credential or random seed"; grep -a "CRED\|seed" "$OUT/uki-type2.log"; exit 1; }
     # Advanced (before the power icon), Browse files, the root, /boot, its kernel (after loader/ and final.img), its
     # initrd, more kernel arguments after psboot's console=.
     if [ -n "${PSBOOT_FILES:-}" ]; then
@@ -715,6 +726,8 @@ if [ -n "${OVMF_SB:-}" ] && [ -n "${OVMF:-}" ]; then
         "psboot.root=LABEL=kroot psboot.entry=0-unsigned loglevel=1"
     # A UKI is checked as the firmware checks one: all of it, by its own signature.
     SB=1 FW=uefi run sb-uki "PSBOOT-QEMU-FINAL.*psboot-test=uki-own" "psboot.root=LABEL=KESP psboot.entry=uki-own"
+    grep -aqF 'counting this boot of uki-own+3.conf: \loader\entries\uki-own+2-1.conf' "$OUT/sb-uki.log" ||
+        { echo "sb-uki: boot not counted"; grep -a "count" "$OUT/sb-uki.log"; exit 1; }
     SB=1 FW=uefi run sb-uki-changed "Secure Boot refused [^ ]*bad.efi: it is not what was signed" \
         "psboot.root=LABEL=KESP psboot.entry=uki-bad loglevel=1"
     # SHIM=<shimx64.efi signed by Microsoft>: started through it, psboot
