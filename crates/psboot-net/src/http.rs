@@ -34,47 +34,131 @@ fn too_big() -> io::Error {
     io::Error::other("too big")
 }
 
-/// `http://host[:port]/path` split up.
-pub fn parse(url: &str) -> io::Result<(String, u16, String)> {
-    let rest = url.strip_prefix("http://").ok_or_else(|| io::Error::other(format!("{url}: only http://")))?;
-    let (hostport, path) = rest.split_once('/').map_or((rest, "/".to_string()), |(h, p)| (h, format!("/{p}")));
-    let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse().map_err(|_| io::Error::other(format!("{url}: port")))?),
-        None => (hostport, 80),
+/// `http://host[:port]/path?query` as host, port and request target.
+fn parse(url: &str) -> io::Result<(String, u16, String)> {
+    let (host, port, rest) = crate::split(url, "http", 80)?;
+    let rest = rest.split('#').next().unwrap_or_default();
+    Ok((host, port, if rest.is_empty() { "/".into() } else { target(rest)? }))
+}
+
+/// Percent-encodes what a request target may not hold as it is; a control character is an error.
+fn target(s: &str) -> io::Result<String> {
+    let mut t = String::new();
+    for c in s.chars() {
+        if c.is_control() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a control character in the URL"));
+        }
+        if c.is_ascii_graphic() && !"\"<>\\^`{|}".contains(c) {
+            t.push(c);
+        } else {
+            c.encode_utf8(&mut [0; 4]).bytes().for_each(|b| t += &format!("%{b:02X}"));
+        }
+    }
+    Ok(t)
+}
+
+/// "Name: value", a token for its name and no control characters in its value.
+fn header(h: &str) -> bool {
+    h.split_once(':').is_some_and(|(k, v)| {
+        !k.is_empty()
+            && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            && !v.chars().any(|c| c.is_control() && c != '\t')
+    })
+}
+
+/// A URL reference's scheme, authority, path, query and fragment (RFC 3986, appendix B).
+type Parts<'a> = (Option<&'a str>, Option<&'a str>, &'a str, Option<&'a str>, Option<&'a str>);
+
+fn parts(s: &str) -> Parts<'_> {
+    let (s, fragment) = s.split_once('#').map_or((s, None), |(s, f)| (s, Some(f)));
+    let (s, query) = s.split_once('?').map_or((s, None), |(s, q)| (s, Some(q)));
+    let (scheme, s) = match s.find([':', '/']) {
+        Some(i) if i > 0 && s.as_bytes()[i] == b':' => (Some(&s[..i]), &s[i + 1..]),
+        _ => (None, s),
     };
-    Ok((host.to_string(), port, path))
+    let (authority, path) = match s.strip_prefix("//") {
+        Some(r) => {
+            let (a, p) = r.split_at(r.find('/').unwrap_or(r.len()));
+            (Some(a), p)
+        }
+        None => (None, s),
+    };
+    (scheme, authority, path, query, fragment)
 }
 
-/// `rel` as a link on the page at `base` would take it.
+/// RFC 3986's remove_dot_segments.
+fn dots(path: &str) -> String {
+    let mut out: Vec<&str> = vec![];
+    let mut segments = path.split('/').peekable();
+    while let Some(s) = segments.next() {
+        let last = segments.peek().is_none();
+        match s {
+            "." | ".." => {
+                // The first of an absolute path's is the root, which stays.
+                if s == ".." && out.len() > 1 {
+                    out.pop();
+                }
+                if last {
+                    out.push("");
+                }
+            }
+            s => out.push(s),
+        }
+    }
+    out.join("/")
+}
+
+/// `rel` resolved against `base` (RFC 3986, 5.2).
 pub fn join(base: &str, rel: &str) -> String {
-    if rel.contains("://") {
-        return rel.into();
+    let (b, r) = (parts(base), parts(rel));
+    let (scheme, authority, path, query) = if r.0.is_some() {
+        (r.0, r.1, dots(r.2), r.3)
+    } else if r.1.is_some() {
+        (b.0, r.1, dots(r.2), r.3)
+    } else if r.2.is_empty() {
+        (b.0, b.1, b.2.to_string(), r.3.or(b.3))
+    } else if r.2.starts_with('/') {
+        (b.0, b.1, dots(r.2), r.3)
+    } else if b.1.is_some() && b.2.is_empty() {
+        (b.0, b.1, dots(&format!("/{}", r.2)), r.3)
+    } else {
+        let dir = &b.2[..b.2.rfind('/').map_or(0, |i| i + 1)];
+        (b.0, b.1, dots(&format!("{dir}{}", r.2)), r.3)
+    };
+    let mut s = String::new();
+    for (pre, part, post) in [("", scheme, ":"), ("//", authority, "")] {
+        if let Some(p) = part {
+            s += &format!("{pre}{p}{post}");
+        }
     }
-    let root = base.find("://").map_or(0, |i| i + 3);
-    let host_end = base[root..].find('/').map_or(base.len(), |i| root + i);
-    if rel.starts_with('/') {
-        return format!("{}{rel}", &base[..host_end]);
+    s += &path;
+    for (pre, part) in [("?", query), ("#", r.4)] {
+        if let Some(p) = part {
+            s += &format!("{pre}{p}");
+        }
     }
-    let dir = base.rfind('/').filter(|&i| i >= host_end).map_or(base.len(), |i| i + 1);
-    let dir = if dir == base.len() && host_end == base.len() { format!("{base}/") } else { base[..dir].to_string() };
-    format!("{dir}{rel}")
+    s
 }
 
-/// The body of `url`, of `max` bytes at most, written to `out` within `wait`, asked with `headers` ("Name: value"),
-/// which do not follow a redirect to another host; follows up to three redirects. An answer that is not 200 is the
-/// error `HTTP <code>`, with `: <WWW-Authenticate>` when the server asks for one.
+/// The body of `url`, `max` bytes at most, written to `out` within `wait`; up to three redirects are followed.
+/// `headers` ("Name: value") go to the first host and port only. An answer other than 200 is the error
+/// `HTTP <code>`, with `: <WWW-Authenticate>` on a 401.
 pub fn get(url: &str, out: &mut dyn Write, max: u64, wait: Duration, headers: &[String]) -> io::Result<u64> {
+    if !headers.iter().all(|h| header(h)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "a header that is not one"));
+    }
     let mut url = url.to_string();
     let end = Instant::now() + wait;
-    let first = parse(url.as_str())?.0;
+    let (first, first_port, _) = parse(url.as_str())?;
     for _ in 0..4 {
         let (host, port, path) = parse(&url)?;
         let ip = crate::dns::resolve(&host)?;
         let left = end.saturating_duration_since(Instant::now());
         let connect = left.clamp(Duration::from_millis(1), Duration::from_secs(10));
         let mut s = TcpStream::connect_timeout(&(ip, port).into(), connect)?;
-        let mut ask = format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: psboot\r\n");
-        for h in headers.iter().filter(|_| host == first) {
+        let authority = if port == 80 { host.clone() } else { format!("{host}:{port}") };
+        let mut ask = format!("GET {path} HTTP/1.0\r\nHost: {authority}\r\nUser-Agent: psboot\r\n");
+        for h in headers.iter().filter(|_| (&host, port) == (&first, first_port)) {
             ask += &format!("{h}\r\n");
         }
         s.write_all(format!("{ask}\r\n").as_bytes())?;
@@ -123,7 +207,7 @@ pub fn get(url: &str, out: &mut dyn Write, max: u64, wait: Duration, headers: &[
 }
 
 /// `HTTP <code>`, and what the server asks for.
-pub fn status(code: u16, auth: Option<String>) -> String {
+fn status(code: u16, auth: Option<String>) -> String {
     match auth {
         Some(a) if code == 401 => format!("HTTP 401: {a}"),
         _ => format!("HTTP {code}"),
@@ -185,6 +269,39 @@ mod tests {
         assert_eq!(join("http://h/p/entries.txt", "/k"), "http://h/k");
         assert_eq!(join("http://h", "x"), "http://h/x");
         assert_eq!(join("http://h/p/", "http://o/y"), "http://o/y");
+        assert_eq!(parse("http://h/a b?q=é#f").unwrap().2, "/a%20b?q=%C3%A9");
+        assert_eq!(parse("http://h?x").unwrap(), ("h".into(), 80, "?x".into()));
+        assert!(parse("http://h/a\r\nX: y").is_err());
+        assert!(parse("http://u@h/").is_err());
+        assert!(header("Accept: a/b") && !header("Accept: a\r\nX: y") && !header("A b: c") && !header("x"));
+    }
+
+    #[test]
+    fn references() {
+        // RFC 3986, 5.4.
+        let base = "http://a/b/c/d;p?q";
+        for (rel, want) in [
+            ("g:h", "g:h"),
+            ("g", "http://a/b/c/g"),
+            ("./g", "http://a/b/c/g"),
+            ("g/", "http://a/b/c/g/"),
+            ("/g", "http://a/g"),
+            ("//g", "http://g"),
+            ("?y", "http://a/b/c/d;p?y"),
+            ("g?y", "http://a/b/c/g?y"),
+            ("#s", "http://a/b/c/d;p?q#s"),
+            ("", "http://a/b/c/d;p?q"),
+            (".", "http://a/b/c/"),
+            ("..", "http://a/b/"),
+            ("../g", "http://a/b/g"),
+            ("../..", "http://a/"),
+            ("../../../g", "http://a/g"),
+            ("/./g", "http://a/g"),
+            ("g;x=1/../y", "http://a/b/c/y"),
+        ] {
+            assert_eq!(join(base, rel), want, "{rel}");
+        }
+        assert_eq!(join("tftp://10.0.2.2/pxe/a.cfg", "b/c"), "tftp://10.0.2.2/pxe/b/c");
     }
 
     /// The URL of a server that answers its connections with `answers`, in order.
@@ -230,8 +347,8 @@ mod tests {
                 }
                 let a = if n == 0 {
                     let r = String::from_utf8(req).unwrap();
-                    let accept = r.lines().find(|l| l.starts_with("Accept:")).unwrap_or("none").to_string();
-                    format!("HTTP/1.0 200 OK\r\n\r\n{accept}")
+                    let line = |h: &str| r.lines().find(|l| l.starts_with(h)).unwrap_or("none").to_string();
+                    format!("HTTP/1.0 200 OK\r\n\r\n{}\n{}", line("Accept:"), line("Host:"))
                 } else {
                     "HTTP/1.0 401 No\r\nWWW-Authenticate: Bearer realm=\"https://r/token\"\r\n\r\n".into()
                 };
@@ -240,7 +357,9 @@ mod tests {
         });
         let mut b = vec![];
         get(&url, &mut b, 100, Duration::from_secs(5), &["Accept: a/b".into()]).unwrap();
-        assert_eq!(b, b"Accept: a/b");
+        let authority = &url["http://".len()..url.len() - "/a".len()];
+        assert_eq!(String::from_utf8(b).unwrap(), format!("Accept: a/b\nHost: {authority}"));
+        assert!(get(&url, &mut vec![], 100, Duration::from_secs(5), &["A: b\r\nC: d".into()]).is_err());
         let e = get(&url, &mut vec![], 100, Duration::from_secs(5), &[]).unwrap_err();
         assert_eq!(e.to_string(), r#"HTTP 401: Bearer realm="https://r/token""#);
     }

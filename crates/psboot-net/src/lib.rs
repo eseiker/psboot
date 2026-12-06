@@ -31,6 +31,22 @@ fn set(s: String) {
     }
 }
 
+/// `<scheme>://host[:port]<rest>`: the host, the port (`port` when it names none) and the rest.
+fn split<'a>(url: &'a str, scheme: &str, port: u16) -> io::Result<(String, u16, &'a str)> {
+    let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidInput, format!("{url}: {what}"));
+    let rest = url.strip_prefix(scheme).and_then(|r| r.strip_prefix("://"));
+    let rest = rest.ok_or_else(|| bad(&format!("only {scheme}://")))?;
+    let (authority, rest) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse().map_err(|_| bad("port"))?),
+        None => (authority, port),
+    };
+    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)) {
+        return Err(bad("host"));
+    }
+    Ok((host.to_string(), port, rest))
+}
+
 /// The interface and lease once there is one.
 pub fn lease() -> Option<(String, Lease)> {
     LEASE.lock().ok()?.clone()
