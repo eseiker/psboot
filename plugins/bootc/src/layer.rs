@@ -215,8 +215,9 @@ impl Entries {
                 xattrs: core::mem::take(&mut pax.xattrs),
             };
             let size = pax.size.take().unwrap_or(size);
-            let e = Entry { path: norm(&name)?, kind, link, size, m, dev: h[329..345].try_into().unwrap() };
-            return Ok(Some(Entry { size: if e.file() { size } else { 0 }, ..e }));
+            // Links, devices, directories and FIFOs are their header; any other type, known or not, has data.
+            let size = if matches!(kind, b'1'..=b'6') { 0 } else { size };
+            return Ok(Some(Entry { path: norm(&name)?, kind, link, size, m, dev: h[329..345].try_into().unwrap() }));
         }
     }
 }
@@ -485,6 +486,20 @@ mod tests {
             *self = &self[n..];
             Ok(n)
         }
+    }
+
+    /// A type this does not know (GNU's sparse S) is left out with its data, as POSIX has a reader do.
+    #[test]
+    fn unknown_types() {
+        let mut tar = tar_of("sparse", 512, 0);
+        tar[156] = b'S';
+        tar.truncate(512);
+        // Its data, which looks like a header.
+        tar.extend(tar_of("ghost", 0, 0));
+        tar.extend(tar_of("after", 3, b'y'));
+        let mut w = Writer::new(vec![], 0);
+        unpack(&mut &tar[..], &mut w, &mut Gone::default(), &mut Kept::default()).unwrap();
+        assert!(w.find("sparse").is_none() && w.find("ghost").is_none() && w.find("after").is_some());
     }
 
     /// What is kept and the memory left are asked for before a layer has taken them.
