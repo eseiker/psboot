@@ -86,6 +86,7 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
     let addons = unsafe { addon::load(bs, image, li, sb) };
     let all = || once(this).chain(addons.iter().map(Pe::whole));
     step(2);
+    // Not the PE entry: Linux's EFI stub would leave an INITRD table that kernels kexec'd later wipe (handover.rs).
     #[cfg(target_arch = "x86_64")]
     let handover = handover::entry(linux);
     #[cfg(not(target_arch = "x86_64"))]
