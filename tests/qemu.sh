@@ -609,10 +609,11 @@ if [ "$ARCH" != aarch64 ]; then
     POINT=1 run pointer "PSBOOT-QEMU-FINAL.*psboot-test=(own|unsigned|uki-entry|uki-type2)" \
         "psboot.root=LABEL=kroot psboot.theme=classic psboot.dir=LABEL=KESP"
     grep -aq "psboot: themes: classic" "$OUT/pointer.log" || { echo "pointer: no theme from the ESP"; exit 1; }
-    # As systemd-stub: the credential beside the UKI, the SMBIOS command line; and the ESP gets a random seed.
+    # As systemd-stub: the credential beside the UKI, the SMBIOS command line; and the ESP's random seed (made by an
+    # earlier run on it) is used.
     SMBIOS="type=11,value=io.systemd.stub.kernel-cmdline-extra=psboot-test.smbios=1" \
         run uki-type2 "PSBOOT-QEMU-FINAL.*psboot-test=uki-type2.* psboot-test.smbios=1" "psboot.root=LABEL=KESP psboot.entry=2"
-    grep -aq "PSBOOT-QEMU-CRED beside" "$OUT/uki-type2.log" && grep -aq "psboot: random seed made" "$OUT/uki-type2.log" ||
+    grep -aq "PSBOOT-QEMU-CRED beside" "$OUT/uki-type2.log" && grep -aqE "psboot: random seed (made|used and replaced)" "$OUT/uki-type2.log" ||
         { echo "uki-type2: no credential or random seed"; grep -a "CRED\|seed" "$OUT/uki-type2.log"; exit 1; }
     # Advanced (before the power icon), Browse files, the root, /boot, its kernel (after loader/ and final.img), its
     # initrd, more kernel arguments after psboot's console=.
