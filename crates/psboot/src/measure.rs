@@ -1,16 +1,17 @@
 //! What systemd-boot, systemd-stub and the kernel's EFI stub measure into the TPM, which psboot measures for what
-//! it kexecs when it is the boot loader and the machine has a TPM; psboot-stub told the system already
-//! (StubPcrKernelImage, StubPcrKernelParameters, LoaderPcrSMBIOS), as Linux can no longer set them.
+//! it kexecs when the machine has a TPM; psboot-stub told the system already (StubPcrKernelImage,
+//! StubPcrKernelParameters, LoaderPcrSMBIOS), as Linux can no longer set them.
 //!
-//! - PCR 1: SMBIOS types 1, 2 and 11.
-//! - PCR 5: loader.conf.
+//! - PCR 1: SMBIOS types 1, 2 and 11, when psboot is the boot loader.
+//! - PCR 5: loader.conf, when psboot is the boot loader.
 //! - PCR 9: the command line and the initrd, as the kernel's EFI stub, which kexec does not run.
 //! - PCR 11: a UKI's sections, as systemd-stub; a kernel and initrd of a Type #1 entry as .linux and .initrd.
 //! - PCR 12: a UKI's profile when not 0, the command line unless it is the UKI's own, the credentials and
 //!   configuration extensions beside it.
 //! - PCR 13: the system extensions beside it.
 //!
-//! Not in the firmware's event log: Linux cannot add to it.
+//! Not in the firmware's event log: Linux cannot add to it. When a measurement fails, each of these PCRs gets the
+//! TCG's error separator, so that nothing sealed to them opens; when even that fails, psboot does not boot it.
 use psboot_core::{efivar, extras, log, tpm, uki};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -30,29 +31,42 @@ pub fn uki(path: &Path, profile: u32, sets: Vec<(u32, Vec<u8>)>) {
     *UKI.lock().unwrap() = Some(Uki { path: path.into(), profile, sets });
 }
 
-/// psboot is the boot loader, and there is a TPM.
-fn wanted() -> bool {
-    efivar::there() && efivar::text("LoaderInfo").is_some_and(|i| i.starts_with("psboot")) && tpm::there()
+/// psboot is the boot loader: not one that started psboot-stub, which measured what it is.
+fn loader() -> bool {
+    efivar::there() && efivar::text("LoaderInfo").is_some_and(|i| i.starts_with("psboot"))
 }
+
+/// The TCG's EV_SEPARATOR for an error.
+const ERROR: [u8; 4] = 1u32.to_le_bytes();
 
 /// Measures what boots: `kernel`, `initrd` and `cmdline`, as loaded, and the UKI they came from if they did.
-pub fn boot(kernel: &Path, initrd: &Path, cmdline: &str) {
+pub fn boot(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
     let uki = UKI.lock().unwrap().take();
-    if !wanted() {
-        return;
+    if !tpm::there() {
+        return Ok(());
     }
-    if let Err(e) = measure(kernel, initrd, cmdline, uki) {
-        log!("cannot measure what boots into the TPM: {e}");
+    let loader = loader();
+    let Err(e) = measure(kernel, initrd, cmdline, uki, loader) else { return Ok(()) };
+    log!("cannot measure what boots into the TPM: {e}; marking its PCRs as failed");
+    let own = [tpm::PLATFORM_CONFIG, tpm::BOOT_LOADER_CONFIG];
+    let pcrs = [INITRD, tpm::KERNEL_BOOT, tpm::KERNEL_CONFIG, tpm::SYSEXTS].into_iter();
+    for pcr in pcrs.chain(own.into_iter().filter(|_| loader)) {
+        tpm::extend(pcr, &ERROR).map_err(|f| {
+            io::Error::other(format!("cannot measure it into the TPM ({e}), nor mark PCR {pcr} as failed ({f})"))
+        })?;
     }
+    Ok(())
 }
 
-fn measure(kernel: &Path, initrd: &Path, cmdline: &str, uki: Option<Uki>) -> io::Result<()> {
+fn measure(kernel: &Path, initrd: &Path, cmdline: &str, uki: Option<Uki>, loader: bool) -> io::Result<()> {
     let file = |p: &Path| psboot_core::open_file(p, 0);
-    for s in extras::smbios_measured() {
-        tpm::extend(tpm::PLATFORM_CONFIG, &s)?;
-    }
-    if let Some(c) = crate::bli::loader_conf() {
-        tpm::extend(tpm::BOOT_LOADER_CONFIG, c.as_bytes())?;
+    if loader {
+        for s in extras::smbios_measured() {
+            tpm::extend(tpm::PLATFORM_CONFIG, &s)?;
+        }
+        if let Some(c) = crate::bli::loader_conf() {
+            tpm::extend(tpm::BOOT_LOADER_CONFIG, c.as_bytes())?;
+        }
     }
     let options = efivar::utf16([cmdline]);
     match uki {

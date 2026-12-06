@@ -35,9 +35,12 @@ find the boot entries on every disk, show a menu, and kexec the one picked.
 - **TPM**: on a machine with a TPM 2.0, psboot measures what it boots as
   systemd-boot and systemd-stub do: a UKI's sections into PCR 11 (PCR
   policies `systemd-measure` signs hold), the command line, credentials
-  and confexts into 12, sysexts into 13, SMBIOS into 1, `loader.conf` into
-  5, and into 9 what the kernel's EFI stub would. These are not in the
-  firmware's event log, which Linux cannot add to.
+  and confexts into 12, sysexts into 13, and into 9 what the kernel's EFI
+  stub would; as the boot loader also SMBIOS into 1 and `loader.conf` into
+  5. These are not in the firmware's event log, which Linux cannot add to.
+  When a measurement fails, those PCRs get the TCG's error separator, so
+  nothing sealed to them opens; when the TPM refuses even that, psboot does
+  not boot the entry.
 
 ## Use it
 
