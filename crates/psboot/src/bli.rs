@@ -155,9 +155,13 @@ pub fn report(list: &[(PathBuf, Entry)], booted: &(PathBuf, Entry)) {
 }
 
 /// Before the entry in `file`, on the root on /mnt, boots: its boot counted, when its name has a counter, and
-/// the random seed of its boot partition used and replaced ([`psboot_core::seed`]); both write to its disk.
-pub fn before_boot(file: &Path) {
+/// the random seed of its boot partition used and replaced ([`psboot_core::seed`]); both write to its disk,
+/// `dev`. A directory (a network's entries) is no disk: nothing there is written.
+pub fn before_boot(dev: &Path, file: &Path) {
     let root = Path::new(psboot_core::MNT);
+    if dev.is_dir() || !dev.exists() {
+        return;
+    }
     let counted = bls::counter(&file.file_name().unwrap_or_default().to_string_lossy()).1.is_some();
     // A boot partition's (an ESP, XBOOTLDR), as systemd-boot keeps it: not in a root's /boot.
     let seed = Some(bls::top(root)).filter(|t| t == root).map(|t| t.join("loader"));
