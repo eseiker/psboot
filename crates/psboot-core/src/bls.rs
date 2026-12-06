@@ -456,9 +456,12 @@ impl Root<'_> {
         self.0.join(tree_of(args).unwrap_or_default().trim_start_matches('/'))
     }
 
-    /// A file an entry names, relative to /boot, which may be a directory of the root.
+    /// A file an entry names, relative to /boot, which may be a directory of the root; never one above the root.
     pub fn resolve(self, p: &str) -> Option<PathBuf> {
         let p = p.trim_start_matches('/');
+        if Path::new(p).components().any(|c| c == std::path::Component::ParentDir) {
+            return None;
+        }
         // From the btrfs top level when the root is mounted as its subvolume: /root/boot/vmlinuz on Fedora.
         let below = p.split_once('/').map(|(_, rest)| rest);
         let at = |p: &str| [self.0.join("boot").join(p), self.0.join(p)];
@@ -846,6 +849,8 @@ mod tests {
         // /boot is a directory of the root, or the root itself.
         assert_eq!(Root(&d).boot_files(a, ea), Ok((d.join("boot/vmlinuz-6.2"), d.join("boot/initrd-6.2"))));
         assert_eq!(Root(&d).resolve("/vmlinuz-6.10"), Some(d.join("vmlinuz-6.10")));
+        let above = format!("/../../{}/vmlinuz-6.10", d.file_name().unwrap().display());
+        assert_eq!(Root(&d).resolve(&above), None, "a path that climbs out, even back in");
         // Every initrd, in order, each padded to 4 bytes; none is an empty one.
         let two = Entry { initrd: vec!["/initrd-6.2".into(), "/ucode".into()], ..ea.clone() };
         let (_, joined) = Root(&d).boot_files(a, &two).unwrap();
