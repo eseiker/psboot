@@ -13,7 +13,13 @@ use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-const SEL: [u8; 3] = [0x2f, 0x6f, 0xed];
+/// The classic theme's selection colour, which the highlighted tile is drawn in.
+fn selection() -> [u8; 3] {
+    let theme = include_str!("../../../themes/classic/theme.toml");
+    let hex = theme.lines().find_map(|l| l.strip_prefix("selection = \"#")?.strip_suffix('"'));
+    let n = hex.and_then(|h| u32::from_str_radix(h, 16).ok()).expect("themes/classic: selection = \"#rrggbb\"");
+    [(n >> 16) as u8, (n >> 8) as u8, n as u8]
+}
 
 /// `log` without the kernel's own lines ("[    3.402587] ...\n"): the kernel writes them to the serial port in the
 /// middle of a line of psboot's.
@@ -150,8 +156,9 @@ fn ppm(path: &str) -> Result<(usize, usize, Vec<u8>)> {
 
 /// Moves to the right of the highlight's box, by its width, and clicks.
 fn click_next(q: &mut Qmp, out: &str, w: usize, h: usize, px: &[u8]) -> Result<bool> {
+    let colour = selection();
     let sel: Vec<(usize, usize)> =
-        px.chunks_exact(3).enumerate().filter(|(_, p)| *p == SEL).map(|(i, _)| (i % w, i / w)).collect();
+        px.chunks_exact(3).enumerate().filter(|(_, p)| *p == colour).map(|(i, _)| (i % w, i / w)).collect();
     let (Some(x0), Some(x1)) = (sel.iter().map(|p| p.0).min(), sel.iter().map(|p| p.0).max()) else { return Ok(false) };
     let (y0, y1) = (sel.iter().map(|p| p.1).min().unwrap(), sel.iter().map(|p| p.1).max().unwrap());
     let (x, y) = (x1 + (x1 - x0) / 2 + 10, (y0 + y1) / 2);
@@ -177,6 +184,11 @@ fn png(path: &str, w: usize, h: usize, rgb: &[u8]) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classic_selection() {
+        assert_eq!(selection(), [0x2f, 0x6f, 0xed]);
+    }
 
     #[test]
     fn kernel_lines_inside_ours() {
