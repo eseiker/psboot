@@ -278,12 +278,6 @@ pub trait Plugin: Sync {
         false
     }
 
-    /// An address typed in the Network menu that is no URL of psboot's own (an image's name, say): None when
-    /// it does not take such a one, else as [`Plugin::picked`].
-    fn address(&self, _text: &str) -> Option<Picked> {
-        None
-    }
-
     /// Why entry `n` of `root` is not to be trusted, a line or more: its icon is marked, and picked in the
     /// menu it boots only once that is read and agreed to.
     fn untrusted(&self, _root: &Root, _n: usize) -> Option<String> {
