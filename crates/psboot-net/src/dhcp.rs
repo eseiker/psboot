@@ -19,7 +19,8 @@ pub struct Lease {
 }
 
 const COOKIE: [u8; 4] = [99, 130, 83, 99];
-const ARCH: u8 = if cfg!(target_arch = "aarch64") { 11 } else { 0 };
+/// RFC 4578 client architecture: psboot starts as an EFI application, so x86-64 UEFI (7) or ARM64 UEFI (11).
+const ARCH: u8 = if cfg!(target_arch = "aarch64") { 11 } else { 7 };
 
 /// A BOOTP request: `kind` 1 discover, 3 request (of `want` from `server`).
 fn request(xid: u32, mac: [u8; 6], kind: u8, want: Option<(Ipv4Addr, Ipv4Addr)>) -> Vec<u8> {
@@ -36,12 +37,12 @@ fn request(xid: u32, mac: [u8; 6], kind: u8, want: Option<(Ipv4Addr, Ipv4Addr)>)
         b.extend([54, 4]);
         b.extend(server.octets());
     }
-    // Asks for mask, router, DNS, boot server and file name. Says it is a PXE client of psboot's architecture
-    // (client architecture 0, BIOS x86, or 11, ARM64 UEFI: pxelinux's and GRUB's), its user class psboot,
-    // so that a server may give it a list of entries instead.
+    // Asks for mask, router, DNS, boot server and file name. Says it is a PXE client of psboot's architecture,
+    // its user class psboot (RFC 3004: each class after its length), so that a server may give it a list of
+    // entries instead.
     b.extend([55, 5, 1, 3, 6, 66, 67, 93, 2, 0, ARCH, 60, 32]);
     b.extend(format!("PXEClient:Arch:{ARCH:05}:UNDI:003016").as_bytes());
-    b.extend([77, 6]);
+    b.extend([77, 7, 6]);
     b.extend(b"psboot");
     b.push(255);
     b
@@ -215,6 +216,8 @@ mod tests {
     fn round_trip() {
         let mac = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
         let r = request(7, mac, 1, None);
+        assert!(r[240..].windows(4).any(|o| o == [93, 2, 0, ARCH]), "client architecture");
+        assert!(r[240..].windows(9).any(|o| o == b"\x4d\x07\x06psboot"), "user class, RFC 3004");
         let p = packet(&r);
         assert_eq!(sum(&p[..20]), 0);
         assert_eq!(payload(&p), None, "to port 67");
