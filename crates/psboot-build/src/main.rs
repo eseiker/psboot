@@ -29,8 +29,8 @@ type Result<T = ()> = std::result::Result<T, String>;
 /// Path, mode, bytes.
 type Files = Vec<(String, u32, Vec<u8>)>;
 
-/// The sets that come with psboot-build: their files' paths under sets/, and bytes.
-const SETS: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/sets.rs"));
+/// The sets that come with psboot-build: their files' paths under sets/, modes and bytes.
+const SETS: &[(&str, u32, &[u8])] = include!(concat!(env!("OUT_DIR"), "/sets.rs"));
 
 /// What a plugin, or the initramfs itself (`base`, and `base-<arch>`), is made of: `<name>/set` says which
 /// modules and programs, and what is under `<name>/files/` goes in as it is.
@@ -46,7 +46,8 @@ struct Set {
     always: Vec<String>,
     /// Programs: the variable naming the file, and where it goes.
     bins: Vec<(String, String)>,
-    files: Vec<(String, Vec<u8>)>,
+    /// Path, mode, bytes.
+    files: Vec<(String, u32, Vec<u8>)>,
 }
 
 impl Set {
@@ -82,7 +83,8 @@ impl Set {
 
 /// Every set: the ones that come with psboot-build, and `SETS=<directory>`'s in place of or beside them.
 fn sets() -> Result<Vec<Set>> {
-    let mut all: BTreeMap<String, Vec<u8>> = SETS.iter().map(|(p, b)| (p.to_string(), b.to_vec())).collect();
+    let mut all: BTreeMap<String, (u32, Vec<u8>)> =
+        SETS.iter().map(|(p, m, b)| (p.to_string(), (*m, b.to_vec()))).collect();
     let dir = env("SETS");
     let entries = |p: &Path| -> Result<Vec<PathBuf>> {
         let at = |e: io::Error| format!("{}: {e}", p.display());
@@ -97,19 +99,19 @@ fn sets() -> Result<Vec<Set>> {
                 todo.extend(entries(&p)?);
             } else {
                 let rel = p.strip_prefix(&dir).unwrap().to_string_lossy().into_owned();
-                all.insert(rel, fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?);
+                all.insert(rel, (mode_of(&p), fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?));
             }
         }
     }
     let mut sets: Vec<Set> = vec![];
-    for (p, b) in all {
+    for (p, (mode, b)) in all {
         let (name, rest) = p.split_once('/').ok_or(format!("{p}: not in a set"))?;
         if sets.last().is_none_or(|s| s.name != name) {
             sets.push(Set { name: name.into(), ..Default::default() });
         }
         let s = sets.last_mut().unwrap();
         match rest.strip_prefix("files/") {
-            Some(to) => s.files.push((to.into(), b)),
+            Some(to) => s.files.push((to.into(), mode, b)),
             None if rest == "set" => {
                 *s = Set { files: std::mem::take(&mut s.files), ..Set::parse(name, &String::from_utf8_lossy(&b))? }
             }
@@ -305,8 +307,8 @@ fn modules<'a>(dep: &'a str, base: &[&Set], features: &'a [Set]) -> Vec<(Option<
     all
 }
 
-/// Each file of the image, and whether it is the base's (None) or a feature's.
-type Staged<'a> = BTreeMap<PathBuf, Option<&'a str>>;
+/// Each file of the image: whether it is the base's (None) or a feature's, and its mode.
+type Staged<'a> = BTreeMap<PathBuf, (Option<&'a str>, u32)>;
 
 /// The image's files under `w`: each set's modules unpacked (with FIRMWARE=1 a feature's firmware from the tree),
 /// its programs and files, and the modules' indexes. With them, how many modules each set has.
@@ -319,11 +321,11 @@ fn stage<'a>(
 ) -> Result<(Staged<'a>, Vec<(&'a str, usize)>)> {
     let m = w.join("lib/modules").join(kver);
     let mut files: Staged = BTreeMap::new();
-    let mut add = |rel: &str, what, b: &[u8]| -> Result {
+    let mut add = |rel: &str, what, mode, b: &[u8]| -> Result {
         let p = w.join(rel);
         fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
         fs::write(&p, b).map_err(|e| format!("{}: {e}", p.display()))?;
-        files.insert(p, what);
+        files.insert(p, (what, mode));
         Ok(())
     };
     let firmware = env("FIRMWARE") == "1";
@@ -335,40 +337,41 @@ fn stage<'a>(
         for rel in mods {
             let ko = unpack(&kdir.join(rel))?;
             let name = rel.trim_end_matches(".zst").trim_end_matches(".xz").trim_end_matches(".gz");
-            add(&format!("lib/modules/{kver}/{name}"), what, &ko)?;
+            add(&format!("lib/modules/{kver}/{name}"), what, mode_of(&kdir.join(rel)), &ko)?;
             wanted_fw.extend(firmware_names(&ko));
         }
         if let (Some(_), true, Some(fw)) = (set, firmware, &fw_dir) {
             for f in &wanted_fw {
                 for ext in ["", ".zst", ".xz"] {
-                    if let Ok(b) = fs::read(fw.join(format!("{f}{ext}"))) {
-                        add(&format!("lib/firmware/{f}{ext}"), what, &b)?;
+                    let src = fw.join(format!("{f}{ext}"));
+                    if let Ok(b) = fs::read(&src) {
+                        add(&format!("lib/firmware/{f}{ext}"), what, mode_of(&src), &b)?;
                         break;
                     }
                 }
             }
         }
         if let Some(s) = set {
-            add(&format!("etc/psboot/features/{}", s.name), what, (s.always.join("\n") + "\n").as_bytes())?;
+            add(&format!("etc/psboot/features/{}", s.name), what, 0o644, (s.always.join("\n") + "\n").as_bytes())?;
             for (var, to) in &s.bins {
                 let f = env(var);
-                add(to, what, &fs::read(&f).map_err(|e| format!("{var}={f}: {e}"))?)?;
+                add(to, what, mode_of(Path::new(&f)), &fs::read(&f).map_err(|e| format!("{var}={f}: {e}"))?)?;
             }
-            for (to, b) in &s.files {
-                add(to, what, b)?;
+            for (to, mode, b) in &s.files {
+                add(to, what, *mode, b)?;
             }
         }
         sizes.push((what.unwrap_or("base"), mods.len()));
     }
     for f in ["modules.builtin", "modules.builtin.modinfo", "modules.order"] {
         if let Ok(b) = fs::read(kdir.join(f)) {
-            add(&format!("lib/modules/{kver}/{f}"), None, &b)?;
+            add(&format!("lib/modules/{kver}/{f}"), None, mode_of(&kdir.join(f)), &b)?;
         }
     }
     run(Command::new("depmod").arg("-b").arg(w).arg(kver))?;
     for e in fs::read_dir(&m).map_err(|e| e.to_string())?.flatten() {
         if e.file_name().to_string_lossy().starts_with("modules.") {
-            files.insert(e.path(), None);
+            files.insert(e.path(), (None, 0o644));
         }
     }
     Ok((files, sizes))
@@ -396,7 +399,7 @@ fn lists<'a>(w: &Path, files: &Staged<'a>, with: &[String], psboot: &str) -> Res
     // Each list's directories, so that one goes in once.
     let mut dirs_of: BTreeMap<Option<&str>, BTreeSet<String>> = BTreeMap::new();
     dirs_of.insert(None, top.into());
-    for (p, what) in files {
+    for (p, (what, mode)) in files {
         let rel = p.strip_prefix(w).unwrap().to_string_lossy().into_owned();
         let b = fs::read(p).map_err(|e| e.to_string())?;
         let mut dirs = vec![];
@@ -412,10 +415,14 @@ fn lists<'a>(w: &Path, files: &Staged<'a>, with: &[String], psboot: &str) -> Res
         };
         let seen = dirs_of.entry(plugin).or_default();
         list.extend(dirs.into_iter().rev().filter(|x| seen.insert(x.0.clone())));
-        let mode = if rel.starts_with("usr/sbin/") { 0o755 } else { 0o644 };
         list.push((rel, cpio::FILE | mode, b));
     }
     Ok((entries, plugins))
+}
+
+/// A file's permissions; 0644 when it cannot be read.
+fn mode_of(p: &Path) -> u32 {
+    fs::metadata(p).map_or(0o644, |m| m.permissions().mode() & 0o777)
 }
 
 /// `list` as a cpio archive, zstd, at `to`.
@@ -592,7 +599,7 @@ mod tests {
         let all = sets().unwrap();
         let pad = all.iter().find(|s| s.name == "pad").unwrap();
         assert_eq!(pad.files.len(), 4);
-        for (to, b) in &pad.files {
+        for (to, _, b) in &pad.files {
             assert!(
                 to.starts_with("usr/share/psboot/pads/") && psboot_ui::pad::add(std::str::from_utf8(b).unwrap()),
                 "{to}"

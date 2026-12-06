@@ -1,4 +1,5 @@
-//! sets/, the sets that come with psboot-build, as a table of their files' paths and bytes.
+//! sets/, the sets that come with psboot-build, as a table of their files' paths, modes and bytes.
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::{env, fs};
 
@@ -11,7 +12,8 @@ fn walk(dir: &Path, rel: &str, rows: &mut String) {
         if p.is_dir() {
             walk(&p, &format!("{rel}/"), rows);
         } else {
-            rows.push_str(&format!("({rel:?}, include_bytes!({p:?}) as &[u8]),\n"));
+            let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            rows.push_str(&format!("({rel:?}, {mode:#o}, include_bytes!({p:?}) as &[u8]),\n"));
         }
     }
 }
