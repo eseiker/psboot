@@ -153,9 +153,12 @@ fn asked() -> &'static Asked {
     })
 }
 
-/// What was asked of this boot, before the options are read again: loader.conf on `dev`, and the variables.
-pub fn read(dev: &Path) {
-    read_conf(dev);
+/// What was asked of this boot, before the options are read again: loader.conf on `dev`, the root the menu
+/// starts on, and the variables.
+pub fn read(dev: Option<&Path>) {
+    if let Some(d) = dev {
+        read_conf(d);
+    }
     asked();
 }
 
@@ -164,7 +167,7 @@ pub fn one_shot_args() -> &'static [String] {
     &asked().args
 }
 
-/// loader.conf on `dev`, the root the menu starts on, read once: on an ESP or XBOOTLDR, or in a root's /boot.
+/// loader.conf on `dev`, read once: on an ESP or XBOOTLDR, or in a root's /boot.
 fn read_conf(dev: &Path) {
     CONF.get_or_init(|| {
         if dev.is_dir()

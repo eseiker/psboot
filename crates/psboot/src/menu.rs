@@ -6,6 +6,7 @@ use psboot_core::MNT;
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// An entry in the menu: its root, its file as [`bls::loader_id`] names it, and why to ask before it boots.
 #[derive(Clone)]
@@ -142,8 +143,17 @@ fn picked(a: Option<&At>) -> Pick {
     a.map_or(Pick::Again, |a| Pick::Entry(a.clone()))
 }
 
+/// Why no root is the one to boot ([`no_root`]).
+static NO_ROOT: OnceLock<String> = OnceLock::new();
+
+/// The menu has no root to boot, for `why`: it says so, and has no countdown.
+pub(crate) fn no_root(why: &str) {
+    let _ = NO_ROOT.set(why.into());
+}
+
 fn notes() -> Vec<String> {
-    policy().locked.then(|| "Secure Boot: only signed kernels boot".to_string()).into_iter().collect()
+    let locked = policy().locked.then(|| "Secure Boot: only signed kernels boot".to_string());
+    NO_ROOT.get().cloned().into_iter().chain(locked).collect()
 }
 
 /// Asks before an entry that is not to be trusted boots.
@@ -191,8 +201,8 @@ fn behind(r: &Root) -> bool {
     plugins().iter().any(|p| p.behind(r))
 }
 
-/// The boot menu, starting on entry `want` of root `dev`.
-fn menu(roots: &[Root], dev: &Path, want: &str, r: Resume) -> Pick {
+/// The boot menu, starting on entry `want` of root `dev`, else on the first.
+fn menu(roots: &[Root], dev: Option<&Path>, want: &str, r: Resume) -> Pick {
     let net = plugins().iter().find_map(|p| p.network());
     let own = || roots.iter().filter(|x| net.is_none() || !behind(x));
     let (mut shown, at) = listed(own());
@@ -200,14 +210,15 @@ fn menu(roots: &[Root], dev: &Path, want: &str, r: Resume) -> Pick {
     let more = items(Place::Entries);
     shown.extend(more.iter().map(|m| m.item.clone()));
     // The root to boot is behind Network: the countdown is there.
-    let there = net.is_some() && roots.iter().any(|x| x.dev == dev && behind(x));
+    let there = net.is_some() && roots.iter().any(|x| Some(x.dev.as_path()) == dev && behind(x));
     if let Some(n) = net.as_ref().filter(|_| r.network || (there && r.secs.is_some() && r.picked.is_none())) {
         return network(roots, n, r.secs);
     }
     let advanced = net.is_some() || !items(Place::Advanced).is_empty();
-    let default = match there {
-        true => shown.len(),
-        false => {
+    let default = match (there, dev) {
+        (true, _) => shown.len(),
+        (false, None) => 0,
+        (false, Some(dev)) => {
             let before: usize = own().take_while(|x| x.dev != dev).map(|x| x.entries.len()).sum();
             let n = roots.iter().find(|x| x.dev == dev).map_or(0, |x| at_entry(&x.entries, want));
             (before + n).min(entries.saturating_sub(1))
@@ -275,17 +286,17 @@ pub(crate) fn choose(
     mut screen: ui::Screen,
     o: &mut Opts,
     roots: &mut Vec<Root>,
-    dev: &Path,
+    dev: Option<&Path>,
     args: &[String],
 ) -> Option<Chosen> {
-    let mut devs = vec![dev.to_path_buf()];
-    devs.extend(roots.iter().map(|r| r.dev.clone()).filter(|d| d != dev));
+    let mut devs: Vec<PathBuf> = dev.into_iter().map(Path::to_path_buf).collect();
+    devs.extend(roots.iter().map(|r| r.dev.clone()).filter(|d| Some(d.as_path()) != dev));
     psboot_core::firmware::from(&devs);
     each(|p| p.start());
-    // Back from the shell: no countdown.
+    // Back from the shell, or no root to boot: no countdown.
     let again = Path::new(scratch::AGAIN).exists();
     fs::write(scratch::AGAIN, "").ok();
-    let secs = (!again).then(|| o.menu_secs()).filter(|&s| s != bli::FOREVER);
+    let secs = (!again && dev.is_some()).then(|| o.menu_secs()).filter(|&s| s != bli::FOREVER);
     let mut resume = Resume { secs, ..Default::default() };
     let mut want = wanted(o);
     while screen.up() {

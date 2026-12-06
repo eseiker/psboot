@@ -243,8 +243,8 @@ pub trait Plugin: Sync {
     /// The root found to boot, before psboot reads what bootctl and systemctl asked of this boot ([`bli`]).
     fn found(&self, _dev: &Path) {}
 
-    /// The root to boot when nothing is picked in the menu; else psboot.root=, else one by its partition type
-    /// (see [`find_root`]).
+    /// The root to boot when nothing is picked in the menu; else psboot.root=, else, without it, one by its
+    /// partition type (see [`find_root`]).
     fn find_root(&self, _o: &Opts) -> Option<PathBuf> {
         None
     }
@@ -473,20 +473,18 @@ pub fn find_root(specs: &[&str], wait: Duration) -> Option<PathBuf> {
     }
 }
 
-/// psboot.root= when given and found, else the first root by its partition type.
-fn default_root(o: &Opts) -> PathBuf {
+/// psboot.root=, else the first root by its partition type; an error when psboot.root= is not found, which no
+/// other root stands in for.
+fn default_root(o: &Opts) -> Result<PathBuf, String> {
     let wait = o.wait.map_or(ROOT_WAIT, Duration::from_secs);
     let specs: Vec<&str> = o.root.as_deref().into_iter().collect();
     if let Some(d) = find_root(&specs, wait) {
-        return d;
+        return Ok(d);
     }
-    if let Some(r) = &o.root
-        && let Some(d) = disk::by_type()
-    {
-        log!("no {r}; booting {} by its partition type", d.display());
-        return d;
+    match &o.root {
+        Some(r) => Err(format!("psboot.root={r} not found after {}s", wait.as_secs())),
+        None => fail(format!("no root found after {}s", wait.as_secs())),
     }
-    fail(format!("no root found after {}s", wait.as_secs()))
 }
 
 /// Every root on the disks, the plugins looking on.
@@ -547,7 +545,7 @@ fn no_menu(o: &Opts) -> bool {
 
 /// The options again, with the config found on the way and what bootctl, systemctl and PsbootOptionsOneShot
 /// asked of this boot.
-fn reread(dev: &Path) -> Opts {
+fn reread(dev: Option<&Path>) -> Opts {
     bli::read(dev);
     let mut o = opts();
     bli::apply(&mut o);
@@ -564,31 +562,49 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     }
     let screen = (!no_menu(&o)).then(|| ui::start(|| load_modules("menu")));
     each(|p| p.early(&o));
-    let dev = self::plugins().iter().find_map(|p| p.find_root(&o)).unwrap_or_else(|| default_root(&o));
-    each(|p| p.found(&dev));
+    let dev = match self::plugins().iter().find_map(|p| p.find_root(&o)) {
+        Some(d) => Ok(d),
+        None => default_root(&o),
+    };
+    match &dev {
+        Ok(d) => each(|p| p.found(d)),
+        Err(e) if screen.is_none() => fail(e),
+        Err(e) => {
+            log!("{e}: nothing boots by itself");
+            menu::no_root(e);
+        }
+    }
     fs::create_dir_all(MNT).ok();
     let mut roots = scan();
-    let mut o = reread(&dev);
+    let mut o = reread(dev.as_deref().ok());
     let screen = if no_menu(&o) { None } else { screen.or_else(|| Some(ui::start(|| load_modules("menu")))) };
     firmware::auto(screen.is_some());
     roots.extend(self::plugins().iter().flat_map(|p| p.roots()));
     // A plugin's root that it then did not bring.
-    if (dev.is_dir() || !dev.exists()) && !roots.iter().any(|r| r.dev == dev) {
+    if let Ok(dev) = &dev
+        && (dev.is_dir() || !dev.exists())
+        && !roots.iter().any(|r| &r.dev == dev)
+    {
         fail(format!("no entries from {}", o.root.as_deref().unwrap_or("the root")));
     }
     let args: Vec<String> = self::plugins().iter().flat_map(|p| p.arguments(&roots)).collect();
-    let chosen = screen.and_then(|s| menu::choose(s, &mut o, &mut roots, &dev, &args));
+    let chosen = screen.and_then(|s| menu::choose(s, &mut o, &mut roots, dev.as_deref().ok(), &args));
     psboot_core::firmware::release();
-    if o.shell {
-        if chosen.is_none() {
-            mount(&dev).unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
+    let chosen = match (chosen, dev) {
+        (Some(c), _) => c,
+        (None, Err(e)) => fail(e),
+        (None, Ok(dev)) => {
+            if o.shell {
+                mount(&dev).unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
+                fail("psboot.shell is set; root is mounted on /mnt".to_string());
+            }
+            let (list, at) = picked_on(&dev, &menu::wanted(&o));
+            menu::Chosen { dev, list, at, edited: None }
         }
+    };
+    if o.shell {
         fail("psboot.shell is set; root is mounted on /mnt".to_string());
     }
-    let chosen = chosen.unwrap_or_else(|| {
-        let (list, at) = picked_on(&dev, &menu::wanted(&o));
-        menu::Chosen { dev, list, at, edited: None }
-    });
     boot_entry(&o, &roots, &args, chosen)
 }
 

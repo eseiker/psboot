@@ -46,7 +46,7 @@ themes and `connection.json` only there. Options for the next boot only, from Li
 
 | Option | |
 |---|---|
-| `psboot.root=` | the root to boot: `LABEL=`, `UUID=`, `PARTUUID=`, a node, or `net` |
+| `psboot.root=` | the root to boot: `LABEL=`, `UUID=`, `PARTUUID=`, a node, or `net`; not found, nothing boots by itself |
 | `psboot.dir=` | its directory, `<file system>[:<directory>]`, else the EFI variables name it; kernel command line only |
 | `psboot.entry=` | the entry to boot, by its file name |
 | `psboot.menu=` | seconds the menu waits (8); 0 for no menu |
