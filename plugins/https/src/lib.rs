@@ -79,7 +79,10 @@ fn fetch(url: &str, out: &OwnedFd, max: u64, headers: &[String]) -> Result<u64, 
     for _ in 0..4 {
         let (host, port, path) = parse(&url)?;
         let mut c = Conn::open(&host, port)?;
-        let mut ask = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: psboot\r\nConnection: close\r\n");
+        // RFC 9110, 7.2: the port too when it is not the scheme's.
+        let authority = if port == 443 { host.clone() } else { format!("{host}:{port}") };
+        let mut ask =
+            format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: psboot\r\nConnection: close\r\n");
         for h in headers.iter().filter(|_| host == first) {
             ask += &format!("{h}\r\n");
         }
