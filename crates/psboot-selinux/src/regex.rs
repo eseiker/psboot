@@ -9,9 +9,10 @@ use alloc::vec::Vec;
 /// Bytes, a bit each.
 type Set = [u64; 4];
 
-/// Groups nested deeper are refused, as programs bigger.
+/// Groups nested deeper are refused, as programs bigger and, as in PCRE2, counts over REPEAT.
 const DEPTH: u32 = 64;
 const SIZE: usize = 1 << 16;
+const REPEAT: u32 = 65535;
 
 enum Ast {
     Byte(u8),
@@ -21,6 +22,17 @@ enum Ast {
     Cat(Vec<Ast>),
     Alt(Vec<Ast>),
     Rep(Box<Ast>, u32, Option<u32>),
+}
+
+impl Ast {
+    /// Whether no instruction comes of it.
+    fn nothing(&self) -> bool {
+        match self {
+            Ast::Cat(v) => v.iter().all(Ast::nothing),
+            Ast::Rep(x, ..) => x.nothing(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -209,12 +221,14 @@ impl Parser<'_> {
         })
     }
 
-    /// `{n}`, `{n,}`, `{n,m}` at `at`: (n, m, its length). Anything else there is a `{`.
+    /// `{n}`, `{n,}`, `{n,m}` at `at`: (n, m, its length). Anything else there is a `{`. A count too big for a
+    /// u32 is u32::MAX.
     fn counted(&self, at: usize) -> Option<(u32, Option<u32>, usize)> {
         let s = &self.s[at + 1..];
         let num = |s: &[u8]| -> (Option<u32>, usize) {
             let n = s.iter().take_while(|c| c.is_ascii_digit()).count();
-            (core::str::from_utf8(&s[..n]).ok().and_then(|t| t.parse().ok()), n)
+            let v = s[..n].iter().fold(0u32, |v, c| v.saturating_mul(10).saturating_add((c - b'0') as u32));
+            ((n > 0).then_some(v), n)
         };
         let (min, a) = num(s);
         let min = min?;
@@ -234,6 +248,7 @@ impl Parser<'_> {
             Some(b'+') => (1, None),
             Some(b'?') => (0, Some(1)),
             Some(b'{') => match self.counted(self.i) {
+                Some((n, m, _)) if n.max(m.unwrap_or(0)) > REPEAT => return Err("a count over 65535".into()),
                 Some((n, m, len)) => {
                     self.i += len - 1;
                     (n, m)
@@ -356,6 +371,10 @@ impl Prog {
                 ends.iter().for_each(|&j| self.prog[j as usize] = Inst::Jmp(end));
             }
             Ast::Rep(x, min, max) => {
+                // An empty group is the same any number of times.
+                if x.nothing() {
+                    return Ok(());
+                }
                 for _ in 0..*min {
                     self.emit(x)?;
                 }
@@ -489,5 +508,8 @@ mod tests {
         }
         assert!(Regex::new(&"(".repeat(100)).is_err());
         assert!(Regex::new("(((a{1000}){1000}){1000})").is_err());
+        assert!(Regex::new("/a{65536}").is_err() && Regex::new("/a{1,4000000000}").is_err());
+        assert!(Regex::new("/a{99999999999999999999}").is_err());
+        assert!(m("/a(){65535}b", "/ab") && m("/((){65535}){65535}x{2}", "/xx") && m("/a{0,1000}", "/aaa"));
     }
 }
