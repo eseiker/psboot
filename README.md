@@ -117,8 +117,8 @@ real UEFI, starts an image's own EFI boot loader instead (Windows' and other
 images psboot cannot boot itself): psboot puts where the file is on its
 partition in an EFI variable and restarts through the boot option it was
 started by, and psboot-stub (its `chain` feature) makes the file a CD and
-starts `EFI/BOOT/BOOTX64.EFI` from it. Not on btrfs, and Windows' installer
-does not find its files yet.
+starts `EFI/BOOT/BOOTX64.EFI` from it. Not on btrfs; Windows' installer
+has Install Windows instead.
 
 `plugins/bootc` (`PSBOOT_BOOTC=<libpsboot_bootc.so>` and
 `PSBOOT_LIVE=<psboot-live>` for `psboot-build`) runs a bootc container image
@@ -145,6 +145,11 @@ through that Windows' boot manager: psboot writes a BCD of its own, and after
 a restart psboot-stub serves the boot manager, the BCD and, for a WIM, the WIM
 and a `boot.sdi` (next to the WIM, else from Windows' own partitions) on a
 read-only FAT disk in memory. A VHD has to be on NTFS, a WIM not on btrfs.
+Install Windows, in an installer ISO's menu, does the same with the ISO's own boot
+manager, boot.sdi and boot.wim (LZX), no Windows on the PC needed: psboot-stub
+serves boot.wim with `winpe/`'s helper (`PSBOOT_WINPE=` for psboot-build) as its
+`winpeshl.exe`, which mounts the ISO for Setup and starts the real one. The ISO
+has to be on FAT, exFAT or NTFS; what the helper did is in `X:\psboot.log`.
 
 Under Secure Boot a plugin brings programs and code only when signed with a
 key whose certificate is in db or the MOK list (and not in dbx or MokListX):

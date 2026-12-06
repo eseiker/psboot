@@ -1,0 +1,4 @@
+# winpe/: a Windows program without the MSVC tools.
+[target.'cfg(target_os = "windows")']
+linker = "rust-lld"
+rustflags = ["-C", "link-arg=/ENTRY:start", "-C", "link-arg=/SUBSYSTEM:WINDOWS", "-C", "link-arg=/NODEFAULTLIB"]

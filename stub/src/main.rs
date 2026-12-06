@@ -17,6 +17,8 @@ mod dt;
 mod vars;
 #[cfg(feature = "chain")]
 mod vfat;
+#[cfg(feature = "chain")]
+mod wim;
 
 use core::ffi::c_void;
 use core::iter::once;

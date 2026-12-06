@@ -22,6 +22,8 @@
 #   PSBOOT_FILES=<libpsboot_files.so>  boots the root's kernel from the Advanced menu's file browser
 #   PSBOOT_WINDOWS=<libpsboot_windows.so>  with OVMF, Windows in the menu: BootNext and a restart into a disk's
 #                                      bootmgfw.efi (a UKI of the test's)
+#   PSBOOT_WINPE=<psboot-winpe.exe>    with it, PSBOOT_FILES and STUB, Windows Setup from an installer ISO (its boot manager
+#                                      a UKI of the test's, boot.wim made by wimlib)
 #   STUB=<psboot-stub.efi>             psboot's UKIs on it; through U-Boot, one with a cpio appended
 set -euo pipefail
 
@@ -174,6 +176,7 @@ INIT
     fi
     [ -z "${PSBOOT_FILES:-}" ] || echo "file /usr/lib/psboot/plugins/files.so $(realpath "$PSBOOT_FILES") 644"
     [ -z "${PSBOOT_WINDOWS:-}" ] || echo "file /usr/lib/psboot/plugins/windows.so $(realpath "$PSBOOT_WINDOWS") 644"
+    [ -z "${PSBOOT_WINPE:-}" ] || echo "file /usr/lib/psboot/winpe.exe $(realpath "$PSBOOT_WINPE") 644"
     if [ -n "${HOSTAP:-}" ]; then
         printf '%s\n' "${WIFI[@]}" "dir /srv 755" "dir /srv/loader 755" "dir /srv/loader/entries 755" \
             "file /srv/final.img $W/final.img 644"
@@ -390,6 +393,27 @@ efi_iso_disk() {
     mformat -i "$esp" -T 323584 -v ISOS ::
     mmd -i "$esp" ::/isos
     mcopy -i "$esp" "$W/win.iso" ::/isos/win.iso
+}
+
+# Windows' installer as the windows plugin finds it, in isos/ on FAT: sources/boot.wim (wimlib's, LZX, with a
+# winpeshl.exe), install.wim and boot.sdi; its boot manager a UKI of the test's.
+setup_iso_disk() {
+    local esp="$W/setupdisk.img@@1M"
+    rm -rf "$W/setupiso" "$W/winpe" "$W/setupdisk.img"
+    mkdir -p "$W/setupiso/EFI/BOOT" "$W/setupiso/sources" "$W/setupiso/boot" "$W/winpe/Windows/System32"
+    ukify build --efi-arch $EFI --linux "$PE" --initrd "$W/final.img" --cmdline "console=$CON psboot-test=setup" \
+        --output "$W/setupiso/EFI/BOOT/$BOOTEFI" > /dev/null
+    head -c 200000 "$PE" > "$W/winpe/Windows/System32/winpeshl.exe"
+    seq 1 20000 > "$W/winpe/Windows/System32/setup.txt"
+    wimlib-imagex capture "$W/winpe" "$W/setupiso/sources/boot.wim" "Windows Setup" --compress=LZX --boot > /dev/null
+    head -c 1048576 /dev/urandom > "$W/setupiso/sources/install.wim"
+    head -c 3170304 /dev/zero > "$W/setupiso/boot/boot.sdi"
+    xorriso -as mkisofs -quiet -R -V PSBOOT_SETUP -o "$W/setup.iso" "$W/setupiso"
+    truncate -s 96M "$W/setupdisk.img"
+    printf 'label: gpt\nstart=2048, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7\n' | sfdisk -q "$W/setupdisk.img"
+    mformat -i "$esp" -T 194560 -v SETUP ::
+    mmd -i "$esp" ::/isos
+    mcopy -i "$esp" "$W/setup.iso" ::/isos/setup.iso
 }
 
 # psboot on a FAT partition of an MBR disk, started by SYSLINUX.
@@ -706,6 +730,15 @@ if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ]; then
         EXTRA="$W/isodisk.img" KEYS=end,left,ret STEPS="psboot: Advanced:down,ret;psboot: ISO images:down,ret;psboot: win.iso:ret" \
             FW=uefi run chain "PSBOOT-QEMU-FINAL console=$CON psboot-test=chain" "psboot.root=LABEL=kroot"
         grep -aq "psboot: booting win.iso through the firmware" "$OUT/chain.log" || { echo "chain: not by psboot"; exit 1; }
+        # Windows' installer: Install Windows. psboot-stub serves boot.wim with the helper as its winpeshl.exe (the
+        # test's boot manager does not read it; a WIM psboot-stub cannot patch stops it there).
+        if [ -n "${PSBOOT_WINDOWS:-}" ] && [ -n "${PSBOOT_WINPE:-}" ]; then
+            setup_iso_disk
+            EXTRA="$W/setupdisk.img" KEYS=end,left,ret STEPS="psboot: Advanced:down,ret;psboot: ISO images:down,ret;psboot: setup.iso:ret" \
+                FW=uefi run setup "PSBOOT-QEMU-FINAL console=$CON psboot-test=setup" "psboot.root=LABEL=kroot"
+            grep -aq "psboot: booting .*/setup.iso through its Windows Setup" "$OUT/setup.log" ||
+                { echo "setup: not by psboot"; grep -a "psboot: \(windows\|booting\|Cannot\)" "$OUT/setup.log"; exit 1; }
+        fi
     fi
     # The entry's kernel still has EFI runtime services after the kexec.
     grep -aE "^\[ +[0-9.]+\] efi: EFI v" "$OUT/uefi.log" | tail -1

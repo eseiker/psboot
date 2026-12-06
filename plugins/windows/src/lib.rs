@@ -1,6 +1,6 @@
 //! A psboot plugin: Windows on a disk or a USB drive (Windows To Go) in the menu. Picked, the firmware starts its
 //! boot manager after a restart, once (BootNext), through a Boot#### of its own when the firmware has none for it.
-//! Real UEFI only: U-Boot's forgets its variables. Also WIMs and VHD(X)s the file browser hands it ([`image`]).
+//! Real UEFI only: U-Boot's forgets its variables. Also WIMs, VHD(X)s and installer ISOs that the file browser hands it.
 #![cfg_attr(not(test), no_std)]
 extern crate alloc;
 use alloc::format;
@@ -63,12 +63,14 @@ impl host::Plugin for Windows {
 
     fn open(&self, file: &str) -> Option<Picked> {
         let ext = file.rsplit_once('.')?.1.to_ascii_lowercase();
-        let wim = match ext.as_str() {
-            "wim" => true,
-            "vhd" | "vhdx" => false,
-            _ => return None,
+        if !["wim", "vhd", "vhdx", "iso"].contains(&ext.as_str()) {
+            return None;
+        }
+        let e = match ext.as_str() {
+            _ if !efi::here() => "needs the PC's own UEFI firmware".into(),
+            "iso" => setup(file),
+            e => image(self.found(), file, e == "wim"),
         };
-        let e = if efi::here() { image(self.found(), file, wim) } else { "needs the PC's own UEFI firmware".into() };
         host::tell("Cannot start Windows", &e);
         Some(Picked::Nothing)
     }
@@ -204,4 +206,118 @@ fn list(dir: &str) -> Vec<String> {
         out.push(e.file_name().to_string_lossy().into_owned());
     }
     out
+}
+
+#[cfg(target_arch = "x86_64")]
+const LOADER: &str = "efi/boot/bootx64.efi";
+#[cfg(not(target_arch = "x86_64"))]
+const LOADER: &str = "efi/boot/bootaa64.efi";
+/// psboot's installer helper (winpe/): psboot-stub makes it boot.wim's winpeshl.exe, which mounts the ISO.
+const HELPER: &str = "/usr/lib/psboot/winpe.exe";
+
+/// Starts Windows Setup from the installer ISO `file` after a restart: its boot manager, a BCD of the plugin's,
+/// boot.sdi and its boot.wim with the helper in it, on psboot-stub's FAT disk. Returns why it did not.
+fn setup(file: &str) -> String {
+    let set = || -> Result<(), String> {
+        let top = host::mount(file)?;
+        let at = |p: &str| {
+            p.split('/')
+                .try_fold(top.clone(), |dir, n| {
+                    let e = list(&dir).into_iter().find(|f| f.eq_ignore_ascii_case(n))?;
+                    Some(format!("{dir}/{e}"))
+                })
+                .ok_or(format!("not Windows' installer: no {p}"))
+        };
+        let wim = at("sources/boot.wim")?;
+        let (sdi, loader) = (at("boot/boot.sdi")?, at(LOADER)?);
+        let (dev, mnt) = efi::device(file).ok_or("not on a disk partition")?;
+        // FAT, exFAT, NTFS: what Windows reads the ISO from.
+        let kind = rustix::fs::statfs(file).map_or(0, |s| s.f_type as u64);
+        if ![0x4d44, 0x2011_bab0, 0x5346_544e, 0x7366_746e].contains(&kind) {
+            return Err("Windows Setup reads the ISO only from FAT, exFAT or NTFS".into());
+        }
+        let (part, iso) = on_partition(file)?;
+        let piece = |p: &str| -> Result<Vec<(u64, u64)>, String> {
+            let (off, len) = efi::block(p)?;
+            within(&iso, off, len).ok_or(format!("{p}: not in the ISO"))
+        };
+        let (wim, sdi, loader) = (piece(&wim)?, piece(&sdi)?, piece(&loader)?);
+        starts(&dev, &loader, b"MZ")?;
+        starts(&dev, &wim, b"MSWIM")?;
+        let helper = read(HELPER).ok_or("psboot has no installer helper (winpe.exe)")?;
+        let path = file.strip_prefix(&mnt).ok_or("not under its mount point")?.replace('/', "\\");
+        let mut params = file_size(file).to_le_bytes().to_vec();
+        params.extend(path.encode_utf16().flat_map(u16::to_le_bytes));
+        let mut program = helper;
+        program.extend(&params);
+        program.extend((params.len() as u32).to_le_bytes());
+        let store = bcd::store("Windows Setup", &bcd::Dev::Ramdisk(&bcd::Dev::Boot, "\\sources\\boot.wim"));
+        efi::Files(&[
+            (BOOTMGR, Source::On(&part, &loader)),
+            ("EFI/Microsoft/Boot/BCD", Source::Bytes(&store)),
+            ("boot/boot.sdi", Source::On(&part, &sdi)),
+            ("sources/boot.wim", Source::Wim(&part, &wim, &program)),
+        ])
+        .set(&Vars(VARS))
+    };
+    if let Err(e) = set() {
+        return e;
+    }
+    host::log(&format!("booting {file} through its Windows Setup, after a restart"));
+    host::restart()
+}
+
+fn file_size(p: &str) -> u64 {
+    rustix::fs::stat(p).map_or(0, |s| s.st_size as u64)
+}
+
+/// The device's pieces of `len` bytes at `off` in a file that is `extents` there.
+fn within(extents: &[(u64, u64)], mut off: u64, mut len: u64) -> Option<Vec<(u64, u64)>> {
+    let mut out = Vec::new();
+    for &(at, n) in extents {
+        if len == 0 {
+            break;
+        }
+        if off >= n {
+            off -= n;
+            continue;
+        }
+        let k = (n - off).min(len);
+        out.push((at + off, k));
+        (off, len) = (0, len - k);
+    }
+    (len == 0).then_some(out)
+}
+
+/// Whether the device has `magic` where `extents` start.
+fn starts(dev: &str, extents: &[(u64, u64)], magic: &[u8]) -> Result<(), String> {
+    let fd = rustix::fs::open(dev, rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC, Mode::empty())
+        .map_err(|e| format!("{dev}: {e}"))?;
+    let mut b = [0u8; 8];
+    let at = extents.first().map_or(0, |e| e.0);
+    match rustix::io::pread(&fd, &mut b[..magic.len()], at) {
+        Ok(n) if n == magic.len() && &b[..n] == magic => Ok(()),
+        _ => Err(format!("{dev}: the ISO is not where its file system says ({at})")),
+    }
+}
+
+fn read(p: &str) -> Option<Vec<u8>> {
+    let fd = rustix::fs::open(p, rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC, Mode::empty()).ok()?;
+    let mut out = Vec::new();
+    let mut b = [0u8; 4096];
+    loop {
+        match rustix::io::read(&fd, &mut b).ok()? {
+            0 => return Some(out),
+            n => out.extend(&b[..n]),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pieces() {
+    let iso = [(1000, 4096), (9000, 4096)];
+    assert_eq!(within(&iso, 4000, 200), Some(alloc::vec![(5000, 96), (9000, 104)]));
+    assert_eq!(within(&iso, 0, 10), Some(alloc::vec![(1000, 10)]));
+    assert_eq!(within(&iso, 8000, 200), None);
 }

@@ -11,9 +11,20 @@ const LOADER: [&str; 3] = ["efi", "boot", "bootaa64.efi"];
 
 /// The image's EFI boot loader, mounted on `mnt`, in whatever case its names are.
 fn loader(mnt: &str) -> Option<String> {
-    let at = |dir: String, n: &str| list(&dir).into_iter().find(|f| f.eq_ignore_ascii_case(n)).map(|f| join(&dir, &f));
     let p = LOADER.iter().try_fold(mnt.to_string(), |dir, n| at(dir, n))?;
     is_file(&p).then_some(p)
+}
+
+/// Whether the image mounted on `mnt` is Windows' installer, which the windows plugin starts here.
+pub fn windows_setup(mnt: &str) -> bool {
+    let has = |p: &str| p.split('/').try_fold(mnt.to_string(), at).is_some();
+    efi::here()
+        && has("sources/boot.wim")
+        && ["install.wim", "install.esd", "install.swm"].iter().any(|f| has(&format!("sources/{f}")))
+}
+
+fn at(dir: String, n: &str) -> Option<String> {
+    list(&dir).into_iter().find(|f| f.eq_ignore_ascii_case(n)).map(|f| join(&dir, &f))
 }
 
 /// Whether the image mounted on `mnt` boots that way here.

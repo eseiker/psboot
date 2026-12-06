@@ -8,10 +8,11 @@ publish = false
 [features]
 default = ["chain"]
 # An image in a file (a CD), started after a restart: Windows' and other EFI ISOs.
-chain = []
+chain = ["dep:psboot-wim"]
 
 [dependencies]
 uefi-raw = "0.13"
+psboot-wim = { path = "../crates/psboot-wim", optional = true }
 
 [profile.release]
 opt-level = "s"

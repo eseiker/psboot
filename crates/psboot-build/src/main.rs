@@ -12,7 +12,7 @@
 //! in place of systemd-stub (it takes the initrd a loader gives too), without ukify unless signing; WPA_SUPPLICANT=<static
 //! wpa_supplicant> (build/hostap.sh) for the wifi plugin; UBOOT_SHIM=<uboot-shim> (uefi/build.sh) for the uefi one;
 //! PSBOOT_FILES=<libpsboot_files.so> for the files one, PSBOOT_HTTPS=<libpsboot_https.so> for the https one,
-//! PSBOOT_WINDOWS=<libpsboot_windows.so> for the windows one;
+//! PSBOOT_WINDOWS=<libpsboot_windows.so> and PSBOOT_WINPE=<winpe/'s psboot-winpe.exe> for the windows one;
 //! SETS=<directory of sets, beside or in place of sets/'s>. With UKIFY_ARGS' --secureboot-private-key the plugins are
 //! signed with it: under Secure Boot psboot takes programs only from signed ones.
 //! psboot-build sign <key.pem> <plugin.psb>...: signs plugins, with a key in db or the MOK list.

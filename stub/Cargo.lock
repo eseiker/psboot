@@ -12,8 +12,13 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 name = "psboot-stub"
 version = "0.1.0"
 dependencies = [
+ "psboot-wim",
  "uefi-raw",
 ]
+
+[[package]]
+name = "psboot-wim"
+version = "0.1.0"
 
 [[package]]
 name = "uefi-raw"
