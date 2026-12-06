@@ -96,16 +96,12 @@ pub struct Info {
     pub profile: String,
 }
 
+/// [`info_at`] profile 0, as a firmware boots it.
 pub fn info(path: &Path) -> io::Result<Info> {
-    info_of(&mut crate::open_file(path, 0)?)
+    info_at(&mut crate::open_file(path, 0)?, 0)
 }
 
-/// [`info`] of a UKI that is read already: its first profile, as a firmware boots it.
-pub fn info_of(f: &mut (impl Read + Seek)) -> io::Result<Info> {
-    info_at(f, 0)
-}
-
-/// [`info_of`] its profile `n`.
+/// [`info`] of profile `n` of a UKI that is read already.
 pub fn info_at(f: &mut (impl Read + Seek), n: u32) -> io::Result<Info> {
     let all = sections(f)?;
     let s = profile(&all, n)?;
@@ -166,12 +162,7 @@ pub fn split(path: &Path, dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
     split_at(&mut crate::open_file(path, 0)?, dir, 0)
 }
 
-/// [`split`] of a UKI that is read already.
-pub fn split_of(f: &mut (impl Read + Seek), dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
-    split_at(f, dir, 0)
-}
-
-/// [`split_of`] its profile `n`.
+/// [`split`] of profile `n` of a UKI that is read already.
 pub fn split_at(f: &mut (impl Read + Seek), dir: &Path, n: u32) -> io::Result<(PathBuf, PathBuf)> {
     let all = sections(f)?;
     let s = profile(&all, n)?;
