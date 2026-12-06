@@ -933,14 +933,14 @@ if [ -n "${PSBOOT_OUT:-}" ] && group pc; then
     fi
     # A bootc image from a registry, run in memory: Advanced, Container image, its name, its kernel arguments.
     if [ -e "$PSBOOT_OUT/psboot-$ARCH-bootc.psb" ]; then
-        # Advanced, Network (no entries), Container image, then a user with a password.
+        # Advanced, Network (no entries), Container image, then a user with a password and SELinux permissive.
         registry "$W/registry"
         "$BUSYBOX" httpd -f -p 127.0.0.1:8089 -h "$W/registry" &
         BG+=("$!")
         SERIAL_KEYS="\x1b[H|10.0.2.15|\x1b[H\x1b[B\x1b[B\r|psboot: Advanced|\x1b[F\r|Network: 0 entries|"
         SERIAL_KEYS+="\x1b[H\r|Container image?|"
         SERIAL_KEYS+="http://10.0.2.2:8089/test:latest\r|psboot: Log in|\x1b[B\r|User name?|psboot\r|"
-        SERIAL_KEYS+="Password for psboot?|psboot 42\r|again?|psboot 42\r|Kernel arguments for|\r"
+        SERIAL_KEYS+="Password for psboot?|psboot 42\r|again?|psboot 42\r|psboot: SELinux|\r|Kernel arguments for|\r"
         NET=http://10.0.2.2:8089/none FW=board run bootc \
             "PSBOOT-QEMU-BOOTC overlay -gone-opaque-new-rw-user psboot-test=bootc console=$CON enforcing=0" \
             "psboot.dir=LABEL=pcroot:psboot"

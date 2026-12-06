@@ -81,10 +81,12 @@ fn image(text: &str) -> Option<&str> {
     (!r.contains("://") && !r.contains(char::is_whitespace) && registry::parse(r).is_ok()).then_some(r)
 }
 
-/// Asks how to log in, pulls `r` and boots it: false when it did not boot (said why) or Esc was pressed there.
+/// Asks how to log in and SELinux's mode, pulls `r` and boots it: false when it did not boot (said why) or Esc was
+/// pressed there.
 fn run(r: &str) -> bool {
     let Some(login) = login::ask() else { return false };
-    let e = boot(r, &login);
+    let Some(selinux) = login::selinux() else { return false };
+    let e = boot(r, &login, selinux);
     clean();
     if let Some(e) = &e {
         host::tell(&format!("Cannot boot {r}"), e);
@@ -199,9 +201,9 @@ fn cpio(name: &str, mode: u32, size: u64) -> Vec<u8> {
     b
 }
 
-/// Pulls `r`, builds its initrd (with `login` for the live /init) and asks psboot to boot it: why it did not, None
-/// for Esc.
-fn boot(r: &str, login: &str) -> Option<String> {
+/// Pulls `r`, builds its initrd (with `login` for the live /init, `selinux` its kernel argument) and asks psboot to
+/// boot it: why it did not, None for Esc.
+fn boot(r: &str, login: &str, selinux: &str) -> Option<String> {
     let mut c = match registry::parse(r) {
         Ok(r) => registry::Client::new(r),
         Err(e) => return Some(e),
@@ -219,7 +221,7 @@ fn boot(r: &str, login: &str) -> Option<String> {
     if need > free {
         return Some(format!("{} of layers needs about {} of memory; {} is free", mib(total), mib(need), mib(free)));
     }
-    match build(&mut c, &layers, r, login) {
+    match build(&mut c, &layers, r, login, selinux) {
         Ok(Some((kernel, initrd, options))) => Some(host::boot(r, &kernel, &initrd, &options, "")),
         Ok(None) => None,
         Err(e) => Some(e),
@@ -232,6 +234,7 @@ fn build(
     layers: &[registry::Layer],
     r: &str,
     login: &str,
+    selinux: &str,
 ) -> Result<Option<(String, String, String)>, String> {
     let initrd = files::tmp("initrd");
     let head = cpio("root.squashfs", 0o100600, 0);
@@ -294,9 +297,8 @@ fn build(
     files::write(&kernel, &kept.files[&format!("usr/lib/modules/{kver}/vmlinuz")])?;
     let own = String::from_utf8(files::read("/proc/cmdline", 1 << 16)?).unwrap_or_default();
     let consoles = own.split_whitespace().filter(|a| a.starts_with("console="));
-    // The image's SELinux labels are kept, but nothing labels what is written in memory.
     let options: Vec<String> =
-        kept.kargs().into_iter().chain(consoles.map(String::from)).chain(["enforcing=0".to_string()]).collect();
+        kept.kargs().into_iter().chain(consoles.map(String::from)).chain([selinux.to_string()]).collect();
     let Some(options) = host::ask(&format!("Kernel arguments for {r}"), "Esc goes back", &options.join(" ")) else {
         return Ok(None);
     };

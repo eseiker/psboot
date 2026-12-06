@@ -1,4 +1,5 @@
-//! How one logs in to the image, picked before it boots; the live /init reads the answer from /login.
+//! How one logs in to the image and SELinux's mode, picked before it boots; the live /init reads the login from
+//! /login.
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -30,6 +31,31 @@ pub fn ask() -> Option<String> {
         };
         if r.is_some() {
             return r;
+        }
+    }
+}
+
+/// The overlay's tmpfs is made before the image loads its policy: the kernel then labels it tmpfs_t, / among it,
+/// whatever it was given. Layers built on a base image mostly come without labels too.
+const ENFORCING: &str = "Not available: what is in memory is labelled before the image's policy loads";
+
+/// SELinux's mode for the image, as its kernel argument; None for Esc. Enforcing is shown, not offered.
+pub fn selinux() -> Option<&'static str> {
+    let item = |id: &str, title: &str, sub: &str, off: bool| Item {
+        id: id.into(),
+        title: title.into(),
+        sub: sub.into(),
+        icon: "locked".into(),
+        off,
+    };
+    let items = vec![
+        item("permissive", "Permissive", "Denials are logged, not enforced (enforcing=0)", false),
+        item("enforcing", "Enforcing", ENFORCING, true),
+    ];
+    loop {
+        match host::choose("SELinux", items.clone(), 0)? {
+            0 => return Some("enforcing=0"),
+            _ => host::tell("Enforcing is not available", ENFORCING),
         }
     }
 }
