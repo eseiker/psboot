@@ -270,6 +270,13 @@ fn chosen(given: &[u16]) -> (usize, &[u16]) {
     (n, rest.get(1..).unwrap_or(&[]))
 }
 
+const MAGIC: &str = concat!("#### LoaderInfo: psboot-stub ", env!("CARGO_PKG_VERSION"), " ####\0");
+
+/// The version bootctl shows for the image, as systemd-stub's.
+#[used]
+#[unsafe(link_section = ".sdmagic")]
+static SDMAGIC: [u8; MAGIC.len()] = *MAGIC.as_bytes().first_chunk().unwrap();
+
 /// For the panic handler.
 static mut SYSTEM: *const SystemTable = null();
 
