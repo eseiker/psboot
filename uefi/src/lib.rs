@@ -96,6 +96,8 @@ pub struct Platform {
     pub tsc_khz: u32,
     /// MMIO to map uncached.
     pub uncached: [u64; 2],
+    /// Start and size of RAM the platform filled with ACPI tables the OS keeps.
+    pub acpi: [u64; 2],
 }
 
 /// A final crate, a staticlib that build.sh links, names its platform function,
@@ -419,13 +421,17 @@ pub unsafe fn main(bp: u64, platform: unsafe fn(u64) -> Platform) -> u64 {
     wr(bda::ENV, if n != 0 { ENV } else { 0 });
     wr(bda::ENV_LEN, n as u64);
     // Out of U-Boot's RAM.
-    let (esp, resv) = (((rda & !0xfff), (rda + rdsz + 0xfff) & !0xfff, 2), (RESV, RESV + RESV_SIZE, 16));
-    let holes: &[_] = match rdsz {
-        0 => &[resv],
-        _ if esp.1 <= RESV => &[esp, resv],
-        _ if esp.0 >= RESV + RESV_SIZE => &[resv, esp],
-        _ => &[resv],
-    };
+    let esp = ((rda & !0xfff), (rda + rdsz + 0xfff) & !0xfff, 2);
+    let acpi = (p.acpi[0], p.acpi[0] + p.acpi[1], 3);
+    let (mut holes, mut nh) = ([(0u64, 0u64, 0u32); 3], 0);
+    for h in [(RESV, RESV + RESV_SIZE, 16), esp, acpi] {
+        if h.0 < h.1 && holes[..nh].iter().all(|o| h.1 <= o.0 || h.0 >= o.1) {
+            holes[nh] = h;
+            nh += 1;
+        }
+    }
+    let holes = &mut holes[..nh];
+    holes.sort_unstable_by_key(|h| h.0);
 
     let mut t = Table { len: 24, n: 0 };
     let rec = t.len;
