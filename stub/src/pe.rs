@@ -32,7 +32,7 @@ pub fn table(image: &[u8]) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
 }
 
 /// A PE's sections as one of a UKI's profiles sees them: the profile's own (those after its .profile, up to the
-/// next), else the base's (those before the first .profile), as systemd-stub has it.
+/// next), else the base's (those before the first .profile).
 #[derive(Clone, Copy)]
 pub struct Pe<'a> {
     image: &'a [u8],

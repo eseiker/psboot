@@ -1,4 +1,4 @@
-//! DeviceTrees from .dtb and .dtbauto sections, installed as systemd-stub does.
+//! DeviceTrees from .dtb and .dtbauto sections.
 use crate::efi::{self, pages_of};
 use core::ffi::c_void;
 use core::ptr;

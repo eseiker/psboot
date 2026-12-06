@@ -1,8 +1,5 @@
-//! An image started after a restart (psboot's psboot-efiboot `Chain` and `Files`): psboot sets PsbootChain and
-//! BootNext to the boot option that started it. Version 1 names a CD image file: it becomes a block device over the
-//! file's extents on its partition, and the firmware finds its El Torito EFI image; the file psboot named in it (the
-//! CD's own EFI/BOOT/BOOT<arch>.EFI) starts with that as its device, else the El Torito image's. Version 2 names
-//! files a FAT disk is made of (vfat.rs). Taken once.
+//! The image PsbootChain names, started once after a restart: a CD image file as a block device, which the
+//! firmware's El Torito driver takes, or a FAT disk of files (vfat.rs).
 use crate::devpath::{self, Node};
 use crate::efi::{self, Handles, ok, pages};
 use crate::text::Text;
@@ -304,8 +301,8 @@ unsafe fn partition(bs: &BootServices, part: &Part) -> Option<*const BlockIoProt
     unsafe { efi::protocol::<BlockIoProtocol>(bs, h, &BlockIoProtocol::GUID) }.map(|p| p as *const _)
 }
 
-/// `file` (ASCII, `/` or `\\` between names) on the child of psboot's disk whose path ends in a media node `sub` (El Torito's CD, a hard
-/// drive's partition), else on the disk.
+/// `file` (ASCII, `/` or `\\` between names) on the child of psboot's disk whose path ends in a media node `sub`,
+/// else on the disk.
 pub unsafe fn path(bs: &BootServices, sub: DeviceSubType, file: &str) -> Result<*const DevicePathProtocol, Fail> {
     let mine = &PATH[..20];
     let paths = Handles::new(bs, Some(&DevicePathProtocol::GUID));

@@ -1,6 +1,5 @@
-//! systemd-boot's drop-in drivers: the EFI drivers in \EFI\systemd\drivers\ named *<arch>.efi, started in name
-//! order before anything else is read, then every controller connected again so that they take effect. Only
-//! when this stub is the boot loader: one that started it has done this already.
+//! systemd-boot's drop-in drivers, \EFI\systemd\drivers\*<arch>.efi, started in name order when this stub is the
+//! boot loader.
 use crate::addon::{self, ascii, ends};
 use crate::efi;
 use crate::text::Path;

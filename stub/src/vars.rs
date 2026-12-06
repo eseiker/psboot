@@ -1,9 +1,5 @@
-//! Where this image came from, as systemd-stub tells it in the boot loader interface's EFI variables:
-//! StubDevicePartUUID and StubImageIdentifier, and the Loader pair and LoaderInfo where no loader set
-//! them. psboot finds its own directory by them. A partition of an MBR disk, which those cannot name, is
-//! in StubDevicePartMBR as Linux's PARTUUID has it. An image from memory, no partition on its device's
-//! path, sets none. Also as systemd-stub: StubInfo, StubFeatures and the firmware's LoaderFirmwareInfo
-//! and LoaderFirmwareType; and LoaderFeatures, which psboot's are, when this stub is the loader.
+//! The boot loader interface's EFI variables, as systemd-stub sets them (and systemd-boot, where no loader did);
+//! StubDevicePartMBR names an MBR partition, as Linux's PARTUUID does, where StubDevicePartUUID cannot.
 use crate::Role;
 use crate::addon::file_path;
 use crate::devpath::Node;
@@ -129,47 +125,84 @@ unsafe fn set<T>(rt: &RuntimeServices, name: &[u16], value: &[T], always: bool) 
     }
 }
 
-/// systemd-boot's features (efivars.h) that psboot has: the variables bootctl and systemctl set for the next
-/// boot and loader.conf's (crates/psboot/src/bli.rs), XBOOTLDR, sort-key, a timeout of menu-disabled, UKI profiles
-/// and Type #1's uki.
-const LOADER_FEATURES: u64 = 1 << 0 // LoaderConfigTimeout
-    | 1 << 1 // LoaderConfigTimeoutOneShot
-    | 1 << 2 // LoaderEntryDefault
-    | 1 << 3 // LoaderEntryOneShot
-    | 1 << 4 // boot counting
-    | 1 << 5 // XBOOTLDR
-    | 1 << 6 // random seed
-    | 1 << 7 // drop-in drivers (drivers.rs)
-    | 1 << 8 // sort-key
-    | 1 << 9 // @saved
-    | (cfg!(target_arch = "aarch64") as u64) << 10 // devicetree (arm64: crates/psboot-core/src/devicetree.rs)
-    | 1 << 11 // Secure Boot keys from loader/keys (crates/psboot/src/firmware.rs)
-    | 1 << 12 // ShimRetainProtocol
-    | 1 << 13 // menu-disabled
-    | 1 << 14 // multi-profile UKIs
-    | 1 << 15 // LoaderDeviceURL
-    | 1 << 16 // uki
-    | 1 << 17 // uki-url
-    | 1 << 18 // LoaderTpm2ActivePcrBanks
-    | 1 << 20 // LoaderKeyboardLayout
-    | 1 << 21; // SMBIOS into PCR 1 (crates/psboot/src/measure.rs)
+/// systemd's efivars.h. The loader's are psboot's, for LoaderFeatures when this stub is the boot loader; of the
+/// stub's, credentials, extensions and the SMBIOS command line are psboot's (crates/psboot-core/src/extras.rs).
+mod feature {
+    pub const LOADER_CONFIG_TIMEOUT: u64 = 1 << 0;
+    pub const LOADER_CONFIG_TIMEOUT_ONE_SHOT: u64 = 1 << 1;
+    pub const LOADER_ENTRY_DEFAULT: u64 = 1 << 2;
+    pub const LOADER_ENTRY_ONESHOT: u64 = 1 << 3;
+    pub const LOADER_BOOT_COUNTING: u64 = 1 << 4;
+    pub const LOADER_XBOOTLDR: u64 = 1 << 5;
+    pub const LOADER_RANDOM_SEED: u64 = 1 << 6;
+    pub const LOADER_LOAD_DRIVER: u64 = 1 << 7;
+    pub const LOADER_SORT_KEY: u64 = 1 << 8;
+    pub const LOADER_SAVED_ENTRY: u64 = 1 << 9;
+    pub const LOADER_DEVICETREE: u64 = 1 << 10;
+    pub const LOADER_SECUREBOOT_ENROLL: u64 = 1 << 11;
+    pub const LOADER_RETAIN_SHIM: u64 = 1 << 12;
+    pub const LOADER_MENU_DISABLE: u64 = 1 << 13;
+    pub const LOADER_MULTI_PROFILE_UKI: u64 = 1 << 14;
+    pub const LOADER_REPORT_URL: u64 = 1 << 15;
+    pub const LOADER_TYPE1_UKI: u64 = 1 << 16;
+    pub const LOADER_TYPE1_UKI_URL: u64 = 1 << 17;
+    pub const LOADER_TPM2_ACTIVE_PCR_BANKS: u64 = 1 << 18;
+    pub const LOADER_KEYBOARD_LAYOUT: u64 = 1 << 20;
+    pub const LOADER_SMBIOS_MEASURED: u64 = 1 << 21;
 
-/// systemd-stub's (efivars.h) that this stub has: LoaderDevicePartUUID, .cmdline and .dtb addons, and
-/// StubDevicePartUUID with StubImageIdentifier; and that psboot has for the UKIs it boots (crates/psboot-core/
-/// src/extras.rs): credentials, system and configuration extensions beside them, the SMBIOS command line.
-const STUB_FEATURES: u64 = 1 << 0 // LoaderDevicePartUUID
-    | 1 << 1 // credentials
-    | 1 << 2 // sysexts
-    | 1 << 3 // PCRs 11, 12 and 13
-    | 1 << 4 // random seed
-    | 1 << 5 // .cmdline addons
-    | 1 << 6 // SMBIOS command line
-    | 1 << 7 // .dtb addons
-    | 1 << 8 // confexts
-    | 1 << 9 // "@<n>" chooses a profile
-    | 1 << 10 // StubDevicePartUUID
-    | 1 << 11 // StubDeviceURL
-    | 1 << 12; // SMBIOS into PCR 1
+    pub const STUB_REPORT_BOOT_PARTITION: u64 = 1 << 0;
+    pub const STUB_PICK_UP_CREDENTIALS: u64 = 1 << 1;
+    pub const STUB_PICK_UP_SYSEXTS: u64 = 1 << 2;
+    pub const STUB_THREE_PCRS: u64 = 1 << 3;
+    pub const STUB_RANDOM_SEED: u64 = 1 << 4;
+    pub const STUB_CMDLINE_ADDONS: u64 = 1 << 5;
+    pub const STUB_CMDLINE_SMBIOS: u64 = 1 << 6;
+    pub const STUB_DEVICETREE_ADDONS: u64 = 1 << 7;
+    pub const STUB_PICK_UP_CONFEXTS: u64 = 1 << 8;
+    pub const STUB_MULTI_PROFILE_UKI: u64 = 1 << 9;
+    pub const STUB_REPORT_STUB_PARTITION: u64 = 1 << 10;
+    pub const STUB_REPORT_URL: u64 = 1 << 11;
+    pub const STUB_SMBIOS_MEASURED: u64 = 1 << 12;
+}
+
+use feature::*;
+
+const LOADER_FEATURES: u64 = LOADER_CONFIG_TIMEOUT
+    | LOADER_CONFIG_TIMEOUT_ONE_SHOT
+    | LOADER_ENTRY_DEFAULT
+    | LOADER_ENTRY_ONESHOT
+    | LOADER_BOOT_COUNTING
+    | LOADER_XBOOTLDR
+    | LOADER_RANDOM_SEED
+    | LOADER_LOAD_DRIVER
+    | LOADER_SORT_KEY
+    | LOADER_SAVED_ENTRY
+    // psboot installs a DeviceTree on arm64 only (crates/psboot-core/src/devicetree.rs).
+    | if cfg!(target_arch = "aarch64") { LOADER_DEVICETREE } else { 0 }
+    | LOADER_SECUREBOOT_ENROLL
+    | LOADER_RETAIN_SHIM
+    | LOADER_MENU_DISABLE
+    | LOADER_MULTI_PROFILE_UKI
+    | LOADER_REPORT_URL
+    | LOADER_TYPE1_UKI
+    | LOADER_TYPE1_UKI_URL
+    | LOADER_TPM2_ACTIVE_PCR_BANKS
+    | LOADER_KEYBOARD_LAYOUT
+    | LOADER_SMBIOS_MEASURED;
+
+const STUB_FEATURES: u64 = STUB_REPORT_BOOT_PARTITION
+    | STUB_PICK_UP_CREDENTIALS
+    | STUB_PICK_UP_SYSEXTS
+    | STUB_THREE_PCRS
+    | STUB_RANDOM_SEED
+    | STUB_CMDLINE_ADDONS
+    | STUB_CMDLINE_SMBIOS
+    | STUB_DEVICETREE_ADDONS
+    | STUB_PICK_UP_CONFEXTS
+    | STUB_MULTI_PROFILE_UKI
+    | STUB_REPORT_STUB_PARTITION
+    | STUB_REPORT_URL
+    | STUB_SMBIOS_MEASURED;
 
 /// Sets them; whether this stub is the boot loader.
 pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtocol, profile: usize) -> Role {
@@ -181,14 +214,13 @@ pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtoc
             set(rt, &b"LoaderInfo\0".map(u16::from), &b"psboot (systemd-boot compatible)\0".map(u16::from), false);
         if loader {
             set(rt, &b"LoaderFeatures\0".map(u16::from), &[LOADER_FEATURES], true);
-            // As systemd-boot: shim keeps its protocol when this image starts the kernel, for the addons.
+            // shim keeps its protocol for the addons when this image starts the kernel.
             if efi::locate::<c_void>(bs, &SHIM_LOCK).is_some() {
                 let attr = VariableAttributes::BOOTSERVICE_ACCESS | VariableAttributes::RUNTIME_ACCESS;
                 let name = b"ShimRetainProtocol\0".map(u16::from);
                 let _ = (rt.set_variable)(name.as_ptr(), &SHIM_LOCK, attr, 1, [1u8].as_ptr().cast());
             }
-            // psboot measures what it boots as systemd-boot and systemd-stub do (crates/psboot/src/measure.rs),
-            // in Linux, when these can no longer be set.
+            // psboot measures what it boots (crates/psboot/src/measure.rs), when these can no longer be set.
             if tpm::find(bs).is_some() {
                 measured(st, true, true, true);
             }
@@ -232,7 +264,7 @@ pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtoc
     }
 }
 
-/// The PCRs measured into, as systemd-stub (and its boot loader, for SMBIOS) tell them once they did.
+/// The PCRs measured into, once they were.
 pub unsafe fn measured(st: &SystemTable, image: bool, params: bool, smbios: bool) {
     unsafe {
         let rt = &*st.runtime_services;

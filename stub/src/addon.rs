@@ -1,9 +1,5 @@
-//! systemd-stub's addons: PE images whose .cmdline, .initrd, .ucode, .dtb and
-//! .dtbauto sections add to this UKI's, from \loader\addons\ on the file
-//! system this UKI came from, then from <this UKI>.extra.d\, each in name
-//! order. LoadImage checks them (under Secure Boot: the firmware's keys, or
-//! shim's). As there, one with a .linux (a UKI) or whose .uname is not this
-//! UKI's is left out.
+//! systemd-stub's *.addon.efi from \loader\addons\, then <this UKI>.extra.d\, in name order; LoadImage checks
+//! them. One with a .linux, or a .uname other than this UKI's, is left out.
 use crate::devpath;
 use crate::efi::{self, PAGE, pages};
 use crate::pe::{loaded, section};

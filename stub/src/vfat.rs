@@ -1,6 +1,5 @@
-//! PsbootChain version 2: a read-only FAT32 disk of files, whose first file starts (Windows' boot manager, with
-//! its BCD, boot.sdi and boot.wim beside it). An MBR and one partition, made up as they are read; a file's bytes
-//! come from PsbootChain (runs of zeros expanded) or from its extents on a partition.
+//! PsbootChain's files as a read-only FAT32 disk, an MBR and one partition made up as they are read; the first
+//! file starts.
 use crate::chain::{self, BAD, Extents, Fail};
 use crate::efi::{ok, pages};
 use crate::wim::Wim;

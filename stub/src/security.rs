@@ -121,10 +121,9 @@ impl Drop for Hooks {
     }
 }
 
-/// Loads an image: under Secure Boot one shim's keys pass too, and a
-/// `trusted` one (.linux: the firmware checked this image) past the checks,
-/// as systemd-stub does. Also without Secure Boot: in setup mode OVMF's
-/// check refuses a buffer that has no path (Invalid Parameter).
+/// Loads an image: under Secure Boot one shim's keys pass too, and a `trusted` one (.linux, which the firmware
+/// checked with this image) past the checks; also without Secure Boot, as OVMF's setup mode refuses a buffer
+/// without a path.
 pub unsafe fn load(
     bs: &BootServices,
     image: Handle,

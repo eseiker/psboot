@@ -46,7 +46,7 @@ pub unsafe fn find(bs: &BootServices) -> Option<(*mut Tcg2, [u8; 2])> {
     }
 }
 
-/// The PCR banks the TPM has active (TCG2's hash algorithm bits), as systemd reports them: none without a TPM,
+/// The PCR banks the TPM has active (TCG2's hash algorithm bits): none without a TPM,
 /// all with a protocol older than 1.1, which cannot tell.
 pub unsafe fn active_banks(bs: &BootServices) -> u32 {
     unsafe {
