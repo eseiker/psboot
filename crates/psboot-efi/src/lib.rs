@@ -332,8 +332,7 @@ fn saved_vars(b: &[u8]) -> Vec<(String, Vec<u8>)> {
 
 /// What decides what Secure Boot trusts, or reports its state: a file on a disk must not set it.
 fn secure_boot_state(name: &str, guid: &str) -> bool {
-    const GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
-    const IMAGE_SECURITY_DATABASE: &str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f";
+    use psboot_core::efivar::{GLOBAL, SECURITY_DB};
     const SHIM: &str = "605dab50-e046-4300-abb6-3dd810dd8b23";
     const GLOBAL_SECURITY: &[&str] = &[
         "PK",
@@ -353,7 +352,7 @@ fn secure_boot_state(name: &str, guid: &str) -> bool {
         "dbrDefault",
     ];
     let guid = guid.to_ascii_lowercase();
-    guid == IMAGE_SECURITY_DATABASE || guid == SHIM || (guid == GLOBAL && GLOBAL_SECURITY.contains(&name))
+    guid == SECURITY_DB || guid == SHIM || (guid == GLOBAL && GLOBAL_SECURITY.contains(&name))
 }
 
 /// `cmdline` with `seen`/init as its init=, the entry's own init= kept as

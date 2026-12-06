@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 
 /// The Boot Loader Interface's vendor GUID.
 pub const LOADER: &str = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+/// EFI_GLOBAL_VARIABLE.
+pub const GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+/// EFI_IMAGE_SECURITY_DATABASE_GUID: db, dbx.
+pub const SECURITY_DB: &str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f";
 /// psboot's own vendor GUID, PsbootChain's too.
 pub const PSBOOT: &str = psboot_chain::GUID;
 /// Words for psboot's next boot only, as its command line takes them: text as the Boot Loader Interface's,

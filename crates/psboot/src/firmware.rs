@@ -2,11 +2,9 @@
 //! and Secure Boot keys from loader/keys/ enrolled while it is in setup mode (loader.conf's secure-boot-enroll).
 use crate::bli::{self, Mode};
 use crate::{Picked, Place, Plugin, Power, fail, log, reboot, title, ui};
-use psboot_core::efivar;
+use psboot_core::efivar::{self, GLOBAL, SECURITY_DB};
 use std::fs;
 
-const GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
-const SECURITY_DB: &str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f";
 /// OsIndications' boot into the firmware's setup.
 const BOOT_TO_FW_UI: u64 = 1;
 /// Non-volatile, for boot and runtime services, written with a time-based authentication.
