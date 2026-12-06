@@ -7,6 +7,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 use psboot_plugin::{self as host, Item, Picked, Place};
 use psboot_selinux as selinux;
 
@@ -151,7 +152,7 @@ impl Kept {
     /// The newest kernel version with a vmlinuz.
     fn kver(&self) -> Option<String> {
         let v = self.files.keys().filter_map(|k| k.strip_prefix("usr/lib/modules/")?.strip_suffix("/vmlinuz"));
-        v.max().map(String::from)
+        v.max_by(|a, b| version(a, b)).map(String::from)
     }
 
     /// The modules for the live /init, dependencies first, as paths under the kernel's modules folder.
@@ -193,6 +194,32 @@ impl Kept {
             }
         }
         out
+    }
+}
+
+/// Version order: digits by their number, so 6.10 is newer than 6.9.
+fn version(a: &str, b: &str) -> Ordering {
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    loop {
+        let number = |s: &[u8]| {
+            let n = s.iter().take_while(|c| c.is_ascii_digit()).count();
+            let zeros = s[..n].iter().take_while(|&&c| c == b'0').count();
+            (n, zeros)
+        };
+        let ((n, zn), (m, zm)) = (number(a), number(b));
+        if n > 0 && m > 0 {
+            let (x, y) = (&a[zn..n], &b[zm..m]);
+            match x.len().cmp(&y.len()).then(x.cmp(y)) {
+                Ordering::Equal => (a, b) = (&a[n..], &b[m..]),
+                o => return o,
+            }
+            continue;
+        }
+        match (a.first(), b.first()) {
+            (None, None) => return Ordering::Equal,
+            (x, y) if x != y => return x.cmp(&y),
+            _ => (a, b) = (&a[1..], &b[1..]),
+        }
     }
 }
 
@@ -358,6 +385,14 @@ mod tests {
         k.files.insert("usr/lib/modules/6.1/vmlinuz".into(), vec![]);
         k.files.insert("usr/lib/modules/6.9/vmlinuz".into(), vec![]);
         assert_eq!(k.kver().unwrap(), "6.9");
+        k.files.insert("usr/lib/modules/6.10/vmlinuz".into(), vec![]);
+        assert_eq!(k.kver().unwrap(), "6.10");
+        k.files.remove("usr/lib/modules/6.10/vmlinuz");
+        for (older, newer) in [("6.9.12-200.fc40", "6.10.3-100.fc40"), ("6.9.4-9.x", "6.9.4-10.x"), ("6.9", "6.9.1")] {
+            assert_eq!(version(older, newer), Ordering::Less, "{older} {newer}");
+            assert_eq!(version(newer, older), Ordering::Greater, "{older} {newer}");
+        }
+        assert_eq!(version("6.09", "6.9"), Ordering::Equal);
         let dep = "kernel/fs/squashfs/squashfs.ko.xz: kernel/lib/lz4/lz4_decompress.ko.xz\nkernel/lib/lz4/lz4_decompress.ko.xz:\nkernel/fs/overlayfs/overlay.ko.xz:\nkernel/fs/ext4/ext4.ko.xz: kernel/fs/jbd2/jbd2.ko.xz\n";
         k.files.insert("usr/lib/modules/6.9/modules.dep".into(), dep.into());
         assert_eq!(
