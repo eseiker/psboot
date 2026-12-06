@@ -1,5 +1,6 @@
 //! GPT: reading a disk's or a disk image's, and writing one.
 use std::fs::File;
+#[cfg(feature = "write")]
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -272,7 +273,8 @@ impl Layout {
     }
 
     /// The sectors one copy of the entries takes.
-        fn entry_sectors(&self) -> u64 {
+    #[cfg(feature = "write")]
+    fn entry_sectors(&self) -> u64 {
         (self.entries as u64 * 128).div_ceil(self.sector)
     }
 }
@@ -297,11 +299,13 @@ pub fn read_layout(f: &File, lba: u64, sector: u64) -> Option<(Layout, Vec<Entry
     Some((l, used(&e, h.size)))
 }
 
+#[cfg(feature = "write")]
 fn invalid(why: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, format!("gpt: {why}"))
 }
 
 /// What is wrong with writing `parts` as `l` on a disk of `size` bytes.
+#[cfg(feature = "write")]
 fn check(l: &Layout, parts: &[Entry], size: u64) -> Result<(), String> {
     if !l.sector.is_power_of_two() || !(512..=4096).contains(&l.sector) {
         return Err(format!("sectors of {} bytes", l.sector));
@@ -349,6 +353,7 @@ fn check(l: &Layout, parts: &[Entry], size: u64) -> Result<(), String> {
 }
 
 /// A header of `l`'s at `lba`, the other at `alt`, its entries at `at` with CRC32 `crc`: a whole sector.
+#[cfg(feature = "write")]
 fn header_bytes(l: &Layout, lba: u64, alt: u64, at: u64, crc: u32) -> Vec<u8> {
     let mut h = vec![0; l.sector as usize];
     h[..8].copy_from_slice(SIGNATURE);
@@ -373,6 +378,7 @@ fn header_bytes(l: &Layout, lba: u64, alt: u64, at: u64, crc: u32) -> Vec<u8> {
 /// MBR, which keeps the boot code of an MBR already there. The header of a backup the table had elsewhere (the
 /// disk grew) is wiped last. Nothing is written when `l` or `parts` is wrong (InvalidInput): sizes, GUIDs, names,
 /// partitions outside the usable LBAs or overlapping.
+#[cfg(feature = "write")]
 pub fn write(f: &File, l: &Layout, parts: &[Entry]) -> io::Result<()> {
     let size = f.metadata()?.len().max(seek_end(f));
     check(l, parts, size).map_err(invalid)?;
@@ -486,7 +492,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "write"))]
 mod write_tests {
     use super::*;
     use std::os::unix::fs::FileExt;

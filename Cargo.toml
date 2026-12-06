@@ -10,7 +10,7 @@ repository = "https://github.com/eseiker/psboot"
 publish = false
 
 [workspace.dependencies]
-psboot-blk = { path = "crates/psboot-blk" }
+psboot-blk = { path = "crates/psboot-blk", default-features = false }
 psboot-chain = { path = "crates/psboot-chain" }
 psboot-bt = { path = "crates/psboot-bt" }
 psboot-psb = { path = "crates/psboot-psb" }
