@@ -12,8 +12,8 @@ use std::ops::{Deref, DerefMut};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
 use turn::Turn;
@@ -135,7 +135,7 @@ pub fn on_power(f: fn()) {
 /// psboot.quiet=1: a boot logo stays.
 pub fn hush() {
     if psboot_core::hushed() && !QUIET.swap(true, Ordering::Relaxed) {
-        let _ = fs::write("/proc/sys/kernel/printk", "1");
+        printk(true);
     }
 }
 
@@ -143,7 +143,22 @@ pub fn quiet(on: bool) {
     // The console is the menu's now, or it shows what went wrong.
     psboot_core::loud();
     if QUIET.swap(on, Ordering::Relaxed) != on {
-        let _ = fs::write("/proc/sys/kernel/printk", if on { "1" } else { "7" });
+        printk(on);
+    }
+}
+
+/// Only emergencies on the console while `quiet`; else its level as it was before.
+fn printk(quiet: bool) {
+    const PRINTK: &str = "/proc/sys/kernel/printk";
+    static WAS: Mutex<Option<String>> = Mutex::new(None);
+    let mut was = WAS.lock().unwrap_or_else(|e| e.into_inner());
+    if quiet {
+        if was.is_none() {
+            *was = fs::read_to_string(PRINTK).ok().and_then(|l| Some(l.split_whitespace().next()?.to_string()));
+        }
+        let _ = fs::write(PRINTK, "1");
+    } else if let Some(level) = was.take() {
+        let _ = fs::write(PRINTK, level);
     }
 }
 
