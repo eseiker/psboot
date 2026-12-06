@@ -1,14 +1,10 @@
 //! A panel mounted turned in its case (a handheld's): the menu is laid out upright and turned on its way to
-//! the screen, by `psboot.rotate=`, else what [`crate::rotate`] was told, else what the kernel knows of the panel.
+//! the screen, by `psboot.rotate=`, else as the kernel knows the panel.
 use psboot_core::{log, option};
-use std::sync::atomic::{AtomicU16, Ordering};
 
 /// Quarter turns clockwise, of the picture on the panel.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Turn(u8);
-
-/// What [`crate::rotate`] was told, in degrees; nothing yet when it is no turn.
-pub static TOLD: AtomicU16 = AtomicU16::new(u16::MAX);
 
 impl Turn {
     /// Of 0, 90, 180 or 270 degrees clockwise.
@@ -16,14 +12,14 @@ impl Turn {
         matches!(d, 0 | 90 | 180 | 270).then_some(Turn((d / 90) as u8))
     }
 
-    /// The option's, else a plugin's; None leaves it to the kernel.
+    /// The option's; None leaves it to the kernel.
     pub fn wanted() -> Option<Turn> {
         let said = option("rotate").filter(|v| !v.is_empty());
         let turn = said.as_ref().and_then(|v| Turn::degrees(v.parse().ok()?));
         if let (Some(v), None) = (&said, turn) {
             log!("psboot.rotate={v}: not 0, 90, 180 or 270");
         }
-        turn.or_else(|| Turn::degrees(TOLD.load(Ordering::Relaxed)))
+        turn
     }
 
     /// The turn that undoes this one.

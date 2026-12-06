@@ -2,7 +2,7 @@
 //! HTTP or TFTP. Wired links, and wireless ones once something (wpa_supplicant)
 //! has associated them. HTTPS comes from a plugin; the entries' kernels are checked by
 //! kexec's signature check under Secure Boot, not by the transport.
-pub mod dhcp;
+mod dhcp;
 pub mod dns;
 pub mod http;
 pub mod tftp;

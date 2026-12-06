@@ -10,7 +10,8 @@ mod sdp;
 mod sock;
 mod trace;
 
-pub use keys::{Key, show};
+pub use keys::Key;
+use keys::show;
 pub use kmsg::Kmsg;
 pub use trace::trace;
 

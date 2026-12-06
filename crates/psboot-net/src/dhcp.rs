@@ -22,7 +22,7 @@ const COOKIE: [u8; 4] = [99, 130, 83, 99];
 const ARCH: u8 = if cfg!(target_arch = "aarch64") { 11 } else { 0 };
 
 /// A BOOTP request: `kind` 1 discover, 3 request (of `want` from `server`).
-pub fn request(xid: u32, mac: [u8; 6], kind: u8, want: Option<(Ipv4Addr, Ipv4Addr)>) -> Vec<u8> {
+fn request(xid: u32, mac: [u8; 6], kind: u8, want: Option<(Ipv4Addr, Ipv4Addr)>) -> Vec<u8> {
     let mut b = vec![0u8; 236];
     b[..4].copy_from_slice(&[1, 1, 6, 0]);
     b[4..8].copy_from_slice(&xid.to_be_bytes());
@@ -48,7 +48,7 @@ pub fn request(xid: u32, mac: [u8; 6], kind: u8, want: Option<(Ipv4Addr, Ipv4Add
 }
 
 /// A reply to `xid` for `mac`: its message type and lease.
-pub fn reply(b: &[u8], xid: u32, mac: [u8; 6]) -> Option<(u8, Lease)> {
+fn reply(b: &[u8], xid: u32, mac: [u8; 6]) -> Option<(u8, Lease)> {
     if b.len() < 240 || b[0] != 2 || b[4..8] != xid.to_be_bytes() || b[28..34] != mac || b[236..240] != COOKIE {
         return None;
     }
@@ -100,7 +100,7 @@ fn sum(b: &[u8]) -> u16 {
 }
 
 /// `bootp` in UDP from port 68 to 67, in IP from 0.0.0.0 to 255.255.255.255.
-pub fn packet(bootp: &[u8]) -> Vec<u8> {
+fn packet(bootp: &[u8]) -> Vec<u8> {
     let len = 28 + bootp.len();
     let mut p = vec![0x45, 0, (len >> 8) as u8, len as u8, 0, 0, 0, 0, 64, 17, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255];
     let c = sum(&p);
@@ -111,7 +111,7 @@ pub fn packet(bootp: &[u8]) -> Vec<u8> {
 }
 
 /// The BOOTP payload of an IP packet to UDP port 68.
-pub fn payload(p: &[u8]) -> Option<&[u8]> {
+fn payload(p: &[u8]) -> Option<&[u8]> {
     let ihl = (*p.first()? & 0xf) as usize * 4;
     if p.get(9) != Some(&17) || p.get(ihl + 2..ihl + 4) != Some(&[0, 68]) {
         return None;

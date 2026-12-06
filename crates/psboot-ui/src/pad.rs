@@ -9,16 +9,16 @@ use std::path::Path;
 use std::sync::Mutex;
 
 /// The buttons by their place on the pad.
-pub const SOUTH: u16 = BTN_SOUTH;
-pub const EAST: u16 = BTN_EAST;
-pub const NORTH: u16 = BTN_NORTH;
-pub const WEST: u16 = BTN_WEST;
-pub const L1: u16 = BTN_TL;
-pub const R1: u16 = BTN_TR;
-pub const L2: u16 = BTN_TL2;
-pub const R2: u16 = BTN_TR2;
-pub const SELECT: u16 = BTN_SELECT;
-pub const START: u16 = BTN_START;
+pub(crate) const SOUTH: u16 = BTN_SOUTH;
+pub(crate) const EAST: u16 = BTN_EAST;
+pub(crate) const NORTH: u16 = BTN_NORTH;
+pub(crate) const WEST: u16 = BTN_WEST;
+pub(crate) const L1: u16 = BTN_TL;
+pub(crate) const R1: u16 = BTN_TR;
+pub(crate) const L2: u16 = BTN_TL2;
+pub(crate) const R2: u16 = BTN_TR2;
+pub(crate) const SELECT: u16 = BTN_SELECT;
+pub(crate) const START: u16 = BTN_START;
 
 const PLACES: [(&str, u16); 10] = [
     ("south", SOUTH),
@@ -39,7 +39,7 @@ fn of_a_pad(code: u16) -> bool {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Profile {
+pub(crate) struct Profile {
     /// Vendor and product; None is any.
     ids: Vec<(Option<u16>, Option<u16>)>,
     /// The pad's code, the place's, and the button's name.
@@ -85,7 +85,7 @@ pub fn add(text: &str) -> bool {
 }
 
 /// Every profile there is now: the files, by name, then the added ones.
-pub fn profiles() -> Vec<Profile> {
+pub(crate) fn profiles() -> Vec<Profile> {
     let dir = Path::new("/").join(SHARE).join("pads");
     let mut files: Vec<_> = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
     files.sort();
@@ -105,7 +105,7 @@ impl Profile {
     }
 
     /// What a key of the pad is for the menu: the code of its place; None for one it does not name.
-    pub fn key(&self, code: u16) -> Option<u16> {
+    pub(crate) fn key(&self, code: u16) -> Option<u16> {
         match self.buttons.iter().find(|b| b.0 == code) {
             Some(b) => Some(b.1),
             None => (!of_a_pad(code) || BTN_DPAD.contains(&code)).then_some(code),
@@ -113,7 +113,7 @@ impl Profile {
     }
 
     /// The name of the first of `places` ("r2|start") that the pad has, the d-pad's as it is.
-    pub fn name(&self, places: &str) -> &str {
+    pub(crate) fn name(&self, places: &str) -> &str {
         let named = |p: &str| {
             let at = PLACES.iter().find(|b| b.0 == p)?.1;
             self.buttons.iter().find(|b| b.1 == at).map(|b| b.2.as_str())
@@ -123,7 +123,7 @@ impl Profile {
 }
 
 /// The profile, of `all`, for an event device: the closest one that names a button it has.
-pub fn find(all: &[Profile], f: &File) -> Option<usize> {
+pub(crate) fn find(all: &[Profile], f: &File) -> Option<usize> {
     let [_, vendor, product, _] = evdev::id(f);
     let keys = evdev::bits(f, EV_KEY);
     let fit = |p: &Profile| p.fits(vendor, product).filter(|_| p.buttons.iter().any(|b| has(&keys, b.0)));
@@ -133,7 +133,7 @@ pub fn find(all: &[Profile], f: &File) -> Option<usize> {
 }
 
 /// Whether a device with no profile sent this: nothing of a pad's goes on then.
-pub fn stray(kind: u16, code: u16) -> bool {
+pub(crate) fn stray(kind: u16, code: u16) -> bool {
     (kind == EV_KEY && of_a_pad(code)) || (kind == EV_ABS && matches!(code, ABS_HAT0X | ABS_HAT0Y))
 }
 

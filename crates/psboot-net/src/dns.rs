@@ -3,7 +3,7 @@ use std::io;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::time::Duration;
 
-pub fn query(id: u16, name: &str) -> Vec<u8> {
+fn query(id: u16, name: &str) -> Vec<u8> {
     let mut q = id.to_be_bytes().to_vec();
     q.extend([1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
     for l in name.trim_end_matches('.').split('.') {
@@ -15,7 +15,7 @@ pub fn query(id: u16, name: &str) -> Vec<u8> {
 }
 
 /// The first A record of an answer to `id`.
-pub fn answer(b: &[u8], id: u16) -> Option<Ipv4Addr> {
+fn answer(b: &[u8], id: u16) -> Option<Ipv4Addr> {
     if b.len() < 12 || b[..2] != id.to_be_bytes() || b[3] & 0xf != 0 {
         return None;
     }

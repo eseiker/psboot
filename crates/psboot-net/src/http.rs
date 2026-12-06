@@ -146,7 +146,7 @@ pub fn join(base: &str, rel: &str) -> String {
 /// The body of `url`, `max` bytes at most, written to `out` within `wait`; up to three redirects are followed.
 /// `headers` ("Name: value") go to the first host and port only. An answer other than 200 is the error
 /// `HTTP <code>`, with `: <WWW-Authenticate>` on a 401.
-pub fn get(url: &str, out: &mut dyn Write, max: u64, wait: Duration, headers: &[String]) -> io::Result<u64> {
+fn get(url: &str, out: &mut dyn Write, max: u64, wait: Duration, headers: &[String]) -> io::Result<u64> {
     if !headers.iter().all(|h| header(h)) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "a header that is not one"));
     }

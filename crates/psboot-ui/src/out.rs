@@ -147,7 +147,7 @@ pub(crate) struct Pic {
 
 /// Where the menu goes: a picture on /dev/fb0, else through KMS, else text
 /// on the console; psboot.ui=kms tries KMS first, psboot.ui=text only text.
-/// The picture is turned as psboot.rotate= says, else [`rotate`], else the kernel.
+/// The picture is turned as psboot.rotate= says, else as the kernel has the panel.
 pub(crate) struct Out {
     tty: File,
     pub(crate) pic: Option<Pic>,

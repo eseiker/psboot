@@ -17,14 +17,14 @@ mod gfx;
 mod icons;
 mod input;
 mod kms;
-pub mod line;
+mod line;
 mod look;
 mod menu;
 mod osk;
 mod out;
 pub mod pad;
 mod pointer;
-pub mod theme;
+mod theme;
 mod turn;
 mod typing;
 
@@ -86,12 +86,6 @@ fn serial() -> bool {
 }
 
 static QUIET: AtomicBool = AtomicBool::new(false);
-
-/// The machine's panel is mounted turned: the menu is drawn turned by `degrees` clockwise (90, 180 or 270),
-/// where `psboot.rotate=` does not say.
-pub fn rotate(degrees: u16) {
-    turn::TOLD.store(degrees, Ordering::Relaxed);
-}
 
 static POWER: OnceLock<fn()> = OnceLock::new();
 
