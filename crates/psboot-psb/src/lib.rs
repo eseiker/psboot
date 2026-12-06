@@ -1,5 +1,5 @@
 //! Plugins: `.psb` cpio archives (zstd or not) in psboot's own directories, unpacked into its root. Under Secure
-//! Boot an unsigned one may only bring modules, firmware, features and themes.
+//! Boot an unsigned one may only bring modules, features and themes.
 use psboot_core::{SHARE, cpio, kexec, log};
 use psboot_sig as sig;
 use std::borrow::Cow;
@@ -124,16 +124,16 @@ fn unpack(f: &Path, root: &Path, kver: &str) -> io::Result<()> {
     }
     // Under Secure Boot, only what a Secure Boot key signed or the kernel checks.
     if locked && s.is_none() && !entries.iter().all(data) {
-        return Err(io::Error::other("under Secure Boot an unsigned one has only modules, firmware and themes"));
+        return Err(io::Error::other("under Secure Boot an unsigned one has only modules and themes"));
     }
     cpio::unpack(&entries, root).map(|_| ())
 }
 
-/// Directories, and files the kernel checks (modules) or that are no code; no keymap: it makes what is typed for a
-/// passphrase.
+/// Directories, and files the kernel checks (modules) or that are no code (not firmware, which runs on the
+/// devices); no keymap: it makes what is typed for a passphrase.
 fn data(e: &cpio::Entry) -> bool {
     let n = e.name.trim_start_matches('/');
-    let under = ["lib/modules/", "lib/firmware/", "usr/lib/modules/", "usr/lib/firmware/", FEATURES, SHARE];
+    let under = ["lib/modules/", "usr/lib/modules/", FEATURES, SHARE];
     let root = Path::new("/");
     let keymap = cpio::under(root, n).is_some_and(|p| p.starts_with(root.join(SHARE).join("keymaps")));
     e.mode & 0o170000 == cpio::DIR

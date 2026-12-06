@@ -70,7 +70,8 @@ so loader.conf's `timeout` does not shorten it; give psboot-build `psboot.menu=<
 ## Plugins
 
 `*.psb` files in its directory or one below it (`psboot/plugins/`) bring drivers, firmware, themes, programs or
-code (`crates/psboot-plugin`); under Secure Boot programs and code only when signed (`psboot-build sign`).
+code (`crates/psboot-plugin`); under Secure Boot firmware, keymaps, programs and code only when signed
+(`psboot-build sign`).
 
 - `bt`: Bluetooth game pads
 - `pad`: game pads' drivers and button profiles (`pads/<name>` in its directory adds one); a pad no profile fits goes
