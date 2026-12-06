@@ -1,11 +1,16 @@
 //! Boot Loader Specification entries of a root: type 1 (loader/entries/*.conf) and type 2 (EFI/Linux/*.efi),
 //! read and ordered as systemd-boot does.
+mod pattern;
+mod version;
+
 use crate::{MNT, log, uki};
+use pattern::glob;
 use std::cmp::Ordering;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use version::vercmp;
 
 /// An entry: the keys psboot uses, as its file has them, and what its unified kernel image says of itself.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -79,60 +84,6 @@ pub fn count_boot(root: &Path, file: &Path) -> Option<io::Result<String>> {
 pub fn top(root: &Path) -> PathBuf {
     let dir = crate::config::dir(root);
     root.join(dir.strip_suffix(crate::config::DIR).unwrap_or_default())
-}
-
-/// UAPI version order, as systemd's strverscmp_improved: `~` sorts first, even before the end, then `-`, `^`
-/// and `.`; digit runs compare as numbers and beat letter runs; other characters only separate.
-fn vercmp(a: &str, b: &str) -> Ordering {
-    fn valid(c: &u8) -> bool {
-        c.is_ascii_alphanumeric() || b"~-^.".contains(c)
-    }
-    /// The one that has `c` next and the other not is older; both do: it is skipped.
-    fn prefix(a: &mut &[u8], b: &mut &[u8], c: u8) -> Ordering {
-        let o = (a.first() != Some(&c)).cmp(&(b.first() != Some(&c)));
-        if o.is_eq() && a.first() == Some(&c) {
-            (*a, *b) = (&a[1..], &b[1..]);
-        }
-        o
-    }
-    fn run(s: &[u8], f: fn(&u8) -> bool) -> (&[u8], &[u8]) {
-        s.split_at(s.iter().take_while(|c| f(c)).count())
-    }
-    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
-    loop {
-        a = &a[a.iter().take_while(|c| !valid(c)).count()..];
-        b = &b[b.iter().take_while(|c| !valid(c)).count()..];
-        let o = prefix(&mut a, &mut b, b'~');
-        if o.is_ne() {
-            return o;
-        }
-        if a.is_empty() || b.is_empty() {
-            return a.first().cmp(&b.first());
-        }
-        for c in *b"-^." {
-            let o = prefix(&mut a, &mut b, c);
-            if o.is_ne() {
-                return o;
-            }
-        }
-        let numeric = a.first().is_some_and(u8::is_ascii_digit) || b.first().is_some_and(u8::is_ascii_digit);
-        let ((sa, ra), (sb, rb)) = if numeric {
-            (run(a, u8::is_ascii_digit), run(b, u8::is_ascii_digit))
-        } else {
-            (run(a, u8::is_ascii_alphabetic), run(b, u8::is_ascii_alphabetic))
-        };
-        let o = if numeric {
-            let zeros = |s: &[u8]| s.iter().take_while(|&&c| c == b'0').count();
-            let (na, nb) = (&sa[zeros(sa)..], &sb[zeros(sb)..]);
-            (!sa.is_empty()).cmp(&!sb.is_empty()).then(na.len().cmp(&nb.len())).then(na.cmp(nb))
-        } else {
-            sa.cmp(sb)
-        };
-        if o.is_ne() {
-            return o;
-        }
-        (a, b) = (ra, rb);
-    }
 }
 
 /// This machine's architecture as UEFI names it, which an entry's `architecture` must be for it to be shown.
@@ -558,87 +509,6 @@ pub fn named(id: &str, loader_id: &str, want: &str) -> bool {
     id == want || glob(want.to_lowercase().as_bytes(), loader_id.as_bytes())
 }
 
-/// A pattern's parts, as systemd-boot's efi_fnmatch reads them: `*`, `?`, `[...]` with ranges, `\` escapes.
-enum Part {
-    Star,
-    Any,
-    Set(Vec<(u8, u8)>),
-}
-
-/// The parts of `p`; None when it is cut short (a trailing `\`, an unclosed `[`), which matches nothing.
-fn parts(p: &[u8]) -> Option<Vec<Part>> {
-    let mut v = vec![];
-    let mut i = 0;
-    while let Some(&c) = p.get(i) {
-        v.push(match c {
-            b'*' => Part::Star,
-            b'?' => Part::Any,
-            b'\\' => {
-                i += 1;
-                Part::Set(vec![(*p.get(i)?, p[i])])
-            }
-            b'[' => {
-                let (mut set, mut first, mut range) = (vec![], true, true);
-                loop {
-                    i += 1;
-                    match *p.get(i)? {
-                        b'\\' => {
-                            i += 1;
-                            set.push((*p.get(i)?, p[i]));
-                            range = true;
-                        }
-                        b']' if !first => break,
-                        // A range unless `-` is first or last; ranges do not chain: [a-c-f] is [-abcf].
-                        b'-' if range && !first && p.get(i + 1) != Some(&b']') => {
-                            let low = p[i - 1];
-                            i += 1 + usize::from(p.get(i + 1) == Some(&b'\\'));
-                            set.push((low, *p.get(i)?));
-                            range = false;
-                        }
-                        c => {
-                            set.push((c, c));
-                            range = true;
-                        }
-                    }
-                    first = false;
-                }
-                Part::Set(set)
-            }
-            c => Part::Set(vec![(c, c)]),
-        });
-        i += 1;
-    }
-    Some(v)
-}
-
-/// Whether `p` matches all of `s`: two pointers, going back only to the last `*`, so never exponential.
-fn glob(p: &[u8], s: &[u8]) -> bool {
-    let Some(p) = parts(p) else { return false };
-    let one = |part: &Part, c: u8| match part {
-        Part::Star => false,
-        Part::Any => true,
-        Part::Set(set) => set.iter().any(|&(lo, hi)| (lo..=hi).contains(&c)),
-    };
-    let (mut i, mut j, mut star) = (0, 0, None);
-    while j < s.len() {
-        match p.get(i) {
-            Some(Part::Star) => {
-                star = Some((i + 1, j));
-                i += 1;
-            }
-            Some(part) if one(part, s[j]) => (i, j) = (i + 1, j + 1),
-            _ => match star {
-                Some((after, from)) => {
-                    star = Some((after, from + 1));
-                    (i, j) = (after, from + 1);
-                }
-                None => return false,
-            },
-        }
-    }
-    p[i..].iter().all(|x| matches!(x, Part::Star))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -661,14 +531,6 @@ mod tests {
         let f = &loader_id(Path::new("/mnt/loader/entries/os_Fedora-44-1.conf"), &Entry::default());
         assert!(named("abc", f, "os_fedora-44-1.conf") && named("abc", f, "os_*-1.conf"));
         assert!(named("abc", f, "abc") && !named("abc", f, "os_fedora") && !named("abc", f, "*-2.conf"));
-        assert!(glob(b"a?c*", b"abcdef") && !glob(b"a?c", b"ac"));
-        assert!(glob(b"*", b"") && glob(b"a**b", b"ab") && !glob(b"a*b", b"abc") && glob(b"*b*", b"abc"));
-        assert!(glob(b"[a-c]x", b"bx") && !glob(b"[a-c]x", b"dx") && glob(b"[]]", b"]") && glob(b"[a-]", b"-"));
-        assert!(glob(b"[a-c-f]", b"-") && !glob(b"[a-c-f]", b"e") && glob(b"[\\]]", b"]"));
-        assert!(glob(b"\\*", b"*") && !glob(b"\\*", b"a") && !glob(b"a\\", b"a") && !glob(b"[ab", b"a"));
-        // Not exponential: 30 stars over 200 bytes that do not match.
-        let (p, s) = ([b"a*".repeat(30), b"b".to_vec()].concat(), vec![b'a'; 200]);
-        assert!(!glob(&p, &s));
         // A UKI's profiles after the first: by their ID=, else their number; not an entry file's.
         let uki = Path::new("/mnt/EFI/Linux/Fedora.efi");
         let p = |n, id: Option<&str>| Entry { profile: n, profile_id: id.map(String::from), ..Default::default() };
@@ -739,67 +601,6 @@ mod tests {
                 "dead+0-3.conf"
             ]
         );
-    }
-
-    #[test]
-    fn version_order() {
-        use Ordering::{Equal, Greater, Less};
-        // systemd's test-string-util, oldest first.
-        let order = [
-            "~1",
-            "",
-            "ab",
-            "abb",
-            "abc",
-            "0001",
-            "002",
-            "12",
-            "122",
-            "122.9",
-            "123~rc1",
-            "123",
-            "123-a",
-            "123-a.1",
-            "123-a1",
-            "123-a1.1",
-            "123-3",
-            "123-3.1",
-            "123^patch1",
-            "123^1",
-            "123.a-1",
-            "123.1-1",
-            "123a-1",
-            "124",
-        ];
-        for (i, a) in order.iter().enumerate() {
-            assert_eq!(vercmp(a, a), Equal, "{a}");
-            for b in &order[i + 1..] {
-                assert_eq!((vercmp(a, b), vercmp(b, a)), (Less, Greater), "{a} before {b}");
-            }
-        }
-        for (a, b, o) in [
-            ("123.45-67.88", "123.45-67.89", Less),
-            ("123.45-67.ab", "123.45-67.89", Less),
-            ("123~rc1-99.99", "123-45.67.89", Less),
-            ("123^aa2-67.89", "123aa2-67.89", Less),
-            ("123.aa2-67.89", "123aa2-67.89", Less),
-            ("123_aa2-67.89", "123aa+2-67.89", Equal),
-            ("123.", "123", Greater),
-            ("12_3", "123", Less),
-            ("12_3", "12.3", Greater),
-            ("123..0", "123.0", Less),
-            ("_0_", "0", Equal),
-            ("", "_", Equal),
-            ("", "~", Greater),
-            ("007", "7", Equal),
-            ("6.9.12", "6.10.0", Less),
-            ("6.2.0-100", "6.2.0-99", Greater),
-            ("44.20260101.0", "44.20251231.3", Greater),
-            ("fc44", "fc9", Greater),
-            ("1.a", "1.1", Less),
-        ] {
-            assert_eq!((vercmp(a, b), vercmp(b, a)), (o, o.reverse()), "{a} and {b}");
-        }
     }
 
     /// A root in the temp directory: its files with their text, or the link one is (`-> <target>`).
