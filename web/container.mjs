@@ -254,13 +254,18 @@ export async function relabel(disk, label) {
 const AT_ONCE = 4;
 const ROOM = 512 * 2 ** 20;
 
+/** All that pull can change in an image, which it does unless told otherwise. */
+export const SETUP = ["nopassword", "autologin", "gnome"];
+
 /**
  * Unpacks `ref` onto `disk` (an empty ext4, labelled `label`) and writes its
  * entry, titled `title`, in unkernel with `stage` (pull.cpio) over its base.
+ * `setup` names what pull changes in the image: `nopassword` (root has none),
+ * `autologin` (root on the consoles), `gnome` (its fixes for the page's GPU).
  * `attach(vm)` sees the stage; `log` gets progress. Resolves once the entry
  * is written, or rejects with why not.
  */
-export async function pull({ kernel, stage, disk, ref, proxy, label, title = ref, attach = () => {}, log = () => {} }) {
+export async function pull({ kernel, stage, disk, ref, proxy, label, title = ref, setup = SETUP, attach = () => {}, log = () => {} }) {
   const img = await manifest(proxy, ref);
   const layers = [...img.layers].reverse();
   const state = newState();
@@ -295,6 +300,7 @@ export async function pull({ kernel, stage, disk, ref, proxy, label, title = ref
       const p = new URL(req.url).pathname;
       if (p === "/count") return text(`${layers.length}\n`);
       if (p === "/title") return text(`${title}\n`);
+      if (p === "/setup") return text(`${setup.join(" ")}\n`);
       // The disk has ext4 features (orphan_file) an older e2fsck refuses, and
       // the kernel replays the journal anyway.
       if (p === "/options") return text(`root=LABEL=${label} rw enforcing=0 fsck.mode=skip\n`);

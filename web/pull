@@ -26,17 +26,20 @@ while [ "$i" -lt "$n" ]; do
 done
 k=$(ls /c/usr/lib/modules 2>/dev/null | sort | tail -n 1)
 [ -f "/c/usr/lib/modules/$k/vmlinuz" ] || fail "no kernel in /usr/lib/modules"
+# What the page asked to change in the image, of: nopassword autologin gnome.
+setup=" $(get setup) " || fail "no setup"
+asked() { case "$setup" in *" $1 "*) return 0 ;; esac; return 1; }
 # No password for root: these images have no user to log in as.
-[ -f /c/etc/shadow ] && sed -i 's/^root:[^:]*:/root::/' /c/etc/shadow
+if asked nopassword && [ -f /c/etc/shadow ]; then sed -i 's/^root:[^:]*:/root::/' /c/etc/shadow; fi
 # And the consoles log in as root: some images' PAM still asks for one.
-for g in getty serial-getty; do
+asked autologin && for g in getty serial-getty; do
     mkdir -p "/c/etc/systemd/system/$g@.service.d"
     printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin root --noclear --keep-baud 115200,57600,38400,9600 - $TERM\n' \
         > "/c/etc/systemd/system/$g@.service.d/psboot.conf"
 done
 # Full redraws and GTK's older GL renderer: with virgl on the page's WebGL2,
 # mutter leaves stale regions and GTK's ngl drops backgrounds.
-printf 'CLUTTER_PAINT=disable-clipped-redraws\nGSK_RENDERER=gl\n' >> /c/etc/environment
+asked gnome && printf 'CLUTTER_PAINT=disable-clipped-redraws\nGSK_RENDERER=gl\n' >> /c/etc/environment
 mkdir -p /c/loader/entries
 {
     echo "title $(get title)"

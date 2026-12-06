@@ -138,6 +138,7 @@ async function images(kernel) {
     await navigator.storage?.persist?.().catch(() => {});
     await pull({
       kernel, stage, disk, ref, label, proxy: PROXY,
+      setup: [...$("setup").querySelectorAll("input:checked")].map((i) => i.value),
       attach(v) {
         vm = v;
         term.reset();

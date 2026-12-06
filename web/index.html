@@ -16,6 +16,7 @@
   p { margin: 0 0 12px; color: var(--dim); }
   form { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-bottom: 12px; }
   input { font: inherit; max-width: 100%; }
+  #setup { display: flex; flex-wrap: wrap; gap: 8px 16px; }
   button.plain { background: none; color: var(--accent); }
   button { font: inherit; padding: 6px 16px; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
   button:disabled { opacity: .5; cursor: default; }
@@ -35,6 +36,11 @@
     <label><input type="checkbox" id="samples" checked> Sample disks</label>
     <label>Disk images from this computer <input type="file" id="files" multiple></label>
     <label>Container image <input id="image" size="34" placeholder="quay.io/fedora/fedora-bootc:45"></label>
+    <span id="setup" title="What the page changes in a container image as it pulls it; one pulled before keeps what it got">
+      <label><input type="checkbox" value="nopassword" checked> Root without a password</label>
+      <label><input type="checkbox" value="autologin" checked> Root logs in on the consoles</label>
+      <label><input type="checkbox" value="gnome" checked> GNOME fixes for the page's GPU</label>
+    </span>
     <button id="forget" type="button" class="plain" hidden>Forget pulled images</button>
     <button id="boot" type="submit">Boot</button>
   </form>
