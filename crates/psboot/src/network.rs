@@ -111,10 +111,12 @@ impl Network {
             return Picked::Nothing;
         }
         if !SCHEMES.iter().any(|s| text.starts_with(s)) {
-            return crate::plugins().iter().find_map(|p| p.address(text)).unwrap_or_else(|| {
-                ui::tell(title(), "Nothing takes this address", &format!("A URL starts with {}", SCHEMES.join(", ")));
-                Picked::Nothing
-            });
+            #[cfg(feature = "plugins")]
+            if let Some(p) = crate::plugins::address(text) {
+                return p;
+            }
+            ui::tell(title(), "Nothing takes this address", &format!("A URL starts with {}", SCHEMES.join(", ")));
+            return Picked::Nothing;
         }
         let busy = ui::busy(title(), &format!("Fetching {text}"), "");
         let got = typed(text);

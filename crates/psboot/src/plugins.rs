@@ -190,16 +190,6 @@ impl crate::Plugin for Files {
         }
     }
 
-    fn address(&self, text: &str) -> Option<Picked> {
-        let n = PLUGINS.lock().unwrap().len();
-        (0..n).find_map(|k| match call(k, true, Hook::Address(text.into())) {
-            Answer::Roots(r) if r.is_empty() => Some(Picked::Nothing),
-            Answer::Roots(r) => Some(Picked::Roots(roots(Answer::Roots(r)))),
-            Answer::Rescan => Some(Picked::Rescan),
-            _ => None,
-        })
-    }
-
     fn prepare(&self, b: &mut Boot) {
         let n = PLUGINS.lock().unwrap().len();
         for k in 0..n {
@@ -302,6 +292,19 @@ pub fn get(url: &str, to: &Path, max: u64, headers: &[String]) -> Option<Result<
             Answer::Error(e) => Some(Err(e)),
             _ => None,
         }
+    })
+}
+
+/// An address typed in the Network menu that is no URL psboot fetches itself, for the first plugin that takes
+/// it (`{"address":…}`): None when none does, else what picking it brought.
+#[cfg_attr(not(feature = "net"), allow(dead_code))]
+pub fn address(text: &str) -> Option<Picked> {
+    let n = PLUGINS.lock().unwrap().len();
+    (0..n).find_map(|k| match call(k, true, Hook::Address(text.into())) {
+        Answer::Roots(r) if r.is_empty() => Some(Picked::Nothing),
+        Answer::Roots(r) => Some(Picked::Roots(roots(Answer::Roots(r)))),
+        Answer::Rescan => Some(Picked::Rescan),
+        _ => None,
     })
 }
 
