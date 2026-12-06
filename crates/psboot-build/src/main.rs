@@ -589,7 +589,8 @@ while :; do
         echo "psboot: dropping to a shell; exit goes back to the menu"
         setsid cttyhack sh
     fi
-    killall wpa_supplicant 2>/dev/null
+    # What psboot started, which its plugins stop.
+    for h in /usr/lib/psboot/exit/*; do [ -f "$h" ] && sh "$h"; done
 done
 "#;
 
