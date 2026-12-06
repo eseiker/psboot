@@ -1,5 +1,5 @@
 //! How psboot hands over to the next kernel ([`Loader`]), and whether the kernel is locked down.
-use crate::disk::{sys_mount, umount};
+use crate::disk::sys_mount;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
@@ -169,8 +169,16 @@ pub fn exec(
         l.unload();
         return Err(e);
     }
-    umount(crate::MNT_C);
+    if unsafe { libc::umount(crate::MNT_C.as_ptr()) } != 0 {
+        let e = io::Error::last_os_error();
+        // EINVAL: nothing is mounted there.
+        if e.raw_os_error() != Some(libc::EINVAL) {
+            crate::log!("{} stays mounted: {e}", crate::MNT);
+        }
+    }
     before();
+    // The kexec reboot syncs nothing.
+    unsafe { libc::sync() };
     Err(l.start())
 }
 
