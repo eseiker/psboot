@@ -261,7 +261,8 @@ fn secure_boot(st: &SystemTable) -> bool {
 
 /// Loads an image: under Secure Boot one shim's keys pass too, and a
 /// `trusted` one (.linux: the firmware checked this image) past the checks,
-/// as systemd-stub does.
+/// as systemd-stub does. Also without Secure Boot: in setup mode OVMF's
+/// check refuses a buffer that has no path (Invalid Parameter).
 unsafe fn load(
     bs: &BootServices,
     image: Handle,
@@ -272,7 +273,7 @@ unsafe fn load(
 ) -> Result<Handle, Status> {
     unsafe {
         let (mut s1, mut s2): (*mut c_void, *mut c_void) = (null_mut(), null_mut());
-        if sb {
+        if sb || trusted {
             TRUSTED = if trusted { (data.as_ptr(), data.len()) } else { (null(), 0) };
             let mut shim: *mut c_void = null_mut();
             if (bs.locate_protocol)(&SHIM_LOCK, null_mut(), &mut shim) == Status::SUCCESS {
