@@ -68,42 +68,43 @@ pub enum Choice {
 }
 
 /// The menu's modules, loading in the background.
-pub struct Screen(Option<JoinHandle<bool>>, bool);
+pub struct Screen {
+    loading: Option<JoinHandle<bool>>,
+    up: bool,
+}
 
 /// `load` loads the screen's and the input's drivers; it returns the ones that failed.
 pub fn start(load: impl FnOnce() -> Vec<String> + Send + 'static) -> Screen {
     // Kernel messages would write over the menu.
     quiet(true);
-    Screen(
-        Some(thread::spawn(move || {
-            for m in load() {
-                log!("could not load {m}");
+    let loading = thread::spawn(move || {
+        for m in load() {
+            log!("could not load {m}");
+        }
+        (0..50).any(|_| {
+            connected() || {
+                sleep(Duration::from_millis(100));
+                false
             }
-            (0..50).any(|_| {
-                connected() || {
-                    sleep(Duration::from_millis(100));
-                    false
-                }
-            })
-        })),
-        false,
-    )
+        })
+    });
+    Screen { loading: Some(loading), up: false }
 }
 
 impl Screen {
     /// Whether a TV shows the console, or it is a serial port.
     pub fn up(&mut self) -> bool {
-        if let Some(t) = self.0.take() {
-            self.1 = t.join().unwrap_or(false);
-            if !self.1 && serial() {
+        if let Some(t) = self.loading.take() {
+            self.up = t.join().unwrap_or(false);
+            if !self.up && serial() {
                 log!("no screen; the boot menu on the serial console");
-                self.1 = true;
-            } else if !self.1 {
+                self.up = true;
+            } else if !self.up {
                 quiet(false);
                 log!("no screen; no boot menu");
             }
         }
-        self.1
+        self.up
     }
 }
 
@@ -292,7 +293,10 @@ fn term_key(k: line::Key) -> Key {
 }
 
 /// A terminal read a key at a time, without echo, until dropped.
-struct Raw(libc::c_int, libc::termios);
+struct Raw {
+    fd: libc::c_int,
+    was: libc::termios,
+}
 
 impl Raw {
     /// None when `fd` is no terminal.
@@ -307,13 +311,13 @@ impl Raw {
         raw.c_iflag &= !(libc::ICRNL | libc::IXON);
         (raw.c_cc[libc::VMIN], raw.c_cc[libc::VTIME]) = (1, 0);
         unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) };
-        Some(Raw(fd, t))
+        Some(Raw { fd, was: t })
     }
 }
 
 impl Drop for Raw {
     fn drop(&mut self) {
-        unsafe { libc::tcsetattr(self.0, libc::TCSANOW, &self.1) };
+        unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.was) };
     }
 }
 
@@ -333,16 +337,20 @@ impl Term {
 }
 
 /// Event devices, the serial console's keys for the menu, and the pads' profiles.
-struct Inputs(Vec<Dev>, Option<Term>, Vec<pad::Profile>);
+struct Inputs {
+    devs: Vec<Dev>,
+    term: Option<Term>,
+    profiles: Vec<pad::Profile>,
+}
 
 impl Inputs {
     fn new(term: Option<Term>) -> Inputs {
-        Inputs(vec![], term, pad::profiles())
+        Inputs { devs: vec![], term, profiles: pad::profiles() }
     }
 
     /// The profile of the pad that came last.
     fn pad(&self) -> Option<&pad::Profile> {
-        self.0.iter().rev().find_map(|d| d.pad).map(|i| &self.2[i])
+        self.devs.iter().rev().find_map(|d| d.pad).map(|i| &self.profiles[i])
     }
 
     /// Opens event devices it does not have yet; true when there were new ones.
@@ -351,15 +359,15 @@ impl Inputs {
         for e in fs::read_dir("/dev/input").into_iter().flatten().flatten() {
             let p = e.path();
             if !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event"))
-                || self.0.iter().any(|d| d.path == p)
+                || self.devs.iter().any(|d| d.path == p)
             {
                 continue;
             }
             if let Ok(f) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&p) {
                 // Keys stay out of the console underneath.
                 unsafe { libc::ioctl(f.as_raw_fd(), EVIOCGRAB, 1) };
-                let (kind, pad) = (pointer::kind(&f), pad::find(&self.2, &f));
-                self.0.push(Dev { path: p, kind, file: f, track: Default::default(), pad });
+                let (kind, pad) = (pointer::kind(&f), pad::find(&self.profiles, &f));
+                self.devs.push(Dev { path: p, kind, file: f, track: Default::default(), pad });
                 new = true;
             }
         }
@@ -368,7 +376,7 @@ impl Inputs {
 
     /// Keys typed on the serial console.
     fn term(&mut self) -> Vec<line::Key> {
-        let Some(t) = &mut self.1 else { return vec![] };
+        let Some(t) = &mut self.term else { return vec![] };
         let mut b = [0u8; 64];
         match t.file.read(&mut b) {
             Ok(n @ 1..) => t.keys.feed(&b[..n]),
@@ -380,15 +388,15 @@ impl Inputs {
     /// Type, code, value, a pad's keys as its profile has them; and what they did to the cursor.
     fn events(&mut self, wait: Duration, cur: &mut Cursor) -> (Vec<(u16, u16, i32)>, Vec<Act>) {
         let mut fds: Vec<_> = self
-            .0
+            .devs
             .iter()
             .map(|d| &d.file)
-            .chain(self.1.as_ref().map(|t| &t.file))
+            .chain(self.term.as_ref().map(|t| &t.file))
             .map(|f| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 })
             .collect();
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, wait.as_millis() as _) };
-        let (mut out, mut acts, profiles) = (vec![], vec![], &self.2);
-        self.0.retain_mut(|d| {
+        let (mut out, mut acts, profiles) = (vec![], vec![], &self.profiles);
+        self.devs.retain_mut(|d| {
             let mut b = [0u8; 24 * 32];
             match d.file.read(&mut b) {
                 Ok(n) => {

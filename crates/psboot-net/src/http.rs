@@ -9,17 +9,20 @@ use std::time::{Duration, Instant};
 const LINE: u64 = 8192;
 const HEADERS: usize = 100;
 
-/// The connection until `.1`: no read waits past it, or longer than 30 s.
-struct Timed(TcpStream, Instant);
+/// The connection until `end`: no read waits past it, or longer than 30 s.
+struct Timed {
+    stream: TcpStream,
+    end: Instant,
+}
 
 impl Read for Timed {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        let left = self.1.saturating_duration_since(Instant::now());
+        let left = self.end.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        self.0.set_read_timeout(Some(left.min(Duration::from_secs(30))))?;
-        self.0.read(b)
+        self.stream.set_read_timeout(Some(left.min(Duration::from_secs(30))))?;
+        self.stream.read(b)
     }
 }
 
@@ -162,7 +165,7 @@ pub fn get(url: &str, out: &mut dyn Write, max: u64, wait: Duration, headers: &[
             ask += &format!("{h}\r\n");
         }
         s.write_all(format!("{ask}\r\n").as_bytes())?;
-        let mut r = BufReader::new(Timed(s, end));
+        let mut r = BufReader::new(Timed { stream: s, end });
         let mut l = String::new();
         line(&mut r, &mut l)?;
         let code: u16 = l.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);

@@ -120,7 +120,10 @@ pub fn payload(p: &[u8]) -> Option<&[u8]> {
 }
 
 /// A packet socket on interface `index`, for IP.
-struct Sock(i32, i32);
+struct Sock {
+    fd: i32,
+    index: i32,
+}
 
 impl Sock {
     fn open(index: i32) -> io::Result<Sock> {
@@ -129,7 +132,7 @@ impl Sock {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        let s = Sock(fd, index);
+        let s = Sock { fd, index };
         let a = s.addr();
         let r = unsafe { libc::bind(fd, (&raw const a).cast(), size_of::<libc::sockaddr_ll>() as u32) };
         if r < 0 { Err(io::Error::last_os_error()) } else { Ok(s) }
@@ -139,7 +142,7 @@ impl Sock {
         let mut a: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
         a.sll_family = libc::AF_PACKET as u16;
         a.sll_protocol = (libc::ETH_P_IP as u16).to_be();
-        a.sll_ifindex = self.1;
+        a.sll_ifindex = self.index;
         a.sll_halen = 6;
         a.sll_addr[..6].fill(0xff);
         a
@@ -148,18 +151,18 @@ impl Sock {
     fn send(&self, b: &[u8]) -> io::Result<()> {
         let a = self.addr();
         let len = size_of::<libc::sockaddr_ll>() as u32;
-        let n = unsafe { libc::sendto(self.0, b.as_ptr().cast(), b.len(), 0, (&raw const a).cast(), len) };
+        let n = unsafe { libc::sendto(self.fd, b.as_ptr().cast(), b.len(), 0, (&raw const a).cast(), len) };
         if n < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
     }
 
     /// One packet, or None after `wait`.
     fn recv(&self, wait: Duration) -> Option<Vec<u8>> {
-        let mut pfd = libc::pollfd { fd: self.0, events: libc::POLLIN, revents: 0 };
+        let mut pfd = libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 };
         if unsafe { libc::poll(&mut pfd, 1, wait.as_millis() as i32) } <= 0 {
             return None;
         }
         let mut b = vec![0u8; 2048];
-        let n = unsafe { libc::recv(self.0, b.as_mut_ptr().cast(), b.len(), 0) };
+        let n = unsafe { libc::recv(self.fd, b.as_mut_ptr().cast(), b.len(), 0) };
         (n > 0).then(|| {
             b.truncate(n as usize);
             b
@@ -169,7 +172,7 @@ impl Sock {
 
 impl Drop for Sock {
     fn drop(&mut self) {
-        unsafe { libc::close(self.0) };
+        unsafe { libc::close(self.fd) };
     }
 }
 
