@@ -9,6 +9,38 @@ const BINARY: u32 = 3;
 const DWORD: u32 = 4;
 const MULTI_SZ: u32 = 7;
 
+// Element types, as Microsoft's BcdLibraryElementTypes and the like (and systeminformer's ntbcd.h) name them.
+/// BcdLibraryDevice_ApplicationDevice.
+const APPLICATION_DEVICE: u32 = 0x1100_0001;
+/// BcdLibraryString_ApplicationPath.
+const APPLICATION_PATH: u32 = 0x1200_0002;
+/// BcdLibraryString_Description.
+const DESCRIPTION: u32 = 0x1200_0004;
+/// BcdBootMgrObjectList_DisplayOrder.
+const DISPLAY_ORDER: u32 = 0x2400_0001;
+/// BcdBootMgrObject_DefaultObject.
+const DEFAULT_OBJECT: u32 = 0x2300_0003;
+/// BcdBootMgrInteger_Timeout.
+const TIMEOUT: u32 = 0x2500_0004;
+/// BcdOSLoaderDevice_OSDevice.
+const OS_DEVICE: u32 = 0x2100_0001;
+/// BcdOSLoaderString_SystemRoot.
+const SYSTEM_ROOT: u32 = 0x2200_0002;
+/// BcdOSLoaderBoolean_DetectKernelAndHal.
+const DETECT_HAL: u32 = 0x2600_0010;
+/// BcdOSLoaderBoolean_WinPEMode.
+const WINPE: u32 = 0x2600_0022;
+/// BcdDeviceInteger_SdiDevice.
+const SDI_DEVICE: u32 = 0x3100_0003;
+/// BcdDeviceInteger_SdiPath.
+const SDI_PATH: u32 = 0x3200_0004;
+
+// Object types: an application of the firmware (the boot manager) or of the boot manager (a loader), or a device's
+// options.
+const OBJECT_BOOTMGR: u32 = 0x1010_0002;
+const OBJECT_OSLOADER: u32 = 0x1020_0003;
+const OBJECT_DEVICE: u32 = 0x3000_0000;
+
 const BOOTMGR: &str = "{9dea862c-5cdd-4e70-acc1-f32b344d4795}";
 /// Windows Setup's own boot loader and its ramdisk options.
 const LOADER: &str = "{7619dcc9-fafe-11d9-b411-000476eba25f}";
@@ -130,41 +162,41 @@ pub fn store(title: &str, dev: &Dev) -> Result<Vec<u8>, String> {
             .key(elements.into_iter().fold(Key::new("Elements"), Key::key))
     };
     let mut loader = vec![
-        el(0x1100_0001, BINARY, dev.element()),
+        el(APPLICATION_DEVICE, BINARY, dev.element()),
         el(
-            0x1200_0002,
+            APPLICATION_PATH,
             SZ,
             sz(if wim { "\\windows\\system32\\boot\\winload.efi" } else { "\\windows\\system32\\winload.efi" }),
         ),
-        el(0x1200_0004, SZ, sz(title)),
-        el(0x2100_0001, BINARY, dev.element()),
-        el(0x2200_0002, SZ, sz("\\windows")),
-        el(0x2600_0010, BINARY, vec![1]),
+        el(DESCRIPTION, SZ, sz(title)),
+        el(OS_DEVICE, BINARY, dev.element()),
+        el(SYSTEM_ROOT, SZ, sz("\\windows")),
+        el(DETECT_HAL, BINARY, vec![1]),
     ];
     if wim {
-        loader.push(el(0x2600_0022, BINARY, vec![1]));
+        loader.push(el(WINPE, BINARY, vec![1]));
     }
     let mut objects = Key::new("Objects")
         .key(object(
             BOOTMGR,
-            0x1010_0002,
+            OBJECT_BOOTMGR,
             vec![
-                el(0x1100_0001, BINARY, Dev::Boot.element()),
-                el(0x1200_0004, SZ, sz("Windows Boot Manager")),
-                el(0x2300_0003, SZ, sz(LOADER)),
-                el(0x2400_0001, MULTI_SZ, [sz(LOADER), vec![0, 0]].concat()),
-                el(0x2500_0004, BINARY, 0u64.to_le_bytes().to_vec()),
+                el(APPLICATION_DEVICE, BINARY, Dev::Boot.element()),
+                el(DESCRIPTION, SZ, sz("Windows Boot Manager")),
+                el(DEFAULT_OBJECT, SZ, sz(LOADER)),
+                el(DISPLAY_ORDER, MULTI_SZ, [sz(LOADER), vec![0, 0]].concat()),
+                el(TIMEOUT, BINARY, 0u64.to_le_bytes().to_vec()),
             ],
         ))
-        .key(object(LOADER, 0x1020_0003, loader));
+        .key(object(LOADER, OBJECT_OSLOADER, loader));
     if wim {
         objects = objects.key(object(
             RAMDISK,
-            0x3000_0000,
+            OBJECT_DEVICE,
             vec![
-                el(0x1200_0004, SZ, sz("Ramdisk Options")),
-                el(0x3100_0003, BINARY, Dev::Boot.element()),
-                el(0x3200_0004, SZ, sz("\\boot\\boot.sdi")),
+                el(DESCRIPTION, SZ, sz("Ramdisk Options")),
+                el(SDI_DEVICE, BINARY, Dev::Boot.element()),
+                el(SDI_PATH, SZ, sz("\\boot\\boot.sdi")),
             ],
         ));
     }
