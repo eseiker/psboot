@@ -72,7 +72,25 @@ fn next(name: &str) -> Option<String> {
 /// when it has no counter.
 pub fn count_boot(file: &Path) -> Option<io::Result<PathBuf>> {
     let to = file.with_file_name(next(file.file_name()?.to_str()?)?);
-    Some(fs::rename(file, &to).map(|()| to))
+    Some(rename_new(file, &to).map(|()| to))
+}
+
+/// Renames `from` to `to`, never over a file there.
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(io::Error::other);
+    let (f, t, cwd) = (c(from)?, c(to)?, libc::AT_FDCWD);
+    if unsafe { libc::syscall(libc::SYS_renameat2, cwd, f.as_ptr(), cwd, t.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
+        return Ok(());
+    }
+    match io::Error::last_os_error() {
+        // A file system that does not know the flag.
+        e if e.raw_os_error() == Some(libc::EINVAL) => match fs::symlink_metadata(to) {
+            Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+            Err(_) => fs::rename(from, to),
+        },
+        e => Err(e),
+    }
 }
 
 /// The path of `file`, on the root mounted on `root`, as systemd-bless-boot is told it (LoaderBootCountPath):
@@ -977,6 +995,10 @@ mod tests {
         assert_eq!(loader_path(&d, &to).unwrap(), "\\loader\\entries\\new+1-2.conf");
         assert!(d.join("boot/loader/entries/new+1-2.conf").is_file());
         assert!(count_boot(&list[0].0).is_none());
+        // Never over an entry there already.
+        fs::write(d.join("boot/loader/entries/new+0-3.conf"), "linux /other\n").unwrap();
+        assert_eq!(count_boot(&to).unwrap().unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(to.is_file() && fs::read(d.join("boot/loader/entries/new+0-3.conf")).unwrap() == b"linux /other\n");
         fs::remove_dir_all(d).unwrap();
     }
 
