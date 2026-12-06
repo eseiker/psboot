@@ -130,10 +130,15 @@ fn u16_at(b: &[u8], i: usize) -> Option<usize> {
     Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?) as usize)
 }
 
+/// The root directory entry, after the security data.
+fn root(meta: &[u8]) -> Option<usize> {
+    let security = u32::from_le_bytes(meta.get(..4)?.try_into().ok()?) as usize;
+    Some(if security == 0 { 8 } else { security.next_multiple_of(8) })
+}
+
 /// The directory entry at `path` in an image's metadata, by its offset; names compared ignoring ASCII case.
 pub fn find(meta: &[u8], path: &[&str]) -> Option<usize> {
-    let security = u32::from_le_bytes(meta.get(..4)?.try_into().ok()?) as usize;
-    let mut at = if security == 0 { 8 } else { security.next_multiple_of(8) };
+    let mut at = root(meta)?;
     for name in path {
         let mut child = u64_at(meta, at + 16)? as usize;
         at = loop {
@@ -173,6 +178,50 @@ pub fn hash(meta: &[u8], at: usize) -> Option<[u8; 20]> {
     None
 }
 
+/// Nesting deeper than any Windows image's, to stop a cycle of directories.
+const DEPTH: u32 = 256;
+
+/// In the directory entries from `at` to the list's end and all below them, their hashes and their streams' that
+/// are `old` made `new`; `budget` bounds the entries visited.
+fn rehash(
+    meta: &mut [u8],
+    mut at: usize,
+    depth: u32,
+    budget: &mut usize,
+    old: &[u8; 20],
+    new: &[u8; 20],
+) -> Option<()> {
+    if depth > DEPTH {
+        return None;
+    }
+    let swap = |meta: &mut [u8], i: usize| {
+        let h = meta.get_mut(i..i.checked_add(20)?)?;
+        if h == old {
+            h.copy_from_slice(new);
+        }
+        Some(())
+    };
+    loop {
+        let len = u64_at(meta, at)? as usize;
+        if len == 0 {
+            return Some(());
+        }
+        *budget = budget.checked_sub(1)?;
+        swap(meta, at + 64)?;
+        let mut next = at.checked_add(len.checked_next_multiple_of(8)?)?;
+        for _ in 0..u16_at(meta, at + 96)? {
+            swap(meta, next.checked_add(16)?)?;
+            let len = (u64_at(meta, next)? as usize).checked_next_multiple_of(8)?;
+            next = next.checked_add(len)?;
+        }
+        let sub = u64_at(meta, at + 16)? as usize;
+        if sub != 0 {
+            rehash(meta, sub, depth + 1, budget, old, new)?;
+        }
+        at = next;
+    }
+}
+
 /// The resource in the lookup table named by `hash`.
 pub fn entry(lookup: &[u8], hash: &[u8; 20]) -> Option<Res> {
     lookup.chunks_exact(ENTRY).find(|e| &e[30..50] == hash).map(Res::parse)
@@ -203,15 +252,8 @@ pub fn patch(h: &Header, size: u64, tail: &mut [u8], at: usize) -> Result<Patch,
     let program = Res { size: len, flags: 0, at: start + program_at as u64, raw: len };
     // Each entry of that data, also under other names.
     let meta = &mut tail[..meta_len];
-    let mut i = 0;
-    while i + 20 <= meta.len() {
-        if meta[i..i + 20] == old {
-            meta[i..i + 20].copy_from_slice(&new);
-            i += 20;
-        } else {
-            i += 1;
-        }
-    }
+    let mut budget = meta_len / 8;
+    rehash(meta, root(meta).ok_or(Error::Corrupt)?, 0, &mut budget, &old, &new).ok_or(Error::Corrupt)?;
     let meta_res = Res { size: meta_len as u64, flags: METADATA, at: start, raw: meta_len as u64 };
     let meta_hash = sha1(&tail[..meta_len]);
     let boot = h.boot();

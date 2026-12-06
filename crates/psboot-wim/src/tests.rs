@@ -55,22 +55,29 @@ fn reads_files() {
     assert_eq!(find(&meta, &["Windows", "nothing"]), None);
 }
 
-#[test]
-fn patches() {
+/// The WIM with winpeshl.exe made `program`, after `edit` had the tail's metadata.
+fn patched(program: &[u8], edit: impl FnOnce(&mut [u8])) -> Vec<u8> {
     let h = Header::read(&mut Mem(WIM)).unwrap();
     let (boot, lookup) = (h.boot(), h.lookup());
     let (lookup_at, program_at) = layout(boot.raw as usize, lookup.raw as usize);
-    let program = b"MZ the helper".to_vec();
     let mut tail = vec![0; program_at + program.len()];
     h.resource(&mut Mem(WIM), &boot, &mut tail[..boot.raw as usize], &mut [0; CHUNK]).unwrap();
     h.resource(&mut Mem(WIM), &lookup, &mut tail[lookup_at..lookup_at + lookup.raw as usize], &mut [0; CHUNK]).unwrap();
-    tail[program_at..].copy_from_slice(&program);
+    tail[program_at..].copy_from_slice(program);
+    edit(&mut tail[..boot.raw as usize]);
     let at = find(&tail[..boot.raw as usize], &["Windows", "System32", "winpeshl.exe"]).unwrap();
     let p = patch(&h, WIM.len() as u64, &mut tail, at).unwrap();
     let mut out = WIM.to_vec();
     out[..HEADER].copy_from_slice(&p.header);
     out.resize(p.tail as usize, 0);
     out.extend(&tail);
+    out
+}
+
+#[test]
+fn patches() {
+    let program = b"MZ the helper".to_vec();
+    let out = patched(&program, |_| {});
     assert_eq!(file(&out, &["Windows", "System32", "winpeshl.exe"]), program);
     assert_eq!(file(&out, &["sources", "same.exe"]), program);
     assert_eq!(file(&out, &["Windows", "System32", "count.txt"]), file(WIM, &["Windows", "System32", "count.txt"]));
@@ -80,6 +87,24 @@ fn patches() {
     if let Ok(o) = std::process::Command::new("wimlib-imagex").arg("verify").arg(&path).output() {
         assert!(o.status.success(), "{}", std::string::String::from_utf8_lossy(&o.stderr));
     }
+}
+
+/// The old hash's bytes where they are no hash (here a file's times) stay as they are.
+#[test]
+fn patches_only_hashes() {
+    let program = b"MZ the helper";
+    let mut times = [0; 20];
+    let out = patched(program, |meta| {
+        let old = hash(meta, find(meta, &["Windows", "System32", "winpeshl.exe"]).unwrap()).unwrap();
+        let count = find(meta, &["Windows", "System32", "count.txt"]).unwrap();
+        meta[count + 40..count + 60].copy_from_slice(&old);
+        times = old;
+    });
+    let h = Header::read(&mut Mem(&out)).unwrap();
+    let meta = read(&out, &h, &h.boot());
+    let count = find(&meta, &["Windows", "System32", "count.txt"]).unwrap();
+    assert_eq!(meta[count + 40..count + 60], times);
+    assert_eq!(file(&out, &["Windows", "System32", "winpeshl.exe"]), program);
 }
 
 /// Every resource of `wim` read back to its hash; PSBOOT_WIM=<file> checks another.
