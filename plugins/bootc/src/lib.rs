@@ -28,6 +28,8 @@ const CPIO_MAX: u64 = u32::MAX as u64;
 const MEMORY_PER_LAYER: (u64, u64) = (12, 5);
 /// Memory beside the image and the layer being read: psboot, the kernel, buffers.
 const MEMORY_SPARE: u64 = 256 << 20;
+/// The most kept aside: a kernel and the few modules and policy files with it are tens of MiB.
+const KEPT_MAX: u64 = 512 << 20;
 
 /// The image's platform, and the kernel's name for the architecture (bootc's match-architectures).
 #[cfg(target_arch = "x86_64")]
@@ -109,6 +111,7 @@ fn mib(n: u64) -> String {
 #[derive(Default)]
 struct Kept {
     files: BTreeMap<String, Vec<u8>>,
+    size: u64,
 }
 
 impl layer::Keep for Kept {
@@ -123,8 +126,24 @@ impl layer::Keep for Kept {
         p.starts_with("usr/lib/bootc/kargs.d/") && p.ends_with(".toml") || selinux::wanted(p)
     }
 
+    fn fits(&mut self, size: u64) -> Result<(), String> {
+        self.size = self.size.saturating_add(size);
+        if self.size > KEPT_MAX {
+            return Err(format!("more than {} of kernels, modules and policy files", mib(KEPT_MAX)));
+        }
+        Ok(())
+    }
+
     fn got(&mut self, p: &str, data: Vec<u8>) {
         self.files.insert(p.into(), data);
+    }
+
+    /// The layers' sizes said how much the image takes; what they unpack to is known only now.
+    fn room(&mut self) -> Result<(), String> {
+        match files::meminfo("MemAvailable") {
+            Some(free) if free < MEMORY_SPARE => Err(format!("out of memory: {} is free", mib(free))),
+            _ => Ok(()),
+        }
     }
 }
 

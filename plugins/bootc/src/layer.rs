@@ -55,12 +55,21 @@ fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(&b[..end]).into_owned()
 }
 
+/// The deepest path taken, and Linux's longest name: each level is a node, and a step down the stack as the image
+/// is written.
+const DEPTH_MAX: usize = 256;
+const NAME_MAX: usize = 255;
+
 /// A member's path from the image's root, `/` and `./` in front dropped; `..` could reach out of it, so it and `.`
 /// are refused anywhere else.
 fn norm(p: &str) -> Result<String, String> {
     let parts: Vec<&str> = p.split('/').filter(|c| !c.is_empty()).skip_while(|&c| c == ".").collect();
     if parts.iter().any(|&c| c == "." || c == "..") {
         return Err(format!("{p}: . or .. in a layer's path"));
+    }
+    if parts.len() > DEPTH_MAX || parts.iter().any(|c| c.len() > NAME_MAX) {
+        let start: String = p.chars().take(64).collect();
+        return Err(format!("{start}…: a path too deep or a name too long in a layer"));
     }
     Ok(parts.join("/"))
 }
@@ -110,7 +119,25 @@ impl Pax {
 /// Files kept aside as they go into the image too: the kernel, and the modules the live system starts with.
 pub trait Keep {
     fn wants(&mut self, path: &str) -> bool;
+    /// An error when `size` more bytes are more than it keeps.
+    fn fits(&mut self, size: u64) -> Result<(), String>;
     fn got(&mut self, path: &str, data: Vec<u8>);
+    /// An error when memory runs out; asked as the image grows.
+    fn room(&mut self) -> Result<(), String>;
+}
+
+/// How much of a layer goes by between two [`Keep::room`]s.
+const ROOM_EVERY: u64 = 16 << 20;
+
+#[derive(Default)]
+struct Seen(u64);
+
+impl Seen {
+    fn more(&mut self, n: u64, keep: &mut dyn Keep) -> Result<(), String> {
+        let before = self.0 / ROOM_EVERY;
+        self.0 += n;
+        if self.0 / ROOM_EVERY == before { Ok(()) } else { keep.room() }
+    }
 }
 
 /// A tar entry: its header, its data still to read.
@@ -126,6 +153,12 @@ struct Entry {
 impl Entry {
     fn file(&self) -> bool {
         matches!(self.kind, b'0' | 0 | b'7')
+    }
+
+    /// The memory its header takes, about.
+    fn weight(&self) -> u64 {
+        let xattrs: usize = self.m.xattrs.iter().map(|(k, v)| k.len() + v.len()).sum();
+        (512 + self.path.len() + self.link.len() + xattrs) as u64
     }
 }
 
@@ -245,15 +278,22 @@ pub fn unpack<O: Out>(
     let mut buf = vec![0u8; 64 << 10];
     let mut left_out = BTreeSet::new();
     let mut later = Later::default();
+    let mut seen = Seen::default();
     while let Some(e) = entries.next(r)? {
+        seen.more(e.weight(), keep)?;
         let node = put(w, gone, &mut own, &e)?;
         match node {
             Some(Put::Node) if e.file() => {
-                let mut kept = keep.wants(&e.path).then(Vec::new);
+                let mut kept = None;
+                if keep.wants(&e.path) {
+                    keep.fits(e.size)?;
+                    kept = Some(Vec::new());
+                }
                 data(r, e.size, &mut buf, &mut |b| {
                     if let Some(k) = &mut kept {
                         k.extend_from_slice(b);
                     }
+                    seen.more(b.len() as u64, keep)?;
                     w.data(b)
                 })?;
                 if let Some(k) = kept {
@@ -287,6 +327,7 @@ pub fn unpack<O: Out>(
 pub fn links<O: Out>(r: &mut dyn Read, w: &mut Writer<O>, later: &Later, keep: &mut dyn Keep) -> Result<(), String> {
     let mut entries = Entries::default();
     let mut buf = vec![0u8; 64 << 10];
+    let mut seen = Seen::default();
     while let Some(e) = entries.next(r)? {
         let (paths, wanted) = (of(&later.links, &e), of(&later.keep, &e));
         let mut first = None;
@@ -297,13 +338,21 @@ pub fn links<O: Out>(r: &mut dyn Read, w: &mut Writer<O>, later: &Later, keep: &
                 None => first = Some(w.add(d, base, Kind::File { start: 0, size: 0, blocks: vec![] }, &e.m)?),
             }
         }
-        let mut kept = (!wanted.is_empty()).then(Vec::new);
+        let mut kept = None;
+        if !wanted.is_empty() {
+            keep.fits(e.size.saturating_mul(wanted.len() as u64))?;
+            kept = Some(Vec::new());
+        }
         // The data after the links: it goes to the file last added.
         data(r, e.size, &mut buf, &mut |b| {
             if let Some(k) = &mut kept {
                 k.extend_from_slice(b);
             }
-            if first.is_some() { w.data(b) } else { Ok(()) }
+            if first.is_none() {
+                return Ok(());
+            }
+            seen.more(b.len() as u64, keep)?;
+            w.data(b)
         })?;
         if let Some(k) = kept {
             wanted.iter().for_each(|p| keep.got(p, k.clone()));
@@ -393,8 +442,14 @@ mod tests {
         fn wants(&mut self, p: &str) -> bool {
             p.ends_with("vmlinuz")
         }
+        fn fits(&mut self, size: u64) -> Result<(), String> {
+            if size > 64 { Err("too big to keep".into()) } else { Ok(()) }
+        }
         fn got(&mut self, p: &str, data: Vec<u8>) {
             self.0.push(format!("{p}={}", String::from_utf8_lossy(&data)));
+        }
+        fn room(&mut self) -> Result<(), String> {
+            Err("out of memory".into())
         }
     }
 
@@ -407,6 +462,44 @@ mod tests {
         for bad in ["../etc/shadow", "a/../../b", "/..", "a/./b", "a/.."] {
             assert!(norm(bad).is_err(), "{bad}");
         }
+        assert!(norm(&"d/".repeat(DEPTH_MAX)).is_ok() && norm(&"d/".repeat(DEPTH_MAX + 1)).is_err());
+        assert!(norm(&"n".repeat(NAME_MAX)).is_ok() && norm(&"n".repeat(NAME_MAX + 1)).is_err());
+    }
+
+    /// A tar of one file, `size` bytes of `fill`.
+    fn tar_of(name: &str, size: usize, fill: u8) -> Vec<u8> {
+        let mut h = [0u8; 512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        h[100..107].copy_from_slice(b"0000644");
+        h[124..135].copy_from_slice(format!("{size:011o}").as_bytes());
+        h[156] = b'0';
+        let mut t = h.to_vec();
+        t.resize(512 + size.next_multiple_of(512), fill);
+        t
+    }
+
+    impl Read for &[u8] {
+        fn read(&mut self, b: &mut [u8]) -> Result<usize, String> {
+            let n = b.len().min(self.len());
+            b[..n].copy_from_slice(&self[..n]);
+            *self = &self[n..];
+            Ok(n)
+        }
+    }
+
+    /// What is kept and the memory left are asked for before a layer has taken them.
+    #[test]
+    fn limits() {
+        let unpack = |tar: Vec<u8>| {
+            let mut w = Writer::new(vec![], 0);
+            unpack(&mut &tar[..], &mut w, &mut Gone::default(), &mut Kept::default()).map(|_| ())
+        };
+        assert_eq!(unpack(tar_of("vmlinuz", 64, b'k')), Ok(()));
+        assert_eq!(unpack(tar_of("vmlinuz", 65, b'k')), Err("too big to keep".into()));
+        assert_eq!(unpack(tar_of("big", ROOM_EVERY as usize - 1024, 0)), Ok(()));
+        assert_eq!(unpack(tar_of("big", ROOM_EVERY as usize - 512, 0)), Err("out of memory".into()));
+        let many: Vec<u8> = (0..ROOM_EVERY / 512).flat_map(|i| tar_of(&format!("{i}"), 0, 0)).collect();
+        assert_eq!(unpack(many), Err("out of memory".into()));
     }
 
     fn sh(dir: &std::path::Path, script: &str) {
