@@ -135,10 +135,30 @@ fn vercmp(a: &str, b: &str) -> Ordering {
     }
 }
 
+/// This machine's architecture as UEFI names it, which an entry's `architecture` must be for it to be shown.
+const ARCH: &str = if cfg!(target_arch = "x86_64") {
+    "x64"
+} else if cfg!(target_arch = "x86") {
+    "ia32"
+} else if cfg!(target_arch = "aarch64") {
+    "aa64"
+} else if cfg!(target_arch = "arm") {
+    "arm"
+} else if cfg!(target_arch = "riscv64") {
+    "riscv64"
+} else if cfg!(target_arch = "riscv32") {
+    "riscv32"
+} else if cfg!(target_arch = "loongarch64") {
+    "loongarch64"
+} else {
+    "loongarch32"
+};
+
 /// Type 1: `uki` is read as `efi`, the last of a key that is given twice counts, `initrd`, `options` and
 /// `devicetree-overlay` add up. A `uki-url` of ":<name>" is <name> beside the URL psboot came from
-/// (LoaderDeviceURL), and without one the entry is left out, as systemd-boot has it.
-fn parse(text: &str) -> Result<Entry, String> {
+/// (LoaderDeviceURL), and without one the entry is left out, as systemd-boot has it. None: an entry for another
+/// architecture.
+fn parse(text: &str) -> Result<Option<Entry>, String> {
     let mut e = Entry::default();
     for line in text.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
         let Some((k, v)) = line.split_once(char::is_whitespace) else { continue };
@@ -156,13 +176,14 @@ fn parse(text: &str) -> Result<Entry, String> {
             "uki-url" => e.uki_url = Some(beside(&v, crate::efivar::text("LoaderDeviceURL").as_deref())?),
             "devicetree" => e.devicetree = Some(v),
             "devicetree-overlay" => e.overlays.extend(v.split_whitespace().map(String::from)),
+            "architecture" if !v.eq_ignore_ascii_case(ARCH) => return Ok(None),
             _ => {}
         }
     }
     if e.linux.is_empty() && e.efi.is_none() && e.uki_url.is_none() {
         Err("neither linux nor efi nor uki-url".into())
     } else {
-        Ok(e)
+        Ok(Some(e))
     }
 }
 
@@ -211,7 +232,7 @@ fn with_uki(mut e: Entry, info: Option<uki::Info>) -> Entry {
 /// The type 1 files of `dir` that are entries, as they are written.
 fn confs(dir: &Path) -> impl Iterator<Item = (PathBuf, Entry)> {
     files(dir, "conf").into_iter().filter_map(|p| match parse(&crate::read_text(&p, 64 << 10).ok()?) {
-        Ok(e) => Some((p, e)),
+        Ok(e) => Some((p, e?)),
         Err(err) => {
             log!("skipping {}: {err}", p.display());
             None
@@ -557,7 +578,9 @@ mod tests {
         assert_eq!(beside(":b.efi", Some("http://h/d/a.efi")).unwrap(), "http://h/d/b.efi");
         assert_eq!(beside("https://x/y.efi", None).unwrap(), "https://x/y.efi");
         assert!(beside(":b.efi", None).is_err());
-        let e = parse("uki-url http://h/a.efi\ndevicetree /dtb/x.dtb\ndevicetree-overlay /a.dtbo /b.dtbo").unwrap();
+        let e = parse("uki-url http://h/a.efi\ndevicetree /dtb/x.dtb\ndevicetree-overlay /a.dtbo /b.dtbo")
+            .unwrap()
+            .unwrap();
         assert_eq!(e.uki_url.as_deref(), Some("http://h/a.efi"));
         assert_eq!((e.devicetree.as_deref(), e.overlays.len()), (Some("/dtb/x.dtb"), 2));
         assert!(entry_files(&e).is_empty());
@@ -582,24 +605,31 @@ mod tests {
     #[test]
     fn keys_the_parser_does_not_know() {
         let e = parse("# a comment\ntitle\tA UKI #1\n  # indented\nuki /EFI/os/a.efi\nprofile 1\nsort-key fedora-0\n");
-        let e = e.unwrap();
+        let e = e.unwrap().unwrap();
         assert_eq!(e.efi.as_deref(), Some("/EFI/os/a.efi"));
         assert_eq!(e.title.as_deref(), Some("A UKI #1"));
         assert_eq!(e.sort_key.as_deref(), Some("fedora-0"));
         assert!(e.linux.is_empty());
         // The last of a key, every initrd and options line; neither linux nor efi is no entry.
-        let e = parse("linux /a\nlinux\t/k\ninitrd /i1\ninitrd /i2\noptions a#b\noptions c\nmachine_id m\n").unwrap();
+        let e = parse("linux /a\nlinux\t/k\ninitrd /i1\ninitrd /i2\noptions a#b\noptions c\nmachine_id m\n")
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (e.linux.as_str(), e.initrd.len(), options(&e), e.machine_id.as_deref()),
             ("/k", 2, vec!["a#b".to_string(), "c".into()], Some("m"))
         );
         assert!(parse("title x\noptions y\n").is_err() && parse("linux\n").is_err());
+        // An entry for another architecture is hidden; one for this one, or for any, is not.
+        let other = if ARCH == "x64" { "aa64" } else { "x64" };
+        assert_eq!(parse(&format!("linux /k\narchitecture {other}\n")), Ok(None));
+        let here = parse(&format!("linux /k\narchitecture {}\n", ARCH.to_uppercase())).unwrap();
+        assert!(here.is_some() && parse("linux /k\n").unwrap().is_some());
     }
 
     #[test]
     fn systemd_boot_order() {
         let e = |name: &str, text: &str| {
-            let mut e = parse(&format!("linux /k\n{text}")).unwrap();
+            let mut e = parse(&format!("linux /k\n{text}")).unwrap().unwrap();
             e.tries = counter(name).1;
             (PathBuf::from(name), e)
         };
