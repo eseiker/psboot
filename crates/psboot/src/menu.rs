@@ -125,13 +125,9 @@ fn listed<'a>(roots: impl Iterator<Item = &'a Root>) -> (Vec<ui::Item>, Vec<At>)
     (shown, at)
 }
 
-/// Where `want` (psboot.entry=, LoaderEntryDefault) is in a root's entries: a number from 1, or one
-/// [`bls::named`]; else the first.
-fn at_entry(entries: &[disk::Entry], want: &str) -> usize {
-    match want.parse::<usize>() {
-        Ok(n) => n.saturating_sub(1),
-        Err(_) => entries.iter().position(|e| bls::named(&e.id, &e.name, want)).unwrap_or(0),
-    }
+/// Where `want` (psboot.entry=, LoaderEntryDefault) is in a root's entries: the one [`bls::named`]; else the first.
+fn at_entry(entries: &[disk::Entry], want: Option<&str>) -> usize {
+    want.and_then(|w| entries.iter().position(|e| bls::named(&e.id, &e.name, w))).unwrap_or(0)
 }
 
 /// The seconds went by: the configuration's choice, not asked about.
@@ -202,7 +198,7 @@ fn behind(r: &Root) -> bool {
 }
 
 /// The boot menu, starting on entry `want` of root `dev`, else on the first.
-fn menu(roots: &[Root], dev: Option<&Path>, want: &str, r: Resume) -> Pick {
+fn menu(roots: &[Root], dev: Option<&Path>, want: Option<&str>, r: Resume) -> Pick {
     let net = plugins().iter().find_map(|p| p.network());
     let own = || roots.iter().filter(|x| net.is_none() || !behind(x));
     let (mut shown, at) = listed(own());
@@ -275,9 +271,9 @@ fn menu(roots: &[Root], dev: Option<&Path>, want: &str, r: Resume) -> Pick {
     }
 }
 
-/// psboot.entry=, else LoaderEntryDefault or loader.conf's `default`, else the first.
-pub(crate) fn wanted(o: &Opts) -> String {
-    o.entry.clone().or(o.default.clone()).unwrap_or_else(|| "1".into())
+/// psboot.entry=, else LoaderEntryDefault or loader.conf's `default`; none: the first.
+pub(crate) fn wanted(o: &Opts) -> Option<String> {
+    o.entry.clone().or(o.default.clone())
 }
 
 /// The menu on `screen` until an entry is picked and found again; None when the screen goes. `o` is read
@@ -301,7 +297,7 @@ pub(crate) fn choose(
     let mut want = wanted(o);
     while screen.up() {
         roots.extend(plugins().iter().flat_map(|p| p.late()));
-        match menu(roots, dev, &want, std::mem::take(&mut resume)) {
+        match menu(roots, dev, want.as_deref(), std::mem::take(&mut resume)) {
             Pick::More(more, r) => {
                 roots.extend(more);
                 resume = r;

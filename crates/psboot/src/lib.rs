@@ -515,7 +515,7 @@ pub(crate) fn entry_on(dev: &Path, name: &str) -> Result<(Vec<(PathBuf, bls::Ent
 }
 
 /// Root `dev` mounted on /mnt, its entries, and the one `want` names as psboot.entry= does ([`bls::pick`]).
-fn picked_on(dev: &Path, want: &str) -> (Vec<(PathBuf, bls::Entry)>, usize) {
+fn picked_on(dev: &Path, want: Option<&str>) -> (Vec<(PathBuf, bls::Entry)>, usize) {
     mount(dev).unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
     let list = bls::mounted().entries();
     let at = match bls::mounted().pick(&list, want) {
@@ -598,7 +598,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
                 mount(&dev).unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
                 fail("psboot.shell is set; root is mounted on /mnt".to_string());
             }
-            let (list, at) = picked_on(&dev, &menu::wanted(&o));
+            let (list, at) = picked_on(&dev, menu::wanted(&o).as_deref());
             menu::Chosen { dev, list, at, edited: None }
         }
     };

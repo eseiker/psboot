@@ -692,7 +692,7 @@ if [ "$ARCH" != aarch64 ] && group menu; then
     grep -aq "psboot: themes: classic" "$OUT/pointer.log" || { echo "pointer: no theme from the ESP"; exit 1; }
     # As systemd-stub: the credential beside the UKI, the SMBIOS command line, the ESP's random seed.
     SMBIOS="type=11,value=io.systemd.stub.kernel-cmdline-extra=psboot-test.smbios=1" \
-        run uki-type2 "PSBOOT-QEMU-FINAL.*psboot-test=uki-type2.* psboot-test.smbios=1" "psboot.root=LABEL=KESP psboot.entry=2"
+        run uki-type2 "PSBOOT-QEMU-FINAL.*psboot-test=uki-type2.* psboot-test.smbios=1" "psboot.root=LABEL=KESP psboot.entry=test.efi"
     grep -aq "PSBOOT-QEMU-CRED beside" "$OUT/uki-type2.log" && grep -aqE "psboot: random seed (made|used and replaced)" "$OUT/uki-type2.log" ||
         { echo "uki-type2: no credential or random seed"; grep -a "CRED\|seed" "$OUT/uki-type2.log"; exit 1; }
     # Advanced, File systems, the root, /boot, its kernel, its initrd, more kernel arguments.
@@ -810,7 +810,7 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ] && group misc; then
 fi
 if [ -n "${OVMF:-}" ] && [ -n "${STUB:-}" ] && [ "$ARCH" != aarch64 ] && group uefi; then
     # A TPM: psboot measures the UKI it boots as systemd-stub does, so PCR 11 is what systemd-measure predicts.
-    TPM=1 FW=uefi run tpm "PSBOOT-QEMU-FINAL.*psboot-test=uki-type2" "psboot.root=LABEL=KESP psboot.entry=2"
+    TPM=1 FW=uefi run tpm "PSBOOT-QEMU-FINAL.*psboot-test=uki-type2" "psboot.root=LABEL=KESP psboot.entry=test.efi"
     want=$(pcr11 "$W/type2.efi")
     grep -aqi "PSBOOT-QEMU-PCR 11=$want" "$OUT/tpm.log" && grep -aq "PSBOOT-QEMU-VAR StubPcrKernelImage=11" "$OUT/tpm.log" ||
         { echo "tpm: PCR 11 is not $want"; grep -a "PSBOOT-QEMU-PCR\|PSBOOT-QEMU-VAR\|TPM\|measure" "$OUT/tpm.log"; exit 1; }
@@ -852,7 +852,7 @@ if [ -n "${OVMF_SB:-}" ] && [ -n "${OVMF:-}" ] && group uefi; then
         sign-efi-sig-list -k "$W/db.key" -c "$W/db.crt" $v "$W/db.esl" "$W/$v.auth" > /dev/null
         mcopy -i "$W/esp.img" "$W/$v.auth" ::/loader/keys/auto/
     done
-    SB=setup FW=uefi run sb-enroll "psboot: Secure Boot keys of auto enrolled; restarting" "psboot.root=LABEL=KESP psboot.entry=2"
+    SB=setup FW=uefi run sb-enroll "psboot: Secure Boot keys of auto enrolled; restarting" "psboot.root=LABEL=KESP psboot.entry=test.efi"
 fi
 if [ -n "${PSBOOT_OUT:-}" ] && group pc; then
     MINIMAL=psboot-$ARCH-minimal

@@ -387,11 +387,9 @@ impl Root<'_> {
         layout(|l| l.id(self.0, &args)).unwrap_or_else(stem)
     }
 
-    /// psboot.entry=: a number from 1, or an entry ([`named`]) of `list`, the root's.
-    pub fn pick<'l>(self, list: &'l [(PathBuf, Entry)], want: &str) -> Result<&'l (PathBuf, Entry), String> {
-        if let Ok(n) = want.parse::<usize>() {
-            return list.get(n.wrapping_sub(1)).ok_or_else(|| format!("no BLS entry number {n}"));
-        }
+    /// psboot.entry=: the entry of `list`, the root's, that `want` names ([`named`]); else the first.
+    pub fn pick<'l>(self, list: &'l [(PathBuf, Entry)], want: Option<&str>) -> Result<&'l (PathBuf, Entry), String> {
+        let Some(want) = want else { return list.first().ok_or_else(|| "no BLS entries".to_string()) };
         match list.iter().find(|(p, e)| named(&self.entry_id(p, e), &loader_id(p, e), want)) {
             Some(x) => Ok(x),
             None => {
@@ -659,11 +657,11 @@ mod tests {
         let gone = Entry { initrd: vec!["/initrd-6.2".into(), "/gone".into()], ..two };
         assert_eq!(Root(&d).boot_files(a, &gone), Err(format!("initrd /gone of {} not found", a.display())));
         assert_eq!(Root(&d).boot_files(c, ec), Err(format!("kernel of {} not found", c.display())));
-        // A number from 1, an id, and the first for an id that is not there.
+        // An id, its file's name; the first for none, or for one that is not there: a number is no place in the list.
         let pick = |want| Root(&d).pick(&list, want).map(|(p, _)| p);
-        assert_eq!([pick("2"), pick("a"), pick("b"), pick("c"), pick("gone")], [Ok(b), Ok(a), Ok(b), Ok(c), Ok(c)]);
-        assert_eq!((pick("0"), pick("4")), (Err("no BLS entry number 0".into()), Err("no BLS entry number 4".into())));
-        assert_eq!(Root(&d).pick(&[], "gone").map(|(p, _)| p), Err("no BLS entries".into()));
+        assert_eq!([pick(Some("a")), pick(Some("b.conf")), pick(Some("c"))], [Ok(a), Ok(b), Ok(c)]);
+        assert_eq!([pick(None), pick(Some("gone")), pick(Some("2"))], [Ok(c), Ok(c), Ok(c)]);
+        assert_eq!(Root(&d).pick(&[], Some("gone")).map(|(p, _)| p), Err("no BLS entries".into()));
         fs::remove_dir_all(d).unwrap();
     }
 
