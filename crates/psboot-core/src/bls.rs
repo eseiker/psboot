@@ -195,11 +195,6 @@ fn beside(url: &str, origin: Option<&str>) -> Result<String, String> {
     Ok(format!("{dir}{name}"))
 }
 
-/// The headers of profile `n` of the UKI `efi` names.
-fn uki_info(root: &Path, efi: &str, n: u32) -> Option<uki::Info> {
-    uki::info_at(&mut crate::open_file(&resolve_in(root, efi)?, 0).ok()?, n).ok()
-}
-
 /// The first of `keys` an os-release has: systemd-boot's name, version and sort-key of a UKI.
 fn first<'a>(osrel: &'a str, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|k| uki::osrel(osrel, k))
@@ -235,7 +230,7 @@ fn with_uki(mut e: Entry, info: Option<uki::Info>) -> Entry {
 
 /// The type 1 files of `dir` that are entries, as they are written.
 fn confs(dir: &Path) -> impl Iterator<Item = (PathBuf, Entry)> {
-    files(dir, "conf").into_iter().filter_map(|p| match parse(&crate::read_text(&p, 64 << 10).ok()?) {
+    files(dir, "conf").into_iter().filter_map(|p| match parse(&crate::read_text(&p, ENTRY_MAX).ok()?) {
         Ok(e) => Some((p, e?)),
         Err(err) => {
             log!("skipping {}: {err}", p.display());
@@ -244,41 +239,11 @@ fn confs(dir: &Path) -> impl Iterator<Item = (PathBuf, Entry)> {
     })
 }
 
-fn type1(root: &Path, dir: &Path) -> Vec<(PathBuf, Entry)> {
-    confs(dir)
-        .map(|(p, mut e)| {
-            e.tries = counter(&p.file_name().unwrap_or_default().to_string_lossy()).1;
-            let info = e.efi.as_deref().filter(|_| e.linux.is_empty()).and_then(|f| uki_info(root, f, e.profile));
-            (p, with_uki(e, info))
-        })
-        .collect()
-}
-
-/// UKIs found on their own, as systemd-boot finds them: an entry for each profile whose conditions hold and whose
-/// os-release names it.
-fn type2(root: &Path, dir: &Path) -> Vec<(PathBuf, Entry)> {
-    let mut v = vec![];
-    for p in files(dir, "efi") {
-        let Some(efi) = p.strip_prefix(root).ok().map(|r| format!("/{}", r.to_string_lossy())) else { continue };
-        let Ok(own) = uki::info(&p) else { continue };
-        let tries = counter(&p.file_name().unwrap_or_default().to_string_lossy()).1;
-        for n in 0..own.profiles {
-            // The file that boots is the one resolve() finds by this name: one in boot/ comes first.
-            let shown = |i: &uki::Info| shown(&i.profile) && first(&i.osrel, &NAME).is_some();
-            let Some(i) = uki_info(root, &efi, n).filter(shown) else { continue };
-            let sort_key = first(&i.osrel, &SORT_KEY).map(String::from);
-            let e = Entry { efi: Some(efi.clone()), sort_key, profile: n, tries, ..Default::default() };
-            v.push((p.clone(), with_uki(e, Some(i))));
-        }
-    }
-    v
-}
-
 /// Whether a profile's CONDITION_TPM= and CONDITION_SECUREBOOT= hold, and CONDITION_NETBOOT= (psboot reads a
 /// disk's UKIs: no network boot).
 fn shown(profile: &str) -> bool {
     let state = |key: &str| match key {
-        "CONDITION_TPM" => Path::new("/sys/class/tpm/tpm0").exists(),
+        "CONDITION_TPM" => crate::tpm::there(),
         "CONDITION_SECUREBOOT" => crate::kexec::locked_down(),
         _ => false,
     };
@@ -360,54 +325,145 @@ fn sort(v: &mut Vec<(PathBuf, Entry)>) {
     *v = order.into_iter().map(|i| std::mem::take(&mut v[i])).collect();
 }
 
-/// Every entry of the root mounted on `root`, in boot order: /boot/loader/entries or
-/// loader/entries (an ESP or XBOOTLDR), and EFI/Linux.
-pub fn entries_in(root: &Path) -> Vec<(PathBuf, Entry)> {
-    let mut v = entries_dir(root).map(|d| type1(root, &d)).unwrap_or_default();
-    for d in ["boot/EFI/Linux", "EFI/Linux"] {
-        v.extend(type2(root, &root.join(d)));
+/// Where type 1 entries are: the first of these on a root that is there, its /boot or an ESP or XBOOTLDR.
+const ENTRY_DIRS: [&str; 2] = ["boot/loader/entries", "loader/entries"];
+/// Where type 2 entries (UKIs found on their own) are.
+const UKI_DIRS: [&str; 2] = ["boot/EFI/Linux", "EFI/Linux"];
+/// The most of an entry file that is read.
+const ENTRY_MAX: u64 = 64 << 10;
+
+/// A root mounted on a directory, and its entries.
+#[derive(Clone, Copy)]
+pub struct Root<'a>(pub &'a Path);
+
+/// The root psboot boots from, mounted on [`MNT`].
+pub fn mounted() -> Root<'static> {
+    Root(Path::new(MNT))
+}
+
+impl Root<'_> {
+    /// Every entry, in boot order.
+    pub fn entries(self) -> Vec<(PathBuf, Entry)> {
+        let mut v = self.entries_dir().map(|d| self.type1(&d)).unwrap_or_default();
+        for d in UKI_DIRS {
+            v.extend(self.type2(&self.0.join(d)));
+        }
+        sort(&mut v);
+        v
     }
-    sort(&mut v);
-    v
-}
 
-/// [`entries_in`] the root on /mnt.
-pub fn entries() -> Vec<(PathBuf, Entry)> {
-    entries_in(Path::new(MNT))
-}
-
-fn entries_dir(root: &Path) -> Option<PathBuf> {
-    ["boot/loader/entries", "loader/entries"].iter().map(|d| root.join(d)).find(|d| d.is_dir())
-}
-
-/// Whether the root on `root` has entries: the first one says so, and no more of them is read.
-pub fn found_in(root: &Path) -> bool {
-    let ukis = |d: &str| files(&root.join(d), "efi").iter().any(|p| uki::info(p).is_ok());
-    entries_dir(root).is_some_and(|d| confs(&d).next().is_some())
-        || ["boot/EFI/Linux", "EFI/Linux"].into_iter().any(ukis)
-}
-
-/// The kernel and initrd to kexec: the entry's on `root`, its initrds joined in order, or split out of its UKI.
-pub fn boot_files_in(root: &Path, conf: &Path, e: &Entry) -> Result<(PathBuf, PathBuf), String> {
-    let missing = |what: &str| format!("{what} of {} not found", conf.display());
-    let scratch = Path::new(crate::SCRATCH);
-    if !e.linux.is_empty() {
-        let kernel = resolve_in(root, &e.linux).ok_or_else(|| missing("kernel"))?;
-        let initrds: Vec<PathBuf> = e
-            .initrd
-            .iter()
-            .map(|i| resolve_in(root, i).ok_or_else(|| missing(&format!("initrd {i}"))))
-            .collect::<Result<_, _>>()?;
-        let initrd = match &initrds[..] {
-            [one] => one.clone(),
-            all => joined(all, &scratch.join("initrds")).map_err(|err| format!("{}: {err}", conf.display()))?,
-        };
-        return Ok((kernel, initrd));
+    /// Whether it has entries: the first one says so, and no more of them is read.
+    pub fn found(self) -> bool {
+        let ukis = |d: &str| files(&self.0.join(d), "efi").iter().any(|p| uki::info(p).is_ok());
+        self.entries_dir().is_some_and(|d| confs(&d).next().is_some()) || UKI_DIRS.into_iter().any(ukis)
     }
-    let efi = e.fetched.clone().or_else(|| resolve_in(root, e.efi.as_ref()?)).ok_or_else(|| missing("UKI"))?;
-    crate::open_file(&efi, 0)
-        .and_then(|mut f| uki::split_at(&mut f, scratch, e.profile))
-        .map_err(|err| format!("{}: {err}", efi.display()))
+
+    fn entries_dir(self) -> Option<PathBuf> {
+        ENTRY_DIRS.iter().map(|d| self.0.join(d)).find(|d| d.is_dir())
+    }
+
+    fn type1(self, dir: &Path) -> Vec<(PathBuf, Entry)> {
+        confs(dir)
+            .map(|(p, mut e)| {
+                e.tries = counter(&p.file_name().unwrap_or_default().to_string_lossy()).1;
+                let info = e.efi.as_deref().filter(|_| e.linux.is_empty()).and_then(|f| self.uki_info(f, e.profile));
+                (p, with_uki(e, info))
+            })
+            .collect()
+    }
+
+    /// UKIs found on their own, as systemd-boot finds them: an entry for each profile whose conditions hold and
+    /// whose os-release names it.
+    fn type2(self, dir: &Path) -> Vec<(PathBuf, Entry)> {
+        let mut v = vec![];
+        for p in files(dir, "efi") {
+            let Some(efi) = p.strip_prefix(self.0).ok().map(|r| format!("/{}", r.to_string_lossy())) else { continue };
+            let Ok(own) = uki::info(&p) else { continue };
+            let tries = counter(&p.file_name().unwrap_or_default().to_string_lossy()).1;
+            for n in 0..own.profiles {
+                // The file that boots is the one resolve() finds by this name: one in boot/ comes first.
+                let shown = |i: &uki::Info| shown(&i.profile) && first(&i.osrel, &NAME).is_some();
+                let Some(i) = self.uki_info(&efi, n).filter(shown) else { continue };
+                let sort_key = first(&i.osrel, &SORT_KEY).map(String::from);
+                let e = Entry { efi: Some(efi.clone()), sort_key, profile: n, tries, ..Default::default() };
+                v.push((p.clone(), with_uki(e, Some(i))));
+            }
+        }
+        v
+    }
+
+    /// The headers of profile `n` of the UKI `efi` names.
+    fn uki_info(self, efi: &str, n: u32) -> Option<uki::Info> {
+        uki::info_at(&mut crate::open_file(&self.resolve(efi)?, 0).ok()?, n).ok()
+    }
+
+    /// The kernel and initrd to kexec: the entry's, its initrds joined in order, or split out of its UKI.
+    pub fn boot_files(self, conf: &Path, e: &Entry) -> Result<(PathBuf, PathBuf), String> {
+        let missing = |what: &str| format!("{what} of {} not found", conf.display());
+        let scratch = Path::new(crate::SCRATCH);
+        if !e.linux.is_empty() {
+            let kernel = self.resolve(&e.linux).ok_or_else(|| missing("kernel"))?;
+            let initrds: Vec<PathBuf> = e
+                .initrd
+                .iter()
+                .map(|i| self.resolve(i).ok_or_else(|| missing(&format!("initrd {i}"))))
+                .collect::<Result<_, _>>()?;
+            let initrd = match &initrds[..] {
+                [one] => one.clone(),
+                all => joined(all, &scratch.join("initrds")).map_err(|err| format!("{}: {err}", conf.display()))?,
+            };
+            return Ok((kernel, initrd));
+        }
+        let efi = self.uki_file(e).ok_or_else(|| missing("UKI"))?;
+        crate::open_file(&efi, 0)
+            .and_then(|mut f| uki::split_at(&mut f, scratch, e.profile))
+            .map_err(|err| format!("{}: {err}", efi.display()))
+    }
+
+    /// The entry's UKI, when that is what it boots.
+    pub fn uki_file(self, e: &Entry) -> Option<PathBuf> {
+        if !e.linux.is_empty() {
+            return None;
+        }
+        e.fetched.clone().or_else(|| self.resolve(e.efi.as_ref()?))
+    }
+
+    /// The same entry after updates: as a [`Layout`] knows it, else the file name.
+    pub fn entry_id(self, conf: &Path, e: &Entry) -> String {
+        let args: Vec<&str> = words(e).collect();
+        let name = counter(&conf.file_name().unwrap_or_default().to_string_lossy()).0;
+        let stem =
+            || Path::new(&name).file_stem().unwrap_or_default().to_string_lossy().into_owned() + &profile(conf, e);
+        layout(|l| l.id(self.0, &args)).unwrap_or_else(stem)
+    }
+
+    /// psboot.entry=: a number from 1, or an entry ([`named`]) of `list`, the root's.
+    pub fn pick<'l>(self, list: &'l [(PathBuf, Entry)], want: &str) -> Result<&'l (PathBuf, Entry), String> {
+        if let Ok(n) = want.parse::<usize>() {
+            return list.get(n.wrapping_sub(1)).ok_or_else(|| format!("no BLS entry number {n}"));
+        }
+        match list.iter().find(|(p, e)| named(&self.entry_id(p, e), &loader_id(p, e), want)) {
+            Some(x) => Ok(x),
+            None => {
+                log!("no BLS entry {want}; booting the default one");
+                list.first().ok_or_else(|| "no BLS entries".to_string())
+            }
+        }
+    }
+
+    /// The entry's tree: the root itself, unless a [`Layout`] says otherwise.
+    pub fn tree(self, args: &[String]) -> PathBuf {
+        self.0.join(tree_of(args).unwrap_or_default().trim_start_matches('/'))
+    }
+
+    /// A file an entry names, relative to /boot, which may be a directory of the root.
+    pub fn resolve(self, p: &str) -> Option<PathBuf> {
+        let p = p.trim_start_matches('/');
+        // From the btrfs top level when the root is mounted as its subvolume: /root/boot/vmlinuz on Fedora.
+        let below = p.split_once('/').map(|(_, rest)| rest);
+        let at = |p: &str| [self.0.join("boot").join(p), self.0.join(p)];
+        [Some(p), below].into_iter().flatten().flat_map(at).find(|f| f.is_file())
+    }
 }
 
 /// `files` one after the other in `to`, each padded to 4 bytes, as the kernel reads concatenated cpio archives;
@@ -425,12 +481,7 @@ fn joined(files: &[PathBuf], to: &Path) -> io::Result<PathBuf> {
     Ok(to.to_path_buf())
 }
 
-/// [`boot_files_in`] the root on /mnt.
-pub fn boot_files(conf: &Path, e: &Entry) -> Result<(PathBuf, PathBuf), String> {
-    boot_files_in(Path::new(MNT), conf, e)
-}
-
-/// The files boot_files() reads, as the entry names them.
+/// The files [`Root::boot_files`] reads, as the entry names them.
 pub fn entry_files(e: &Entry) -> Vec<String> {
     if e.uki_url.is_some() {
         return vec![];
@@ -439,14 +490,6 @@ pub fn entry_files(e: &Entry) -> Vec<String> {
         return e.efi.iter().cloned().collect();
     }
     [&e.linux].into_iter().chain(&e.initrd).chain(e.devicetree.as_ref()).cloned().collect()
-}
-
-/// The entry's UKI, when that is what it boots.
-pub fn uki_file(e: &Entry) -> Option<PathBuf> {
-    if !e.linux.is_empty() {
-        return None;
-    }
-    e.fetched.clone().or_else(|| resolve(e.efi.as_ref()?))
 }
 
 /// The words of its options.
@@ -485,12 +528,10 @@ pub fn trees(top: &Path) -> Vec<PathBuf> {
     LAYOUTS.lock().unwrap().iter().flat_map(|l| l.trees(top)).collect()
 }
 
-/// The same entry after updates: as a [`Layout`] knows it, else the file name.
-pub fn entry_id_in(root: &Path, conf: &Path, e: &Entry) -> String {
-    let args: Vec<&str> = words(e).collect();
-    let name = counter(&conf.file_name().unwrap_or_default().to_string_lossy()).0;
-    let stem = || Path::new(&name).file_stem().unwrap_or_default().to_string_lossy().into_owned() + &profile(conf, e);
-    layout(|l| l.id(root, &args)).unwrap_or_else(stem)
+/// The entry's tree relative to its root, as a [`Layout`] knows it.
+pub fn tree_of(args: &[String]) -> Option<String> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    layout(|l| l.tree(&args))
 }
 
 /// The entry's id as systemd-boot gives it, in LoaderEntries: its file's name, lowercase, and a UKI's profile
@@ -504,11 +545,6 @@ fn profile(file: &Path, e: &Entry) -> String {
         return String::new();
     }
     format!("@{}", e.profile_id.clone().unwrap_or_else(|| e.profile.to_string()))
-}
-
-/// [`entry_id_in`] the root on /mnt.
-pub fn entry_id(conf: &Path, e: &Entry) -> String {
-    entry_id_in(Path::new(MNT), conf, e)
 }
 
 pub fn title(conf: &Path, e: &Entry) -> String {
@@ -600,49 +636,6 @@ fn glob(p: &[u8], s: &[u8]) -> bool {
         }
     }
     p[i..].iter().all(|x| matches!(x, Part::Star))
-}
-
-/// psboot.entry=: a number from 1, or an entry ([`named`]); `list` is `root`'s.
-pub fn pick_in<'a>(root: &Path, list: &'a [(PathBuf, Entry)], want: &str) -> Result<&'a (PathBuf, Entry), String> {
-    if let Ok(n) = want.parse::<usize>() {
-        return list.get(n.wrapping_sub(1)).ok_or_else(|| format!("no BLS entry number {n}"));
-    }
-    match list.iter().find(|(p, e)| named(&entry_id_in(root, p, e), &loader_id(p, e), want)) {
-        Some(x) => Ok(x),
-        None => {
-            log!("no BLS entry {want}; booting the default one");
-            list.first().ok_or_else(|| "no BLS entries".to_string())
-        }
-    }
-}
-
-/// [`pick_in`] the root on /mnt.
-pub fn pick<'a>(list: &'a [(PathBuf, Entry)], want: &str) -> Result<&'a (PathBuf, Entry), String> {
-    pick_in(Path::new(MNT), list, want)
-}
-
-/// The entry's tree relative to its root, as a [`Layout`] knows it.
-pub fn tree_of(args: &[String]) -> Option<String> {
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    layout(|l| l.tree(&args))
-}
-
-/// The entry's tree on the root on /mnt: the root itself, unless a [`Layout`] says otherwise.
-pub fn tree(args: &[String]) -> PathBuf {
-    Path::new(MNT).join(tree_of(args).unwrap_or_default().trim_start_matches('/'))
-}
-
-/// Relative to /boot, which may be a directory of the root on `root`.
-pub fn resolve_in(root: &Path, p: &str) -> Option<PathBuf> {
-    let p = p.trim_start_matches('/');
-    // From the btrfs top level when the root is mounted as its subvolume: /root/boot/vmlinuz on Fedora.
-    let below = p.split_once('/').map(|(_, rest)| rest);
-    [Some(p), below].into_iter().flatten().flat_map(|p| [root.join("boot").join(p), root.join(p)]).find(|f| f.is_file())
-}
-
-/// [`resolve_in`] the root on /mnt.
-pub fn resolve(p: &str) -> Option<PathBuf> {
-    resolve_in(Path::new(MNT), p)
 }
 
 #[cfg(test)]
@@ -840,33 +833,33 @@ mod tests {
                 ("vmlinuz-6.10", "kernel"),
             ],
         );
-        let list = entries_in(&d);
+        let list = Root(&d).entries();
         let names: Vec<_> = list.iter().map(|(p, _)| p.strip_prefix(&d).unwrap().to_str().unwrap()).collect();
         let dir = "boot/loader/entries";
         assert_eq!(names, [format!("{dir}/c.conf"), format!("{dir}/b.conf"), format!("{dir}/a.conf")]);
-        assert!(found_in(&d));
+        assert!(Root(&d).found());
         let [(c, ec), (b, eb), (a, ea)] = &list[..] else { panic!("{list:?}") };
         assert_eq!((title(a, ea), title(b, eb)), ("A".to_string(), b.display().to_string()));
         // Without a Layout (a plugin's), by file name.
-        let ids = [entry_id_in(&d, a, ea), entry_id_in(&d, b, eb), entry_id_in(&d, c, ec)];
+        let ids = [Root(&d).entry_id(a, ea), Root(&d).entry_id(b, eb), Root(&d).entry_id(c, ec)];
         assert_eq!(ids, ["a", "b", "c"]);
         // /boot is a directory of the root, or the root itself.
-        assert_eq!(boot_files_in(&d, a, ea), Ok((d.join("boot/vmlinuz-6.2"), d.join("boot/initrd-6.2"))));
-        assert_eq!(resolve_in(&d, "/vmlinuz-6.10"), Some(d.join("vmlinuz-6.10")));
+        assert_eq!(Root(&d).boot_files(a, ea), Ok((d.join("boot/vmlinuz-6.2"), d.join("boot/initrd-6.2"))));
+        assert_eq!(Root(&d).resolve("/vmlinuz-6.10"), Some(d.join("vmlinuz-6.10")));
         // Every initrd, in order, each padded to 4 bytes; none is an empty one.
         let two = Entry { initrd: vec!["/initrd-6.2".into(), "/ucode".into()], ..ea.clone() };
-        let (_, joined) = boot_files_in(&d, a, &two).unwrap();
+        let (_, joined) = Root(&d).boot_files(a, &two).unwrap();
         assert_eq!(fs::read(joined).unwrap(), b"initrd\0\0UC\0\0");
-        let (k, none) = boot_files_in(&d, b, eb).unwrap();
+        let (k, none) = Root(&d).boot_files(b, eb).unwrap();
         assert_eq!((k, fs::read(none).unwrap()), (d.join("vmlinuz-6.10"), crate::cpio::EMPTY.to_vec()));
         let gone = Entry { initrd: vec!["/initrd-6.2".into(), "/gone".into()], ..two };
-        assert_eq!(boot_files_in(&d, a, &gone), Err(format!("initrd /gone of {} not found", a.display())));
-        assert_eq!(boot_files_in(&d, c, ec), Err(format!("kernel of {} not found", c.display())));
+        assert_eq!(Root(&d).boot_files(a, &gone), Err(format!("initrd /gone of {} not found", a.display())));
+        assert_eq!(Root(&d).boot_files(c, ec), Err(format!("kernel of {} not found", c.display())));
         // A number from 1, an id, and the first for an id that is not there.
-        let pick = |want| pick_in(&d, &list, want).map(|(p, _)| p);
+        let pick = |want| Root(&d).pick(&list, want).map(|(p, _)| p);
         assert_eq!([pick("2"), pick("a"), pick("b"), pick("c"), pick("gone")], [Ok(b), Ok(a), Ok(b), Ok(c), Ok(c)]);
         assert_eq!((pick("0"), pick("4")), (Err("no BLS entry number 0".into()), Err("no BLS entry number 4".into())));
-        assert_eq!(pick_in(&d, &[], "gone").map(|(p, _)| p), Err("no BLS entries".into()));
+        assert_eq!(Root(&d).pick(&[], "gone").map(|(p, _)| p), Err("no BLS entries".into()));
         fs::remove_dir_all(d).unwrap();
     }
 
@@ -884,7 +877,7 @@ mod tests {
         let parts: [(&str, &[u8]); 3] =
             [(".osrel", rel.as_bytes()), (".cmdline", b"root=LABEL=os rw\n\0"), (".linux", b"KERNEL")];
         let uki = uki::tests::fake(&d.join("EFI/Linux"), &parts);
-        let list = entries_in(&d);
+        let list = Root(&d).entries();
         // The one found on its own has its ID for a sort-key, so it is first; then the one with a version.
         let [(found, ef), (named, en), (gone, eg)] = &list[..] else { panic!("{list:?}") };
         assert_eq!(
@@ -902,7 +895,7 @@ mod tests {
         };
         assert_eq!(*ef, made);
         assert_eq!(
-            (entry_id_in(&d, found, ef), entry_files(ef)),
+            (Root(&d).entry_id(found, ef), entry_files(ef)),
             ("test".to_string(), vec!["/EFI/Linux/test.efi".to_string()])
         );
         // An entry that names it keeps its own title and options.
@@ -910,18 +903,19 @@ mod tests {
             Entry { title: Some("By its entry".into()), sort_key: None, options: vec!["from=entry".into()], ..made };
         assert_eq!(*en, kept);
         assert_eq!((eg.title.as_deref(), &eg.osrel, eg.options.len()), (None, &None, 0));
-        assert_eq!(boot_files_in(&d, gone, eg), Err(format!("UKI of {} not found", gone.display())));
+        assert_eq!(Root(&d).boot_files(gone, eg), Err(format!("UKI of {} not found", gone.display())));
         fs::remove_file(d.join("loader/entries/named.conf")).unwrap();
         fs::remove_file(d.join("loader/entries/gone.conf")).unwrap();
-        assert!(found_in(&d));
+        assert!(Root(&d).found());
         // Another file by its name in boot/ is the one that boots: the entry is made of that one.
         fs::create_dir_all(d.join("boot/EFI/Linux")).unwrap();
         let boot = uki::tests::fake(&d.join("boot/EFI/Linux"), &[(".osrel", b"NAME=Other\nID=boot"), (".linux", b"K")]);
-        let made: Vec<_> = entries_in(&d).into_iter().map(|(_, e)| (e.sort_key.unwrap(), e.title.unwrap())).collect();
+        let made: Vec<_> =
+            Root(&d).entries().into_iter().map(|(_, e)| (e.sort_key.unwrap(), e.title.unwrap())).collect();
         assert_eq!(made, [("boot".to_string(), "Other".to_string()), ("boot".into(), "Other".into())]);
         fs::remove_file(boot).unwrap();
         fs::remove_file(uki).unwrap();
-        assert!(!found_in(&d) && entries_in(&d).is_empty());
+        assert!(!Root(&d).found() && Root(&d).entries().is_empty());
         fs::remove_dir_all(d).unwrap();
     }
 
@@ -942,8 +936,8 @@ mod tests {
                 ("boot/loader/entries/plain.conf", "title Plain\nversion 1\nlinux /k\n"),
             ],
         );
-        let list = entries_in(&d);
-        let ids: Vec<_> = list.iter().map(|(p, e)| (loader_id(p, e), entry_id_in(&d, p, e), e.tries)).collect();
+        let list = Root(&d).entries();
+        let ids: Vec<_> = list.iter().map(|(p, e)| (loader_id(p, e), Root(&d).entry_id(p, e), e.tries)).collect();
         assert_eq!(
             ids,
             [
@@ -975,7 +969,7 @@ mod tests {
         let d = root("unnamed", &[]);
         fs::create_dir_all(d.join("EFI/Linux")).unwrap();
         uki::tests::fake(&d.join("EFI/Linux"), &[(".osrel", b"VERSION_ID=1"), (".linux", b"K")]);
-        assert!(entries_in(&d).is_empty());
+        assert!(Root(&d).entries().is_empty());
         fs::remove_dir_all(d).unwrap();
     }
 
@@ -995,7 +989,7 @@ mod tests {
         ];
         fs::create_dir_all(d.join("EFI/Linux")).unwrap();
         let uki = uki::tests::fake(&d.join("EFI/Linux"), &parts);
-        let list = entries_in(&d);
+        let list = Root(&d).entries();
         let got: Vec<_> = list
             .iter()
             .map(|(p, e)| (loader_id(p, e), e.title.clone().unwrap_or_default(), options(e).join(" ")))
@@ -1007,9 +1001,9 @@ mod tests {
             ("p.conf", "Fedora (Rescue)", "rescue"),
         ];
         assert_eq!(got, want.map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())));
-        let (k, i) = boot_files_in(&d, &uki, &list[1].1).unwrap();
+        let (k, i) = Root(&d).boot_files(&uki, &list[1].1).unwrap();
         assert_eq!((fs::read(k).unwrap(), fs::read(i).unwrap()), (b"KERNEL".to_vec(), b"CPIO".to_vec()));
-        let (_, i) = boot_files_in(&d, &uki, &list[0].1).unwrap();
+        let (_, i) = Root(&d).boot_files(&uki, &list[0].1).unwrap();
         assert_eq!(fs::read(i).unwrap(), crate::cpio::EMPTY);
         fs::remove_dir_all(d).unwrap();
     }

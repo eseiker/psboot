@@ -196,7 +196,7 @@ fn typed(url: &str) -> Result<bool, String> {
         let list = std::fs::read(&to).ok().filter(|t| t.len() <= 1 << 20).and_then(|t| String::from_utf8(t).ok());
         let _ = std::fs::remove_dir_all(new);
         listed(url, &list.ok_or_else(neither)?, new)?;
-        if !crate::bls::found_in(new) {
+        if !crate::bls::Root(new).found() {
             return Err(format!("{url}: no entries in its list"));
         }
     }
@@ -426,7 +426,7 @@ impl Plugin for Network {
         if !self.behind(root) || psboot_core::option("handoff").is_some() {
             return None;
         }
-        let uki = crate::bls::entries_in(&root.dev).get(n).is_some_and(|(_, e)| e.linux.is_empty());
+        let uki = crate::bls::Root(&root.dev).entries().get(n).is_some_and(|(_, e)| e.linux.is_empty());
         let (base, named) = self.source(&root.dev).map_or(("the network".into(), false), |s| (s.base, s.named));
         doubt(&base, named, uki, crate::kexec::locked_down())
     }

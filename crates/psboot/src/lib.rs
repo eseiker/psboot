@@ -747,8 +747,8 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
         fail("psboot.shell is set; root is mounted on /mnt".to_string());
     }
 
-    let list = bls::entries();
-    let (conf, e) = bls::pick(&list, &want).unwrap_or_else(|e| fail(format!("{e} on {}", dev.display())));
+    let list = bls::mounted().entries();
+    let (conf, e) = bls::mounted().pick(&list, &want).unwrap_or_else(|e| fail(format!("{e} on {}", dev.display())));
     bli::report(&list, &(conf.clone(), e.clone()));
     let e = &uki_url(e.clone()).unwrap_or_else(|e| fail(e));
     let (kernel, initrd, options, extra) = match edited {
@@ -757,13 +757,13 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
             for p in self::plugins() {
                 p.fetch(&dev, &bls::entry_files(e)).unwrap_or_else(|e| fail(e));
             }
-            let (kernel, initrd, own) = match bls::uki_file(e).filter(|_| kexec::locked_down()) {
+            let (kernel, initrd, own) = match bls::mounted().uki_file(e).filter(|_| kexec::locked_down()) {
                 Some(u) => signed(&u, e.profile).map(|(k, i, own)| (k, i, own.unwrap_or_else(|| bls::options(e)))),
-                None => bls::boot_files(conf, e).map(|(k, i)| (k, i, bls::options(e))),
+                None => bls::mounted().boot_files(conf, e).map(|(k, i)| (k, i, bls::options(e))),
             }
             .unwrap_or_else(|e| fail(e));
             devicetree(e);
-            let (initrd, own) = match bls::uki_file(e) {
+            let (initrd, own) = match bls::mounted().uki_file(e) {
                 Some(u) => stub_extras(&u, e.profile, initrd, own),
                 None => (initrd, own),
             };
@@ -772,7 +772,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
         }
     };
     let spec = roots.iter().find(|r| r.dev == dev).map_or_else(|| dev.display().to_string(), |r| r.spec.clone());
-    let (id, title) = (bls::entry_id(conf, e), bls::title(conf, e));
+    let (id, title) = (bls::mounted().entry_id(conf, e), bls::title(conf, e));
     bli::before_boot(&dev, conf);
     launch(Boot { spec, id, title, dev, kernel, initrd, options, extra, file: conf.clone() })
 }
@@ -780,8 +780,9 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
 /// The entry's own DeviceTree for the next kernel, as systemd-boot installs one: its `devicetree`, else its UKI's
 /// .dtb. Only arm64 kernels take one, through kexec_load, which lockdown refuses.
 fn devicetree(e: &bls::Entry) {
-    let tree = match (&e.devicetree, bls::uki_file(e)) {
-        (Some(p), _) => bls::resolve(p)
+    let tree = match (&e.devicetree, bls::mounted().uki_file(e)) {
+        (Some(p), _) => bls::mounted()
+            .resolve(p)
             .ok_or_else(|| io::Error::other(format!("{p} not found")))
             .and_then(|f| psboot_core::read_file(f, 8 << 20)),
         (None, Some(u)) => match psboot_core::uki::dtb(&u, e.profile) {
@@ -919,7 +920,7 @@ fn arguments(o: &Opts, args: &[String], dev: &Path, mut options: Vec<String>) ->
 /// are the entry's (`bls::entry_files`), shown where they are on the root on /mnt; as the entry names them
 /// when they are yet to be fetched.
 fn entry_lines(word: &str, files: &[String], now: &str) -> Vec<String> {
-    let path = |p: &String| match bls::resolve(p) {
+    let path = |p: &String| match bls::mounted().resolve(p) {
         Some(f) => format!("/{}", f.strip_prefix(MNT).unwrap_or(&f).display()),
         None => format!("/{}", p.trim_start_matches('/')),
     };
@@ -939,8 +940,8 @@ fn edit(o: &Opts, args: &[String], dev: &Path, want: &str) -> Option<(PathBuf, P
         log!("cannot mount {}: {e}", dev.display());
         return None;
     }
-    let list = bls::entries();
-    let found = bls::pick(&list, want).ok().map(|(c, e)| {
+    let list = bls::mounted().entries();
+    let found = bls::mounted().pick(&list, want).ok().map(|(c, e)| {
         let word = if e.linux.is_empty() { "uki" } else { "linux" };
         let now = arguments(o, args, dev, bls::options(e)).0.join(" ");
         (bls::title(c, e), entry_lines(word, &bls::entry_files(e), &now))

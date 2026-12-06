@@ -16,7 +16,7 @@ pub fn bootable(dev: &Path) -> bool {
     if peek(dev).is_err() {
         return false;
     }
-    let ok = bls::found_in(Path::new(MNT));
+    let ok = bls::mounted().found();
     umount(MNT_C);
     ok
 }
@@ -179,7 +179,7 @@ type Looks = HashMap<(PathBuf, Option<String>, Option<String>, Option<String>), 
 /// in an opened LUKS volume), mounted read-only for it.
 fn look(e: &bls::Entry, dev: &Path, seen: &mut Looks) -> icon::Look {
     let opts = bls::options(e);
-    let (tree, uki) = (bls::tree(&opts), e.osrel.as_deref());
+    let (tree, uki) = (bls::mounted().tree(&opts), e.osrel.as_deref());
     let arg = |k: &str| opts.iter().find_map(|a| a.strip_prefix(k));
     let other = (!icon::has_release(&tree)).then(|| arg("root=").and_then(node)).flatten().filter(|d| d != dev);
     let Some(d) = other else { return icon::look(&tree, uki) };
@@ -240,7 +240,7 @@ fn boot_subvol(dev: &Path) -> Option<String> {
     let peek = |data| fs::create_dir_all(at).is_ok() && peek_raw(dev, TOP, btrfs, data).is_ok();
     let mut found = None;
     if peek(None) {
-        let default = bls::found_in(at);
+        let default = bls::Root(at).found();
         umount(TOP);
         if !default && peek(Some("subvolid=5")) {
             found = subvol_with_entries(at);
@@ -266,7 +266,7 @@ fn subvol_with_entries(top: &Path) -> Option<String> {
         .filter(|n| !n.contains(','))
         .collect();
     subs.sort();
-    subs.into_iter().find(|n| bls::found_in(&top.join(n)))
+    subs.into_iter().find(|n| bls::Root(&top.join(n)).found())
 }
 
 /// `file` as a read-only block device, /dev/loopN, that goes once nothing has it open or mounted: to keep until
@@ -348,10 +348,11 @@ pub fn spec(dev: &Path, part: Option<&Part>, f: &Fs) -> String {
 pub fn dir_root(dir: &Path, name: &str, look: &icon::Look) -> Option<Root> {
     // An entry without a title is named by its file, as it is when the directory is on /mnt to boot it.
     let file = |c: &Path| Path::new(MNT).join(c.strip_prefix(dir).unwrap_or(c));
-    let entries: Vec<Entry> = bls::entries_in(dir)
+    let entries: Vec<Entry> = bls::Root(dir)
+        .entries()
         .iter()
         .map(|(c, e)| Entry {
-            id: bls::entry_id_in(dir, c, e),
+            id: bls::Root(dir).entry_id(c, e),
             name: bls::loader_id(c, e),
             title: bls::title(&file(c), e),
             look: look.clone(),
@@ -373,7 +374,7 @@ pub fn scan(each: &mut dyn FnMut(&Path, &Path)) -> Vec<Root> {
         }
         each(&dev, Path::new(MNT));
         crate::config::found(&dev, Path::new(MNT), &crate::home::on(&dev, Path::new(MNT)));
-        let list = bls::entries();
+        let list = bls::mounted().entries();
         if !list.is_empty() {
             let part = parts.iter().find(|p| p.dev == dev);
             let spec = spec(&dev, part, &f);
@@ -384,7 +385,7 @@ pub fn scan(each: &mut dyn FnMut(&Path, &Path)) -> Vec<Root> {
             let entries = list
                 .iter()
                 .map(|(c, e)| Entry {
-                    id: bls::entry_id(c, e),
+                    id: bls::mounted().entry_id(c, e),
                     name: bls::loader_id(c, e),
                     title: bls::title(c, e),
                     look: look(e, &dev, &mut looks),
@@ -434,7 +435,7 @@ mod tests {
         let at_c = c(at.to_str().unwrap()).unwrap();
         for (dir, top) in [(&dev, false), (&tree, true)] {
             peek_at(dir, at.to_str().unwrap(), top).unwrap();
-            assert!(bls::found_in(&at));
+            assert!(bls::Root(&at).found());
             // A directory is bound as it is.
             assert_eq!(fs::write(at.join("x"), "").is_err(), !top);
             umount(&at_c);
