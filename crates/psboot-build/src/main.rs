@@ -131,7 +131,7 @@ fn usage() -> String {
     let mut u = String::from(
         "usage: psboot-build <psboot> <tree> <out> [<kernel arguments>]
          <out>/<NAME>.initrd, .efi (the UKI), psboot-<arch>.linux and a psboot-<arch>-<set>.psb for each set
-         not in WITH, from <tree>'s (usr/)lib/modules/<kver>
+         not in WITH, from <tree>'s (usr/)lib/modules/<kver>; a set's files/init replaces psboot's /init
        psboot-build sign <key.pem> <plugin.psb>...    signs plugins with a key in db or the MOK list
        psboot-build kernel <vmlinuz> <out>            arm64's plain Image, for U-Boot's booti and QEMU's -kernel
        psboot-build bios <disk> <uboot-shim> [<kernel arguments>]
@@ -142,6 +142,8 @@ NAME=<name>             the initrd's and UKI's, default psboot-<arch>
 WITH=<set>,...          sets in the initramfs, not plugins
 BUSYBOX=<busybox>       static; default: the one on PATH
 FIRMWARE=1              the sets' firmware from the tree's (usr/)lib/firmware
+INITRD_ONLY=1           no kernel or UKI; a tree without (usr/)lib/modules gives an initramfs without modules
+PLUGINS=<set>,...       the only plugins to make, default every set not in WITH
 SETS=<dir>              more sets, or ones in place of the built-in ones
 STUB=<psboot-stub.efi>  the UKI's stub in place of systemd-stub
 UKIFY_ARGS=<args>       more ukify arguments; with --secureboot-private-key the plugins are signed too
@@ -198,35 +200,47 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     let base_sets: Vec<&Set> =
         base_sets.iter().filter(|s| s.name == "base" || s.name == format!("base-{arch}")).collect();
     let tree = Path::new(tree);
-    let mods_root = ["usr/lib/modules", "lib/modules"]
-        .iter()
-        .map(|d| tree.join(d))
-        .find(|d| d.is_dir())
-        .ok_or("no (usr/)lib/modules in the tree")?;
-    let kver = match env("KVER") {
-        k if !k.is_empty() => k,
-        _ => only_kernel(&mods_root)?,
+    let initrd_only = env("INITRD_ONLY") == "1";
+    let mods_root = ["usr/lib/modules", "lib/modules"].iter().map(|d| tree.join(d)).find(|d| d.is_dir());
+    // An initramfs alone may have no modules: the kernel it goes with has what it needs built in.
+    let kernel = match mods_root {
+        None if initrd_only => None,
+        None => return Err("no (usr/)lib/modules in the tree".into()),
+        Some(r) => {
+            let kver = match env("KVER") {
+                k if !k.is_empty() => k,
+                _ => only_kernel(&r)?,
+            };
+            let kdir = r.join(&kver);
+            if !kdir.is_dir() {
+                return Err(format!("{}: no such kernel", kdir.display()));
+            }
+            if !kdir.join("modules.dep").exists() {
+                run(Command::new("depmod").arg("-b").arg(r.parent().unwrap().parent().unwrap()).arg(&kver))?;
+            }
+            Some((kdir, kver))
+        }
     };
-    let kdir = mods_root.join(&kver);
-    if !kdir.is_dir() {
-        return Err(format!("{}: no such kernel", kdir.display()));
-    }
     let out = Path::new(out);
     fs::create_dir_all(out).map_err(|e| e.to_string())?;
-    let with: Vec<String> = env("WITH").split(',').filter(|s| !s.is_empty()).map(String::from).collect();
-    if let Some(w) = with.iter().find(|w| !features.iter().any(|f| f.name == **w)) {
+    let names = |k: &str| -> Vec<String> { env(k).split(',').filter(|s| !s.is_empty()).map(String::from).collect() };
+    let (with, wanted) = (names("WITH"), names("PLUGINS"));
+    if let Some(w) = with.iter().chain(&wanted).find(|w| !features.iter().any(|f| f.name == **w)) {
         return Err(format!("no feature {w}"));
     }
-    let left_out = left_out(&features, &with)?;
-
-    if !kdir.join("modules.dep").exists() {
-        run(Command::new("depmod").arg("-b").arg(mods_root.parent().unwrap().parent().unwrap()).arg(&kver))?;
+    let mut left_out = left_out(&features, &with)?;
+    if !wanted.is_empty() {
+        left_out.extend(features.iter().map(|f| &f.name).filter(|f| !with.contains(f) && !wanted.contains(f)).cloned());
     }
-    let dep = fs::read_to_string(kdir.join("modules.dep")).map_err(|e| e.to_string())?;
+
+    let dep = match &kernel {
+        Some((kdir, _)) => fs::read_to_string(kdir.join("modules.dep")).map_err(|e| e.to_string())?,
+        None => String::new(),
+    };
     let mut mods = modules(&dep, &base_sets, &features);
     mods.retain(|(s, _)| s.is_none_or(|s| !left_out.contains(&s.name)));
     let w = scratch()?;
-    let (files, sizes) = stage(&w, tree, &kdir, &kver, &mods)?;
+    let (files, sizes) = stage(&w, tree, kernel.as_ref().map(|(d, v)| (d.as_path(), v.as_str())), &base_sets, &mods)?;
     let (entries, plugins) = lists(&w, &files, &with, psboot)?;
 
     let name = Some(env("NAME")).filter(|n| !n.is_empty()).unwrap_or(format!("psboot-{arch}"));
@@ -250,7 +264,8 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     }
     let _ = fs::remove_dir_all(&w);
 
-    let pe = kernel(&arch, tree, &kdir, &kver, out)?;
+    let Some((kdir, kver)) = kernel.filter(|_| !initrd_only) else { return Ok(()) };
+    let pe = self::kernel(&arch, tree, &kdir, &kver, out)?;
     uki(efi, &kver, &pe, &initrd, cmdline, &ukify_args, &out.join(format!("{name}.efi")))
 }
 
@@ -324,15 +339,14 @@ fn modules<'a>(dep: &'a str, base: &[&Set], features: &'a [Set]) -> Vec<(Option<
 type Staged<'a> = BTreeMap<PathBuf, (Option<&'a str>, u32)>;
 
 /// The image's files under `w`: each set's modules unpacked (with FIRMWARE=1 a feature's firmware from the tree),
-/// its programs and files, and the modules' indexes. With them, how many modules each set has.
+/// its programs and files (the base's are `base`'s), and the modules' indexes. With them, how many modules each set has.
 fn stage<'a>(
     w: &Path,
     tree: &Path,
-    kdir: &Path,
-    kver: &str,
+    kernel: Option<(&Path, &str)>,
+    base: &[&'a Set],
     mods: &[(Option<&'a Set>, BTreeSet<&str>)],
 ) -> Result<(Staged<'a>, Vec<(&'a str, usize)>)> {
-    let m = w.join("lib/modules").join(kver);
     let mut files: Staged = BTreeMap::new();
     let mut add = |rel: &str, what, mode, b: &[u8]| -> Result {
         let p = w.join(rel);
@@ -347,7 +361,7 @@ fn stage<'a>(
     for (set, mods) in mods {
         let what = set.map(|s| s.name.as_str());
         let mut wanted_fw = BTreeSet::new();
-        for rel in mods {
+        for (rel, (kdir, kver)) in mods.iter().flat_map(|m| kernel.map(|k| (m, k))) {
             let ko = unpack(&kdir.join(rel))?;
             let name = rel.trim_end_matches(".zst").trim_end_matches(".xz").trim_end_matches(".gz");
             add(&format!("lib/modules/{kver}/{name}"), what, mode_of(&kdir.join(rel)), &ko)?;
@@ -366,9 +380,11 @@ fn stage<'a>(
         }
         if let Some(s) = set {
             add(&format!("etc/psboot/features/{}", s.name), what, 0o644, (s.always.join("\n") + "\n").as_bytes())?;
+        }
+        for s in set.map_or(base.to_vec(), |s| vec![s]) {
             for (var, to) in &s.bins {
                 let f = env(var);
-                add(to, what, mode_of(Path::new(&f)), &fs::read(&f).map_err(|e| format!("{var}={f}: {e}"))?)?;
+                add(to, what, 0o755, &fs::read(&f).map_err(|e| format!("{var}={f}: {e}"))?)?;
             }
             for (to, mode, b) in &s.files {
                 add(to, what, *mode, b)?;
@@ -376,13 +392,14 @@ fn stage<'a>(
         }
         sizes.push((what.unwrap_or("base"), mods.len()));
     }
+    let Some((kdir, kver)) = kernel else { return Ok((files, sizes)) };
     for f in ["modules.builtin", "modules.builtin.modinfo", "modules.order"] {
         if let Ok(b) = fs::read(kdir.join(f)) {
             add(&format!("lib/modules/{kver}/{f}"), None, mode_of(&kdir.join(f)), &b)?;
         }
     }
     run(Command::new("depmod").arg("-b").arg(w).arg(kver))?;
-    for e in fs::read_dir(&m).map_err(|e| e.to_string())?.flatten() {
+    for e in fs::read_dir(w.join("lib/modules").join(kver)).map_err(|e| e.to_string())?.flatten() {
         if e.file_name().to_string_lossy().starts_with("modules.") {
             files.insert(e.path(), (None, 0o644));
         }
@@ -391,7 +408,8 @@ fn stage<'a>(
 }
 
 /// The initramfs' list (busybox, psboot, init, the base's files and those of the features in `with`: every
-/// module's index is the base's), and each other feature's, its plugin.
+/// module's index is the base's), and each other feature's, its plugin. A set's own `init` in the initramfs
+/// replaces psboot's.
 fn lists<'a>(w: &Path, files: &Staged<'a>, with: &[String], psboot: &str) -> Result<(Files, BTreeMap<&'a str, Files>)> {
     let busybox = Some(env("BUSYBOX")).filter(|b| !b.is_empty()).or_else(|| {
         std::env::split_paths(&env("PATH"))
@@ -407,7 +425,12 @@ fn lists<'a>(w: &Path, files: &Staged<'a>, with: &[String], psboot: &str) -> Res
     entries.push(("sbin".into(), cpio::LINK | 0o777, b"bin".to_vec()));
     entries.push(("bin/busybox".into(), cpio::FILE | 0o755, bb));
     entries.push(("bin/psboot".into(), cpio::FILE | 0o755, ps));
-    entries.push(("init".into(), cpio::FILE | 0o755, INIT.as_bytes().to_vec()));
+    let own_init = files.iter().any(|(p, (what, _))| {
+        p.strip_prefix(w).is_ok_and(|r| r == Path::new("init")) && what.is_none_or(|f| with.iter().any(|x| x == f))
+    });
+    if !own_init {
+        entries.push(("init".into(), cpio::FILE | 0o755, INIT.as_bytes().to_vec()));
+    }
     let mut plugins: BTreeMap<&str, Files> = BTreeMap::new();
     // Each list's directories, so that one goes in once.
     let mut dirs_of: BTreeMap<Option<&str>, BTreeSet<String>> = BTreeMap::new();
