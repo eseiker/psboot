@@ -65,12 +65,14 @@ pub fn count_boot(root: &Path, file: &Path) -> Option<io::Result<String>> {
     if let Err(e) = fs::rename(file, &to) {
         return Some(Err(e));
     }
-    let rel = to.strip_prefix(root).ok()?.to_string_lossy().into_owned();
-    let rel = match crate::config::dir(root).strip_suffix(crate::config::DIR) {
-        Some(prefix) => rel.strip_prefix(prefix).map(String::from).unwrap_or(rel),
-        None => rel,
-    };
+    let rel = to.strip_prefix(top(root)).ok()?.to_string_lossy().into_owned();
     Some(Ok(format!("\\{}", rel.replace('/', "\\"))))
+}
+
+/// The top of the boot partition on `root`: the root itself when it is one, else its /boot.
+pub fn top(root: &Path) -> PathBuf {
+    let dir = crate::config::dir(root);
+    root.join(dir.strip_suffix(crate::config::DIR).unwrap_or_default())
 }
 
 /// UAPI version order: digit runs numerically, the rest bytewise.

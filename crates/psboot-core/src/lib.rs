@@ -12,6 +12,7 @@ pub mod icon;
 pub mod image;
 pub mod kexec;
 pub mod modules;
+pub mod seed;
 pub mod uki;
 
 use std::ffi::CStr;
