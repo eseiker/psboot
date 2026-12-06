@@ -238,7 +238,8 @@ pub trait Plugin: Sync {
     /// The root found to boot, before psboot reads what bootctl and systemctl asked of this boot ([`bli`]).
     fn found(&self, _dev: &Path) {}
 
-    /// The root to boot when nothing is picked in the menu; else psboot's [`find_root`].
+    /// The root to boot when nothing is picked in the menu; else psboot.root=, else one by its partition type
+    /// (see [`find_root`]).
     fn find_root(&self, _o: &Opts) -> Option<PathBuf> {
         None
     }
@@ -430,28 +431,31 @@ pub fn builtin() -> Vec<&'static dyn Plugin> {
     ]
 }
 
-/// psboot.root= when given, else the first root by its partition type.
-pub fn find_root(o: &Opts) -> PathBuf {
-    let wait = o.wait.unwrap_or(30);
-    let until = Instant::now() + Duration::from_secs(wait);
+/// How long psboot.root= is waited for when psboot.wait= does not say.
+const ROOT_WAIT: Duration = Duration::from_secs(30);
+
+/// The first of `specs` ([`disk::find`]'s names; none: the first root by its partition type) there is, looked for
+/// once a second and as a block device comes, until `wait` is over. The plugins make theirs before each look
+/// ([`Plugin::devices`]), and one may unlock a volume once when none is there ([`Plugin::unlock`]).
+pub fn find_root(specs: &[&str], wait: Duration) -> Option<PathBuf> {
+    let until = Instant::now() + wait;
     let mut asked = false;
     let blocks = || fs::read_dir("/sys/class/block").into_iter().flatten().flatten().map(|e| e.file_name()).collect();
     let (mut seen, mut tried): (Vec<_>, Option<Instant>) = (vec![], None);
-    while Instant::now() < until {
-        // Once a second, and as soon as a disk or a partition shows up.
+    loop {
         let now = blocks();
         if now == seen && tried.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            if Instant::now() >= until {
+                return None;
+            }
             sleep(Duration::from_millis(100));
             continue;
         }
         (seen, tried) = (now, Some(Instant::now()));
         each(|p| p.devices());
-        let dev = match &o.root {
-            Some(r) => disk::find(r),
-            None => disk::by_type(),
-        };
-        if let Some(d) = dev {
-            return d;
+        let dev = if specs.is_empty() { disk::by_type() } else { specs.iter().find_map(|s| disk::find(s)) };
+        if dev.is_some() {
+            return dev;
         }
         if !asked && let Some(more) = plugins().iter().find_map(|p| p.unlock()) {
             asked = true;
@@ -460,13 +464,22 @@ pub fn find_root(o: &Opts) -> PathBuf {
             }
         }
     }
+}
+
+/// psboot.root= when given and found, else the first root by its partition type.
+fn default_root(o: &Opts) -> PathBuf {
+    let wait = o.wait.map_or(ROOT_WAIT, Duration::from_secs);
+    let specs: Vec<&str> = o.root.as_deref().into_iter().collect();
+    if let Some(d) = find_root(&specs, wait) {
+        return d;
+    }
     if let Some(r) = &o.root
         && let Some(d) = disk::by_type()
     {
         log!("no {r}; booting {} by its partition type", d.display());
         return d;
     }
-    fail(format!("no root found after {wait}s"))
+    fail(format!("no root found after {}s", wait.as_secs()))
 }
 
 /// Every root on the disks, the plugins looking on.
@@ -735,7 +748,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     let off = |o: &Opts| o.menu == 0 || o.entry.is_some() || o.shell || self::plugins().iter().any(|p| p.no_menu());
     let screen = (!off(&o)).then(|| ui::start(|| load_modules("menu")));
     each(|p| p.early(&o));
-    let mut dev = self::plugins().iter().find_map(|p| p.find_root(&o)).unwrap_or_else(|| find_root(&o));
+    let mut dev = self::plugins().iter().find_map(|p| p.find_root(&o)).unwrap_or_else(|| default_root(&o));
     each(|p| p.found(&dev));
     fs::create_dir_all(MNT).ok();
     let mut roots = scan();
