@@ -142,7 +142,7 @@ fn image(found: &[Found], file: &str, wim: bool) -> String {
     if let Err(e) = set() {
         return e;
     }
-    host::log(&format!("starting {file} through Windows' boot manager, after a restart"));
+    host::log(&format!("booting {file} through Windows' boot manager, after a restart"));
     host::restart()
 }
 
