@@ -601,6 +601,12 @@ pub fn named(id: &str, loader_id: &str, want: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Held by a test that reads the files boot_files writes: they all go to the one /tmp/psboot.
+    fn scratch() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn uki_url_and_devicetree() {
         assert_eq!(beside(":b.efi", Some("http://h/d/a.efi")).unwrap(), "http://h/d/b.efi");
@@ -762,6 +768,7 @@ mod tests {
 
     #[test]
     fn entries_of_a_root() {
+        let _one = scratch();
         let d = root(
             "type1",
             &[
@@ -815,6 +822,7 @@ mod tests {
 
     #[test]
     fn unified_kernel_images_of_a_root() {
+        let _one = scratch();
         let d = root(
             "type2",
             &[
@@ -870,6 +878,7 @@ mod tests {
 
     #[test]
     fn never_a_file_out_of_the_root() {
+        let _one = scratch();
         let out = root("out", &[("vmlinuz", "OUT"), ("entries/x.conf", "linux /vmlinuz\n")]);
         uki::tests::fake(&out, &[(".osrel", b"NAME=Out"), (".linux", b"OUT")]);
         let link = |to: &str| format!("-> {}", out.join(to).display());
@@ -910,6 +919,7 @@ mod tests {
 
     #[test]
     fn a_unified_kernel_image_by_one_name_in_two_places() {
+        let _one = scratch();
         let d = root("namesake", &[]);
         let (boot, top) = (d.join("boot/EFI/Linux"), d.join("EFI/Linux"));
         fs::create_dir_all(&boot).unwrap();
@@ -993,6 +1003,7 @@ mod tests {
 
     #[test]
     fn profiles_of_a_unified_kernel_image() {
+        let _one = scratch();
         let d = root("profiles", &[("loader/entries/p.conf", "uki /EFI/Linux/test.efi\nprofile 1\n")]);
         let parts: [(&str, &[u8]); 9] = [
             (".osrel", b"NAME=Fedora\nID=fedora"),
