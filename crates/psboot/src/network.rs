@@ -355,6 +355,14 @@ fn doubt(base: &str, named: bool, uki: bool, locked: bool) -> Option<String> {
     Some(why)
 }
 
+/// A host boots the entry itself (psboot.handoff=, a browser's page): the network is its own.
+fn host_boots() -> bool {
+    #[cfg(feature = "handoff")]
+    return crate::handoff::port().is_some();
+    #[cfg(not(feature = "handoff"))]
+    false
+}
+
 impl Plugin for Network {
     fn name(&self) -> &'static str {
         "net"
@@ -365,7 +373,7 @@ impl Plugin for Network {
     }
 
     fn early(&self, o: &Opts) {
-        let url = psboot_core::option("url");
+        let url = crate::signed_option("url");
         let asked = url.is_some() || o.root.as_deref() == Some("net");
         let mut s = self.0.lock().unwrap();
         (s.url, s.asked) = (url, asked);
@@ -422,8 +430,7 @@ impl Plugin for Network {
     }
 
     fn untrusted(&self, root: &Root, n: usize) -> Option<String> {
-        // A host that boots the entry itself (a browser's page) is its network, too.
-        if !self.behind(root) || psboot_core::option("handoff").is_some() {
+        if !self.behind(root) || host_boots() {
             return None;
         }
         let uki = crate::bls::Root(&root.dev).entries().get(n).is_some_and(|(_, e)| e.linux.is_empty());

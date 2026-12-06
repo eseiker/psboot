@@ -8,8 +8,9 @@ use std::path::Path;
 
 pub struct Handoff;
 
-fn port() -> Option<u32> {
-    psboot_core::option("handoff")?.strip_prefix("vsock:")?.parse().ok()
+/// A port psboot.handoff= names; locked down, only the kernel command line's.
+pub(crate) fn port() -> Option<u32> {
+    crate::signed_option("handoff")?.strip_prefix("vsock:")?.parse().ok().filter(|&p| p != libc::VMADDR_PORT_ANY)
 }
 
 fn is_wasm(kernel: &Path) -> bool {

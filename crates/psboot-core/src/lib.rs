@@ -89,7 +89,7 @@ pub fn say(line: &str) {
 
 /// psboot.quiet=1 on the kernel's command line, and no [`loud`] yet.
 pub fn hushed() -> bool {
-    !LOUD.load(Ordering::Relaxed) && option_in(&kernel_cmdline(), "quiet").as_deref().and_then(boolean) == Some(true)
+    !LOUD.load(Ordering::Relaxed) && kernel_option("quiet").as_deref().and_then(boolean) == Some(true)
 }
 
 /// [`log!`] on the console from now on: the menu is up, or something failed.
@@ -102,6 +102,11 @@ pub fn option(key: &str) -> Option<String> {
     option_in(&cmdline(), key)
 }
 
+/// The last `psboot.<key>=` on [`kernel_cmdline`] alone.
+pub fn kernel_option(key: &str) -> Option<String> {
+    option_in(&kernel_cmdline(), key)
+}
+
 fn option_in(s: &str, key: &str) -> Option<String> {
     s.split_whitespace().rev().find_map(|a| {
         let (k, Some(v)) = config::key_value(a) else { return None };
@@ -110,9 +115,11 @@ fn option_in(s: &str, key: &str) -> Option<String> {
 }
 
 /// The kernel command line (PSBOOT_CMDLINE stands in for it in tests), then the words of psboot's config,
-/// then a root's psboot/once's.
+/// then a root's psboot/once's. Locked down the kernel's come last, so they win: the disk's are not signed.
 pub fn cmdline() -> String {
-    [kernel_cmdline(), config::words().join(" "), config::once_words().join(" ")].join(" ")
+    let disk = [config::words(), config::once_words()].concat().join(" ");
+    let words = if kexec::locked_down() { [disk, kernel_cmdline()] } else { [kernel_cmdline(), disk] };
+    words.join(" ").trim().to_string()
 }
 
 /// The part of [`cmdline`] that whoever started psboot gave it.

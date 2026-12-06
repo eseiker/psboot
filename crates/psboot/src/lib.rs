@@ -72,10 +72,13 @@ pub struct Opts {
 
 pub fn opts() -> Opts {
     let mut o = Opts { menu: 8, ..Default::default() };
-    // Locked down, a file on a disk adds no kernel arguments: only psboot's options.
-    let given =
-        if kexec::locked_down() { psboot_core::kernel_cmdline().split_whitespace().count() } else { usize::MAX };
-    for (n, arg) in cmdline().split_whitespace().enumerate() {
+    let all = cmdline();
+    // Locked down, the disk's words come first ([`cmdline`]) and add no kernel arguments: only psboot's options.
+    let unsigned = match kexec::locked_down() {
+        true => all.split_whitespace().count() - psboot_core::kernel_cmdline().split_whitespace().count(),
+        false => 0,
+    };
+    for (n, arg) in all.split_whitespace().enumerate() {
         let (k, v) = psboot_core::config::key_value(arg);
         match (own(k), v) {
             (Some("root"), Some(v)) => o.root = Some(v.into()),
@@ -92,11 +95,16 @@ pub fn opts() -> Opts {
                 if ["root", "rootflags", "rootfstype", "init", "rdinit", "initrd", "BOOT_IMAGE", "nr_cpus"]
                     .contains(&k)
                     || plugins().iter().any(|p| p.not_passed().contains(&k)) => {}
-            (None, _) if n < given => o.pass.push(arg.into()),
+            (None, _) if n >= unsigned => o.pass.push(arg.into()),
             (None, _) => {}
         }
     }
     o
+}
+
+/// `psboot.<key>=` that says where the boot comes from or goes: locked down, only the kernel's command line's.
+pub(crate) fn signed_option(key: &str) -> Option<String> {
+    if kexec::locked_down() { psboot_core::kernel_option(key) } else { psboot_core::option(key) }
 }
 
 /// `key` without psboot.: one of psboot's own.
@@ -1015,7 +1023,12 @@ mod tests {
         }
         let line = psboot_core::config::once_words().join(" ");
         assert_eq!(line, "psboot.hop=0 psboot.uefi=0 quiet loglevel=7");
-        assert!(cmdline().ends_with(&line));
+        // Locked down, the kernel's own words win.
+        let kernel = psboot_core::kernel_cmdline();
+        match kexec::locked_down() {
+            true => assert!(cmdline().starts_with(&line) && cmdline().ends_with(&kernel)),
+            false => assert!(cmdline().starts_with(&kernel) && cmdline().ends_with(&line)),
+        }
         assert_eq!(psboot_core::option("uefi").as_deref(), Some("0"));
     }
 }
