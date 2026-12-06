@@ -293,16 +293,16 @@ impl Chain<'_> {
 }
 
 /// Where a file's bytes are: given, or on a partition, (offset, length) in bytes, in their order.
-pub enum Source<'a> {
-    Bytes(&'a [u8]),
-    On(&'a Part, &'a [(u64, u64)]),
+pub enum Source {
+    Bytes(Vec<u8>),
+    On(Part, Vec<(u64, u64)>),
     /// A WIM on a partition whose boot image's winpeshl.exe psboot-stub swaps for a program (psboot-stub's wim.rs).
-    Wim(&'a Part, &'a [(u64, u64)], &'a [u8]),
+    Wim(Part, Vec<(u64, u64)>, Vec<u8>),
 }
 
 /// A read-only FAT disk psboot-stub makes of files after a restart, through the boot option psboot was started by;
 /// it starts the first. Paths with `/`, of 8.3 names (or longer ones of letters).
-pub struct Files<'a>(pub &'a [(&'a str, Source<'a>)]);
+pub struct Files<'a>(pub &'a [(&'a str, Source)]);
 
 impl Files<'_> {
     fn bytes(&self) -> Vec<u8> {
@@ -325,7 +325,7 @@ impl Files<'_> {
                     b.push(if let Source::Wim(..) = from { 2 } else { 1 });
                     b.extend(part.id());
                     b.extend((extents.len() as u32).to_le_bytes());
-                    for (at, len) in *extents {
+                    for (at, len) in extents {
                         b.extend(at.to_le_bytes());
                         b.extend(len.to_le_bytes());
                     }
@@ -537,8 +537,8 @@ mod tests {
         assert_eq!((&b[40..48], &b[48..56]), (&4096u64.to_le_bytes()[..], &2048u64.to_le_bytes()[..]));
         let hive = [b"regf".to_vec(), vec![0; 4092], b"hbin".to_vec(), vec![0; 100]].concat();
         Files(&[
-            ("EFI/BOOT/BOOTX64.EFI", Source::On(&p, &[(1 << 20, 4000), (3 << 20, 96)])),
-            ("BCD", Source::Bytes(&hive)),
+            ("EFI/BOOT/BOOTX64.EFI", Source::On(p.clone(), vec![(1 << 20, 4000), (3 << 20, 96)])),
+            ("BCD", Source::Bytes(hive)),
         ])
         .set(&v)
         .unwrap();
