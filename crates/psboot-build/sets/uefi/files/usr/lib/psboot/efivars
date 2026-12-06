@@ -1,11 +1,7 @@
 #!/bin/sh
-# U-Boot's EFI variables back to psboot, which puts DIR/ubootefi.var on the
-# next boot's ESP. psboot-efivars.service saves them at shutdown.
-#   efivars setup DIR [FS [SUB]]  installs that service in /run (psboot runs it in the initrd)
-#   efivars save DIR [FS [SUB]]   its ExecStop: VarToFile without its 4 attribute bytes
-# FS (UUID=) has DIR in it, in its btrfs subvolume SUB: where the system has that mounted, else mounted for
-# the save.
-#   as init= (DIR/init on the root): setup, then psboot.init= or /sbin/init
+# U-Boot's EFI variables saved at shutdown as DIR/ubootefi.var, which psboot puts on the next boot's ESP.
+# Usage: efivars setup|save DIR [FS [SUB]]   FS (UUID=) and its btrfs subvolume SUB hold DIR
+#        as init=: setup, then psboot.init= or /sbin/init
 v=/sys/firmware/efi/efivars/VarToFile-b2ac5fc9-92b7-4acd-aeac-11e818c3130c
 setup() {
   mkdir -p /run/psboot /run/systemd/system/multi-user.target.wants || return

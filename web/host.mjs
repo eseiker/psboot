@@ -1,18 +1,11 @@
-// The host of psboot in a browser tab (or Node): psboot runs in unkernel and
-// hands the entry it picks over vsock (psboot.handoff=vsock:<port>, see
-// kexec::hand_off) instead of kexec; the host boots that with a runtime
-// that takes its kernel, and when that kernel restarts, psboot again.
+// psboot in unkernel hands the entry it picks over vsock (psboot.handoff=vsock:<port>); the host boots it with the
+// first runtime that takes its kernel, and psboot again when that kernel restarts.
 import { decompress as unzstd } from "fzstd";
 import { bundledBoot, createKernel } from "unkernel";
 
 export const PORT = 4910;
 
-/**
- * What boots an entry, picked by its kernel's bytes: `take(entry, host)`
- * gives a function of createKernel's options that boots it, or nothing; it
- * throws when it should take the entry but cannot. `host.kernel` is
- * unkernel's kernel.
- */
+/** `take(entry, host)`: a function of createKernel's options that boots the entry, or nothing. */
 export const runtimes = [
   {
     name: "unkernel",
