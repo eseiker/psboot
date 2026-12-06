@@ -5,26 +5,21 @@ use super::*;
 use psboot_efiboot::{self as efi, Chain, VARS, Vars, block, extents};
 
 #[cfg(target_arch = "x86_64")]
-const LOADER: [&str; 3] = ["efi", "boot", "bootx64.efi"];
+const LOADER: &str = "efi/boot/bootx64.efi";
 #[cfg(not(target_arch = "x86_64"))]
-const LOADER: [&str; 3] = ["efi", "boot", "bootaa64.efi"];
+const LOADER: &str = "efi/boot/bootaa64.efi";
 
 /// The image's EFI boot loader, mounted on `mnt`, in whatever case its names are.
 fn loader(mnt: &str) -> Option<String> {
-    let p = LOADER.iter().try_fold(mnt.to_string(), |dir, n| at(dir, n))?;
-    is_file(&p).then_some(p)
+    efi::find_any_case(mnt, LOADER).filter(|p| is_file(p))
 }
 
 /// Whether the image mounted on `mnt` is Windows' installer, which the windows plugin starts here.
 pub fn windows_setup(mnt: &str) -> bool {
-    let has = |p: &str| p.split('/').try_fold(mnt.to_string(), at).is_some();
+    let has = |p: &str| efi::find_any_case(mnt, p).is_some();
     efi::here()
         && has("sources/boot.wim")
         && ["install.wim", "install.esd", "install.swm"].iter().any(|f| has(&format!("sources/{f}")))
-}
-
-fn at(dir: String, n: &str) -> Option<String> {
-    list(&dir).into_iter().find(|f| f.eq_ignore_ascii_case(n)).map(|f| join(&dir, &f))
 }
 
 /// Whether the image mounted on `mnt` boots that way here.

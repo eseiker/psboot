@@ -6,6 +6,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use psboot_efiboot::list;
 use psboot_plugin::{self as host, Disk, Item, Picked, Place};
 use rustix::fs::{self as fs, FileType, Mode, OFlags};
 
@@ -120,22 +121,6 @@ fn head(p: &str, max: usize) -> Vec<u8> {
 
 fn text(p: &str) -> Option<String> {
     String::from_utf8(head(p, 1 << 16)).ok()
-}
-
-/// Its entries' names.
-fn list(dir: &str) -> Vec<String> {
-    let Ok(fd) = fs::open(dir, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()) else {
-        return vec![];
-    };
-    let Ok(mut d) = fs::Dir::read_from(&fd) else { return vec![] };
-    let mut out = vec![];
-    while let Some(Ok(e)) = d.read() {
-        let n = e.file_name().to_string_lossy().into_owned();
-        if n != "." && n != ".." {
-            out.push(n);
-        }
-    }
-    out
 }
 
 #[cfg(not(test))]

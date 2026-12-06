@@ -9,13 +9,15 @@ use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 pub mod bcd;
 
-use psboot_efiboot::{self as efi, Part, Source, VARS, Vars};
+use psboot_efiboot::{self as efi, Part, Source, VARS, Vars, magic};
 use psboot_plugin::{self as host, Item, Picked, Place, Root};
 use rustix::fs::Mode;
 
 const BOOTMGR: &str = "EFI/Microsoft/Boot/bootmgfw.efi";
 /// The Boot#### the plugin makes: gone again the next time psboot runs.
 const MINE: &str = "Windows (psboot)";
+/// The file systems Windows starts a VHD from.
+const NTFS: [u64; 2] = [magic::NTFS, magic::NTFS3];
 
 struct Found {
     dev: String,
@@ -131,8 +133,7 @@ fn image(found: &[Found], file: &str, wim: bool) -> String {
             .set(&Vars(VARS))
         } else {
             let (dev, mnt) = efi::device(file).ok_or("not on a disk partition")?;
-            let ntfs = rustix::fs::statfs(file).is_ok_and(|s| [0x5346_544e, 0x7366_746e].contains(&(s.f_type as u64)));
-            if !ntfs {
+            if !NTFS.contains(&efi::fs_type(file)) {
                 return Err("Windows starts VHDs only from NTFS".into());
             }
             let path = file.strip_prefix(&mnt).ok_or("not under its mount point")?.replace('/', "\\");
@@ -178,12 +179,7 @@ fn partition(dev: &str) -> Result<bcd::Dev<'static>, String> {
 
 /// boot.sdi, which a WIM boots with: next to it, else from Windows' own partitions.
 fn sdi(file: &str) -> Option<String> {
-    let find = |dir: &str, path: &str| {
-        path.split('/').try_fold(dir.to_string(), |at, n| {
-            let e = list(&at).into_iter().find(|f| f.eq_ignore_ascii_case(n))?;
-            Some(format!("{at}/{e}"))
-        })
-    };
+    let find = efi::find_any_case;
     let dir = file.rsplit_once('/').map_or(".", |d| d.0);
     find(dir, "boot.sdi").or_else(|| {
         host::disks().into_iter().filter(|d| d.kind == "ntfs" || d.kind == "ntfs3").find_map(|d| {
@@ -193,19 +189,6 @@ fn sdi(file: &str) -> Option<String> {
                 .find_map(|p| find(&top, p))
         })
     })
-}
-
-fn list(dir: &str) -> Vec<String> {
-    use rustix::fs::{Dir, OFlags};
-    let Ok(fd) = rustix::fs::open(dir, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()) else {
-        return Vec::new();
-    };
-    let Ok(mut d) = Dir::read_from(&fd) else { return Vec::new() };
-    let mut out = Vec::new();
-    while let Some(Ok(e)) = d.read() {
-        out.push(e.file_name().to_string_lossy().into_owned());
-    }
-    out
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -222,20 +205,11 @@ const HELPER_PATH: usize = 1021;
 fn setup(file: &str) -> String {
     let set = || -> Result<(), String> {
         let top = host::mount(file)?;
-        let at = |p: &str| {
-            p.split('/')
-                .try_fold(top.clone(), |dir, n| {
-                    let e = list(&dir).into_iter().find(|f| f.eq_ignore_ascii_case(n))?;
-                    Some(format!("{dir}/{e}"))
-                })
-                .ok_or(format!("not Windows' installer: no {p}"))
-        };
+        let at = |p: &str| efi::find_any_case(&top, p).ok_or(format!("not Windows' installer: no {p}"));
         let wim = at("sources/boot.wim")?;
         let (sdi, loader) = (at("boot/boot.sdi")?, at(LOADER)?);
         let (dev, mnt) = efi::device(file).ok_or("not on a disk partition")?;
-        // FAT, exFAT, NTFS: what Windows reads the ISO from.
-        let kind = rustix::fs::statfs(file).map_or(0, |s| s.f_type as u64);
-        if ![0x4d44, 0x2011_bab0, 0x5346_544e, 0x7366_746e].contains(&kind) {
+        if ![magic::MSDOS, magic::EXFAT, magic::NTFS, magic::NTFS3].contains(&efi::fs_type(file)) {
             return Err("Windows Setup reads the ISO only from FAT, exFAT or NTFS".into());
         }
         let (part, iso) = on_partition(file)?;

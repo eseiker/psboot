@@ -15,7 +15,7 @@ pub fn extents(p: &str) -> Result<Vec<(u64, u64)>, String> {
     let fd = fs::open(p, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).map_err(|e| format!("{p}: {e}"))?;
     let st = fs::fstatfs(&fd).map_err(|e| e.to_string())?;
     // btrfs' addresses are its own, not the device's.
-    if st.f_type as u64 == 0x9123_683e {
+    if st.f_type as u64 == magic::BTRFS {
         return Err("on btrfs: copy it to another file system".into());
     }
     let size = size_of(p);
@@ -113,4 +113,27 @@ pub fn device(p: &str) -> Option<(String, String)> {
         (f.get(2) == Some(&format!("{major}:{minor}").as_str()) && f.get(3) == Some(&"/")).then(|| f[4].to_string())
     })?;
     Some((format!("/dev/{}", link.rsplit('/').next()?), at))
+}
+
+/// statfs' magic numbers (linux/magic.h) of the file systems plugins tell apart.
+pub mod magic {
+    pub const BTRFS: u64 = 0x9123_683e;
+    pub const MSDOS: u64 = 0x4d44;
+    pub const EXFAT: u64 = 0x2011_bab0;
+    /// The old ntfs driver's.
+    pub const NTFS: u64 = 0x5346_544e;
+    pub const NTFS3: u64 = 0x7366_746e;
+}
+
+/// The magic number of the file system `p` is on; 0 when unknown.
+pub fn fs_type(p: &str) -> u64 {
+    fs::statfs(p).map_or(0, |s| s.f_type as u64)
+}
+
+/// `path` (names between `/`) under `dir`, each name in whatever case it has there, as FAT and ISO 9660 readers do.
+pub fn find_any_case(dir: &str, path: &str) -> Option<String> {
+    path.split('/').filter(|n| !n.is_empty()).try_fold(dir.trim_end_matches('/').to_string(), |at, n| {
+        let e = super::list(&at).into_iter().find(|f| f.eq_ignore_ascii_case(n))?;
+        Some(format!("{at}/{e}"))
+    })
 }

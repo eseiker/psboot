@@ -10,7 +10,7 @@ use rustix::fs::{self as fs, IFlags, Mode, OFlags};
 use rustix::io::Errno;
 
 mod file;
-pub use file::{block, device, extents};
+pub use file::{block, device, extents, find_any_case, fs_type, magic};
 
 /// The UEFI specification's own variables.
 const GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
@@ -412,8 +412,8 @@ fn read(p: &str) -> Option<String> {
     String::from_utf8(b).ok()
 }
 
-/// Its entries' names.
-fn list(dir: &str) -> Vec<String> {
+/// Its entries' names, without . and ..
+pub fn list(dir: &str) -> Vec<String> {
     let Ok(fd) = fs::open(dir, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()) else {
         return Vec::new();
     };
@@ -486,6 +486,17 @@ mod tests {
         b.extend(d);
         b.extend(b"WINDOWS\0\x01\0\0\0");
         assert_eq!(parse(&b, &p, FILE), Some(("Windows Boot Manager".into(), true)));
+    }
+
+    #[test]
+    fn any_case() {
+        let dir = std::env::temp_dir().join(format!("psboot-case-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("EFI/Boot")).unwrap();
+        std::fs::write(dir.join("EFI/Boot/BOOTX64.efi"), b"MZ").unwrap();
+        let d = dir.to_str().unwrap();
+        assert_eq!(find_any_case(d, "efi/boot/bootx64.efi"), Some(format!("{d}/EFI/Boot/BOOTX64.efi")));
+        assert_eq!(find_any_case(d, "efi/boot/bootaa64.efi"), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
