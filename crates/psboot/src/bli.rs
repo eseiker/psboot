@@ -6,7 +6,7 @@
 //! Under U-Boot, whose variables psboot keeps, it says which entries there are and which it booted
 //! (LoaderEntries, LoaderEntrySelected). An entry is named as systemd-boot names it ([`bls::loader_id`]).
 //! psboot-stub tells which of these psboot has, in LoaderFeatures.
-use crate::{Opts, log};
+use crate::{Opts, log, scratch};
 use psboot_core::bls::{self, Entry};
 use psboot_core::{disk, efivar};
 use std::fs;
@@ -157,22 +157,23 @@ fn asked() -> &'static Asked {
 /// loader.conf on `dev`, the root the menu starts on, read once: on an ESP or XBOOTLDR, or in a root's /boot.
 pub fn read_conf(dev: &Path) {
     CONF.get_or_init(|| {
-        const AT: &str = "/tmp/psboot-loader";
         if dev.is_dir()
             || !dev.exists()
-            || std::fs::create_dir_all(AT).is_err()
-            || disk::peek_at(dev, AT, false).is_err()
+            || std::fs::create_dir_all(scratch::LOADER).is_err()
+            || disk::peek_at(dev, scratch::LOADER, false).is_err()
         {
             return Conf::default();
         }
-        let at = ["loader", "boot/loader"].iter().map(|d| Path::new(AT).join(d)).find(|d| d.is_dir());
+        let at = ["loader", "boot/loader"].iter().map(|d| Path::new(scratch::LOADER).join(d)).find(|d| d.is_dir());
         let text = at.as_ref().and_then(|d| psboot_core::read_text(d.join("loader.conf"), CONF_MAX).ok());
         let mut c = text.as_deref().map(conf).unwrap_or_default();
         c.text = text;
         if c.enroll.mode != Mode::Off {
             c.enroll.keys = at.map(|d| keys(&d.join("keys"))).unwrap_or_default();
         }
-        disk::umount(c"/tmp/psboot-loader");
+        if let Ok(at) = std::ffi::CString::new(scratch::LOADER) {
+            disk::umount(&at);
+        }
         c
     });
 }

@@ -1,5 +1,6 @@
 //! What is typed to boot, at the command line or in an entry's editor: GRUB's `linux` and `initrd`, and `uki`
 //! for a unified kernel image, their files on the root mounted on /mnt. Under Secure Boot none of it is taken.
+use crate::scratch;
 use psboot_core::{MNT, cpio, uki};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,7 +46,7 @@ impl Typed {
         let kernel = match word {
             "uki" => {
                 let (kernel, initrd) =
-                    uki::split(&file, Path::new("/tmp/psboot")).map_err(|e| format!("{}: {e}", file.display()))?;
+                    uki::split(&file, Path::new(scratch::TMP)).map_err(|e| format!("{}: {e}", file.display()))?;
                 self.initrd = Some(initrd);
                 kernel
             }
@@ -71,7 +72,7 @@ impl Typed {
 
 /// An empty cpio, which kexec takes for no initramfs.
 pub(crate) fn no_initrd() -> Result<PathBuf, String> {
-    let none = PathBuf::from("/tmp/psboot-no-initrd");
+    let none = PathBuf::from(scratch::NO_INITRD);
     fs::write(&none, cpio::EMPTY).map_err(|e| format!("{}: {e}", none.display()))?;
     Ok(none)
 }

@@ -18,6 +18,7 @@ mod menu;
 mod network;
 #[cfg(feature = "plugins")]
 mod plugins;
+mod scratch;
 #[cfg(feature = "plugins")]
 mod so;
 mod typed;
@@ -658,7 +659,7 @@ fn uki_url(e: bls::Entry) -> Result<bls::Entry, String> {
     let Some(url) = e.uki_url.clone() else { return Ok(e) };
     #[cfg(feature = "net")]
     {
-        let to = PathBuf::from("/tmp/psboot/uki-url.efi");
+        let to = Path::new(scratch::TMP).join("uki-url.efi");
         log!("fetching {url}");
         network::fetch(&url, &to)?;
         Ok(bls::Entry { fetched: Some(to), ..e })
@@ -679,7 +680,7 @@ fn stub_extras(uki: &Path, profile: u32, initrd: PathBuf, mut options: Vec<Strin
         return (initrd, options);
     }
     let pad = fs::metadata(&initrd).map_or(0, |m| m.len().next_multiple_of(4) - m.len()) as usize;
-    let out = PathBuf::from("/tmp/psboot/initrd-extras");
+    let out = Path::new(scratch::TMP).join("initrd-extras");
     match psboot_core::cpio::append_to(&initrd, &[vec![0; pad], more].concat(), &out) {
         Ok(()) => {
             log!("with the credentials and extensions beside {}", uki.display());
@@ -701,7 +702,7 @@ fn signed(uki: &Path, profile: u32) -> Result<(PathBuf, PathBuf, Option<Vec<Stri
     psboot_sig::pe::verify(&b).map_err(|e| format!("Secure Boot refused {}: {e}", uki.display()))?;
     let mut f = io::Cursor::new(&b);
     let own = psboot_core::uki::info_at(&mut f, profile).map_err(at)?.cmdline;
-    let (kernel, initrd) = psboot_core::uki::split_at(&mut f, Path::new("/tmp/psboot"), profile).map_err(at)?;
+    let (kernel, initrd) = psboot_core::uki::split_at(&mut f, Path::new(scratch::TMP), profile).map_err(at)?;
     Ok((kernel, initrd, (!own.is_empty()).then(|| own.split_whitespace().map(String::from).collect())))
 }
 

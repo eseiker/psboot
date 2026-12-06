@@ -1,12 +1,11 @@
 //! The boot menu: the roots' entries, the plugins' items, Advanced and Network, and an entry's editor.
-use crate::{Files, Opts, Picked, Place, Plugin, Root, bli, bls, disk, each, log, plugins, policy, title, typed, ui};
+use crate::{
+    Files, Opts, Picked, Place, Plugin, Root, bli, bls, disk, each, log, plugins, policy, scratch, title, typed, ui,
+};
 use psboot_core::MNT;
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
-
-/// Marks that the menu was shown before, by this initramfs.
-const AGAIN: &str = "/tmp/psboot-again";
 
 /// An entry in the menu: its root, its file as [`bls::loader_id`] names it, and why to ask before it boots.
 #[derive(Clone)]
@@ -284,8 +283,8 @@ pub(crate) fn choose(
     psboot_core::firmware::from(&devs);
     each(|p| p.start());
     // Back from the shell: no countdown.
-    let again = Path::new(AGAIN).exists();
-    fs::write(AGAIN, "").ok();
+    let again = Path::new(scratch::AGAIN).exists();
+    fs::write(scratch::AGAIN, "").ok();
     let secs = (!again).then(|| o.menu_secs()).filter(|&s| s != bli::FOREVER);
     let mut resume = Resume { secs, ..Default::default() };
     let mut want = wanted(o);

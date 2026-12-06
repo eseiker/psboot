@@ -5,7 +5,7 @@
 //! PXELINUX's configuration beside the DHCP boot file, by TFTP from the boot
 //! server, its Linux entries made BLS entries. http:// and tftp:// are psboot's
 //! own; a plugin takes other URLs (https://).
-use crate::{Opts, Picked, Place, Plugin, Root, has_modules, load_modules, log, title, ui};
+use crate::{Opts, Picked, Place, Plugin, Root, has_modules, load_modules, log, scratch, title, ui};
 use psboot_bootcfg::syslinux;
 use psboot_core::cpio;
 use psboot_core::disk;
@@ -17,9 +17,14 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::Duration;
 
-const DIR: &str = "/run/psboot-net";
+const DIR: &str = scratch::NET;
 /// What an address typed in the menu brought.
-const TYPED: &str = "/run/psboot-net-typed";
+const TYPED: &str = scratch::NET_TYPED;
+/// What psboot fetches itself; a plugin takes other URLs (https://).
+const HTTP: &str = "http://";
+const TFTP: &str = "tftp://";
+/// The URLs the Network menu takes.
+const SCHEMES: [&str; 3] = ["https://", HTTP, TFTP];
 /// How long a link and an address, then the roots, are waited for when the network is asked for; and the roots
 /// when it is not but a cable is in.
 const ASKED: Duration = Duration::from_secs(30);
@@ -98,9 +103,9 @@ impl Network {
         if text.is_empty() {
             return Picked::Nothing;
         }
-        if !["http://", "https://", "tftp://"].iter().any(|s| text.starts_with(s)) {
+        if !SCHEMES.iter().any(|s| text.starts_with(s)) {
             return crate::plugins().iter().find_map(|p| p.address(text)).unwrap_or_else(|| {
-                ui::tell(title(), "Nothing takes this address", "A URL starts with https://, http:// or tftp://");
+                ui::tell(title(), "Nothing takes this address", &format!("A URL starts with {}", SCHEMES.join(", ")));
                 Picked::Nothing
             });
         }
@@ -188,7 +193,7 @@ fn uki_name(url: &str) -> String {
 /// What is at a URL typed in the menu, into TYPED in place of what was there: a unified kernel image is its one
 /// entry (true), else it is a list of entries as psboot.url= names one.
 fn typed(url: &str) -> Result<bool, String> {
-    let new = Path::new("/run/psboot-net-typing");
+    let new = Path::new(scratch::NET_TYPING);
     let _ = std::fs::remove_dir_all(new);
     let to = new.join("EFI/Linux").join(uki_name(url));
     file(url, &to)?;
@@ -291,10 +296,10 @@ pub fn fetch(url: &str, to: &Path) -> Result<u64, String> {
 /// plugin.
 pub fn download(url: &str, to: &Path, max: u64, headers: &[String]) -> Result<u64, String> {
     let max = max.min(psboot_core::room());
-    if url.starts_with("http://") {
+    if url.starts_with(HTTP) {
         return http::file(url, to, max, headers).map_err(|e| format!("{url}: {e}"));
     }
-    if url.starts_with("tftp://") {
+    if url.starts_with(TFTP) {
         return tftp::file(url, to, max).map_err(|e| format!("{url}: {e}"));
     }
     if let Some(d) = to.parent() {
@@ -309,13 +314,13 @@ pub fn download(url: &str, to: &Path, max: u64, headers: &[String]) -> Result<u6
 
 /// A list of entries.
 fn text(url: &str) -> Result<String, String> {
-    if url.starts_with("http://") {
+    if url.starts_with(HTTP) {
         return http::text(url).map_err(|e| format!("{url}: {e}"));
     }
-    if url.starts_with("tftp://") {
+    if url.starts_with(TFTP) {
         return tftp::text(url).map_err(|e| format!("{url}: {e}"));
     }
-    let to = Path::new("/run/psboot-list");
+    let to = Path::new(scratch::NET_LIST);
     file(url, to)?;
     let t = std::fs::read(to).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(to);

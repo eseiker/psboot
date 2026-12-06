@@ -3,8 +3,8 @@
 //! objects ([`psboot_plugin`]) are loaded into psboot, the initramfs' first and a .psb's once the disks are scanned,
 //! and get the hooks of psboot's own plugins from then on; psboot shows what they ask for once one of their items is
 //! picked, and boots what they hand it.
-use crate::so;
 use crate::{Boot, Picked, Place, Root, launch, log, title, ui};
+use crate::{scratch, so};
 use psboot_blk::probe::probe;
 use psboot_blk::root::{Disks, Sysfs};
 use psboot_core::{disk, firmware, home, modules, uki};
@@ -17,9 +17,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-
-/// Where plugins mount disks.
-const MOUNTS: &str = "/run/psboot-plugins";
 
 type Start = unsafe extern "C" fn(*const Host) -> u32;
 type HookFn = unsafe extern "C" fn(*const u8, usize, *mut usize) -> *mut u8;
@@ -494,16 +491,16 @@ fn disks() -> Vec<Disk> {
         .collect()
 }
 
-/// Mounts `dev` read-only under MOUNTS, once; or an image file in a file system mounted there, by a loop device.
+/// Mounts `dev` read-only under scratch::PLUGIN_MOUNTS, once; or an image file in a file system mounted there, by a loop device.
 fn mount(dev: &str) -> Result<String, String> {
-    let image = fs::canonicalize(dev).ok().filter(|p| p.starts_with(MOUNTS) && p.is_file());
+    let image = fs::canonicalize(dev).ok().filter(|p| p.starts_with(scratch::PLUGIN_MOUNTS) && p.is_file());
     // Open until mounted.
     let image = image.map(|i| disk::loop_device(&i).map_err(|e| format!("{dev}: {e}"))).transpose()?;
     let dev = image.as_ref().map_or(Path::new(dev), |(d, _)| d.as_path());
     if image.is_none() && !disks().iter().any(|d| Path::new(&d.dev) == dev) {
         return Err(format!("{}: no file system", dev.display()));
     }
-    let at = format!("{MOUNTS}/{}", dev.file_name().unwrap_or_default().to_string_lossy());
+    let at = format!("{}/{}", scratch::PLUGIN_MOUNTS, dev.file_name().unwrap_or_default().to_string_lossy());
     let mut mounted = MOUNTED.lock().unwrap();
     if !mounted.contains(&at) {
         fs::create_dir_all(&at).map_err(|e| e.to_string())?;
@@ -516,7 +513,7 @@ fn mount(dev: &str) -> Result<String, String> {
 /// Several initrds one after another, each from a 4-byte boundary, as GRUB puts them.
 fn initrds<'a>(files: impl Iterator<Item = &'a str>) -> Result<PathBuf, String> {
     use std::io::Write;
-    let to = PathBuf::from("/tmp/psboot-plugin-initrd");
+    let to = PathBuf::from(scratch::PLUGIN_INITRD);
     fs::create_dir_all("/tmp").map_err(|e| e.to_string())?;
     let mut out = fs::File::create(&to).map(std::io::BufWriter::new).map_err(|e| e.to_string())?;
     let mut n = 0u64;
@@ -540,7 +537,7 @@ fn boot(title: String, kernel: &str, initrd: &str, cmdline: &str, root: &str) ->
         return format!("{kernel}: no such file");
     }
     let files = if uki::info(&given).is_ok() {
-        uki::split(&given, Path::new("/tmp/psboot-plugin")).map_err(|e| format!("{kernel}: {e}"))
+        uki::split(&given, Path::new(scratch::PLUGIN)).map_err(|e| format!("{kernel}: {e}"))
     } else if initrd.is_empty() {
         crate::typed::no_initrd().map(|none| (given.clone(), none))
     } else if initrd.contains('\n') {

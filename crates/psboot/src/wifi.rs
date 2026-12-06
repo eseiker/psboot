@@ -3,7 +3,7 @@
 //! the connection.json in psboot's own directory holds, or one picked in the menu, which
 //! is not kept. DHCP and the rest are the network's.
 use crate::connection::texts;
-use crate::{Picked, Place, Plugin, Root, has_modules, log, network, title, ui};
+use crate::{Picked, Place, Plugin, Root, has_modules, log, network, scratch, title, ui};
 use psboot_json::Json;
 use psboot_net::wpa;
 use std::fs;
@@ -18,7 +18,6 @@ use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 const SUPPLICANT: &str = "/usr/sbin/wpa_supplicant";
-const CONF: &str = "/run/psboot-wifi.conf";
 const CTRL: &str = "/run/wpa_supplicant";
 /// wpa_supplicant's replies and events.
 const REPLY_MAX: usize = 64 << 10;
@@ -99,7 +98,7 @@ struct Ctrl(UnixDatagram, PathBuf);
 impl Ctrl {
     fn open(i: &str) -> io::Result<Ctrl> {
         static N: AtomicU32 = AtomicU32::new(0);
-        let me = PathBuf::from(format!("/run/psboot-wpa-{}", N.fetch_add(1, Ordering::Relaxed)));
+        let me = PathBuf::from(format!("{}{}", scratch::WPA_CLIENT, N.fetch_add(1, Ordering::Relaxed)));
         let _ = fs::remove_file(&me);
         let c = Ctrl(UnixDatagram::bind(&me)?, me);
         c.0.connect(Path::new(CTRL).join(i))?;
@@ -298,15 +297,15 @@ impl Wifi {
             .create(true)
             .truncate(true)
             .mode(0o600)
-            .open(CONF)
+            .open(scratch::WIFI_CONF)
             .and_then(|mut f| f.write_all(conf(&known).as_bytes()));
         if let Err(e) = written {
-            log!("Wi-Fi: {CONF}: {e}");
+            log!("Wi-Fi: {}: {e}", scratch::WIFI_CONF);
             return;
         }
         for link in links {
             let c = Command::new(SUPPLICANT)
-                .args(["-i", &link, "-c", CONF, "-D", "nl80211"])
+                .args(["-i", &link, "-c", scratch::WIFI_CONF, "-D", "nl80211"])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn();
