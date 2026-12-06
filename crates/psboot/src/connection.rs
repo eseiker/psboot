@@ -1,6 +1,5 @@
-//! Bluetooth pairings and Wi-Fi networks handed to psboot ([`psboot_json`]): what started it leaves
-//! /psboot/connection.json in the initramfs, and a connection.json put in psboot's own directory by hand is
-//! copied to /etc/psboot. psboot reads no OS's own and writes none.
+//! Bluetooth pairings and Wi-Fi networks handed to psboot: /psboot/connection.json in the initramfs, or one in
+//! psboot's own directory (copied to /etc/psboot). psboot reads and writes no OS's own.
 use std::fs;
 
 pub const HANDOFF: &str = "/psboot/connection.json";

@@ -1,8 +1,5 @@
-//! Plugins in `.psb` files ([`psboot_psb`]): unpacked from psboot's own directories ([`home`]) when the scan of the
-//! disks comes to them; the drivers of a feature are there when the initramfs or one of them names it. Their shared
-//! objects ([`psboot_plugin`]) are loaded into psboot, the initramfs' first and a .psb's once the disks are scanned,
-//! and get the hooks of psboot's own plugins from then on; psboot shows what they ask for once one of their items is
-//! picked, and boots what they hand it.
+//! Plugins in `.psb` files ([`psboot_psb`]) from psboot's directories: drivers and firmware, and shared objects
+//! ([`psboot_plugin`]) loaded into psboot that get its hooks, show what they ask for and hand over what to boot.
 use crate::{Boot, Picked, Place, Root, launch, log, title, ui};
 use crate::{scratch, so};
 use psboot_blk::probe::probe;

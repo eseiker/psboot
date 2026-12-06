@@ -1,6 +1,4 @@
-//! A Bluetooth game pad in the menu. psboot reads no OS's pairings and makes none: it takes the ones the
-//! platform or a payload hands over in memory (/psboot/connection.json), and ones exported from an OS by
-//! hand to `connection.json` in psboot's own directory.
+//! A Bluetooth game pad in the menu, with the pairings handed over ([`crate::connection`]); psboot makes none.
 use crate::connection::{HANDOFF, texts};
 use crate::{Picked, Place, Plugin, has_modules, load_modules, title, ui};
 use psboot_bt as bt;

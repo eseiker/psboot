@@ -15,8 +15,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// Said when it opens.
-const NOTE: &str = "help lists psboot's commands; any other line runs by sh. Tab completes a command, a file or \
-a disk; Up and Down bring earlier lines back; Esc goes back to the menu.";
+const NOTE: &str = "help lists psboot's commands; any other line runs by sh. Tab completes, Up and Down bring lines \
+back, Esc goes back to the menu.";
 
 /// How long a line sh runs may take, and how much of what it writes is shown.
 const SH_LIMIT: Duration = Duration::from_secs(30);
@@ -38,9 +38,8 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "set",
         "[<word>...]",
-        "shows the config in psboot's directory, words read after the kernel command line on every start; with \
-         words, puts them in it for this boot: psboot's options (menu=, entry=, theme=, ui=, uefi=...; psboot. is \
-         added) or kernel arguments for every entry. A word replaces the one with the same key",
+        "shows psboot's config, read after the kernel command line; with words, sets psboot's options (menu=, \
+         entry=...; psboot. is added) or kernel arguments in it for this boot, each replacing the one with its key",
     ),
     ("unset", "<key>...", "takes words out of it for this boot"),
     ("save", "", "writes it there"),
@@ -55,16 +54,13 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("normal", "", "back to the menu"),
 ];
 
-const KEYS: &str = "The line is edited with GRUB's keys: Ctrl-a and Ctrl-e to its ends, Ctrl-b and Ctrl-f along \
-it, Ctrl-d and Ctrl-h delete, Ctrl-k, Ctrl-u and Ctrl-w cut and Ctrl-y puts back; Ctrl-p and Ctrl-n are Up and \
-Down, PageUp and PageDown scroll.
+const KEYS: &str = "GRUB's keys edit the line: Ctrl-a, Ctrl-e, Ctrl-b, Ctrl-f move, Ctrl-d, Ctrl-h delete, Ctrl-k, \
+Ctrl-u, Ctrl-w cut, Ctrl-y puts back, Ctrl-p and Ctrl-n are Up and Down. In the menu e edits an entry as linux and \
+initrd (or uki) lines: Ctrl-x or F10 boots it, Ctrl-c or F2 comes here, Esc leaves.
 
-In the menu, e edits an entry as these commands: its linux and initrd lines, or its uki line; there Ctrl-x or F10 \
-boots it, Ctrl-c or F2 comes here, and Esc leaves it.
-
-Under Secure Boot linux, initrd, uki, boot and insmod are refused, and set takes psboot's options only: only \
-the menu's entries boot, as they are, and there is no editor. Nor is there a shell: sh is refused, and so is a \
-line that is not one of these commands.";
+Under Secure Boot only the menu's entries boot, as they are: linux, initrd, uki, boot, insmod, sh and lines \
+that are not psboot's are refused, and set takes psboot's options only. loader.conf's `editor no` turns off e and \
+this command line.";
 
 const NO_SHELL: &str = "Secure Boot: no shell, only psboot's commands (help)";
 
@@ -199,9 +195,8 @@ fn help(about: &str) -> String {
     let line = |c: &(&str, &str, &str)| format!("{}: {}.", [c.0, c.1].join(" ").trim_end(), c.2);
     if about.is_empty() {
         let intro = format!(
-            "psboot's commands are these, under GRUB's names where it has them. Any other line runs by sh, with no \
-             input, for {} s at most. So do cat and echo, and ls with arguments: they are sh's, which sees the root on \
-             /mnt, and take its pipes and redirections.",
+            "psboot's commands, under GRUB's names where it has them. Any other line runs by sh, with no input, for \
+             {} s at most; so do cat and echo, and ls with arguments, which see the root on /mnt.",
             SH_LIMIT.as_secs()
         );
         return format!("{intro}\n\n{}\n\n{KEYS}", COMMANDS.iter().map(line).collect::<Vec<_>>().join("\n"));

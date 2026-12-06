@@ -1,11 +1,5 @@
-//! systemd's Boot Loader Interface: what bootctl and systemctl ask of the next boot in EFI variables, and
-//! loader.conf, taken as systemd-boot takes them. LoaderEntryOneShot boots an entry once (as psboot.entry=
-//! does) and LoaderConfigTimeoutOneShot shows the menu once; LoaderEntryDefault, else loader.conf's `default`,
-//! picks the entry the menu starts on, `@saved` the one booted last (LoaderEntryLastBooted, kept then); and
-//! LoaderConfigTimeout, else loader.conf's `timeout`, its countdown, where psboot's own options do not say.
-//! Under U-Boot, whose variables psboot keeps, it says which entries there are and which it booted
-//! (LoaderEntries, LoaderEntrySelected). An entry is named as systemd-boot names it ([`bls::loader_id`]).
-//! psboot-stub tells which of these psboot has, in LoaderFeatures.
+//! systemd's Boot Loader Interface: the EFI variables bootctl and systemctl set for the next boot, and loader.conf,
+//! as systemd-boot takes them; under U-Boot, also the entries there are and the one booted.
 use crate::{Opts, log, scratch};
 use psboot_core::bls::{self, Entry};
 use psboot_core::{disk, efivar};

@@ -1,9 +1,5 @@
-//! The firmware's own, as systemd-boot offers them: its setup, behind the power icon when it can boot into it
-//! (OsIndicationsSupported), as `systemctl reboot --firmware-setup` asks; under U-Boot, whose setup psboot is
-//! (uefi/u-boot.patch says it has one), that asks for psboot's menu, which then waits; and Secure Boot keys enrolled from the
-//! boot partition's loader/keys/<name>/ (loader.conf's secure-boot-enroll, [`bli::enroll`]) while it is in setup
-//! mode: an entry for each, and "auto" by itself where that is safe (a virtual machine), or forced. Not under
-//! U-Boot, which takes authenticated variables only before an OS starts.
+//! The firmware's own, as systemd-boot offers them: its setup behind the power icon (under U-Boot, psboot's menu),
+//! and Secure Boot keys from loader/keys/ enrolled while it is in setup mode (loader.conf's secure-boot-enroll).
 use crate::bli::{self, Mode};
 use crate::{Picked, Place, Plugin, Power, fail, log, reboot, title, ui};
 use psboot_core::efivar;

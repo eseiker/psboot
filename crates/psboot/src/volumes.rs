@@ -1,6 +1,5 @@
-//! Roots in LUKS volumes and on LVM ([`psboot_dm`]): logical volumes are made as the disks are looked at, a
-//! locked volume asks its passphrase when no root is found or from the menu, and the entry's initrd gets the
-//! passphrases.
+//! Roots in LUKS volumes and on LVM ([`psboot_dm`]): a locked volume asks its passphrase, and a trusted entry's
+//! initrd gets it.
 use crate::Plugin;
 #[cfg(feature = "luks")]
 use crate::{Boot, Picked, Place, fail, log, title, ui};

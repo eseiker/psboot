@@ -1,7 +1,5 @@
-//! Wi-Fi for network boot: wpa_supplicant (from the wifi plugin) on each
-//! wireless interface, with the networks a payload handed over in memory or
-//! the connection.json in psboot's own directory holds, or one picked in the menu, which
-//! is not kept. DHCP and the rest are the network's.
+//! Wi-Fi for network boot: wpa_supplicant on each wireless interface, with the networks handed over
+//! ([`crate::connection`]) or one picked in the menu, which is not kept.
 use crate::connection::texts;
 use crate::{Picked, Place, Plugin, Root, has_modules, log, network, scratch, title, ui};
 use psboot_json::Json;

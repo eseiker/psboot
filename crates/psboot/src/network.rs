@@ -1,10 +1,5 @@
-//! Network boot: a wired link up by DHCP, BLS entries from a server.
-//! `psboot.url=` (or a DHCP boot file that is a URL) names a list
-//! of entry files, one a line, relative to it; the files the entries name
-//! are relative to it too, and are fetched when one boots. Without one, PXE:
-//! PXELINUX's configuration beside the DHCP boot file, by TFTP from the boot
-//! server, its Linux entries made BLS entries. http:// and tftp:// are psboot's
-//! own; a plugin takes other URLs (https://).
+//! Network boot: a wired link up by DHCP, then BLS entries listed at psboot.url= (or a DHCP boot file that is a
+//! URL), else PXELINUX's configuration by TFTP, its Linux entries made BLS entries.
 use crate::{Opts, Picked, Place, Plugin, Root, has_modules, load_modules, log, scratch, title, ui};
 use psboot_bootcfg::syslinux;
 use psboot_core::cpio;
