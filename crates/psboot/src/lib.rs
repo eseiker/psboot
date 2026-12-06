@@ -622,6 +622,8 @@ fn boot_entry(o: &Opts, roots: &[Root], args: &[String], c: menu::Chosen) -> ! {
     launch(Boot { spec, id, title, dev, kernel, initrd, options, extra, file: conf.clone(), trusted })
 }
 
+const DTB_MAX: u64 = 8 << 20;
+
 /// The entry's own DeviceTree for the next kernel, as systemd-boot installs one: its `devicetree`, else its UKI's
 /// .dtb. Only arm64 kernels take one, through kexec_load, which lockdown refuses.
 fn devicetree(e: &bls::Entry) {
@@ -629,7 +631,7 @@ fn devicetree(e: &bls::Entry) {
         (Some(p), _) => bls::mounted()
             .resolve(p)
             .ok_or_else(|| io::Error::other(format!("{p} not found")))
-            .and_then(|f| psboot_core::read_file(f, 8 << 20)),
+            .and_then(|f| psboot_core::read_file(f, DTB_MAX)),
         (None, Some(u)) => match psboot_core::uki::dtb(&u, e.profile) {
             Ok(Some(d)) => Ok(d),
             _ => return,

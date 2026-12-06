@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 const NOTE: &str = "help lists psboot's commands; any other line runs by sh. Tab completes a command, a file or \
 a disk; Up and Down bring earlier lines back; Esc goes back to the menu.";
 
-const HELP: &str = "psboot's commands are these, under GRUB's names where it has them. Any other line runs by sh, \
-with no input, for 30 s at most. So do cat and echo, and ls with arguments: they are sh's, which sees the root on \
-/mnt, and take its pipes and redirections.";
+/// How long a line sh runs may take, and how much of what it writes is shown.
+const SH_LIMIT: Duration = Duration::from_secs(30);
+const SH_OUTPUT: usize = 256 << 10;
 
 /// A command's name, its arguments, and what it does.
 const COMMANDS: &[(&str, &str, &str)] = &[
@@ -198,7 +198,13 @@ fn exec(t: &mut Typed, cmd: &str, allowed: &Policy) -> Done {
 fn help(about: &str) -> String {
     let line = |c: &(&str, &str, &str)| format!("{}: {}.", [c.0, c.1].join(" ").trim_end(), c.2);
     if about.is_empty() {
-        return format!("{HELP}\n\n{}\n\n{KEYS}", COMMANDS.iter().map(line).collect::<Vec<_>>().join("\n"));
+        let intro = format!(
+            "psboot's commands are these, under GRUB's names where it has them. Any other line runs by sh, with no \
+             input, for {} s at most. So do cat and echo, and ls with arguments: they are sh's, which sees the root on \
+             /mnt, and take its pipes and redirections.",
+            SH_LIMIT.as_secs()
+        );
+        return format!("{intro}\n\n{}\n\n{KEYS}", COMMANDS.iter().map(line).collect::<Vec<_>>().join("\n"));
     }
     COMMANDS.iter().find(|c| c.0 == about).map_or_else(|| format!("{about} is not psboot's: sh runs it"), line)
 }
@@ -343,7 +349,7 @@ fn complete(t: &Typed, before: &str) -> Vec<String> {
     }
 }
 
-/// What `cmd` writes, and how it ended if not well; stopped after 30 s.
+/// What `cmd` writes, and how it ended if not well; stopped after [`SH_LIMIT`].
 fn command(cmd: &str) -> String {
     let child = Command::new("sh")
         .args(["-c", &format!("exec 2>&1\n{cmd}")])
@@ -365,7 +371,7 @@ fn command(cmd: &str) -> String {
             }
         }
     });
-    let (end, mut out, mut ended, mut how) = (Instant::now() + Duration::from_secs(30), vec![], None, String::new());
+    let (end, mut out, mut ended, mut how) = (Instant::now() + SH_LIMIT, vec![], None, String::new());
     loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(b) => out.extend(b),
@@ -379,7 +385,7 @@ fn command(cmd: &str) -> String {
             } else if Instant::now() > end {
                 unsafe { libc::kill(-(c.id() as i32), libc::SIGKILL) };
                 let _ = c.wait();
-                (ended, how) = (Some(Instant::now()), "(stopped after 30 s)".into());
+                (ended, how) = (Some(Instant::now()), format!("(stopped after {} s)", SH_LIMIT.as_secs()));
             }
         }
         // What it left running may hold the output open.
@@ -387,7 +393,7 @@ fn command(cmd: &str) -> String {
             break;
         }
     }
-    let out = String::from_utf8_lossy(&out[out.len().saturating_sub(256 << 10)..]).into_owned();
+    let out = String::from_utf8_lossy(&out[out.len().saturating_sub(SH_OUTPUT)..]).into_owned();
     [out.trim_end(), &how].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n")
 }
 

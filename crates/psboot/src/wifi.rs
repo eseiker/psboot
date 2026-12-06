@@ -20,6 +20,15 @@ use std::time::{Duration, Instant};
 const SUPPLICANT: &str = "/usr/sbin/wpa_supplicant";
 const CONF: &str = "/run/psboot-wifi.conf";
 const CTRL: &str = "/run/wpa_supplicant";
+/// wpa_supplicant's replies and events.
+const REPLY_MAX: usize = 64 << 10;
+const EVENT_MAX: usize = 4096;
+const ASK_WAIT: Duration = Duration::from_secs(3);
+const CONNECT_WAIT: Duration = Duration::from_secs(20);
+const SCAN_WAIT: Duration = Duration::from_secs(10);
+/// For a wireless interface, after the disks are scanned (its driver may be in a plugin), then its control socket.
+const LINK_WAIT: Duration = Duration::from_secs(3);
+const SOCKET_WAIT: Duration = Duration::from_secs(5);
 
 /// A network: its SSID, and a passphrase or a 64-digit hex key (none: open).
 #[derive(Debug, PartialEq, Clone)]
@@ -109,23 +118,23 @@ impl Ctrl {
 
     /// A command's reply; empty when there is none.
     fn ask(&self, cmd: &str) -> String {
-        self.reply(cmd, 65536, Duration::from_secs(3)).unwrap_or_default()
+        self.reply(cmd, REPLY_MAX, ASK_WAIT).unwrap_or_default()
     }
 
     /// A command's reply for the menu, which asks each second and does not wait for it: `last` stays when
     /// the reply is slow, and is empty when wpa_supplicant is not there.
     fn refresh(&self, cmd: &str, last: &mut String) {
-        match self.reply(cmd, 4096, Duration::from_millis(100)) {
+        match self.reply(cmd, EVENT_MAX, Duration::from_millis(100)) {
             Ok(r) => *last = r,
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
             Err(_) => last.clear(),
         }
     }
 
-    /// The first event with one of `want` in it, within `secs`; after ATTACH.
-    fn wait(&self, want: &[&str], secs: u64) -> Option<String> {
-        let end = Instant::now() + Duration::from_secs(secs);
-        let mut b = vec![0; 4096];
+    /// The first event with one of `want` in it, within `wait`; after ATTACH.
+    fn wait(&self, want: &[&str], wait: Duration) -> Option<String> {
+        let end = Instant::now() + wait;
+        let mut b = vec![0; EVENT_MAX];
         loop {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() || self.0.set_read_timeout(Some(left)).is_err() {
@@ -141,7 +150,7 @@ impl Ctrl {
 
     /// Drops the events and replies so far.
     fn drain(&self) {
-        let mut b = vec![0; 4096];
+        let mut b = vec![0; EVENT_MAX];
         let _ = self.0.set_nonblocking(true);
         while self.0.recv(&mut b).is_ok() {}
         let _ = self.0.set_nonblocking(false);
@@ -277,7 +286,7 @@ impl Wifi {
             }
         }
         // Drivers load as the disks are scanned, and take a moment for their firmware.
-        let end = Instant::now() + Duration::from_secs(3);
+        let end = Instant::now() + LINK_WAIT;
         let mut links = psboot_net::wireless();
         while links.is_empty() && Instant::now() < end {
             sleep(Duration::from_millis(100));
@@ -310,7 +319,7 @@ impl Wifi {
             }
         }
         // It makes its control socket once it has the interface; the icon is there from then.
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + SOCKET_WAIT;
         loop {
             let (last, mut waiting) = (Instant::now() > end, false);
             for r in self.running.lock().unwrap().iter_mut().filter(|r| r.ctrl.is_none()) {
@@ -376,7 +385,8 @@ impl Wifi {
             let _b = ui::busy(title, &format!("Connecting to {n}…"), "");
             ev.drain();
             c.ask(&format!("SELECT_NETWORK {i}"));
-            let e = ev.wait(&["CTRL-EVENT-CONNECTED", "CTRL-EVENT-SSID-TEMP-DISABLED"], 20).unwrap_or_default();
+            let e =
+                ev.wait(&["CTRL-EVENT-CONNECTED", "CTRL-EVENT-SSID-TEMP-DISABLED"], CONNECT_WAIT).unwrap_or_default();
             if e.contains("CTRL-EVENT-CONNECTED") {
                 log!("Wi-Fi: connected to {n}");
                 return true;
@@ -465,7 +475,7 @@ impl Plugin for Wifi {
                 ev.drain();
                 // FAIL-BUSY: it is scanning already.
                 c.ask("SCAN");
-                ev.wait(&["CTRL-EVENT-SCAN-RESULTS"], 10);
+                ev.wait(&["CTRL-EVENT-SCAN-RESULTS"], SCAN_WAIT);
                 seen(&c.ask("SCAN_RESULTS"))
             };
             let found: Vec<Seen> = found.into_iter().take(15).collect();

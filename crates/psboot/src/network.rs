@@ -20,9 +20,12 @@ use std::time::Duration;
 const DIR: &str = "/run/psboot-net";
 /// What an address typed in the menu brought.
 const TYPED: &str = "/run/psboot-net-typed";
-/// How long the roots wait for it when it is asked for, and when it is not but a cable is in.
+/// How long a link and an address, then the roots, are waited for when the network is asked for; and the roots
+/// when it is not but a cable is in.
 const ASKED: Duration = Duration::from_secs(30);
 const CABLE: Duration = Duration::from_secs(3);
+/// A list of entries.
+const LIST_MAX: usize = 1 << 20;
 
 struct State {
     url: Option<String>,
@@ -192,7 +195,7 @@ fn typed(url: &str) -> Result<bool, String> {
     let whole = psboot_core::uki::info(&to).is_ok();
     if !whole {
         let neither = || format!("{url}: neither a unified kernel image nor a list of entries");
-        let list = std::fs::read(&to).ok().filter(|t| t.len() <= 1 << 20).and_then(|t| String::from_utf8(t).ok());
+        let list = std::fs::read(&to).ok().filter(|t| t.len() <= LIST_MAX).and_then(|t| String::from_utf8(t).ok());
         let _ = std::fs::remove_dir_all(new);
         listed(url, &list.ok_or_else(neither)?, new)?;
         if !crate::bls::Root(new).found() {
@@ -207,7 +210,7 @@ fn typed(url: &str) -> Result<bool, String> {
 /// Brings the network up and fetches the entries into DIR: where they came from, and the URL their files are
 /// relative to.
 fn entries(url: Option<String>) -> Result<(String, String), String> {
-    let (i, lease) = net::up(Duration::from_secs(30)).ok_or("no network")?;
+    let (i, lease) = net::up(ASKED).ok_or("no network")?;
     let Some(url) = url.or(lease.bootfile.clone().filter(|b| b.contains("://"))) else { return pxe(&i, &lease) };
     listed(&url, &text(&url)?, Path::new(DIR))?;
     Ok((url.clone(), url))
@@ -266,11 +269,6 @@ fn pxe(i: &str, l: &net::Lease) -> Result<(String, String), String> {
     Ok((url, root))
 }
 
-/// How big a file in memory may be: half of what is free past 64 MiB.
-fn room() -> u64 {
-    psboot_core::meminfo("MemAvailable").map_or(1 << 30, |f| f.saturating_sub(64 << 20) / 2)
-}
-
 /// `url` into the file `to`, in memory: by HTTP, else by a plugin.
 fn file(url: &str, to: &Path) -> Result<u64, String> {
     download(url, to, u64::MAX, &[])
@@ -292,7 +290,7 @@ pub fn fetch(url: &str, to: &Path) -> Result<u64, String> {
 /// `url` into the file `to`, in memory, `max` bytes at most, asked with `headers`: by HTTP or TFTP, else by a
 /// plugin.
 pub fn download(url: &str, to: &Path, max: u64, headers: &[String]) -> Result<u64, String> {
-    let max = max.min(room());
+    let max = max.min(psboot_core::room());
     if url.starts_with("http://") {
         return http::file(url, to, max, headers).map_err(|e| format!("{url}: {e}"));
     }
@@ -309,7 +307,7 @@ pub fn download(url: &str, to: &Path, max: u64, headers: &[String]) -> Result<u6
     Err(format!("{url}: no plugin takes it"))
 }
 
-/// A list of entries: 1 MiB at most.
+/// A list of entries.
 fn text(url: &str) -> Result<String, String> {
     if url.starts_with("http://") {
         return http::text(url).map_err(|e| format!("{url}: {e}"));
@@ -321,7 +319,7 @@ fn text(url: &str) -> Result<String, String> {
     file(url, to)?;
     let t = std::fs::read(to).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(to);
-    if t.len() > 1 << 20 {
+    if t.len() > LIST_MAX {
         return Err(format!("{url}: too big"));
     }
     String::from_utf8(t).map_err(|_| format!("{url}: not text"))

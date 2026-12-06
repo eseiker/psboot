@@ -19,6 +19,10 @@ pub const FOREVER: u64 = u64::MAX;
 /// The pseudo-entry for the one booted last.
 const SAVED: &str = "@saved";
 
+const CONF_MAX: u64 = 64 << 10;
+/// An authenticated variable: a key list, signed.
+const AUTH_MAX: u64 = 1 << 20;
+
 #[derive(Default)]
 struct Asked {
     entry: Option<String>,
@@ -92,7 +96,7 @@ fn keys(at: &Path) -> Vec<Keys> {
                 .filter_map(|v| {
                     Some((
                         v,
-                        psboot_core::read_all(fs::File::open(d.path().join(format!("{v}.auth"))).ok()?, 1 << 20)
+                        psboot_core::read_all(fs::File::open(d.path().join(format!("{v}.auth"))).ok()?, AUTH_MAX)
                             .ok()?,
                     ))
                 })
@@ -162,7 +166,7 @@ pub fn read_conf(dev: &Path) {
             return Conf::default();
         }
         let at = ["loader", "boot/loader"].iter().map(|d| Path::new(AT).join(d)).find(|d| d.is_dir());
-        let text = at.as_ref().and_then(|d| psboot_core::read_text(d.join("loader.conf"), 64 << 10).ok());
+        let text = at.as_ref().and_then(|d| psboot_core::read_text(d.join("loader.conf"), CONF_MAX).ok());
         let mut c = text.as_deref().map(conf).unwrap_or_default();
         c.text = text;
         if c.enroll.mode != Mode::Off {
