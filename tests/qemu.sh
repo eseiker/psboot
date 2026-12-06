@@ -683,8 +683,8 @@ if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ]; then
             mcopy -i "$W/win.img@@1M" "$W/boot.sdi" "$W/boot.wim" ::/
             WIN="$W/win.img" KEYS=end,left,ret STEPS="psboot: Advanced:ret;psboot: File systems:end,ret;psboot: WIN: /:end,ret" \
                 FW=uefi run wim "PSBOOT-QEMU-FINAL console=$CON psboot-test=windows" "psboot.root=LABEL=WIN"
-            grep -aq "psboot: starting .*/boot.wim through Windows' boot manager" "$OUT/wim.log" ||
-                { echo "wim: not by psboot"; grep -a "psboot: \(windows\|starting\|Cannot\)" "$OUT/wim.log"; exit 1; }
+            grep -aq "psboot: booting .*/boot.wim through Windows' boot manager" "$OUT/wim.log" ||
+                { echo "wim: not by psboot"; grep -a "psboot: \(windows\|booting\|Cannot\)" "$OUT/wim.log"; exit 1; }
         fi
     fi
     # The image psboot cannot boot: Advanced, ISO images, the second, Start with the firmware. After a restart
