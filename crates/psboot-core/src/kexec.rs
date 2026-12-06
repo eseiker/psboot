@@ -48,6 +48,16 @@ pub fn load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
     if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
+/// Forgets the kernel loaded.
+pub fn unload() {
+    if let Ok(k) = std::env::var("PSBOOT_KEXEC") {
+        let _ = Command::new(&k).arg("-u").status();
+        return;
+    }
+    // KEXEC_FILE_UNLOAD.
+    unsafe { libc::syscall(SYS_KEXEC_FILE_LOAD, -1, -1, 0, 0, 1 as libc::c_ulong) };
+}
+
 /// Whether the kernel is locked down, as Secure Boot makes it: kexec then
 /// loads only kernels signed by a key it trusts.
 pub fn locked_down() -> bool {
@@ -72,10 +82,20 @@ fn locks(cmdline: &str) -> bool {
     cmdline.split_whitespace().any(|a| matches!(a, "lockdown=integrity" | "lockdown=confidentiality"))
 }
 
-/// Does not return when it works. `loaded` runs once the kernel is loaded, then `before` once the root is unmounted.
-pub fn exec(kernel: &Path, initrd: &Path, cmdline: &str, loaded: &dyn Fn(), before: &dyn Fn()) -> io::Result<()> {
+/// Does not return when it works. `loaded` runs once the kernel is loaded (its error unloads it), then `before`
+/// once the root is unmounted.
+pub fn exec(
+    kernel: &Path,
+    initrd: &Path,
+    cmdline: &str,
+    loaded: &dyn Fn() -> io::Result<()>,
+    before: &dyn Fn(),
+) -> io::Result<()> {
     load(kernel, initrd, cmdline)?;
-    loaded();
+    if let Err(e) = loaded() {
+        unload();
+        return Err(e);
+    }
     umount(crate::MNT_C);
     before();
     if let Ok(k) = std::env::var("PSBOOT_KEXEC") {
