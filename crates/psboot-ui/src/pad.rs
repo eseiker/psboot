@@ -55,7 +55,7 @@ fn number(s: &str) -> Option<u16> {
 
 /// Lines of `id <vendor>:<product>` (hex; `*` for any product, `id *` for any pad) and
 /// `<place> <name> [<code>]`; `#` starts a comment.
-fn parse(text: &str) -> Option<Profile> {
+pub(crate) fn parse(text: &str) -> Option<Profile> {
     let mut p = Profile::default();
     for l in text.lines() {
         let words: Vec<&str> = l.split('#').next().unwrap_or_default().split_whitespace().collect();
@@ -113,13 +113,12 @@ impl Profile {
         }
     }
 
-    /// The name of the first of `places` ("r2|start") that the pad has, the d-pad's as it is.
-    pub(crate) fn name(&self, places: &str) -> &str {
-        let named = |p: &str| {
-            let at = PLACES.iter().find(|b| b.0 == p)?.1;
-            self.buttons.iter().find(|b| b.1 == at).map(|b| b.2.as_str())
-        };
-        if places == "dpad" { "dpad" } else { places.split('|').find_map(named).unwrap_or_default() }
+    /// What the pad calls the button at a place, the d-pad's `dpad`; nothing for one it does not name.
+    pub(crate) fn button(&self, place: u16) -> &str {
+        if BTN_DPAD.contains(&place) {
+            return "dpad";
+        }
+        self.buttons.iter().find(|b| b.1 == place).map_or("", |b| b.2.as_str())
     }
 }
 
@@ -184,7 +183,7 @@ mod tests {
         assert_eq!((x.key(0x133), x.key(0x134), x.key(SOUTH)), (Some(WEST), Some(NORTH), Some(SOUTH)));
         // A button it does not name, the d-pad's, a keyboard's key.
         assert_eq!((x.key(R2), x.key(0x220), x.key(28)), (None, Some(0x220), Some(28)));
-        assert_eq!((x.name("west"), x.name("r2|start"), x.name("r2"), x.name("dpad")), ("X", "Menu", "", "dpad"));
+        assert_eq!((x.button(WEST), x.button(START), x.button(R2), x.button(BTN_DPAD_UP)), ("X", "Menu", "", "dpad"));
         assert_eq!((x.fits(0x045e, 1), x.fits(0x054c, 1)), (Some(1), Some(0)));
         let one = parse("id 054c:0ce6\nsouth cross\n").unwrap();
         assert_eq!((one.fits(0x054c, 0x0ce6), one.fits(0x054c, 0x05c4)), (Some(2), None));
@@ -202,7 +201,7 @@ mod tests {
         // A pad no file fits.
         let any = parse(ANY).unwrap();
         assert_eq!(
-            (any.fits(0x2dc8, 1), any.key(R2), any.name("select"), any.name("r2|start")),
+            (any.fits(0x2dc8, 1), any.key(R2), any.button(SELECT), any.button(R2)),
             (Some(0), Some(R2), "Back", "RT")
         );
     }

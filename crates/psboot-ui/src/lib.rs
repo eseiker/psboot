@@ -9,6 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle, sleep};
 use std::time::Duration;
 
+mod bind;
 mod dialogs;
 mod evdev;
 mod fb;

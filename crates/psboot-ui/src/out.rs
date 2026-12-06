@@ -1,4 +1,6 @@
 //! Where the menu goes: a picture on the framebuffer or through KMS, else text on a terminal.
+use crate::bind::{self, Act, Shown};
+use crate::input::Key;
 use crate::menu::Item;
 use crate::osk::Osk;
 use crate::pointer::Cursor;
@@ -39,11 +41,11 @@ pub(crate) fn size(tty: &File) -> (usize, usize) {
     (w.ws_row as usize, w.ws_col as usize)
 }
 
-/// A key, and the pad's button at `place` when it has one.
-pub(crate) fn or(pad: Option<&pad::Profile>, key: &str, place: &str) -> String {
-    match pad.map(|p| p.name(place)).filter(|n| !n.is_empty()) {
-        Some(n) => format!("{key} or {n}"),
-        None => key.to_string(),
+/// A key, and the pad's button of `on` when it has one.
+pub(crate) fn or(pad: Option<&pad::Profile>, key: &str, on: &[u16]) -> String {
+    match bind::name(pad, on) {
+        "" => key.to_string(),
+        n => format!("{key} or {n}"),
     }
 }
 
@@ -71,13 +73,13 @@ fn draw(
         s += &format!("  {mark}{line}\x1b[0m\x1b[K\n");
     }
     s += "\x1b[K\n";
-    let or = |key: &str, place: &str| or(pad, key, place);
-    let edit = items.get(sel).is_some_and(|i| i.edit).then(|| format!("   {}: edit", or("e", "north")));
-    let (enter, edit) = (or("Enter", "south"), edit.unwrap_or_default());
+    let or = |key: &str, act| or(pad, key, bind::MENU.on(act));
+    let edit = items.get(sel).is_some_and(|i| i.edit).then(|| format!("   {}: edit", or("e", Key::Edit)));
+    let (enter, edit) = (or("Enter", Key::Boot), edit.unwrap_or_default());
     let keys = if back {
-        format!("Arrows: choose   {enter}: pick{edit}   {}: back", or("Esc", "east"))
+        format!("Arrows: choose   {enter}: pick{edit}   {}: back", or("Esc", Key::Back))
     } else {
-        format!("Arrows: choose   {enter}: boot{edit}   {}: commands", or("c", "west"))
+        format!("Arrows: choose   {enter}: boot{edit}   {}: commands", or("c", Key::Shell))
     };
     s += &fit(&format!("  {keys}"), cols);
     s += "\x1b[K\n\x1b[K\n";
@@ -282,7 +284,7 @@ impl Out {
         note: &str,
         osk: Option<&Osk>,
         cur: &Cursor,
-        keys: &[look::Hint],
+        keys: &[Shown],
     ) {
         match &mut self.pic {
             Some(p) => {
@@ -315,7 +317,8 @@ impl Out {
         match &mut self.pic {
             Some(p) => {
                 let (c, f, cache, t) = (&mut p.c, &mut p.f, &mut p.cache, &p.theme);
-                p.keys = look::entry(c, f, cache, t, title, head, lines, at, note, osk, &look::entry_keys(shell));
+                let keys = bind::ENTRY.screen.hints(if shell { bind::SHELL } else { 0 });
+                p.keys = look::entry(c, f, cache, t, title, head, lines, at, note, osk, &keys);
                 self.fresh(cur);
             }
             None => {
@@ -327,7 +330,8 @@ impl Out {
                     let l = if i == at.0 { caret(l, at.1, w) } else { line::window(&safe(l), 0, w).0 };
                     s += &format!("  {l}\x1b[K\n");
                 }
-                let (boot, back) = (or(self.pad.as_ref(), "Ctrl-x", "r2|start"), or(self.pad.as_ref(), "Esc", "east"));
+                let or = |key, act| or(self.pad.as_ref(), key, bind::ENTRY.screen.on(act));
+                let (boot, back) = (or("Ctrl-x", Act::Done), or("Esc", Act::Line(line::Key::Esc)));
                 let commands = if shell { "   Ctrl-c: commands" } else { "" };
                 let keys = format!("Up, Down: line   {boot}: boot{commands}   {back}: discard");
                 let fit = |s: &str| safe(s).chars().take(w).collect::<String>();
@@ -366,7 +370,8 @@ impl Out {
         match &mut self.pic {
             Some(p) => {
                 let (c, f, cache, t) = (&mut p.c, &mut p.f, &mut p.cache, &p.theme);
-                let (per, keys) = look::console(c, f, cache, t, title, rows, back, typed, osk, look::CONSOLE);
+                let (per, keys) =
+                    look::console(c, f, cache, t, title, rows, back, typed, osk, &bind::CONSOLE.screen.hints(0));
                 p.keys = keys;
                 self.fresh(cur);
                 per
@@ -394,7 +399,8 @@ impl Out {
     pub(crate) fn page(&mut self, title: &str, head: &str, text: &str, first: usize) -> (usize, usize) {
         match &mut self.pic {
             Some(p) => {
-                let r = look::page(&mut p.c, &mut p.f, &mut p.cache, &p.theme, title, head, text, first, look::READING);
+                let keys = bind::READ.hints(0);
+                let r = look::page(&mut p.c, &mut p.f, &mut p.cache, &p.theme, title, head, text, first, &keys);
                 self.fresh(&Cursor::new(0, 0));
                 r
             }
