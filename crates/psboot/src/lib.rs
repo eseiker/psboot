@@ -645,7 +645,7 @@ fn boot_entry(o: &Opts, roots: &[Root], args: &[String], c: menu::Chosen) -> ! {
             }
             .unwrap_or_else(|e| fail(e));
             let mut stub = Stub::entry(bls::mounted().uki_file(e).map(|u| (u, e.profile)));
-            stub.tree = devicetree(e);
+            stub.tree = devicetree(e).unwrap_or_else(|e| fail(e));
             let (initrd, own) = stub.files(initrd, own);
             let (options, extra) = arguments(o, args, &dev, own);
             (kernel, initrd, options, extra, stub)
@@ -662,30 +662,30 @@ fn boot_entry(o: &Opts, roots: &[Root], args: &[String], c: menu::Chosen) -> ! {
 
 const DTB_MAX: u64 = 8 << 20;
 
-/// The entry's own DeviceTree for the next kernel, as systemd-boot installs one: its `devicetree`, else its UKI's
-/// .dtb. Only arm64 kernels take one, through kexec_load, which lockdown refuses.
-fn devicetree(e: &bls::Entry) -> Option<Vec<u8>> {
+/// The entry's own DeviceTree for the next kernel, as systemd-boot installs one: its `devicetree`, which must
+/// be there, else its UKI's .dtb. Only arm64 kernels take one, through kexec_load, which lockdown refuses.
+fn devicetree(e: &bls::Entry) -> Result<Option<Vec<u8>>, String> {
+    let taken = cfg!(target_arch = "aarch64") && !policy().locked;
     let tree = match (&e.devicetree, bls::mounted().uki_file(e)) {
-        (Some(p), _) => bls::mounted()
-            .resolve(p)
-            .ok_or_else(|| io::Error::other(format!("{p} not found")))
-            .and_then(|f| psboot_core::read_file(f, DTB_MAX)),
-        (None, Some(u)) => match psboot_core::uki::dtb(&u, e.profile) {
-            Ok(Some(d)) => Ok(d),
-            _ => return None,
-        },
-        _ => return None,
-    };
-    if !cfg!(target_arch = "aarch64") || policy().locked {
-        if e.devicetree.is_some() {
+        (Some(_), _) if !taken => {
             log!("the entry's devicetree is left out: only arm64 kernels take one, and not when locked down");
+            None
         }
-        return None;
-    }
-    if !e.overlays.is_empty() {
+        (Some(p), _) => {
+            let file = bls::mounted().resolve(p).ok_or_else(|| io::Error::other("not found"));
+            let tree = file.and_then(|f| psboot_core::read_file(f, DTB_MAX));
+            Some(tree.map_err(|err| format!("devicetree {p}: {err}"))?)
+        }
+        (None, Some(u)) if taken => psboot_core::uki::dtb(&u, e.profile).unwrap_or_else(|err| {
+            log!("{}: its DeviceTree: {err}; booting with the firmware's", u.display());
+            None
+        }),
+        _ => None,
+    };
+    if tree.is_some() && !e.overlays.is_empty() {
         log!("the entry's devicetree-overlay is left out: psboot does not apply overlays");
     }
-    tree.inspect_err(|err| log!("the entry's DeviceTree: {err}; booting with the firmware's")).ok()
+    Ok(tree)
 }
 
 /// An entry's `uki-url` fetched to a file, which it then boots.
