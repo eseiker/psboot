@@ -83,10 +83,15 @@ const EV_IPL: u32 = 0xd;
 /// Extends PCR `pcr` with `data` in every active bank and logs it as an EV_IPL event described by `what`, as
 /// systemd's tpm_log_ipl_event; whether it did.
 pub unsafe fn measure(bs: &BootServices, pcr: u32, data: &[u8], what: &[u8]) -> bool {
+    unsafe { log(bs, pcr, EV_IPL, data, what) }
+}
+
+/// Extends PCR `pcr` with `data` and logs it as a `kind` event whose data is `what` (up to 64 bytes).
+pub unsafe fn log(bs: &BootServices, pcr: u32, kind: u32, data: &[u8], what: &[u8]) -> bool {
     unsafe {
         let Some((t, _)) = find(bs) else { return false };
         let n = what.len().min(64);
-        let header = EventHeader { size: size_of::<EventHeader>() as u32, version: 1, pcr, kind: EV_IPL };
+        let header = EventHeader { size: size_of::<EventHeader>() as u32, version: 1, pcr, kind };
         let size = (size_of::<Event>() - 64 + n) as u32;
         let mut e = Event { size, header, what: [0; 64] };
         e.what[..n].copy_from_slice(&what[..n]);

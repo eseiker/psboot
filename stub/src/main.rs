@@ -120,6 +120,7 @@ unsafe fn start_kernel(
     let bs = unsafe { &*(*st).boot_services };
     #[cfg(target_arch = "x86_64")]
     if let Some(entry) = handover {
+        unsafe { measure::linux(bs, kli, initrd::get()) };
         return unsafe { handover::boot(bs, kernel, st, kli, linux, entry, initrd::get()) };
     }
     #[cfg(not(target_arch = "x86_64"))]

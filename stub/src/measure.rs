@@ -1,10 +1,12 @@
 //! What systemd-stub measures of a UKI it starts: the profile's number unless 0 (PCR 12), the profile's sections,
 //! each its name with a NUL and then its data (PCR 11), the arguments it was given and then the addons' (PCR 12),
-//! as UCS-2 with a NUL.
+//! as UCS-2 with a NUL. On x86, from the handover, what the kernel's EFI stub measures from its PE entry (PCR 9).
 use crate::efi::{self, pages};
 use crate::pe::Pe;
 use crate::tpm::{self, PCR_KERNEL_IMAGE, PCR_KERNEL_PARAMETERS};
 use crate::{Args, dt};
+#[cfg(target_arch = "x86_64")]
+use uefi_raw::protocol::loaded_image::LoadedImageProtocol;
 use uefi_raw::table::boot::BootServices;
 
 /// systemd-stub's unified sections but .pcrsig, in its order; psboot-core's uki.rs has them too, for what psboot
@@ -76,4 +78,24 @@ pub unsafe fn measure(
         unsafe { efi::free_pages(bs, p, (len + 1) * 2) };
     }
     (image == Some(true), params == Some(true))
+}
+
+/// What Linux's EFI stub measures when started from its PE entry and not from the handover, into PCR 9: the load
+/// options, then the initrd, each an EV_EVENT_TAG event of its id and text (drivers/firmware/efi/libstub).
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn linux(bs: &BootServices, kli: &LoadedImageProtocol, initrd: &[u8]) {
+    const EV_EVENT_TAG: u32 = 6;
+    let options = match kli.load_options.is_null() {
+        true => &[][..],
+        false => unsafe { core::slice::from_raw_parts(kli.load_options.cast::<u8>(), kli.load_options_size as usize) },
+    };
+    let events: [(u32, &[u8], &[u8]); 2] =
+        [(0x8f3b_22ed, b"LOADED_IMAGE::LoadOptions\0", options), (0x8f3b_22ec, b"Linux initrd\0", initrd)];
+    for (id, text, data) in events.into_iter().filter(|e| !e.2.is_empty()) {
+        let mut e = [0u8; 64];
+        e[..4].copy_from_slice(&id.to_le_bytes());
+        e[4..8].copy_from_slice(&(text.len() as u32).to_le_bytes());
+        e[8..8 + text.len()].copy_from_slice(text);
+        unsafe { tpm::log(bs, 9, EV_EVENT_TAG, data, &e[..8 + text.len()]) };
+    }
 }
