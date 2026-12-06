@@ -254,13 +254,21 @@ fn num(v: &Json) -> Option<u64> {
     }
 }
 
+/// A number at `v`, within `r`.
+fn number(v: Option<&Json>, what: &str, r: RangeInclusive<u64>) -> io::Result<u64> {
+    within(v.and_then(num).ok_or_else(|| bad(what))?, r, what)
+}
+
+/// One that may not be there; one that is there and no number is an error, with nothing put in its place.
+fn given(v: Option<&Json>, what: &str) -> io::Result<Option<u64>> {
+    v.map(|v| num(v).ok_or_else(|| bad(what))).transpose()
+}
+
+fn b64(v: Option<&str>) -> io::Result<Vec<u8>> {
+    Base64::decode_vec(v.unwrap_or_default()).map_err(|_| bad("base64"))
+}
+
 fn unlock2(j: &Json, f: &File, pass: &[u8], sectors: u64, dev: &Path) -> io::Result<Option<dm::Target>> {
-    let n = |v: Option<&Json>, what: &str, r: RangeInclusive<u64>| {
-        within(v.and_then(num).ok_or_else(|| bad(what))?, r, what)
-    };
-    // One that may not be there; one that is there and no number is an error, with nothing put in its place.
-    let given = |v: Option<&Json>, what: &str| v.map(|v| num(v).ok_or_else(|| bad(what))).transpose();
-    let b64 = |v: Option<&str>| Base64::decode_vec(v.unwrap_or_default()).map_err(|_| bad("base64"));
     let slots = j.obj("keyslots").ok_or_else(|| bad("keyslots"))?;
     // LUKS2 has 32 at most.
     for (id, s) in slots.iter().take(32) {
@@ -274,69 +282,88 @@ fn unlock2(j: &Json, f: &File, pass: &[u8], sectors: u64, dev: &Path) -> io::Res
         else {
             continue;
         };
-        let part = |k: &str| s.get(k).unwrap_or(&Json::Null);
-        let (area, kdf, af) = (part("area"), part("kdf"), part("af"));
-        let mut k = vec![0u8; n(area.get("key_size"), "area key_size", KEY)? as usize];
-        let salt = b64(kdf.str("salt"))?;
-        match kdf.str("type").unwrap_or_default() {
-            "pbkdf2" => {
-                let rounds = n(kdf.get("iterations"), "iterations", 1..=ROUNDS)? as u32;
-                Hash::named(kdf.str("hash").unwrap_or_default())?.pbkdf2(pass, &salt, rounds, &mut k)
-            }
-            t @ ("argon2i" | "argon2id") => {
-                let algo = if t == "argon2i" { argon2::Algorithm::Argon2i } else { argon2::Algorithm::Argon2id };
-                // A header asking for more than there is free would have the kernel kill psboot.
-                let free = psboot_core::meminfo("MemAvailable").unwrap_or_else(psboot_core::room);
-                let most = MEMORY.min(free >> 10);
-                let memory = n(kdf.get("memory"), "memory", 8..=most)?;
-                let time = n(kdf.get("time"), "time", 1..=WORK / memory)?;
-                let cpus = n(kdf.get("cpus"), "cpus", 1..=64)?;
-                let params = argon2::Params::new(memory as u32, time as u32, cpus as u32, Some(k.len()))
-                    .map_err(|e| bad(&e.to_string()))?;
-                argon2::Argon2::new(algo, argon2::Version::V0x13, params)
-                    .hash_password_into(pass, &salt, &mut k)
-                    .map_err(|e| bad(&e.to_string()))?;
-            }
-            t => return Err(bad(&format!("KDF {t} is not supported"))),
+        let mk = keyslot(s, f, pass)?;
+        if is_key(digest, &mk)? {
+            return segment(j, digest, &mk, sectors, dev).map(Some);
         }
-        let len = n(s.get("key_size"), "key_size", KEY)? as usize;
-        let stripes = af.get("stripes").and_then(num).ok_or_else(|| bad("stripes"))?;
-        let at = area.get("offset").and_then(num).ok_or_else(|| bad("area offset"))?;
-        let cipher = area.str("encryption").unwrap_or_default();
-        let mk = material(f, at, &k, cipher, len, stripes, Hash::named(af.str("hash").unwrap_or_default())?)?;
-        // An empty digest would match whatever the key.
-        let want = b64(digest.str("digest"))?;
-        within(want.len() as u64, 20..=64, "digest")?;
-        let mut d = vec![0u8; want.len()];
-        let rounds = n(digest.get("iterations"), "digest iterations", 1..=ROUNDS)? as u32;
-        Hash::named(digest.str("hash").unwrap_or_default())?.pbkdf2(&mk, &b64(digest.str("salt"))?, rounds, &mut d);
-        if d != want {
-            continue;
-        }
-        let seg = digest
-            .list("segments")
-            .first()
-            .and_then(Json::as_str)
-            .and_then(|id| j.get("segments")?.get(id))
-            .ok_or_else(|| bad("segment"))?;
-        let off = seg.get("offset").and_then(num).ok_or_else(|| bad("segment offset"))? / 512;
-        let sector = given(seg.get("sector_size"), "segment sector_size")?.unwrap_or(512);
-        let cipher = seg.str("encryption").filter(|c| word(c) && [512, 1024, 2048, 4096].contains(&sector));
-        let cipher = cipher.ok_or_else(|| bad("segment encryption or sector_size"))?;
-        let len = match seg.str("size") {
-            Some("dynamic") => {
-                sectors.checked_sub(off).ok_or_else(|| bad("segment offset"))? / (sector / 512) * (sector / 512)
-            }
-            _ => seg.get("size").and_then(num).ok_or_else(|| bad("segment size"))? / 512,
-        };
-        let tweak = given(seg.get("iv_tweak"), "segment iv_tweak")?.unwrap_or(0);
-        let mut params = format!("{cipher} {} {tweak} {} {off}", hex(&mk), dev.display());
-        if sector != 512 {
-            params += &format!(" 1 sector_size:{sector}");
-        }
-        return Ok(Some(dm::Target { start: 0, len, kind: "crypt", params }));
     }
     Ok(None)
+}
+
+/// What the keyslot `s` holds, decrypted with `pass`: the volume key if that is its passphrase.
+fn keyslot(s: &Json, f: &File, pass: &[u8]) -> io::Result<Vec<u8>> {
+    let part = |k: &str| s.get(k).unwrap_or(&Json::Null);
+    let (area, af) = (part("area"), part("af"));
+    let k = kdf(part("kdf"), pass, number(area.get("key_size"), "area key_size", KEY)? as usize)?;
+    let len = number(s.get("key_size"), "key_size", KEY)? as usize;
+    let stripes = af.get("stripes").and_then(num).ok_or_else(|| bad("stripes"))?;
+    let at = area.get("offset").and_then(num).ok_or_else(|| bad("area offset"))?;
+    let cipher = area.str("encryption").unwrap_or_default();
+    material(f, at, &k, cipher, len, stripes, Hash::named(af.str("hash").unwrap_or_default())?)
+}
+
+/// The `len`-byte key `kdf` makes of `pass`.
+fn kdf(kdf: &Json, pass: &[u8], len: usize) -> io::Result<Vec<u8>> {
+    let mut k = vec![0u8; len];
+    let salt = b64(kdf.str("salt"))?;
+    match kdf.str("type").unwrap_or_default() {
+        "pbkdf2" => {
+            let rounds = number(kdf.get("iterations"), "iterations", 1..=ROUNDS)? as u32;
+            Hash::named(kdf.str("hash").unwrap_or_default())?.pbkdf2(pass, &salt, rounds, &mut k)
+        }
+        t @ ("argon2i" | "argon2id") => {
+            let algo = if t == "argon2i" { argon2::Algorithm::Argon2i } else { argon2::Algorithm::Argon2id };
+            // A header asking for more than there is free would have the kernel kill psboot.
+            let free = psboot_core::meminfo("MemAvailable").unwrap_or_else(psboot_core::room);
+            let memory = number(kdf.get("memory"), "memory", 8..=MEMORY.min(free >> 10))?;
+            let time = number(kdf.get("time"), "time", 1..=WORK / memory)?;
+            let cpus = number(kdf.get("cpus"), "cpus", 1..=64)?;
+            let params = argon2::Params::new(memory as u32, time as u32, cpus as u32, Some(len))
+                .map_err(|e| bad(&e.to_string()))?;
+            argon2::Argon2::new(algo, argon2::Version::V0x13, params)
+                .hash_password_into(pass, &salt, &mut k)
+                .map_err(|e| bad(&e.to_string()))?;
+        }
+        t => return Err(bad(&format!("KDF {t} is not supported"))),
+    }
+    Ok(k)
+}
+
+/// Whether `mk` is the volume key `digest` is of.
+fn is_key(digest: &Json, mk: &[u8]) -> io::Result<bool> {
+    // An empty digest would match whatever the key.
+    let want = b64(digest.str("digest"))?;
+    within(want.len() as u64, 20..=64, "digest")?;
+    let mut d = vec![0u8; want.len()];
+    let rounds = number(digest.get("iterations"), "digest iterations", 1..=ROUNDS)? as u32;
+    Hash::named(digest.str("hash").unwrap_or_default())?.pbkdf2(mk, &b64(digest.str("salt"))?, rounds, &mut d);
+    Ok(d == want)
+}
+
+/// The dm-crypt target of the segment `digest` names, `mk` its key, on `dev` of `sectors`.
+fn segment(j: &Json, digest: &Json, mk: &[u8], sectors: u64, dev: &Path) -> io::Result<dm::Target> {
+    let seg = digest
+        .list("segments")
+        .first()
+        .and_then(Json::as_str)
+        .and_then(|id| j.get("segments")?.get(id))
+        .ok_or_else(|| bad("segment"))?;
+    let off = seg.get("offset").and_then(num).ok_or_else(|| bad("segment offset"))? / 512;
+    let sector = given(seg.get("sector_size"), "segment sector_size")?.unwrap_or(512);
+    let cipher = seg.str("encryption").filter(|c| word(c) && [512, 1024, 2048, 4096].contains(&sector));
+    let cipher = cipher.ok_or_else(|| bad("segment encryption or sector_size"))?;
+    let len = match seg.str("size") {
+        Some("dynamic") => {
+            sectors.checked_sub(off).ok_or_else(|| bad("segment offset"))? / (sector / 512) * (sector / 512)
+        }
+        _ => seg.get("size").and_then(num).ok_or_else(|| bad("segment size"))? / 512,
+    };
+    let tweak = given(seg.get("iv_tweak"), "segment iv_tweak")?.unwrap_or(0);
+    let mut params = format!("{cipher} {} {tweak} {} {off}", hex(mk), dev.display());
+    if sector != 512 {
+        params += &format!(" 1 sector_size:{sector}");
+    }
+    Ok(dm::Target { start: 0, len, kind: "crypt", params })
 }
 
 /// Every LUKS volume not open yet.

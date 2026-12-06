@@ -22,8 +22,14 @@ pub fn dir(root: &Path) -> String {
     if part { DIR.into() } else { format!("boot/{DIR}") }
 }
 
-/// The file system's device, the file on it, and the words.
-static CONFIG: Mutex<Option<(PathBuf, PathBuf, Vec<String>)>> = Mutex::new(None);
+struct Config {
+    /// The file system's device, and the file on it.
+    dev: PathBuf,
+    file: PathBuf,
+    words: Vec<String>,
+}
+
+static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 /// Words for this boot only, from the root's [`DIR`]/once; after the file's, so they win.
 static ONCE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -52,12 +58,12 @@ pub fn found(dev: &Path, root: &Path, dirs: &[PathBuf]) {
     let there = |f: &PathBuf| fs::symlink_metadata(root.join(f)).is_ok_and(|m| m.is_file());
     if let (None, Some(file)) = (&*c, files().find(there).or_else(|| files().next())) {
         let text = crate::read_text(root.join(&file), FILE_MAX).unwrap_or_default();
-        *c = Some((dev.into(), file, text.split_whitespace().map(String::from).collect()));
+        *c = Some(Config { dev: dev.into(), file, words: text.split_whitespace().map(String::from).collect() });
     }
 }
 
 pub fn words() -> Vec<String> {
-    CONFIG.lock().unwrap().as_ref().map(|c| c.2.clone()).unwrap_or_default()
+    CONFIG.lock().unwrap().as_ref().map(|c| c.words.clone()).unwrap_or_default()
 }
 
 /// In place of a word with the same key, else at the end.
@@ -70,8 +76,7 @@ fn put(ws: &mut Vec<String>, w: &str) {
 
 pub fn set(w: &str) -> Result<(), String> {
     let mut c = CONFIG.lock().unwrap();
-    let (_, _, ws) = c.as_mut().ok_or(NONE)?;
-    put(ws, w);
+    put(&mut c.as_mut().ok_or(NONE)?.words, w);
     Ok(())
 }
 
@@ -86,7 +91,7 @@ pub fn once_words() -> Vec<String> {
 
 pub fn unset(k: &str) -> bool {
     let mut c = CONFIG.lock().unwrap();
-    let Some((_, _, ws)) = c.as_mut() else { return false };
+    let Some(Config { words: ws, .. }) = c.as_mut() else { return false };
     let n = ws.len();
     ws.retain(|x| key(x) != k);
     ws.len() != n
@@ -95,10 +100,10 @@ pub fn unset(k: &str) -> bool {
 /// Writes the file; returns it and its device.
 pub fn save() -> io::Result<(PathBuf, PathBuf)> {
     let c = CONFIG.lock().unwrap();
-    let (dev, file, ws) = c.as_ref().ok_or_else(|| io::Error::other(NONE))?;
+    let Config { dev, file, words } = c.as_ref().ok_or_else(|| io::Error::other(NONE))?;
     fs::create_dir_all(text(AT))?;
     mount_at(dev, text(AT), 0)?;
-    let r = replace(&Path::new(text(AT)).join(file), (ws.join(" ") + "\n").as_bytes());
+    let r = replace(&Path::new(text(AT)).join(file), (words.join(" ") + "\n").as_bytes());
     umount(AT);
     r.map(|()| (file.clone(), dev.clone()))
 }
@@ -173,7 +178,7 @@ mod tests {
         found(Path::new("/dev/esp"), &d, &["EFI/psboot".into(), "psboot".into()]);
         found(Path::new("/dev/other"), &d, &["".into()]);
         fs::remove_dir_all(&d).unwrap();
-        assert_eq!(CONFIG.lock().unwrap().as_ref().unwrap().1, Path::new("psboot/config"));
+        assert_eq!(CONFIG.lock().unwrap().as_ref().unwrap().file, Path::new("psboot/config"));
         set("psboot.menu=5").unwrap();
         set("amdgpu.dc=1").unwrap();
         assert!(unset("quiet") && !unset("quiet"));
