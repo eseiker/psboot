@@ -283,7 +283,9 @@ fn unlock2(j: &Json, f: &File, pass: &[u8], sectors: u64, dev: &Path) -> io::Res
             }
             t @ ("argon2i" | "argon2id") => {
                 let algo = if t == "argon2i" { argon2::Algorithm::Argon2i } else { argon2::Algorithm::Argon2id };
-                let most = MEMORY.min(psboot_core::meminfo("MemTotal").map_or(MEMORY, |m| m >> 10));
+                // A header asking for more than there is free would have the kernel kill psboot.
+                let free = psboot_core::meminfo("MemAvailable").unwrap_or_else(psboot_core::room);
+                let most = MEMORY.min(free >> 10);
                 let memory = n(kdf.get("memory"), "memory", 8..=most)?;
                 let time = n(kdf.get("time"), "time", 1..=WORK / memory)?;
                 let cpus = n(kdf.get("cpus"), "cpus", 1..=64)?;
