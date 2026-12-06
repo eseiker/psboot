@@ -82,9 +82,8 @@ pub(crate) fn policy() -> Policy {
 /// The boot menu's countdown when nothing says.
 const MENU_SECS: u64 = 8;
 
-/// What the kernel command line asks of the boot loader: psboot.root=, .entry=, .menu=, .wait=, .shell;
-/// a plugin reads its own with [`psboot_core::option`], and psboot.dir= is [`psboot_core::home`]'s. `pass` is
-/// for the entry's kernel.
+/// What the command line asks of the boot loader ([`OWN`] names every option); a plugin reads its own with
+/// [`psboot_core::option`]. `pass` is for the entry's kernel.
 #[derive(Default)]
 pub struct Opts {
     pub root: Option<String>,
@@ -338,11 +337,24 @@ pub trait Plugin: Sync {
 
 static SETUP: OnceLock<(&'static str, Vec<&'static dyn Plugin>)> = OnceLock::new();
 
-/// Every `psboot.<key>` option: psboot's own and the menu's, then the plugins'.
+/// psboot's own `psboot.<key>` options and the menu's.
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
+pub(crate) const OWN: [&str; 10] =
+    ["root", "entry", "menu", "wait", "shell", "count", "theme", "ui", "rotate", "keymap"];
+
+/// The ones psboot/config comes too late for: only the kernel's command line sets them.
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
+pub(crate) const KERNEL_ONLY: [&str; 2] = ["dir", "quiet"];
+
+/// Every `psboot.<key>` option psboot/config takes: [`OWN`], then `plugins`'.
+#[cfg_attr(not(feature = "commands"), allow(dead_code))]
+pub(crate) fn options_of(plugins: &[&'static dyn Plugin]) -> Vec<&'static str> {
+    OWN.into_iter().chain(plugins.iter().flat_map(|p| p.options().iter().copied())).collect()
+}
+
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
 pub(crate) fn options() -> Vec<&'static str> {
-    let own = ["root", "entry", "menu", "wait", "shell", "theme", "ui", "rotate", "keymap"];
-    own.into_iter().chain(plugins().iter().flat_map(|p| p.options().iter().copied())).collect()
+    options_of(plugins())
 }
 
 /// Over the menu.

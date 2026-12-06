@@ -301,6 +301,9 @@ fn set(words: &str, extra_args: bool) -> String {
         if !extra_args && !w.starts_with("psboot.") {
             return format!("{w}: Secure Boot: no kernel arguments");
         }
+        if config::key(&w).strip_prefix("psboot.").is_some_and(|k| crate::KERNEL_ONLY.contains(&k)) {
+            return format!("{}: only on the kernel command line", config::key(&w));
+        }
         if let Err(e) = config::set(&w) {
             return e;
         }
@@ -453,5 +456,26 @@ mod tests {
         assert_eq!(complete(&t, "cat /proc/cmdl"), ["/proc/cmdline"]);
         assert_eq!(complete(&t, "linux /proc/cmdl"), ["/proc/cmdline"]);
         assert_eq!(complete(&t, "linux /proc/cmdline /pro"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn its_own_options_get_their_prefix() {
+        assert_eq!(word_of("count=always"), "psboot.count=always");
+        assert_eq!(word_of("shell"), "psboot.shell");
+        assert_eq!(word_of("quiet"), "quiet");
+        assert_eq!(set("psboot.quiet=1", true), "psboot.quiet: only on the kernel command line");
+        assert_eq!(set("psboot.dir=LABEL=x", true), "psboot.dir: only on the kernel command line");
+    }
+
+    /// The README's table has every option and no other; psboot.uefi.entry= is uboot-shim's.
+    #[cfg(all(feature = "net", feature = "handoff", feature = "uefi"))]
+    #[test]
+    fn the_readme_lists_the_options() {
+        let row = |l: &'static str| l.strip_prefix("| `psboot.")?.split(['=', '`']).next();
+        let mut listed: Vec<&str> = include_str!("../../../README.md").lines().filter_map(row).collect();
+        let mut all = [crate::options_of(&crate::builtin()), crate::KERNEL_ONLY.to_vec(), vec!["uefi.entry"]].concat();
+        listed.sort();
+        all.sort();
+        assert_eq!(listed, all);
     }
 }
