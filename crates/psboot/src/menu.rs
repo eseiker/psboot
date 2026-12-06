@@ -1,6 +1,8 @@
-//! The boot menu: the roots' entries, the plugins' items, Advanced and Network, and an entry's editor.
+//! The boot menu: the roots' entries, the plugins' items, Advanced and the plugins' own menus, and an entry's
+//! editor.
 use crate::{
-    Files, Opts, Picked, Place, Plugin, Root, bli, bls, disk, each, log, plugins, policy, scratch, title, typed, ui,
+    Files, Opts, Picked, Place, Plugin, Root, Submenu, bli, bls, disk, each, log, plugins, policy, scratch, title,
+    typed, ui,
 };
 use psboot_core::MNT;
 use std::cell::RefCell;
@@ -36,8 +38,8 @@ struct Resume {
     picked: Option<usize>,
     /// The seconds left of the countdown; none: no countdown.
     secs: Option<u64>,
-    /// The Network menu was up.
-    network: bool,
+    /// The plugin's own menu of this id was up.
+    menu: Option<&'static str>,
 }
 
 /// The entry to boot, picked in the menu and found again on its root, now on /mnt.
@@ -78,15 +80,21 @@ fn submenu(place: Place) -> Pick {
     }
 }
 
-/// Advanced: what the plugins put there, then Network when there is one: the menu does not change as it comes.
+/// The plugins' own menus now ([`Plugin::submenu`]), each with its plugin.
+fn submenus() -> Vec<(&'static dyn Plugin, Submenu)> {
+    plugins().iter().filter_map(|p| p.submenu().map(|m| (*p, m))).collect()
+}
+
+/// Advanced: what the plugins put there, then the items of their own menus: the menu does not change as they
+/// come.
 fn advanced(roots: &[Root]) -> Pick {
-    let (found, net) = (items(Place::Advanced), plugins().iter().find_map(|p| p.network()));
+    let (found, own) = (items(Place::Advanced), submenus());
     let mut shown: Vec<ui::Item> = found.iter().map(|f| f.item.clone()).collect();
-    shown.extend(net.clone());
+    shown.extend(own.iter().map(|(_, m)| m.item.clone()));
     match ui::choose(ui::Menu { title: title(), entries: &shown, back: true, ..Default::default() }) {
-        ui::Choice::Boot(i) => match (found.get(i), &net) {
+        ui::Choice::Boot(i) => match (found.get(i), own.get(i.saturating_sub(found.len()))) {
             (Some(f), _) => Pick::Item(f.plugin, Place::Advanced, f.n),
-            (None, Some(n)) => network(roots, n, None),
+            (None, Some((p, m))) => opened(*p, m, roots, None),
             (None, None) => Pick::Again,
         },
         ui::Choice::Shell => shell(),
@@ -165,16 +173,17 @@ fn came(late: &RefCell<Vec<Root>>) -> bool {
     !late.borrow().is_empty()
 }
 
-/// The Network menu: the entries of the roots behind it, then the plugins' items.
-fn network(roots: &[Root], item: &ui::Item, secs: Option<u64>) -> Pick {
-    let (mut shown, at) = listed(roots.iter().filter(|r| behind(r)));
-    let more = items(Place::Network);
+/// Plugin `p`'s own menu `m`: the entries of the roots behind it, then the plugins' items for it.
+fn opened(p: &dyn Plugin, m: &Submenu, roots: &[Root], secs: Option<u64>) -> Pick {
+    let (mut shown, at) = listed(roots.iter().filter(|r| p.behind(r)));
+    let place = Place::Menu(m.id);
+    let more = items(place);
     shown.extend(more.iter().map(|m| m.item.clone()));
-    log!("{}: {} entries", item.title, at.len());
+    log!("{}: {} entries", m.item.title, at.len());
     let late = RefCell::new(vec![]);
     let news = || came(&late);
     match ui::choose(ui::Menu {
-        title: &item.title,
+        title: &m.item.title,
         entries: &shown,
         secs: secs.filter(|_| !at.is_empty()),
         notes: &notes,
@@ -182,11 +191,13 @@ fn network(roots: &[Root], item: &ui::Item, secs: Option<u64>) -> Pick {
         news: &news,
         ..Default::default()
     }) {
-        ui::Choice::News(_, left) => Pick::More(late.into_inner(), Resume { picked: None, secs: left, network: true }),
+        ui::Choice::News(_, left) => {
+            Pick::More(late.into_inner(), Resume { picked: None, secs: left, menu: Some(m.id) })
+        }
         ui::Choice::Waited(i) if i < at.len() => waited(at.get(i)),
         ui::Choice::Boot(i) | ui::Choice::Waited(i) => match (at.get(i), more.get(i.saturating_sub(at.len()))) {
             (Some(a), _) => Pick::Entry(a.clone()),
-            (None, Some(m)) => Pick::Item(m.plugin, Place::Network, m.n),
+            (None, Some(m)) => Pick::Item(m.plugin, place, m.n),
             (None, None) => Pick::Again,
         },
         ui::Choice::Edit(i) => at.get(i).map_or(Pick::Again, |a| Pick::Edit(a.clone())),
@@ -195,25 +206,23 @@ fn network(roots: &[Root], item: &ui::Item, secs: Option<u64>) -> Pick {
     }
 }
 
-fn behind(r: &Root) -> bool {
-    plugins().iter().any(|p| p.behind(r))
-}
-
 /// The boot menu, starting on entry `want` of root `dev`, else on the first.
 fn menu(roots: &[Root], dev: Option<&Path>, want: Option<&str>, r: Resume) -> Pick {
-    let net = plugins().iter().find_map(|p| p.network());
-    let own = || roots.iter().filter(|x| net.is_none() || !behind(x));
+    let menus = submenus();
+    let behind = |x: &Root| menus.iter().find(|(p, _)| p.behind(x));
+    let own = || roots.iter().filter(|x| behind(x).is_none());
     let (mut shown, at) = listed(own());
     let entries = shown.len();
     let more = items(Place::Entries);
     shown.extend(more.iter().map(|m| m.item.clone()));
-    // The root to boot is behind Network: the countdown is there.
-    let there = net.is_some() && roots.iter().any(|x| Some(x.dev.as_path()) == dev && behind(x));
-    if let Some(n) = net.as_ref().filter(|_| r.network || (there && r.secs.is_some() && r.picked.is_none())) {
-        return network(roots, n, r.secs);
+    // The root to boot is behind a plugin's own menu: the countdown is there.
+    let there = roots.iter().filter(|x| Some(x.dev.as_path()) == dev).find_map(behind);
+    let up = menus.iter().find(|(_, m)| r.menu == Some(m.id));
+    if let Some((p, m)) = up.or(there.filter(|_| r.secs.is_some() && r.picked.is_none())) {
+        return opened(*p, m, roots, r.secs);
     }
-    let advanced = net.is_some() || !items(Place::Advanced).is_empty();
-    let default = match (there, dev) {
+    let advanced = !menus.is_empty() || !items(Place::Advanced).is_empty();
+    let default = match (there.is_some(), dev) {
         (true, _) => shown.len(),
         (false, None) => 0,
         (false, Some(dev)) => {
@@ -238,8 +247,8 @@ fn menu(roots: &[Root], dev: Option<&Path>, want: Option<&str>, r: Resume) -> Pi
         items(Place::Corner).into_iter().map(|c| c.item).chain(off).collect()
     };
     let late = RefCell::new(vec![]);
-    // A network that brings Advanced changes the menu too; one under Advanced already does not.
-    let news = || came(&late) || (!advanced && plugins().iter().any(|p| p.network().is_some()));
+    // A plugin's own menu that brings Advanced changes the menu too; one under Advanced already does not.
+    let news = || came(&late) || (!advanced && plugins().iter().any(|p| p.submenu().is_some()));
     match ui::choose(ui::Menu {
         title: title(),
         entries: &shown,
@@ -251,7 +260,7 @@ fn menu(roots: &[Root], dev: Option<&Path>, want: Option<&str>, r: Resume) -> Pi
         news: &news,
     }) {
         ui::Choice::News(i, left) => {
-            Pick::More(late.into_inner(), Resume { picked: (i < entries).then_some(i), secs: left, network: false })
+            Pick::More(late.into_inner(), Resume { picked: (i < entries).then_some(i), secs: left, menu: None })
         }
         // The icons of a second ago.
         ui::Choice::Tool(k) => match items(Place::Corner).get(k) {
@@ -320,8 +329,8 @@ pub(crate) fn choose(
                 }
             }
             Pick::Item(p, place, n) => {
-                // Back in the Network menu after an item of it.
-                resume.network = place == Place::Network;
+                // Back in a plugin's own menu after an item of it.
+                resume.menu = if let Place::Menu(id) = place { Some(id) } else { None };
                 match p.picked(place, n) {
                     // One that came again takes the place of the one before.
                     Picked::Roots(r) => {

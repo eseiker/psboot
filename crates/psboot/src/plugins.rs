@@ -168,8 +168,9 @@ impl crate::Plugin for Files {
     fn items(&self, place: Place) -> Vec<ui::Item> {
         let mut shown = SHOWN.lock().unwrap();
         shown.retain(|s| s.0 != place);
+        let Some(at) = abi_place(place) else { return vec![] };
         let mut list = vec![];
-        for (k, a) in all(|| Hook::Items(abi_place(place))) {
+        for (k, a) in all(|| Hook::Items(at)) {
             for i in if let Answer::Items(i) = a { i } else { vec![] } {
                 list.push(ui_item(&i));
                 shown.push((place, k, i.id));
@@ -183,7 +184,8 @@ impl crate::Plugin for Files {
         let Some((_, k, id)) = SHOWN.lock().unwrap().iter().filter(|s| s.0 == place).nth(n).cloned() else {
             return Picked::Nothing;
         };
-        match call(k, true, Hook::Picked(abi_place(place), id)) {
+        let Some(at) = abi_place(place) else { return Picked::Nothing };
+        match call(k, true, Hook::Picked(at, id)) {
             Answer::Roots(r) => Picked::Roots(roots(Answer::Roots(r))),
             Answer::Rescan => Picked::Rescan,
             _ => Picked::Nothing,
@@ -314,14 +316,15 @@ fn all(h: impl Fn() -> Hook) -> Vec<(usize, Answer)> {
     (0..n).map(|k| (k, call(k, false, h()))).collect()
 }
 
-fn abi_place(p: Place) -> abi::Place {
-    match p {
+/// A place as plugin files know it: a plugin's own menu by its id, when they have a place of that name.
+fn abi_place(p: Place) -> Option<abi::Place> {
+    Some(match p {
         Place::Entries => abi::Place::Entries,
         Place::Advanced => abi::Place::Advanced,
         Place::Corner => abi::Place::Corner,
         Place::Power => abi::Place::Power,
-        Place::Network => abi::Place::Network,
-    }
+        Place::Menu(id) => return abi::Place::from(id),
+    })
 }
 
 fn info(r: &Root) -> abi::Root {
