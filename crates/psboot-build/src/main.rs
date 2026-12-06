@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 type Result<T = ()> = std::result::Result<T, String>;
@@ -165,23 +165,42 @@ fn run(c: &mut Command) -> Result {
     if s.success() { Ok(()) } else { Err(format!("{c:?}: {s}")) }
 }
 
+/// A directory of [`scratch`], removed when dropped.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
 /// A new directory under the temporary one, this user's alone: no one else can have made it or guessed its name.
-fn scratch() -> Result<PathBuf> {
+fn scratch() -> Result<Scratch> {
     let mut r = [0u8; 8];
     fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut r)).map_err(|e| format!("/dev/urandom: {e}"))?;
     let dir = std::env::temp_dir().join(format!("psboot-build-{:016x}", u64::from_ne_bytes(r)));
     fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    Ok(dir)
+    Ok(Scratch(dir))
+}
+
+/// Whether `rel` joined to a directory is in it.
+fn stays(rel: &str) -> bool {
+    !rel.is_empty() && Path::new(rel).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
 /// arm64's Image at `to`: unpacked from Image.gz or an EFI zboot image; other kernels as they are.
 fn plain(vmlinuz: &Path, to: &Path) -> Result {
     let dir = scratch()?;
-    let r = psboot_core::image::plain(vmlinuz, &dir)
+    psboot_core::image::plain(vmlinuz, &dir)
         .map_err(|e| format!("{}: {e}", vmlinuz.display()))
-        .and_then(|k| copy(&k, to));
-    let _ = fs::remove_dir_all(&dir);
-    r
+        .and_then(|k| copy(&k, to))
 }
 
 fn env(k: &str) -> String {
@@ -262,7 +281,7 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     for (what, n) in sizes {
         println!("{what}: {n} modules{}", if with.iter().any(|w| w == what) { ", in the initramfs" } else { "" });
     }
-    let _ = fs::remove_dir_all(&w);
+    drop(w);
 
     let Some((kdir, kver)) = kernel.filter(|_| !initrd_only) else { return Ok(()) };
     let pe = self::kernel(&arch, tree, &kdir, &kver, out)?;
@@ -349,6 +368,9 @@ fn stage<'a>(
 ) -> Result<(Staged<'a>, Vec<(&'a str, usize)>)> {
     let mut files: Staged = BTreeMap::new();
     let mut add = |rel: &str, what, mode, b: &[u8]| -> Result {
+        if !stays(rel) {
+            return Err(format!("{rel}: not a path in the image"));
+        }
         let p = w.join(rel);
         fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
         fs::write(&p, b).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -491,14 +513,16 @@ fn kernel(arch: &str, tree: &Path, kdir: &Path, kver: &str, out: &Path) -> Resul
     Ok(if &head[4..8] == b"zimg" { vmlinuz } else { linux })
 }
 
+/// What a signed UKI's command line ends with. Under Secure Boot the stub ignores load options when the UKI has a
+/// command line, so a signed one has its own, locked down: psboot's kernel has no distribution's patch that does
+/// it under Secure Boot.
+const SIGNED: &str = "lockdown=integrity";
+
 /// The UKI at `to`, of the kernel `pe` and `initrd`: on STUB without ukify, unless UKIFY_ARGS (signing) are given.
 fn uki(efi: &str, kver: &str, pe: &Path, initrd: &Path, cmdline: &str, ukify_args: &str, to: &Path) -> Result {
-    // Under Secure Boot, the stub ignores load options when the UKI has a command line; a signed one needs its own,
-    // locked down: psboot's kernel has no distribution's patch that does it under Secure Boot.
-    let cmdline = match (ukify_args.contains("--secureboot-"), cmdline) {
-        (false, c) => c.to_string(),
-        (true, "") => "psboot.menu=8 lockdown=integrity".into(),
-        (true, c) => format!("{c} lockdown=integrity"),
+    let cmdline = match ukify_args.contains("--secureboot-") {
+        false => cmdline.to_string(),
+        true => format!("{cmdline} {SIGNED}").trim().to_string(),
     };
     let cmdline = cmdline.as_str();
     let osrel = format!("ID=psboot\nNAME=psboot\nPRETTY_NAME=\"psboot ({kver})\"\n");
@@ -681,7 +705,6 @@ mod tests {
             assert!(unpack(&p).is_err(), "{ext}");
         }
         assert!(unpack(&dir.join("m.ko.bz2")).is_err());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -730,14 +753,21 @@ mod tests {
         assert_eq!(only_kernel(&dir).unwrap(), "6.1.0");
         fs::create_dir(dir.join("6.2.0")).unwrap();
         assert!(only_kernel(&dir).unwrap_err().contains("6.1.0, 6.2.0"));
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn scratch_is_private() {
         let (a, b) = (scratch().unwrap(), scratch().unwrap());
-        assert_ne!(a, b);
-        assert_eq!(fs::metadata(&a).unwrap().permissions().mode() & 0o7777, 0o700);
-        [a, b].iter().for_each(|d| fs::remove_dir_all(d).unwrap());
+        assert_ne!(a.0, b.0);
+        assert_eq!(fs::metadata(&*a).unwrap().permissions().mode() & 0o7777, 0o700);
+        let at = a.0.clone();
+        drop(a);
+        assert!(!at.exists());
+    }
+
+    #[test]
+    fn only_paths_in_the_image() {
+        assert!(stays("lib/firmware/rtl_bt/a.bin") && stays("init") && stays("./usr/bin/x"));
+        assert!(!stays("/etc/passwd") && !stays("lib/firmware/../../../x") && !stays("..") && !stays(""));
     }
 }

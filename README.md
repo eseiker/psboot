@@ -50,9 +50,7 @@ themes and `connection.json` only there. Options for the next boot only, from Li
 ```
 
 The menu waits 8 s (systemd-boot: 0) unless `psboot.menu=`, then `bootctl set-timeout`, then loader.conf's
-`timeout` says otherwise. A signed UKI that psboot-build makes without kernel arguments carries `psboot.menu=8`,
-so loader.conf's `timeout` does not shorten it; give psboot-build `psboot.menu=<seconds>` to change it (unsigned,
-`efibootmgr --unicode` or `set` and `save` do).
+`timeout` says otherwise.
 
 | Option | |
 |---|---|
