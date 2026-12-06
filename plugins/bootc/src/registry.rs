@@ -28,6 +28,9 @@ pub fn parse(s: &str) -> Result<Ref, String> {
         None => ("https", s.strip_prefix("https://").unwrap_or(s)),
     };
     let (name, digest) = s.split_once('@').map_or((s, None), |(n, d)| (n, Some(d)));
+    if let Some(d) = digest {
+        sha256(d)?;
+    }
     let mut parts: Vec<&str> = name.split('/').collect();
     let first = parts[0];
     let registry = if parts.len() > 1 && (first.contains(['.', ':']) || first == "localhost") {
@@ -44,6 +47,16 @@ pub fn parse(s: &str) -> Result<Ref, String> {
     repo.push(last);
     let host = if registry == "docker.io" { "registry-1.docker.io" } else { registry };
     Ok(Ref { base: format!("{scheme}://{host}/v2/{}", repo.join("/")), reference: digest.unwrap_or(tag).into() })
+}
+
+/// `d` when it is a SHA-256 digest: nothing else could be checked, so any other algorithm is refused.
+pub fn sha256(d: &str) -> Result<&str, String> {
+    let hex = d.strip_prefix("sha256:").unwrap_or_default();
+    if hex.len() == 64 && hex.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+        Ok(d)
+    } else {
+        Err(format!("{d}: not a sha256 digest"))
+    }
 }
 
 pub struct Layer {
@@ -108,7 +121,8 @@ impl Client {
     fn manifest(&mut self, reference: &str) -> Result<Json, String> {
         let to = files::tmp("manifest");
         self.get(&format!("manifests/{reference}"), &to, 4 << 20, Some(MANIFESTS))?;
-        if reference.starts_with("sha256:") && files::digest(&to)? != reference {
+        // A tag has no ':'.
+        if reference.contains(':') && files::digest(&to)? != sha256(reference)? {
             return Err(format!("{reference}: the registry sent something else"));
         }
         let t = files::text(&to)?;
@@ -124,11 +138,12 @@ impl Client {
             let fits = |p: &&Json| {
                 p.get("platform").is_some_and(|x| x.str("os") == Some("linux") && x.str("architecture") == Some(arch))
             };
-            let d = m.list("manifests").iter().find(fits).and_then(|p| p.str("digest")).map(String::from);
-            let d = d.ok_or_else(|| format!("no linux/{arch} image"))?;
+            let p = m.list("manifests").iter().find(fits).ok_or_else(|| format!("no linux/{arch} image"))?;
+            let d = sha256(p.str("digest").unwrap_or_default())?.to_string();
             m = self.manifest(&d)?;
         } else if let Some(c) = m.get("config").and_then(|c| c.str("digest")).map(String::from) {
             // Without an index, only its config says what an image is for.
+            sha256(&c)?;
             let to = files::tmp("config");
             self.get(&format!("blobs/{c}"), &to, 4 << 20, None)?;
             if files::digest(&to)? != c {
@@ -149,8 +164,11 @@ impl Client {
                 media: l.str("mediaType").unwrap_or_default().into(),
             })
             .collect();
-        if layers.is_empty() || layers.iter().any(|l| !l.digest.starts_with("sha256:")) {
+        if layers.is_empty() {
             return Err("not an image manifest".into());
+        }
+        for l in &layers {
+            sha256(&l.digest)?;
         }
         Ok(layers)
     }
@@ -167,7 +185,11 @@ mod tests {
         assert_eq!(r("alpine").reference, "latest");
         assert_eq!(r("quay.io/fedora/fedora-bootc:42").base, "https://quay.io/v2/fedora/fedora-bootc");
         assert_eq!(r("quay.io/fedora/fedora-bootc:42").reference, "42");
-        assert_eq!(r("ghcr.io/a/b@sha256:ab").reference, "sha256:ab");
+        let d = format!("sha256:{}", "0a".repeat(32));
+        assert_eq!(parse(&format!("ghcr.io/a/b@{d}")).unwrap().reference, d);
+        assert!(parse("ghcr.io/a/b@sha256:ab").is_err());
+        assert!(parse(&format!("ghcr.io/a/b@sha512:{}", "0a".repeat(64))).is_err());
+        assert!(sha256(&format!("sha256:{}/../x", "0a".repeat(30))).is_err());
         assert_eq!(r("http://10.0.2.2:5000/test").base, "http://10.0.2.2:5000/v2/test");
         assert_eq!(r("localhost/x:1").base, "https://localhost/v2/x");
         assert!(parse("ghcr.io/").is_err());
