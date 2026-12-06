@@ -377,7 +377,7 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
     let li = unsafe { &*(li as *const LoadedImageProtocol) };
     let this = unsafe { loaded(li) };
     let linux = section(this, b".linux").ok_or(Status::LOAD_ERROR)?;
-    unsafe { vars::export(&*table.runtime_services, bs, li) };
+    unsafe { vars::export(table, bs, li) };
 
     // Under Secure Boot only what was verified: this image's sections and the addons'.
     let sb = secure_boot(table);

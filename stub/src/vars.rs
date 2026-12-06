@@ -2,7 +2,8 @@
 //! StubDevicePartUUID and StubImageIdentifier, and the Loader pair and LoaderInfo where no loader set
 //! them. psboot finds its own directory by them. A partition of an MBR disk, which those cannot name, is
 //! in StubDevicePartMBR as Linux's PARTUUID has it. An image from memory, no partition on its device's
-//! path, sets none.
+//! path, sets none. Also as systemd-stub: StubInfo, StubFeatures and the firmware's LoaderFirmwareInfo
+//! and LoaderFirmwareType; and LoaderFeatures, which psboot's are, when this stub is the loader.
 use crate::addon::{PATH, Path, file_path};
 use crate::rd;
 use core::ffi::c_void;
@@ -11,6 +12,7 @@ use uefi_raw::protocol::device_path::DevicePathProtocol;
 use uefi_raw::protocol::loaded_image::LoadedImageProtocol;
 use uefi_raw::table::boot::BootServices;
 use uefi_raw::table::runtime::{RuntimeServices, VariableAttributes};
+use uefi_raw::table::system::SystemTable;
 use uefi_raw::{Guid, Status, guid};
 
 const LOADER: Guid = guid!("4a67b082-0a4c-41cf-b6c7-440b29bb8c4f");
@@ -63,22 +65,101 @@ unsafe fn partition(bs: &BootServices, li: &LoadedImageProtocol) -> Option<([u16
     }
 }
 
-/// Sets `name` (with its NUL) to `text` for this boot; unless `always`, only when it is not set.
-unsafe fn set(rt: &RuntimeServices, name: &[u16], text: &[u16], always: bool) {
+/// Sets `name` (with its NUL) to `value` for this boot; unless `always`, only when it is not set. Whether
+/// it did.
+unsafe fn set<T>(rt: &RuntimeServices, name: &[u16], value: &[T], always: bool) -> bool {
     unsafe {
         let (mut n, mut attr) = (0, VariableAttributes::empty());
         if always || (rt.get_variable)(name.as_ptr(), &LOADER, &mut attr, &mut n, null_mut()) == Status::NOT_FOUND {
             let attr = VariableAttributes::BOOTSERVICE_ACCESS | VariableAttributes::RUNTIME_ACCESS;
-            let _ = (rt.set_variable)(name.as_ptr(), &LOADER, attr, size_of_val(text), text.as_ptr().cast());
+            return (rt.set_variable)(name.as_ptr(), &LOADER, attr, size_of_val(value), value.as_ptr().cast())
+                == Status::SUCCESS;
         }
+        false
     }
 }
 
-pub unsafe fn export(rt: &RuntimeServices, bs: &BootServices, li: &LoadedImageProtocol) {
+/// UCS-2 text with its NUL, made a piece at a time.
+#[derive(Clone, Copy)]
+struct Text {
+    c: [u16; 128],
+    n: usize,
+}
+
+impl Text {
+    fn new() -> Self {
+        Text { c: [0; 128], n: 0 }
+    }
+    fn push(&mut self, c: u16) -> &mut Self {
+        if self.n < self.c.len() - 1 {
+            self.c[self.n] = c;
+            self.n += 1;
+        }
+        self
+    }
+    fn ascii(&mut self, s: &[u8]) -> &mut Self {
+        s.iter().for_each(|&c| _ = self.push(c as u16));
+        self
+    }
+    /// Up to its NUL.
+    unsafe fn ucs2(&mut self, s: *const u16) -> &mut Self {
+        let mut p = s;
+        while !p.is_null() && unsafe { *p } != 0 && self.n < self.c.len() - 1 {
+            self.push(unsafe { *p });
+            p = unsafe { p.add(1) };
+        }
+        self
+    }
+    /// `v` in decimal, at least `width` digits.
+    fn num(&mut self, v: u32, width: usize) -> &mut Self {
+        let mut d = [0u8; 10];
+        let (mut v, mut i) = (v, 0);
+        while v > 0 || i < width.max(1) {
+            d[i] = b'0' + (v % 10) as u8;
+            (v, i) = (v / 10, i + 1);
+        }
+        d[..i].iter().rev().for_each(|&c| _ = self.push(c as u16));
+        self
+    }
+    /// A version as UEFI packs one: major in the high half, minor in the low one.
+    fn version(&mut self, v: u32) -> &mut Self {
+        self.num(v >> 16, 1).push(b'.' as u16).num(v & 0xffff, 2)
+    }
+    fn get(&self) -> &[u16] {
+        &self.c[..=self.n]
+    }
+}
+
+/// systemd-boot's features (efivars.h) that psboot has: the variables bootctl and systemctl set for the next
+/// boot (crates/psboot/src/bli.rs), XBOOTLDR, sort-key, a timeout of menu-disabled and Type #1's uki.
+const LOADER_FEATURES: u64 = 1 << 0 // LoaderConfigTimeout
+    | 1 << 1 // LoaderConfigTimeoutOneShot
+    | 1 << 2 // LoaderEntryDefault
+    | 1 << 3 // LoaderEntryOneShot
+    | 1 << 5 // XBOOTLDR
+    | 1 << 8 // sort-key
+    | 1 << 13 // menu-disabled
+    | 1 << 16; // uki
+
+/// systemd-stub's (efivars.h) that this stub has: LoaderDevicePartUUID, .cmdline and .dtb addons, and
+/// StubDevicePartUUID with StubImageIdentifier.
+const STUB_FEATURES: u64 = 1 << 0 | 1 << 5 | 1 << 7 | 1 << 10;
+
+pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtocol) {
     unsafe {
+        let rt = &*st.runtime_services;
         // bootc's composefs backend reads which boot loader it has here: psboot boots
         // what systemd-boot would, and without this bootc takes it for GRUB.
-        set(rt, &b"LoaderInfo\0".map(u16::from), &b"psboot (systemd-boot compatible)\0".map(u16::from), false);
+        if set(rt, &b"LoaderInfo\0".map(u16::from), &b"psboot (systemd-boot compatible)\0".map(u16::from), false) {
+            set(rt, &b"LoaderFeatures\0".map(u16::from), &[LOADER_FEATURES], true);
+        }
+        let stub = *Text::new().ascii(b"psboot-stub ").ascii(env!("CARGO_PKG_VERSION").as_bytes());
+        set(rt, &b"StubInfo\0".map(u16::from), stub.get(), true);
+        set(rt, &b"StubFeatures\0".map(u16::from), &[STUB_FEATURES], true);
+        let info = *Text::new().ucs2(st.firmware_vendor).push(b' ' as u16).version(st.firmware_revision);
+        set(rt, &b"LoaderFirmwareInfo\0".map(u16::from), info.get(), false);
+        let kind = *Text::new().ascii(b"UEFI ").version(st.header.revision.0);
+        set(rt, &b"LoaderFirmwareType\0".map(u16::from), kind.get(), false);
         let Some((part, mbr)) = partition(bs, li) else { return };
         let part = &part[..=part.iter().position(|&c| c == 0).unwrap_or(36)];
         let mut image = Path { c: [0; PATH], n: 0 };
