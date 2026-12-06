@@ -1,5 +1,4 @@
 //! Which file system a device holds, from its superblock.
-use crate::gpt::le;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -12,10 +11,27 @@ pub struct Fs {
 
 /// How many bytes [`fs_in`] looks at.
 pub const PROBE: usize = 0x11000;
+/// The most read past them for a label.
+const LABEL_READ: u64 = 64 << 10;
+
+/// `n` little-endian bytes of `b` at `at`, when `b` has them.
+fn le(b: &[u8], at: usize, n: usize) -> Option<u64> {
+    Some(b.get(at..at.checked_add(n)?)?.iter().rev().fold(0, |v, &x| v << 8 | x as u64))
+}
+
+fn utf16(b: &[u8]) -> String {
+    let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    String::from_utf16_lossy(&u)
+}
 
 fn uuid(b: &[u8]) -> String {
     let h = |r: &[u8]| r.iter().map(|x| format!("{x:02x}")).collect::<String>();
     format!("{}-{}-{}-{}-{}", h(&b[0..4]), h(&b[4..6]), h(&b[6..8]), h(&b[8..10]), h(&b[10..16]))
+}
+
+/// A serial number as FAT and exFAT write it: `XXXX-XXXX`.
+fn serial(id: u64) -> String {
+    format!("{:04X}-{:04X}", id >> 16 & 0xffff, id & 0xffff)
 }
 
 /// ext4, btrfs, xfs, vfat, exfat, ntfs or iso9660 from the first [`PROBE`] bytes; exfat's and ntfs' labels are
@@ -23,9 +39,7 @@ fn uuid(b: &[u8]) -> String {
 pub fn fs_in(b: &[u8]) -> Option<Fs> {
     let text =
         |r: &[u8]| String::from_utf8_lossy(r.split(|&c| c == 0).next().unwrap_or_default()).trim_end().to_string();
-    if b.len() < PROBE {
-        return None;
-    }
+    let b = b.get(..PROBE)?;
     let sb = &b[1024..];
     if sb[0x38..0x3a] == [0x53, 0xef] {
         return Some(Fs { kind: "ext4", label: text(&sb[0x78..0x88]), uuid: uuid(&sb[0x68..0x78]) });
@@ -37,11 +51,10 @@ pub fn fs_in(b: &[u8]) -> Option<Fs> {
         return Some(Fs { kind: "xfs", label: text(&b[0x6c..0x78]), uuid: uuid(&b[0x20..0x30]) });
     }
     if &b[3..11] == b"EXFAT   " {
-        let id = le(b, 0x64, 4);
-        return Some(Fs { kind: "exfat", label: String::new(), uuid: format!("{:04X}-{:04X}", id >> 16, id & 0xffff) });
+        return Some(Fs { kind: "exfat", label: String::new(), uuid: serial(le(b, 0x64, 4)?) });
     }
     if &b[3..11] == b"NTFS    " {
-        return Some(Fs { kind: "ntfs", label: String::new(), uuid: format!("{:016X}", le(b, 0x48, 8)) });
+        return Some(Fs { kind: "ntfs", label: String::new(), uuid: format!("{:016X}", le(b, 0x48, 8)?) });
     }
     if &b[0x8000..0x8006] == b"\x01CD001" {
         let d = &b[0x832d..0x833d];
@@ -58,10 +71,9 @@ pub fn fs_in(b: &[u8]) -> Option<Fs> {
         } else {
             return None;
         };
-        let id = le(b, at, 4);
         let label = text(&b[at + 4..at + 15]);
         let label = if label == "NO NAME" { String::new() } else { label };
-        return Some(Fs { kind: "vfat", label, uuid: format!("{:04X}-{:04X}", id >> 16, id & 0xffff) });
+        return Some(Fs { kind: "vfat", label, uuid: serial(le(b, at, 4)?) });
     }
     None
 }
@@ -84,41 +96,46 @@ pub fn probe(dev: &Path) -> Option<Fs> {
 
 /// The volume label entry in the root directory's first cluster.
 fn exfat_label(f: &File, b: &[u8]) -> Option<String> {
-    let (sector, cluster) = (b[0x6c] as u32, b[0x6d] as u32);
-    let at = (le(b, 0x58, 4) + ((le(b, 0x60, 4)).checked_sub(2)? << cluster)) << sector;
-    let mut dir = vec![0; (1usize << (sector + cluster)).min(1 << 16)];
+    let (sector, cluster) = (u32::from(*b.get(0x6c)?), u32::from(*b.get(0x6d)?));
+    // As the spec has them: 512-byte to 4 KiB sectors, clusters of up to 32 MiB.
+    if !(9..=12).contains(&sector) || sector + cluster > 25 {
+        return None;
+    }
+    let (heap, root) = (le(b, 0x58, 4)?, le(b, 0x60, 4)?.checked_sub(2)?);
+    let at = heap.checked_add(root << cluster)? << sector;
+    let mut dir = vec![0; (1u64 << (sector + cluster)).min(LABEL_READ) as usize];
     f.read_exact_at(&mut dir, at).ok()?;
     let e = dir.chunks_exact(32).take_while(|e| e[0] != 0).find(|e| e[0] == 0x83)?;
     let n = (e[1] as usize).min(11);
-    let u: Vec<u16> = e[2..2 + 2 * n].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-    Some(String::from_utf16_lossy(&u))
+    Some(utf16(&e[2..2 + 2 * n]))
 }
 
 /// The volume name attribute of $Volume, the MFT's fourth record.
 fn ntfs_label(f: &File, b: &[u8]) -> Option<String> {
-    let cluster = le(b, 0xb, 2) * le(b, 0xd, 1);
-    let size = match b[0x40] as i8 {
-        n if n < 0 => 1u64 << -n,
-        n => n as u64 * cluster,
+    let cluster = le(b, 0xb, 2)?.checked_mul(le(b, 0xd, 1)?)?;
+    // Clusters per record, or a negative n for 2^-n bytes.
+    let size = match *b.get(0x40)? as i8 {
+        n @ -31..=-1 => 1u64 << -n,
+        n @ 1.. => n as u64 * cluster,
+        _ => return None,
     };
-    let mut r = vec![0; size.min(1 << 16) as usize];
-    f.read_exact_at(&mut r, le(b, 0x30, 8) * cluster + 3 * size).ok()?;
-    if &r[..4] != b"FILE" {
+    let mut r = vec![0; size.min(LABEL_READ) as usize];
+    let at = le(b, 0x30, 8)?.checked_mul(cluster)?.checked_add(size.checked_mul(3)?)?;
+    f.read_exact_at(&mut r, at).ok()?;
+    if r.get(..4)? != b"FILE" {
         return None;
     }
-    let mut at = le(&r, 0x14, 2) as usize;
+    let mut at = le(&r, 0x14, 2)? as usize;
     while at + 0x18 <= r.len() {
-        let (kind, len) = (le(&r, at, 4), le(&r, at + 4, 4) as usize);
+        let (kind, len) = (le(&r, at, 4)?, le(&r, at + 4, 4)? as usize);
         if kind == 0xffff_ffff || len == 0 {
             return None;
         }
         if kind == 0x60 {
-            let (n, from) = (le(&r, at + 0x10, 4) as usize, at + le(&r, at + 0x14, 2) as usize);
-            let u: Vec<u16> =
-                r.get(from..from + n)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-            return Some(String::from_utf16_lossy(&u));
+            let (n, from) = (le(&r, at + 0x10, 4)? as usize, at + le(&r, at + 0x14, 2)? as usize);
+            return Some(utf16(r.get(from..from.checked_add(n)?)?));
         }
-        at += len;
+        at = at.checked_add(len)?;
     }
     None
 }
@@ -172,5 +189,59 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Superblocks of every kind with garbage around their magic, whole or cut short: no panic.
+    #[test]
+    fn garbage() {
+        let path = std::env::temp_dir().join(format!("psboot-probe-garbage-{}", std::process::id()));
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut noise = |n: usize| {
+            (0..n)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect::<Vec<u8>>()
+        };
+        let magics: [&[(usize, &[u8])]; 8] = [
+            &[(1024 + 0x38, b"\x53\xef")],
+            &[(0x10040, b"_BHRfS_M")],
+            &[(0, b"XFSB")],
+            &[(3, b"EXFAT   ")],
+            &[(3, b"NTFS    ")],
+            &[(0x8000, b"\x01CD001")],
+            &[(0x52, b"FAT32"), (0x1fe, b"\x55\xaa")],
+            &[(0x36, b"FAT"), (0x1fe, b"\x55\xaa")],
+        ];
+        for magic in magics {
+            for round in 0..8 {
+                let mut b = noise(PROBE + 4096);
+                for (at, m) in magic {
+                    b[*at..at + m.len()].copy_from_slice(m);
+                }
+                if round % 2 == 1 {
+                    // Zeros where sizes and offsets are.
+                    b[0x0b..0x70].fill(0);
+                }
+                for cut in [0, 1, 512, 0x6d, 0x8000, PROBE - 1, PROBE, b.len()] {
+                    let _ = fs_in(&b[..cut]);
+                    std::fs::write(&path, &b[..cut]).unwrap();
+                    let _ = probe(&path);
+                }
+                let f = File::open(&path).unwrap();
+                for x in 0..=255u8 {
+                    for y in [0, 1, 4, 12, 16, 25, 63, 64, 128, 255] {
+                        let (mut e, mut n) = (b.clone(), b.clone());
+                        (e[0x6c], e[0x6d]) = (x, y);
+                        (n[0x40], n[0x0d]) = (x, y);
+                        let _ = (exfat_label(&f, &e), ntfs_label(&f, &n));
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }
