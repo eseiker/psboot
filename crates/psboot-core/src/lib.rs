@@ -42,6 +42,15 @@ pub const SHARE: &str = "usr/share/psboot";
 static NAME: OnceLock<&'static str> = OnceLock::new();
 
 /// The name in front of every line it prints.
+/// A boolean as systemd writes one.
+pub fn boolean(v: &str) -> Option<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "1" | "yes" | "y" | "true" | "t" | "on" => Some(true),
+        "0" | "no" | "n" | "false" | "f" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 pub fn set_name(name: &'static str) {
     let _ = NAME.set(name);
 }

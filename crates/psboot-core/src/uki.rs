@@ -52,8 +52,26 @@ fn sections(f: &mut (impl Read + Seek)) -> io::Result<Vec<Section>> {
         .collect())
 }
 
-fn find<'a>(s: &'a [Section], name: &str) -> Option<&'a Section> {
-    s.iter().find(|x| x.name == name)
+fn find<'a>(s: &[&'a Section], name: &str) -> Option<&'a Section> {
+    s.iter().find(|x| x.name == name).copied()
+}
+
+/// The sections of profile `n` of a multi-profile UKI, with its `.profile` first: its own, and the base ones
+/// (those before the first `.profile`) it has none of by name. A UKI without profiles has the one, 0.
+fn profile(s: &[Section], n: u32) -> io::Result<Vec<&Section>> {
+    let marks: Vec<usize> = s.iter().enumerate().filter(|(_, x)| x.name == ".profile").map(|(i, _)| i).collect();
+    let Some(&first) = marks.first() else {
+        return if n == 0 { Ok(s.iter().collect()) } else { Err(bad("no profiles")) };
+    };
+    let at = *marks.get(n as usize).ok_or_else(|| bad("no such profile"))?;
+    let own = &s[at..marks.get(n as usize + 1).copied().unwrap_or(s.len())];
+    let base = s[..first].iter().filter(|b| !own.iter().any(|o| o.name == b.name));
+    Ok(own.iter().chain(base).collect())
+}
+
+/// How many profiles a UKI has, from 1.
+fn profiles(s: &[Section]) -> u32 {
+    (s.iter().filter(|x| x.name == ".profile").count() as u32).max(1)
 }
 
 /// A section of text; one of a megabyte is no command line.
@@ -67,24 +85,34 @@ fn text(f: &mut (impl Read + Seek), s: &Section) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&b).trim_end_matches('\0').trim().to_string())
 }
 
-/// Its command line and os-release, for the menu and the entry id.
+/// Its command line and os-release, for the menu and the entry id, of one profile; how many it has, and that
+/// profile's own `.profile` (ID=, TITLE=).
 pub struct Info {
     pub cmdline: String,
     pub osrel: String,
+    pub profiles: u32,
+    pub profile: String,
 }
 
 pub fn info(path: &Path) -> io::Result<Info> {
     info_of(&mut crate::open_file(path, 0)?)
 }
 
-/// [`info`] of a UKI that is read already.
+/// [`info`] of a UKI that is read already: its first profile, as a firmware boots it.
 pub fn info_of(f: &mut (impl Read + Seek)) -> io::Result<Info> {
-    let s = sections(f)?;
+    info_at(f, 0)
+}
+
+/// [`info_of`] its profile `n`.
+pub fn info_at(f: &mut (impl Read + Seek), n: u32) -> io::Result<Info> {
+    let all = sections(f)?;
+    let s = profile(&all, n)?;
     if find(&s, ".linux").is_none() {
         return Err(bad("no .linux"));
     }
     let mut get = |n| find(&s, n).map_or(Ok(String::new()), |x| text(f, x));
-    Ok(Info { cmdline: get(".cmdline")?, osrel: get(".osrel")? })
+    let (cmdline, osrel, profile) = (get(".cmdline")?, get(".osrel")?, get(".profile")?);
+    Ok(Info { cmdline, osrel, profiles: profiles(&all), profile })
 }
 
 /// An os-release value, unquoted.
@@ -95,12 +123,18 @@ pub fn osrel<'a>(osrel: &'a str, key: &str) -> Option<&'a str> {
 /// The kernel and initrd as files in `dir`. A UKI without an initrd gets an
 /// empty cpio archive: kexec_file_load wants one.
 pub fn split(path: &Path, dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
-    split_of(&mut crate::open_file(path, 0)?, dir)
+    split_at(&mut crate::open_file(path, 0)?, dir, 0)
 }
 
 /// [`split`] of a UKI that is read already.
 pub fn split_of(f: &mut (impl Read + Seek), dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
-    let s = sections(f)?;
+    split_at(f, dir, 0)
+}
+
+/// [`split_of`] its profile `n`.
+pub fn split_at(f: &mut (impl Read + Seek), dir: &Path, n: u32) -> io::Result<(PathBuf, PathBuf)> {
+    let all = sections(f)?;
+    let s = profile(&all, n)?;
     fs::create_dir_all(dir)?;
     let (kernel, initrd) = (dir.join("linux"), dir.join("initrd"));
     let mut copy = |name: &str, to: &Path| -> io::Result<bool> {

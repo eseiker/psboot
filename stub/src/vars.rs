@@ -131,14 +131,17 @@ impl Text {
 }
 
 /// systemd-boot's features (efivars.h) that psboot has: the variables bootctl and systemctl set for the next
-/// boot (crates/psboot/src/bli.rs), XBOOTLDR, sort-key, a timeout of menu-disabled and Type #1's uki.
+/// boot and loader.conf's (crates/psboot/src/bli.rs), XBOOTLDR, sort-key, a timeout of menu-disabled, UKI profiles
+/// and Type #1's uki.
 const LOADER_FEATURES: u64 = 1 << 0 // LoaderConfigTimeout
     | 1 << 1 // LoaderConfigTimeoutOneShot
     | 1 << 2 // LoaderEntryDefault
     | 1 << 3 // LoaderEntryOneShot
     | 1 << 5 // XBOOTLDR
     | 1 << 8 // sort-key
+    | 1 << 9 // @saved
     | 1 << 13 // menu-disabled
+    | 1 << 14 // multi-profile UKIs
     | 1 << 16; // uki
 
 /// systemd-stub's (efivars.h) that this stub has: LoaderDevicePartUUID, .cmdline and .dtb addons, and

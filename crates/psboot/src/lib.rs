@@ -490,16 +490,16 @@ fn listed<'a>(roots: impl Iterator<Item = &'a Root>) -> (Vec<ui::Item>, Vec<At>)
     (shown, at)
 }
 
-/// The seconds went by: the configuration's choice, not asked about.
 /// Where `want` (psboot.entry=, LoaderEntryDefault) is in a root's entries: a number from 1, or one
 /// [`bls::named`]; else the first.
 fn at_entry(entries: &[disk::Entry], want: &str) -> usize {
     match want.parse::<usize>() {
         Ok(n) => n.saturating_sub(1),
-        Err(_) => entries.iter().position(|e| bls::named(&e.id, &e.file, want)).unwrap_or(0),
+        Err(_) => entries.iter().position(|e| bls::named(&e.id, &e.name, want)).unwrap_or(0),
     }
 }
 
+/// The seconds went by: the configuration's choice, not asked about.
 fn waited(a: &At) -> Pick {
     Pick::Entry(At { why: None, ..a.clone() })
 }
@@ -655,6 +655,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     let mut roots = scan();
     // With its config, found on the way, and what was asked of this boot.
     o = opts();
+    bli::read_conf(&dev);
     bli::apply(&mut o);
     let screen = if off(&o) { None } else { screen.or_else(|| Some(ui::start(|| load_modules("menu")))) };
     roots.extend(self::plugins().iter().flat_map(|p| p.roots()));
@@ -731,7 +732,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
 
     let list = bls::entries();
     let (conf, e) = bls::pick(&list, &want).unwrap_or_else(|e| fail(format!("{e} on {}", dev.display())));
-    bli::report(&list, conf);
+    bli::report(&list, &(conf.clone(), e.clone()));
     let (kernel, initrd, options, extra) = match edited {
         Some((kernel, initrd, options)) => (kernel, initrd, options, vec![]),
         None => {
@@ -739,7 +740,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
                 p.fetch(&dev, &bls::entry_files(e)).unwrap_or_else(|e| fail(e));
             }
             let (kernel, initrd, own) = match bls::uki_file(e).filter(|_| kexec::locked_down()) {
-                Some(u) => signed(&u).map(|(k, i, own)| (k, i, own.unwrap_or_else(|| bls::options(e)))),
+                Some(u) => signed(&u, e.profile).map(|(k, i, own)| (k, i, own.unwrap_or_else(|| bls::options(e)))),
                 None => bls::boot_files(conf, e).map(|(k, i)| (k, i, bls::options(e))),
             }
             .unwrap_or_else(|e| fail(e));
@@ -754,14 +755,14 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
 
 /// A UKI as the firmware starts one under Secure Boot: its kernel and initrd when a Secure Boot key signed it,
 /// and its own command line when it has one, which systemd-stub then takes in place of the entry's options.
-fn signed(uki: &Path) -> Result<(PathBuf, PathBuf, Option<Vec<String>>), String> {
+fn signed(uki: &Path, profile: u32) -> Result<(PathBuf, PathBuf, Option<Vec<String>>), String> {
     let at = |e: io::Error| format!("{}: {e}", uki.display());
     // Read once: what is checked is what boots.
     let b = psboot_core::open_file(uki, 0).and_then(|f| psboot_core::read_all(f, psboot_core::room())).map_err(at)?;
     psboot_sig::pe::verify(&b).map_err(|e| format!("Secure Boot refused {}: {e}", uki.display()))?;
     let mut f = io::Cursor::new(&b);
-    let own = psboot_core::uki::info_of(&mut f).map_err(at)?.cmdline;
-    let (kernel, initrd) = psboot_core::uki::split_of(&mut f, Path::new("/tmp/psboot")).map_err(at)?;
+    let own = psboot_core::uki::info_at(&mut f, profile).map_err(at)?.cmdline;
+    let (kernel, initrd) = psboot_core::uki::split_at(&mut f, Path::new("/tmp/psboot"), profile).map_err(at)?;
     Ok((kernel, initrd, (!own.is_empty()).then(|| own.split_whitespace().map(String::from).collect())))
 }
 

@@ -304,8 +304,8 @@ pub struct Root {
 
 pub struct Entry {
     pub id: String,
-    /// Its file, which systemd-boot names it by ([`bls::named`]).
-    pub file: PathBuf,
+    /// systemd-boot's name for it ([`bls::loader_id`]).
+    pub name: String,
     pub title: String,
     pub look: icon::Look,
 }
@@ -327,7 +327,7 @@ pub fn dir_root(dir: &Path, name: &str, look: &icon::Look) -> Option<Root> {
         .iter()
         .map(|(c, e)| Entry {
             id: bls::entry_id_in(dir, c, e),
-            file: c.clone(),
+            name: bls::loader_id(c, e),
             title: bls::title(&file(c), e),
             look: look.clone(),
         })
@@ -360,7 +360,7 @@ pub fn scan(each: &mut dyn FnMut(&Path, &Path)) -> Vec<Root> {
                 .iter()
                 .map(|(c, e)| Entry {
                     id: bls::entry_id(c, e),
-                    file: c.clone(),
+                    name: bls::loader_id(c, e),
                     title: bls::title(c, e),
                     look: look(e, &dev, &mut looks),
                 })
