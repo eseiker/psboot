@@ -55,8 +55,14 @@ fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(&b[..end]).into_owned()
 }
 
-fn norm(p: &str) -> String {
-    p.trim_start_matches("./").trim_start_matches('/').trim_end_matches('/').to_string()
+/// A member's path from the image's root, `/` and `./` in front dropped; `..` could reach out of it, so it and `.`
+/// are refused anywhere else.
+fn norm(p: &str) -> Result<String, String> {
+    let parts: Vec<&str> = p.split('/').filter(|c| !c.is_empty()).skip_while(|&c| c == ".").collect();
+    if parts.iter().any(|&c| c == "." || c == "..") {
+        return Err(format!("{p}: . or .. in a layer's path"));
+    }
+    Ok(parts.join("/"))
 }
 
 /// What a pax header says.
@@ -176,7 +182,7 @@ impl Entries {
                 xattrs: core::mem::take(&mut pax.xattrs),
             };
             let size = pax.size.take().unwrap_or(size);
-            let e = Entry { path: norm(&name), kind, link, size, m, dev: h[329..345].try_into().unwrap() };
+            let e = Entry { path: norm(&name)?, kind, link, size, m, dev: h[329..345].try_into().unwrap() };
             return Ok(Some(Entry { size: if e.file() { size } else { 0 }, ..e }));
         }
     }
@@ -325,7 +331,7 @@ fn put<O: Out>(w: &mut Writer<O>, gone: &Gone, own: &mut Gone, e: &Entry) -> Res
         return Ok(None);
     }
     if e.kind == b'1' {
-        return Ok(Some(Put::Link(norm(&e.link))));
+        return Ok(Some(Put::Link(norm(&e.link)?)));
     }
     let Some(parent) = w.dir(dir) else { return Ok(None) };
     let (major, minor) = (octal(&e.dev[..8]) as u32, octal(&e.dev[8..]) as u32);
@@ -356,6 +362,17 @@ mod tests {
         }
         fn got(&mut self, p: &str, data: Vec<u8>) {
             self.0.push(format!("{p}={}", String::from_utf8_lossy(&data)));
+        }
+    }
+
+    #[test]
+    fn paths() {
+        assert_eq!(norm("./usr/lib/").unwrap(), "usr/lib");
+        assert_eq!(norm("/etc//f").unwrap(), "etc/f");
+        assert_eq!(norm("./").unwrap(), "");
+        assert_eq!(norm(".").unwrap(), "");
+        for bad in ["../etc/shadow", "a/../../b", "/..", "a/./b", "a/.."] {
+            assert!(norm(bad).is_err(), "{bad}");
         }
     }
 
