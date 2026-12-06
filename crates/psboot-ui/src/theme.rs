@@ -188,7 +188,12 @@ fn builtin(id: &str) -> Option<Vec<u8>> {
     // The disc goes under the picture: first after the <svg> tag.
     let at = svg.find('>')? + 1;
     let disc = format!(
-        r##"<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="{top}"/><stop offset="1" stop-color="{bottom}"/></linearGradient></defs><circle cx="64" cy="64" r="58" fill="url(#g)"/>"##
+        concat!(
+            r#"<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1">"#,
+            r#"<stop offset="0" stop-color="{}"/><stop offset="1" stop-color="{}"/></linearGradient></defs>"#,
+            r#"<circle cx="64" cy="64" r="58" fill="url(#g)"/>"#,
+        ),
+        top, bottom
     );
     Some(format!("{}{disc}{}", &svg[..at], &svg[at..]).into_bytes())
 }
