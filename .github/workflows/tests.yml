@@ -121,7 +121,7 @@ jobs:
       - name: A bootc install with the composefs backend and systemd-boot
         if: matrix.group == 'bootc'
         run: |
-          sudo bash tests/bootc-composefs.sh work/bootc.img
+          sudo bash tests/bootc-install.sh quay.io/fedora/fedora-bootc:45 composefs work/bootc.img
           sudo chmod a+r work/bootc.img
       - uses: actions/download-artifact@v4
         with:

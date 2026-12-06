@@ -10,7 +10,7 @@
 #   SHIM=<shimx64.efi>                    the same through shim, the key in its MOK list
 #   SYSLINUX=<dir with mbr/mbr.bin>       SeaBIOS starts it through SYSLINUX from an MBR disk
 #   CRYPT=1                               a root on LVM in LUKS2 (made with sudo), the passphrase typed in the menu
-#   BOOTC_DISK=<disk image>               tests/bootc-composefs.sh's, booted to its root
+#   BOOTC_DISK=<disk image>               tests/bootc-install.sh's composefs disk, booted to its root
 #   PSBOOT_OUT=<psboot-build's out>       its files on a PC (OVMF), a board (no UEFI), network and bootc runs
 #   HOSTAP=<build/hostap.sh's out>        network boot over Wi-Fi (mac80211_hwsim, hostapd, WPA3)
 #   UBOOT_SHIM=<uefi/build.sh's out>      through U-Boot's UEFI; with PSBOOT_OUT, a BIOS PC's disk
