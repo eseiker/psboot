@@ -612,7 +612,7 @@ mod tests {
     fn pads() {
         let all = sets().unwrap();
         let pad = all.iter().find(|s| s.name == "pad").unwrap();
-        assert_eq!(pad.files.len(), 4);
+        assert_eq!(pad.files.len(), 3);
         for (to, _, b) in &pad.files {
             assert!(
                 to.starts_with("usr/share/psboot/pads/") && psboot_ui::pad::add(std::str::from_utf8(b).unwrap()),

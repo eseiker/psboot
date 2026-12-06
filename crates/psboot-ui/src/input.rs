@@ -70,6 +70,7 @@ struct Dev {
     track: pointer::Track,
     /// Its profile, of [`Inputs`]', when it is a game pad.
     pad: Option<usize>,
+    stick: Option<pad::Stick>,
 }
 
 /// What a key of a terminal on the serial console is in the menu.
@@ -164,7 +165,8 @@ impl Inputs {
             if let Ok(f) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&p) {
                 evdev::grab(&f);
                 let (kind, pad) = (pointer::kind(&f), pad::find(&self.profiles, &f));
-                self.devs.push(Dev { path: p, kind, file: f, track: Default::default(), pad });
+                let stick = pad.and_then(|_| pad::Stick::of(&f));
+                self.devs.push(Dev { path: p, kind, file: f, track: Default::default(), pad, stick });
                 new = true;
             }
         }
@@ -204,6 +206,9 @@ impl Inputs {
                         acts.extend(cur.event(d.kind, &mut d.track, ev));
                         out.extend(match (d.pad, ev) {
                             (Some(p), (EV_KEY, code, v)) => profiles[p].key(code).map(|c| (EV_KEY, c, v)),
+                            (Some(_), (EV_ABS, code @ (ABS_X | ABS_Y), v)) => {
+                                d.stick.as_mut().and_then(|s| s.event(code, v))
+                            }
                             (None, (kind, code, _)) if pad::stray(kind, code) => None,
                             _ => Some(ev),
                         });

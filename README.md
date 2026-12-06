@@ -72,7 +72,8 @@ so loader.conf's `timeout` does not shorten it; give psboot-build `psboot.menu=<
 code (`crates/psboot-plugin`); under Secure Boot programs and code only when signed (`psboot-build sign`).
 
 - `bt`: Bluetooth game pads
-- `pad`: game pads' drivers and button profiles (`pads/<name>` in its directory adds one)
+- `pad`: game pads' drivers and button profiles (`pads/<name>` in its directory adds one); a pad no profile fits goes
+  by place with an Xbox pad's names, and a pad's left stick works as its d-pad
 - `net`: network boot from `psboot.url=`, the DHCP boot file, or PXE
 - `wifi`: the same over Wi-Fi
 - `https`: `https://` URLs, checked against Mozilla's roots and `/etc/psboot/certs/*.pem`

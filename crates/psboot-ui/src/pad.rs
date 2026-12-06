@@ -1,5 +1,5 @@
 //! Game pad profiles: which pads each fits and what their buttons are called (and coded, where a driver differs).
-//! A pad no profile fits is ignored.
+//! A pad no file fits goes by where Linux's gamepad spec puts its buttons, with an Xbox pad's names.
 use crate::evdev::{self, *};
 use psboot_core::SHARE;
 use std::fs::{self, File};
@@ -46,6 +46,9 @@ pub(crate) struct Profile {
 
 static ADDED: Mutex<Vec<Profile>> = Mutex::new(vec![]);
 
+/// Any pad, last: its buttons by place.
+const ANY: &str = "id *\nsouth A\neast B\nnorth Y\nwest X\nl1 LB\nr1 RB\nl2 LT\nr2 RT\nselect Back\nstart Start\n";
+
 fn number(s: &str) -> Option<u16> {
     u16::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).ok()
 }
@@ -82,13 +85,13 @@ pub fn add(text: &str) -> bool {
     p.is_some()
 }
 
-/// Every profile there is now: the files, by name, then the added ones.
+/// Every profile there is now: the files, by name, the added ones, then the one for any pad.
 pub(crate) fn profiles() -> Vec<Profile> {
     let dir = Path::new("/").join(SHARE).join("pads");
     let mut files: Vec<_> = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
     files.sort();
     let read = files.iter().filter_map(|f| psboot_core::read_text(f, 16 << 10).ok()).filter_map(|t| parse(&t));
-    read.chain(ADDED.lock().unwrap().iter().cloned()).collect()
+    read.chain(ADDED.lock().unwrap().iter().cloned()).chain(parse(ANY)).collect()
 }
 
 impl Profile {
@@ -130,9 +133,43 @@ pub(crate) fn find(all: &[Profile], f: &File) -> Option<usize> {
     best.map(|(_, i)| i)
 }
 
-/// Whether a device with no profile sent this: nothing of a pad's goes on then.
+/// Whether a device with no profile (a joystick, no game pad) sent this: nothing of a pad's goes on then.
 pub(crate) fn stray(kind: u16, code: u16) -> bool {
     (kind == EV_KEY && of_a_pad(code)) || (kind == EV_ABS && matches!(code, ABS_HAT0X | ABS_HAT0Y))
+}
+
+/// A pad's left stick as its d-pad: tilted over half way is a press, back under a quarter lets go.
+pub(crate) struct Stick {
+    /// Each axis' middle and half its range.
+    axes: [(i64, i64); 2],
+    at: [i32; 2],
+}
+
+impl Stick {
+    pub(crate) fn of(f: &File) -> Option<Stick> {
+        let abs = evdev::bits(f, EV_ABS);
+        let axis = |code| {
+            let [_, min, max, ..] = evdev::abs_info(f, code).map(i64::from);
+            (has(&abs, code) && max - min >= 2).then_some(((min + max) / 2, (max - min) / 2))
+        };
+        Some(Stick { axes: [axis(ABS_X)?, axis(ABS_Y)?], at: [0; 2] })
+    }
+
+    /// The d-pad's event for a move of the stick, when it presses or lets go.
+    pub(crate) fn event(&mut self, code: u16, v: i32) -> Option<Event> {
+        let i = usize::from(code);
+        let ((mid, half), was) = (*self.axes.get(i)?, self.at[i]);
+        let off = i64::from(v) - mid;
+        let now = match off.abs() * 4 / half {
+            0 => 0,
+            1 => was,
+            _ => off.signum() as i32,
+        };
+        (now != was).then(|| {
+            self.at[i] = now;
+            (EV_ABS, ABS_HAT0X + code, now)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -162,5 +199,21 @@ mod tests {
             assert_eq!(parse(bad), None, "{bad}");
         }
         assert!(stray(1, SOUTH) && stray(3, 0x11) && !stray(1, 28) && !stray(3, 0));
+        // A pad no file fits.
+        let any = parse(ANY).unwrap();
+        assert_eq!(
+            (any.fits(0x2dc8, 1), any.key(R2), any.name("select"), any.name("r2|start")),
+            (Some(0), Some(R2), "Back", "RT")
+        );
+    }
+
+    #[test]
+    fn stick() {
+        // A DualShock's 0 to 255 one way, an Xbox pad's -32768 to 32767 the other.
+        let mut s = Stick { axes: [(127, 127), (-1, 32767)], at: [0; 2] };
+        let moves = [(0, 140), (0, 200), (0, 230), (0, 170), (0, 150), (0, 0), (1, -20000), (1, -10000), (1, 0)];
+        let evs: Vec<_> = moves.iter().filter_map(|&(c, v)| s.event(c, v)).collect();
+        assert_eq!(evs, [(3, 0x10, 1), (3, 0x10, 0), (3, 0x10, -1), (3, 0x11, -1), (3, 0x11, 0)]);
+        assert_eq!(s.event(2, 0), None);
     }
 }
