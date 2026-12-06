@@ -1,6 +1,5 @@
-//! What systemd-stub adds when it starts a UKI, which psboot does for the UKIs it boots itself: the
-//! credentials and system and configuration extensions beside it, in an initrd of their own under /.extra,
-//! and the kernel arguments the machine's SMBIOS OEM strings (type 11) hold.
+//! What systemd-stub adds to a UKI it starts, which psboot adds to the UKIs it boots: the credentials and
+//! extensions beside it as initrds under /.extra, and the SMBIOS OEM strings' kernel arguments.
 use crate::cpio::{self, DIR, FILE};
 use crate::tpm::{KERNEL_CONFIG, SYSEXTS};
 use std::fs;
@@ -26,10 +25,9 @@ const CONFEXT: Target = Target { dir: ".extra/confext", dir_mode: 0o555, mode: 0
 const GLOBAL_CONFEXT: Target =
     Target { dir: ".extra/global_confext", dir_mode: 0o555, mode: 0o444, pcr: KERNEL_CONFIG };
 
-/// The archives of what is beside `uki`, as systemd-stub picks them up, each with the PCR it measures it into:
-/// from `<uki>.extra.d` (the boot counter left out of the name) `*.cred`, `*.raw` but `*.confext.raw`, and
-/// `*.confext.raw`; from `loader/credentials` and `loader/extensions` of its partition (where its EFI directory
-/// is) the global ones. An archive for each set that has files, in systemd-stub's order.
+/// What systemd-stub picks up beside `uki`, an archive per set that has files, each with the PCR it is measured
+/// into: `<uki>.extra.d`'s credentials, sysexts and confexts, and its partition's loader/credentials and
+/// loader/extensions.
 pub fn initrd(uki: &Path) -> Vec<(u32, Vec<u8>)> {
     let own = extra_dir(uki);
     let part =
@@ -59,17 +57,8 @@ pub fn initrd(uki: &Path) -> Vec<(u32, Vec<u8>)> {
 
 /// `<uki>.extra.d`, of the name without a boot counter (`+3-0`).
 fn extra_dir(uki: &Path) -> PathBuf {
-    let name = uki.file_name().unwrap_or_default().to_string_lossy();
-    let (stem, ext) = name.rsplit_once('.').unwrap_or((&name, ""));
-    let stem = stem.rsplit_once('+').filter(|(_, c)| counter(c)).map_or(stem, |(s, _)| s);
-    let dot = if ext.is_empty() { "" } else { "." };
-    uki.with_file_name(format!("{stem}{dot}{ext}.extra.d"))
-}
-
-/// A boot counter: `N` or `N-M`.
-fn counter(c: &str) -> bool {
-    let num = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    c.split_once('-').map_or(num(c), |(a, b)| num(a) && num(b))
+    let name = crate::bls::counter(&uki.file_name().unwrap_or_default().to_string_lossy()).0;
+    uki.with_file_name(format!("{name}.extra.d"))
 }
 
 /// The files of `dir` named `*<suffix>` but not `*<not>`, by name, with their bytes.

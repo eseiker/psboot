@@ -1,5 +1,5 @@
-//! Boot Loader Specification entries of a root, the one mounted on /mnt where none is named: type 1
-//! (loader/entries/*.conf) and type 2 (EFI/Linux/*.efi, unified kernel images).
+//! Boot Loader Specification entries of a root: type 1 (loader/entries/*.conf) and type 2 (EFI/Linux/*.efi),
+//! read and ordered as systemd-boot does.
 use crate::{MNT, log, uki};
 use std::cmp::Ordering;
 use std::fs;
@@ -314,7 +314,6 @@ impl<'a> Rank<'a> {
     }
 }
 
-/// `v` in systemd-boot's order.
 fn sort(v: &mut Vec<(PathBuf, Entry)>) {
     let order = {
         let ranks: Vec<Rank> = v.iter().map(|(p, e)| Rank::of(p, e)).collect();
@@ -495,7 +494,6 @@ pub fn entry_files(e: &Entry) -> Vec<String> {
     [&e.linux].into_iter().chain(&e.initrd).chain(e.devicetree.as_ref()).cloned().collect()
 }
 
-/// The words of its options.
 fn words(e: &Entry) -> impl Iterator<Item = &str> {
     e.options.iter().flat_map(|v| v.split_whitespace())
 }

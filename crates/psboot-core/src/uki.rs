@@ -1,5 +1,4 @@
-//! Unified kernel images: PE files whose .linux, .initrd, .cmdline and
-//! .osrel sections kexec_file_load needs apart (it takes bzImages only).
+//! Unified kernel images: the kernel, initrd and text sections kexec_file_load needs apart, and building one.
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -83,7 +82,6 @@ fn profiles(s: &[Section]) -> u32 {
     (s.iter().filter(|x| x.name == ".profile").count() as u32).max(1)
 }
 
-/// A section of text.
 fn text(f: &mut (impl Read + Seek), s: &Section) -> io::Result<String> {
     if s.len > TEXT_MAX {
         return Err(bad("a text section that large"));

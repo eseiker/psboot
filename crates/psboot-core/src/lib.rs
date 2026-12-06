@@ -1,5 +1,4 @@
-//! A kexec boot loader's parts that know no platform: roots, their BLS
-//! entries, kexec.
+//! A kexec boot loader's parts that know no platform: roots, their BLS entries, kexec.
 pub mod bls;
 pub mod config;
 pub mod cpio;
@@ -50,7 +49,6 @@ pub const SHARE: &str = "usr/share/psboot";
 
 static NAME: OnceLock<&'static str> = OnceLock::new();
 
-/// The name in front of every line it prints.
 /// A boolean as systemd writes one.
 pub fn boolean(v: &str) -> Option<bool> {
     match v.to_ascii_lowercase().as_str() {
@@ -60,6 +58,7 @@ pub fn boolean(v: &str) -> Option<bool> {
     }
 }
 
+/// The name in front of every line it prints.
 pub fn set_name(name: &'static str) {
     let _ = NAME.set(name);
 }

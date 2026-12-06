@@ -1,7 +1,5 @@
-//! An entry's own DeviceTree (BLS `devicetree`, a UKI's .dtb) on arm64. kexec_file_load hands the next kernel
-//! the running one's, so this is kexec_load's: the kernel, initrd, tree and a few instructions that start the
-//! kernel with the tree in x0 (the purgatory), placed in RAM as kexec-tools places them. The tree gets the
-//! command line, the initrd and the firmware's UEFI properties of the running kernel's /chosen.
+//! An entry's own DeviceTree on arm64, through kexec_load (kexec_file_load passes the running one's): the
+//! kernel, initrd, tree and a purgatory that starts the kernel with the tree in x0, placed as kexec-tools does.
 use crate::fdt::{Fdt, Node};
 use std::fs;
 use std::io;
