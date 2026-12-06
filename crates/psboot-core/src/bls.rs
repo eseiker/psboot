@@ -140,8 +140,7 @@ fn vercmp(a: &str, b: &str) -> Ordering {
 /// (LoaderDeviceURL), and without one the entry is left out, as systemd-boot has it.
 fn parse(text: &str) -> Result<Entry, String> {
     let mut e = Entry::default();
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or_default().trim();
+    for line in text.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
         let Some((k, v)) = line.split_once(char::is_whitespace) else { continue };
         let v = v.trim().to_string();
         match k {
@@ -408,7 +407,7 @@ pub fn options(e: &Entry) -> Vec<String> {
     words(e).map(String::from).collect()
 }
 
-/// How a system lays out what an entry boots on its root, which a plugin knows (bootc's backends, say).
+/// How a system lays out what an entry boots on its root, as a plugin knows it.
 pub trait Layout: Sync {
     /// The same entry after updates, from its kernel arguments.
     fn id(&self, root: &Path, args: &[&str]) -> Option<String>;
@@ -542,9 +541,9 @@ mod tests {
 
     #[test]
     fn as_systemd_boot_names_them() {
-        let f = &loader_id(Path::new("/mnt/loader/entries/bootc_Fedora-44-1.conf"), &Entry::default());
-        assert!(named("abc", f, "bootc_fedora-44-1.conf") && named("abc", f, "bootc_*-1.conf"));
-        assert!(named("abc", f, "abc") && !named("abc", f, "bootc_fedora") && !named("abc", f, "*-2.conf"));
+        let f = &loader_id(Path::new("/mnt/loader/entries/os_Fedora-44-1.conf"), &Entry::default());
+        assert!(named("abc", f, "os_fedora-44-1.conf") && named("abc", f, "os_*-1.conf"));
+        assert!(named("abc", f, "abc") && !named("abc", f, "os_fedora") && !named("abc", f, "*-2.conf"));
         assert!(glob(b"a?c*", b"abcdef") && !glob(b"a?c", b"ac"));
         // A UKI's profiles after the first: by their ID=, else their number; not an entry file's.
         let uki = Path::new("/mnt/EFI/Linux/Fedora.efi");
@@ -558,16 +557,17 @@ mod tests {
 
     #[test]
     fn keys_the_parser_does_not_know() {
-        let e = parse("title\tA UKI # comment\nuki /EFI/bootc/a.efi\nprofile 1\nsort-key bootc-fedora-0\n").unwrap();
-        assert_eq!(e.efi.as_deref(), Some("/EFI/bootc/a.efi"));
-        assert_eq!(e.title.as_deref(), Some("A UKI"));
-        assert_eq!(e.sort_key.as_deref(), Some("bootc-fedora-0"));
+        let e = parse("# a comment\ntitle\tA UKI #1\n  # indented\nuki /EFI/os/a.efi\nprofile 1\nsort-key fedora-0\n");
+        let e = e.unwrap();
+        assert_eq!(e.efi.as_deref(), Some("/EFI/os/a.efi"));
+        assert_eq!(e.title.as_deref(), Some("A UKI #1"));
+        assert_eq!(e.sort_key.as_deref(), Some("fedora-0"));
         assert!(e.linux.is_empty());
         // The last of a key, every initrd and options line; neither linux nor efi is no entry.
-        let e = parse("linux /a\nlinux\t/k\ninitrd /i1\ninitrd /i2\noptions a b\noptions c\nmachine_id m\n").unwrap();
+        let e = parse("linux /a\nlinux\t/k\ninitrd /i1\ninitrd /i2\noptions a#b\noptions c\nmachine_id m\n").unwrap();
         assert_eq!(
             (e.linux.as_str(), e.initrd.len(), options(&e), e.machine_id.as_deref()),
-            ("/k", 2, vec!["a".to_string(), "b".into(), "c".into()], Some("m"))
+            ("/k", 2, vec!["a#b".to_string(), "c".into()], Some("m"))
         );
         assert!(parse("title x\noptions y\n").is_err() && parse("linux\n").is_err());
     }
@@ -737,7 +737,7 @@ mod tests {
         );
         let rel = "PRETTY_NAME=\"Fedora Linux 44\"\nID=fedora\nVERSION_ID=44";
         let parts: [(&str, &[u8]); 3] =
-            [(".osrel", rel.as_bytes()), (".cmdline", b"composefs=abc rw\n\0"), (".linux", b"KERNEL")];
+            [(".osrel", rel.as_bytes()), (".cmdline", b"root=LABEL=os rw\n\0"), (".linux", b"KERNEL")];
         let uki = uki::tests::fake(&d.join("EFI/Linux"), &parts);
         let list = entries_in(&d);
         // The one found on its own has its ID for a sort-key, so it is first; then the one with a version.
@@ -751,7 +751,7 @@ mod tests {
             version: Some("44".into()),
             sort_key: Some("fedora".into()),
             efi: Some("/EFI/Linux/test.efi".into()),
-            options: vec!["composefs=abc rw".into()],
+            options: vec!["root=LABEL=os rw".into()],
             osrel: Some(rel.into()),
             ..Default::default()
         };
