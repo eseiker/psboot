@@ -571,6 +571,7 @@ fn reread(dev: Option<&Path>) -> Opts {
 pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     setup(title, plugins);
     let o = opts();
+    kexec::lock_down();
     if policy().locked {
         log!("locked down (Secure Boot): kexec boots only signed kernels, and there is no shell");
     }

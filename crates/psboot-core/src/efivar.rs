@@ -48,6 +48,16 @@ pub fn uboot() -> bool {
     there() && path(VAR_TO_FILE).exists()
 }
 
+/// Whether the firmware enforces Secure Boot: it is on, and not in setup mode.
+pub fn secure_boot() -> bool {
+    let byte = |n| fs::read(path(&name(n, GLOBAL))).ok().and_then(|v| v.get(4).copied());
+    there() && enforced(byte("SecureBoot"), byte("SetupMode"))
+}
+
+fn enforced(secure_boot: Option<u8>, setup_mode: Option<u8>) -> bool {
+    secure_boot == Some(1) && setup_mode != Some(1)
+}
+
 /// A Boot Loader Interface variable's text.
 pub fn text(name: &str) -> Option<String> {
     text_of(&loader(name))
@@ -115,5 +125,13 @@ mod tests {
     fn words_as_utf16() {
         assert_eq!(super::utf16(["a", "b"]), b"a\0\0\0b\0\0\0");
         assert_eq!(super::loader("X"), "X-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f");
+    }
+
+    #[test]
+    fn secure_boot_is_enforced() {
+        assert!(super::enforced(Some(1), Some(0)) && super::enforced(Some(1), None));
+        assert!(
+            !super::enforced(Some(1), Some(1)) && !super::enforced(Some(0), Some(0)) && !super::enforced(None, None)
+        );
     }
 }

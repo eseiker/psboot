@@ -4,7 +4,7 @@ use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -109,20 +109,40 @@ pub fn load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
     Loader::pick().load(kernel, initrd, cmdline)
 }
 
-/// Whether the kernel is locked down, as Secure Boot makes it: kexec then loads only kernels signed by a key it
-/// trusts.
+/// Whether psboot is locked down: the kernel is, or the firmware enforces Secure Boot, whatever the kernel
+/// says. Only kernels signed by a key trusted then boot.
 pub fn locked_down() -> bool {
     static LOCKED: OnceLock<bool> = OnceLock::new();
-    *LOCKED.get_or_init(read_lockdown)
+    *LOCKED.get_or_init(|| locked(read_lockdown(), crate::efivar::secure_boot()))
 }
 
-fn read_lockdown() -> bool {
+fn locked(kernel: bool, secure_boot: bool) -> bool {
+    kernel || secure_boot
+}
+
+/// Under Secure Boot, a kernel that did not lock itself down (its command line has no lockdown=) is locked down
+/// now, for kexec to check signatures.
+pub fn lock_down() {
+    if !crate::efivar::secure_boot() || read_lockdown() {
+        return;
+    }
+    match std::fs::write(lockdown_file(), "integrity") {
+        Ok(()) => crate::log!("Secure Boot: the kernel was not locked down; it is now"),
+        Err(e) => crate::log!("Secure Boot, but the kernel cannot be locked down ({e}): it checks no kernel it loads"),
+    }
+}
+
+fn lockdown_file() -> PathBuf {
     const AT: &CStr = c"/sys/kernel/security";
     let p = Path::new(crate::text(AT)).join("lockdown");
     if !p.exists() {
         let _ = sys_mount(Some(c"securityfs"), AT, Some(c"securityfs"), 0, None);
     }
-    match std::fs::read_to_string(p) {
+    p
+}
+
+fn read_lockdown() -> bool {
+    match std::fs::read_to_string(lockdown_file()) {
         Ok(s) => !s.contains("[none]"),
         // A kernel without securityfs does not say; its command line locked it down, or nothing did.
         Err(_) => locks(&crate::kernel_cmdline()),
@@ -155,6 +175,11 @@ pub fn exec(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn secure_boot_locks_whatever_the_kernel_says() {
+        assert!(super::locked(false, true) && super::locked(true, false) && !super::locked(false, false));
+    }
+
     #[test]
     fn locks() {
         assert!(super::locks("console=ttyS0 lockdown=integrity") && super::locks("lockdown=confidentiality quiet"));
