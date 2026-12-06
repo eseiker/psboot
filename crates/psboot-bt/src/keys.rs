@@ -1,6 +1,6 @@
 //! Pairings, as link keys.
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Key {
     /// As on air: the address's last byte first.
     pub peer: [u8; 6],
@@ -8,6 +8,13 @@ pub struct Key {
     pub val: [u8; 16],
     /// What the pad calls itself, where the pairing says.
     pub name: String,
+}
+
+/// Without the link key: a log line must not have it.
+impl std::fmt::Debug for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("Key").field("peer", &self.peer).field("kind", &self.kind).field("name", &self.name).finish()
+    }
 }
 
 fn addr(s: &str) -> Option<[u8; 6]> {
@@ -45,6 +52,7 @@ mod tests {
         let k = Key::parse("A0:5A:5E:01:02:03", "00112233445566778899AABBCCDDEEFF", 4, "").unwrap();
         assert_eq!((k.peer, k.val[15]), ([3, 2, 1, 0x5e, 0x5a, 0xa0], 0xff));
         assert_eq!(show(k.peer), "A0:5A:5E:01:02:03");
+        assert!(!format!("{k:?}").contains("255") && format!("{k:?}").contains("peer"));
         assert!(Key::parse("bad", "00", 4, "").is_none());
         // 32 bytes, not 32 hex digits.
         assert!(Key::parse("A0:5A:5E:01:02:03", &format!("0{}0", "é".repeat(15)), 4, "").is_none());

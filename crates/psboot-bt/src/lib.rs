@@ -149,24 +149,33 @@ fn page_scan() -> Vec<u8> {
         .collect()
 }
 
+/// How long the adapter may take to come up: its firmware may still be loading.
+const ADAPTER_WAIT: Duration = Duration::from_secs(30);
+/// After this long without one, a USB adapter is reset once ([`revive`]).
+const RESET_AFTER: Duration = Duration::from_secs(8);
+
+/// A chip that a kernel before left up, with a pad on it, may not set up: btusb's devices are reset and its
+/// modules loaded again.
+fn revive(load: &impl Fn() -> Vec<String>) {
+    fail("the adapter did not come up; resetting it".into());
+    // Found before btusb goes: its interfaces say which devices it drove.
+    let found = adapters(Path::new("/sys"));
+    let _ = std::process::Command::new("rmmod").arg("btusb").status();
+    usb_reset(&found);
+    load();
+}
+
 fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
-    // The chip's firmware may still be loading.
     let start = Instant::now();
     set("waiting for the adapter".into());
     let mut reset = false;
     let (m, index) = loop {
         match adapter() {
             Ok(a) => break a,
-            Err(e) if start.elapsed() > Duration::from_secs(30) => return Err(e),
-            // A chip that a kernel before left up, with a pad on it, may not set up.
-            Err(_) if !reset && start.elapsed() > Duration::from_secs(8) => {
+            Err(e) if start.elapsed() > ADAPTER_WAIT => return Err(e),
+            Err(_) if !reset && start.elapsed() > RESET_AFTER => {
                 reset = true;
-                fail("the adapter did not come up; resetting it".into());
-                // Found before btusb goes: its interfaces say which devices it drove.
-                let found = adapters(Path::new("/sys"));
-                let _ = std::process::Command::new("rmmod").arg("btusb").status();
-                usb_reset(&found);
-                load();
+                revive(&load);
             }
             Err(_) => sleep(Duration::from_millis(500)),
         }
