@@ -270,23 +270,68 @@ fn files(dir: &Path, ext: &str) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// systemd-boot's order: entries with a sort-key first, by it, then by
-/// machine-id; then the newest version; then the file name, descending.
-fn order(a: &(PathBuf, Entry), b: &(PathBuf, Entry)) -> Ordering {
-    fn ver(e: &Entry) -> &str {
-        e.version.as_deref().unwrap_or("0")
+/// What systemd-boot orders an entry by (boot_entry_compare), worked out once.
+struct Rank<'a> {
+    dead: bool,
+    sort_key: Option<&'a str>,
+    machine_id: Option<&'a str>,
+    version: &'a str,
+    profile: u32,
+    /// Its id without a profile: the file name, lowercase, without a boot counter.
+    id: String,
+    /// A UKI's profile after the first, found on its own.
+    profiled: bool,
+    tries: Option<(u32, u32)>,
+}
+
+impl<'a> Rank<'a> {
+    fn of(file: &Path, e: &'a Entry) -> Self {
+        Rank {
+            dead: e.tries.is_some_and(|(left, _)| left == 0),
+            sort_key: e.sort_key.as_deref(),
+            machine_id: e.machine_id.as_deref(),
+            version: e.version.as_deref().unwrap_or_default(),
+            profile: e.profile,
+            id: counter(&file.file_name().unwrap_or_default().to_string_lossy()).0.to_lowercase(),
+            profiled: !profile(file, e).is_empty(),
+            tries: e.tries,
+        }
     }
-    let (ka, kb) = (&a.1.sort_key, &b.1.sort_key);
-    let bad = |e: &Entry| e.tries.is_some_and(|(left, _)| left == 0);
-    let tries = |e: &Entry| e.tries.map(|(left, done)| (std::cmp::Reverse(left), done));
-    bad(&a.1)
-        .cmp(&bad(&b.1))
-        .then_with(|| ka.is_none().cmp(&kb.is_none()))
-        .then_with(|| ka.cmp(kb))
-        .then_with(|| a.1.machine_id.cmp(&b.1.machine_id))
-        .then_with(|| vercmp(ver(&b.1), ver(&a.1)))
-        .then_with(|| vercmp(&counter(&b.0.to_string_lossy()).0, &counter(&a.0.to_string_lossy()).0))
-        .then_with(|| tries(&a.1).cmp(&tries(&b.1)))
+
+    /// Entries without tries left last; those with a sort-key first, by it, machine-id, newest version and
+    /// profile; then by id, newest first; a UKI's profiles in order; then the most tries left, the fewest done.
+    fn cmp(&self, o: &Self) -> Ordering {
+        let keyed = || match (self.sort_key, o.sort_key) {
+            (Some(a), Some(b)) => a
+                .cmp(b)
+                .then(self.machine_id.cmp(&o.machine_id))
+                .then_with(|| vercmp(o.version, self.version))
+                .then(self.profile.cmp(&o.profile)),
+            _ => Ordering::Equal,
+        };
+        let tries = || match (self.tries, o.tries) {
+            (Some((la, da)), Some((lb, db))) => lb.cmp(&la).then(da.cmp(&db)),
+            _ => Ordering::Equal,
+        };
+        self.dead
+            .cmp(&o.dead)
+            .then(self.sort_key.is_none().cmp(&o.sort_key.is_none()))
+            .then_with(keyed)
+            .then_with(|| vercmp(&o.id, &self.id))
+            .then_with(|| if self.profiled && o.profiled { self.profile.cmp(&o.profile) } else { Ordering::Equal })
+            .then_with(tries)
+    }
+}
+
+/// `v` in systemd-boot's order.
+fn sort(v: &mut Vec<(PathBuf, Entry)>) {
+    let order = {
+        let ranks: Vec<Rank> = v.iter().map(|(p, e)| Rank::of(p, e)).collect();
+        let mut order: Vec<usize> = (0..v.len()).collect();
+        order.sort_by(|&a, &b| ranks[a].cmp(&ranks[b]));
+        order
+    };
+    *v = order.into_iter().map(|i| std::mem::take(&mut v[i])).collect();
 }
 
 /// Every entry of the root mounted on `root`, in boot order: /boot/loader/entries or
@@ -296,7 +341,7 @@ pub fn entries_in(root: &Path) -> Vec<(PathBuf, Entry)> {
     for d in ["boot/EFI/Linux", "EFI/Linux"] {
         v.extend(type2(root, &root.join(d)));
     }
-    v.sort_by(order);
+    sort(&mut v);
     v
 }
 
@@ -529,16 +574,40 @@ mod tests {
 
     #[test]
     fn systemd_boot_order() {
-        let e = |name: &str, text: &str| (PathBuf::from(name), parse(&format!("linux /k\n{text}")).unwrap());
-        let mut v = [
-            e("ostree-1.conf", "version 1"),
-            e("bootc_fedora-44-0.conf", "version 44\nsort-key bootc-fedora-1"),
-            e("ostree-2.conf", "version 2"),
-            e("bootc_fedora-44-1.conf", "version 44\nsort-key bootc-fedora-0"),
+        let e = |name: &str, text: &str| {
+            let mut e = parse(&format!("linux /k\n{text}")).unwrap();
+            e.tries = counter(name).1;
+            (PathBuf::from(name), e)
+        };
+        let mut v = vec![
+            e("os-9.conf", "version 9"),
+            e("dead+0-3.conf", "sort-key a"),
+            e("os-10.conf", "version 1"),
+            e("b-old.conf", "sort-key b\nversion 1.1"),
+            e("b-new.conf", "sort-key b\nversion 1.10"),
+            e("b-other.conf", "sort-key b\nmachine-id 2\nversion 9"),
+            e("a.conf", "sort-key a\nversion 1"),
+            e("t+1-2.conf", ""),
+            e("t+1-1.conf", ""),
+            e("t+3.conf", ""),
         ];
-        v.sort_by(order);
+        sort(&mut v);
         let names: Vec<_> = v.iter().map(|(p, _)| p.to_str().unwrap()).collect();
-        assert_eq!(names, ["bootc_fedora-44-1.conf", "bootc_fedora-44-0.conf", "ostree-2.conf", "ostree-1.conf"]);
+        assert_eq!(
+            names,
+            [
+                "a.conf",
+                "b-new.conf",
+                "b-old.conf",
+                "b-other.conf",
+                "t+3.conf",
+                "t+1-1.conf",
+                "t+1-2.conf",
+                "os-10.conf",
+                "os-9.conf",
+                "dead+0-3.conf"
+            ]
+        );
     }
 
     #[test]
@@ -621,11 +690,8 @@ mod tests {
             "type1",
             &[
                 ("boot/loader/entries/a.conf", "title A\nversion 6.2\nlinux /vmlinuz-6.2\ninitrd /initrd-6.2\n"),
-                (
-                    "boot/loader/entries/b.conf",
-                    "version 6.10\nlinux /vmlinuz-6.10\noptions ostree=/ostree/boot.1/os/abc/0 rw\n",
-                ),
-                ("boot/loader/entries/c.conf", "version 6.1\nlinux /none\ninitrd /none\noptions composefs=fed quiet\n"),
+                ("boot/loader/entries/b.conf", "version 6.10\nlinux /vmlinuz-6.10\noptions root=LABEL=os rw\n"),
+                ("boot/loader/entries/c.conf", "version 6.1\nlinux /none\ninitrd /none\noptions quiet\n"),
                 ("boot/loader/entries/neither.conf", "title Neither\n"),
                 ("boot/loader/entries/link.conf", "-> a.conf"),
                 ("boot/loader/entries/a.txt", "linux /vmlinuz-6.2\n"),
@@ -639,9 +705,9 @@ mod tests {
         let list = entries_in(&d);
         let names: Vec<_> = list.iter().map(|(p, _)| p.strip_prefix(&d).unwrap().to_str().unwrap()).collect();
         let dir = "boot/loader/entries";
-        assert_eq!(names, [format!("{dir}/b.conf"), format!("{dir}/a.conf"), format!("{dir}/c.conf")]);
+        assert_eq!(names, [format!("{dir}/c.conf"), format!("{dir}/b.conf"), format!("{dir}/a.conf")]);
         assert!(found_in(&d));
-        let [(b, eb), (a, ea), (c, ec)] = &list[..] else { panic!("{list:?}") };
+        let [(c, ec), (b, eb), (a, ea)] = &list[..] else { panic!("{list:?}") };
         assert_eq!((title(a, ea), title(b, eb)), ("A".to_string(), b.display().to_string()));
         // Without a Layout (a plugin's), by file name.
         let ids = [entry_id_in(&d, a, ea), entry_id_in(&d, b, eb), entry_id_in(&d, c, ec)];
@@ -653,7 +719,7 @@ mod tests {
         assert_eq!(boot_files_in(&d, c, ec), Err(format!("kernel of {} not found", c.display())));
         // A number from 1, an id, and the first for an id that is not there.
         let pick = |want| pick_in(&d, &list, want).map(|(p, _)| p);
-        assert_eq!([pick("2"), pick("a"), pick("b"), pick("c"), pick("gone")], [Ok(a), Ok(a), Ok(b), Ok(c), Ok(b)]);
+        assert_eq!([pick("2"), pick("a"), pick("b"), pick("c"), pick("gone")], [Ok(b), Ok(a), Ok(b), Ok(c), Ok(c)]);
         assert_eq!((pick("0"), pick("4")), (Err("no BLS entry number 0".into()), Err("no BLS entry number 4".into())));
         assert_eq!(pick_in(&d, &[], "gone").map(|(p, _)| p), Err("no BLS entries".into()));
         fs::remove_dir_all(d).unwrap();
@@ -736,15 +802,15 @@ mod tests {
         assert_eq!(
             ids,
             [
-                ("new.conf".to_string(), "new".to_string(), Some((2, 1))),
-                ("plain.conf".into(), "plain".into(), None),
+                ("plain.conf".to_string(), "plain".to_string(), None),
+                ("new.conf".into(), "new".into(), Some((2, 1))),
                 ("old.conf".into(), "old".into(), Some((0, 3))),
             ]
         );
-        let path = count_boot(&d, &list[0].0).unwrap().unwrap();
+        let path = count_boot(&d, &list[1].0).unwrap().unwrap();
         assert_eq!(path, "\\loader\\entries\\new+1-2.conf");
         assert!(d.join("boot/loader/entries/new+1-2.conf").is_file());
-        assert!(count_boot(&d, &list[1].0).is_none());
+        assert!(count_boot(&d, &list[0].0).is_none());
         fs::remove_dir_all(d).unwrap();
     }
 
