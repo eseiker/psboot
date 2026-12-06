@@ -1,7 +1,7 @@
 //! A WIM served with its boot image's `Windows\System32\winpeshl.exe` swapped for a program that PsbootChain
 //! brings (psboot's installer helper), which gets the real one after it ([`psboot_wim`]).
 use crate::chain::{Extents, Fail};
-use crate::pages;
+use crate::efi::pages;
 use psboot_wim::{self as wim, Error, HEADER, Header};
 use uefi_raw::Status;
 use uefi_raw::table::boot::BootServices;

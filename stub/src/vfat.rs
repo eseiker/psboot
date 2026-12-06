@@ -2,7 +2,7 @@
 //! its BCD, boot.sdi and boot.wim beside it). An MBR and one partition, made up as they are read; a file's bytes
 //! come from PsbootChain (runs of zeros expanded) or from its extents on a partition.
 use crate::chain::{self, BAD, Extents, Fail};
-use crate::pages;
+use crate::efi::{ok, pages};
 use crate::wim::Wim;
 use core::ffi::c_void;
 use core::ptr::null;
@@ -126,10 +126,6 @@ pub unsafe fn start(bs: &'static BootServices, image: uefi_raw::Handle, files: F
     let len = f.path(first, &mut path);
     let path = core::str::from_utf8(&path[..len]).map_err(|_| BAD)?;
     unsafe { chain::run(bs, image, chain::path(bs, DeviceSubType::MEDIA_HARD_DRIVE, path)?, Some(file)) }
-}
-
-fn ok(s: Status) -> Result<(), Status> {
-    if s == Status::SUCCESS { Ok(()) } else { Err(s) }
 }
 
 /// `runs` as `size` bytes.

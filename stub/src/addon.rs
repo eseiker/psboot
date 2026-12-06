@@ -4,16 +4,20 @@
 //! order. LoadImage checks them (under Secure Boot: the firmware's keys, or
 //! shim's). As there, one with a .linux (a UKI) or whose .uname is not this
 //! UKI's is left out.
-use crate::{devpath, loaded, pages, rd, section};
+use crate::devpath;
+use crate::efi::{self, PAGE, pages};
+use crate::pe::{loaded, section};
 use core::ffi::c_void;
 use core::ptr::{self, null_mut};
 use uefi_raw::protocol::device_path::{DevicePathProtocol, DeviceSubType, DeviceType};
-use uefi_raw::protocol::file_system::{FileAttribute, FileMode, FileProtocolV1, SimpleFileSystemProtocol};
+use uefi_raw::protocol::file_system::{FileAttribute, FileInfo, FileMode, FileProtocolV1, SimpleFileSystemProtocol};
 use uefi_raw::protocol::loaded_image::LoadedImageProtocol;
 use uefi_raw::table::boot::BootServices;
 use uefi_raw::{Handle, Status};
 
 pub const MAX: usize = 32;
+/// Where EFI_FILE_INFO's name starts.
+const NAME: usize = core::mem::offset_of!(FileInfo, file_name);
 /// A path's UCS-2 characters, its NUL included.
 pub const PATH: usize = 256;
 
@@ -119,21 +123,21 @@ pub unsafe fn list(
         if ((*root).open)(root, &mut d, dir.c.as_ptr(), FileMode::READ, FileAttribute::empty()) != Status::SUCCESS {
             return &mut [];
         }
-        let (Ok(names), Ok(info)) = (pages(bs, MAX * size_of::<Path>()), pages(bs, 4096)) else {
+        let (Ok(names), Ok(info)) = (pages(bs, MAX * size_of::<Path>()), pages(bs, PAGE)) else {
             let _ = ((*d).close)(d);
             return &mut [];
         };
         let names = core::slice::from_raw_parts_mut(names as *mut Path, MAX);
         let mut n = 0;
         while n < MAX {
-            let mut size = 4096;
-            if ((*d).read)(d, &mut size, info as *mut c_void) != Status::SUCCESS || size <= 80 {
+            let mut size = PAGE;
+            if ((*d).read)(d, &mut size, info as *mut c_void) != Status::SUCCESS || size <= NAME {
                 break;
             }
-            // EFI_FILE_INFO: its attributes at 72, its name from 80.
-            let name = core::slice::from_raw_parts(info.add(80) as *const u16, (size - 80) / 2);
+            let name = core::slice::from_raw_parts(info.add(NAME) as *const u16, (size - NAME) / 2);
             let name = &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())];
-            if rd::<u64>(info.add(72)) & FileAttribute::DIRECTORY.bits() == 0 && keep(name) {
+            let is_dir = (*(info as *const FileInfo)).attribute.contains(FileAttribute::DIRECTORY);
+            if !is_dir && keep(name) {
                 ptr::write(&mut names[n], Path { c: [0; PATH], n: 0 });
                 if names[n].push(dir.c[..dir.n].iter().copied().chain(ascii("\\")).chain(name.iter().copied())) {
                     n += 1;
@@ -222,11 +226,7 @@ pub unsafe fn one(
         let _ = ((*f).close)(f);
         let data = data?;
         // Its device path: the device's, then the file's.
-        let mut dp: *mut c_void = null_mut();
-        let device = match (bs.handle_protocol)(dev, &DevicePathProtocol::GUID, &mut dp) {
-            Status::SUCCESS => devpath::of(dp.cast()).unwrap_or_default(),
-            _ => &[],
-        };
+        let device = efi::device_path(bs, dev).unwrap_or_default();
         let path = devpath::with_file(bs, device, p.c[..p.n].iter().copied()).ok()?;
         crate::load(bs, image, path, data, sb, false).ok()
     }

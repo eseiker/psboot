@@ -1,5 +1,5 @@
 //! Device paths, walked within bounds.
-use crate::pages;
+use crate::efi::pages;
 use uefi_raw::Status;
 use uefi_raw::protocol::device_path::{DevicePathProtocol, DeviceSubType, DeviceType};
 use uefi_raw::table::boot::BootServices;

@@ -5,11 +5,12 @@
 //! path, sets none. Also as systemd-stub: StubInfo, StubFeatures and the firmware's LoaderFirmwareInfo
 //! and LoaderFirmwareType; and LoaderFeatures, which psboot's are, when this stub is the loader.
 use crate::addon::{PATH, Path, file_path};
+use crate::efi::{self, le16, le32};
 use crate::security::SHIM_LOCK;
 use crate::{devpath, tpm};
 use core::ffi::c_void;
 use core::ptr::null_mut;
-use uefi_raw::protocol::device_path::{DevicePathProtocol, DeviceSubType, DeviceType};
+use uefi_raw::protocol::device_path::{DeviceSubType, DeviceType};
 use uefi_raw::protocol::loaded_image::LoadedImageProtocol;
 use uefi_raw::table::boot::BootServices;
 use uefi_raw::table::runtime::{RuntimeServices, VariableAttributes};
@@ -38,7 +39,7 @@ unsafe fn keyboard_layout(bs: &BootServices) -> Option<Text> {
         if ((*db).keyboard_layout)(db, null_mut(), &mut len, null_mut()) != Status::BUFFER_TOO_SMALL || len < 23 {
             return None;
         }
-        let buf = crate::pages(bs, len as usize).ok()?;
+        let buf = crate::efi::pages(bs, len as usize).ok()?;
         let mut got = len;
         if ((*db).keyboard_layout)(db, null_mut(), &mut got, buf) != Status::SUCCESS || got != len {
             return None;
@@ -46,13 +47,13 @@ unsafe fn keyboard_layout(bs: &BootServices) -> Option<Text> {
         // EFI_HII_KEYBOARD_LAYOUT: its length at 0, the offset of its descriptions at 18; there, a count and
         // UCS-2 "<language> <description>".
         let b = core::slice::from_raw_parts(buf, len as usize);
-        let off = crate::le(b, 18, 4)?;
-        if crate::le(b, 0, 2)? != len as usize || crate::le(b, off, 2)? == 0 {
+        let off = le32(b, 18)? as usize;
+        if le16(b, 0)? != len || le16(b, off)? == 0 {
             return None;
         }
         let mut t = Text::new();
         for i in 0.. {
-            match crate::le(b, off + 2 + 2 * i, 2)? as u16 {
+            match le16(b, off + 2 + 2 * i)? {
                 0x20 if i > 0 => return Some(t),
                 0 | 0x20 => return None,
                 c => _ = t.push(c),
@@ -101,13 +102,10 @@ unsafe fn node(
     ty: DeviceType,
     sub: DeviceSubType,
 ) -> Option<&'static [u8]> {
-    let mut dp: *mut c_void = null_mut();
-    if li.device_handle.is_null()
-        || unsafe { (bs.handle_protocol)(li.device_handle, &DevicePathProtocol::GUID, &mut dp) } != Status::SUCCESS
-    {
+    if li.device_handle.is_null() {
         return None;
     }
-    devpath::nodes(unsafe { devpath::of(dp.cast()) }?).find(|n| n.is(ty, sub)).map(|n| n.data)
+    devpath::nodes(unsafe { efi::device_path(bs, li.device_handle) }?).find(|n| n.is(ty, sub)).map(|n| n.data)
 }
 
 /// The URL it was loaded from over HTTP: the URI node, as UCS-2 with its NUL in `out`. None when there is none, or

@@ -16,8 +16,10 @@ mod chain;
 mod devpath;
 mod drivers;
 mod dt;
+mod efi;
 #[cfg(target_arch = "x86_64")]
 mod handover;
+mod pe;
 mod security;
 mod tpm;
 #[cfg(all(feature = "uboot", target_arch = "x86_64"))]
@@ -31,12 +33,14 @@ mod wim;
 use core::ffi::c_void;
 use core::iter::once;
 use core::ptr::{self, null, null_mut};
+use efi::{ok, pages};
+use pe::{Pe, loaded, section};
 use security::Hooks;
 use uefi_raw::protocol::device_path::DevicePathProtocol;
 use uefi_raw::protocol::loaded_image::LoadedImageProtocol;
 use uefi_raw::protocol::media::LoadFile2Protocol;
-use uefi_raw::table::boot::{AllocateType, BootServices, InterfaceType, MemoryType};
-use uefi_raw::table::runtime::{ResetType, VariableVendor};
+use uefi_raw::table::boot::{BootServices, InterfaceType};
+use uefi_raw::table::runtime::ResetType;
 use uefi_raw::table::system::SystemTable;
 use uefi_raw::{Boolean, Guid, Handle, Status, guid};
 
@@ -89,92 +93,6 @@ unsafe extern "efiapi" fn load_file(
     Status::SUCCESS
 }
 
-fn ok(s: Status) -> Result<(), Status> {
-    if s == Status::SUCCESS { Ok(()) } else { Err(s) }
-}
-
-unsafe fn rd<T: Copy>(a: *const u8) -> T {
-    unsafe { ptr::read_unaligned(a as *const T) }
-}
-
-/// The image `li` is of, as the firmware loaded it.
-unsafe fn loaded(li: &LoadedImageProtocol) -> &'static [u8] {
-    unsafe { core::slice::from_raw_parts(li.image_base as *const u8, li.image_size as usize) }
-}
-
-/// The little-endian number of `n` bytes at `at`, when `b` is that long.
-fn le(b: &[u8], at: usize, n: usize) -> Option<usize> {
-    Some(b.get(at..at + n)?.iter().rev().fold(0, |v, &x| v << 8 | x as usize))
-}
-
-/// The section table of the PE `image`: each section's name (without its NULs) and data, as loaded; none for one
-/// that its headers put outside the image.
-fn table(image: &[u8]) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
-    let pe = le(image, 0x3c, 4);
-    let n = pe.and_then(|pe| le(image, pe + 6, 2)).unwrap_or(0);
-    let first = pe.and_then(|pe| Some(pe + 0x18 + le(image, pe + 0x14, 2)?));
-    (0..n).map_while(move |i| {
-        let s = first? + i * 40;
-        let id = image.get(s..s + 8)?;
-        let id = &id[..id.iter().position(|&b| b == 0).unwrap_or(8)];
-        Some((id, (|| image.get(le(image, s + 12, 4)?..)?.get(..le(image, s + 8, 4)?))()))
-    })
-}
-
-/// A PE's sections as one of a UKI's profiles sees them: the profile's own (those after its .profile, up to the
-/// next), else the base's (those before the first .profile), as systemd-stub has it.
-#[derive(Clone, Copy)]
-struct Pe<'a> {
-    image: &'a [u8],
-    base: usize,
-    own: (usize, usize),
-}
-
-impl<'a> Pe<'a> {
-    fn whole(image: &'a [u8]) -> Self {
-        Pe { image, base: usize::MAX, own: (0, 0) }
-    }
-
-    /// Profile `n`; none when the image has no such profile (profile 0 is the whole image without any).
-    fn profile(image: &'a [u8], n: usize) -> Option<Self> {
-        let mut at = table(image).enumerate().filter(|(_, (id, _))| *id == b".profile").map(|(i, _)| i);
-        let Some(base) = at.next() else { return (n == 0).then(|| Pe::whole(image)) };
-        let start = if n == 0 { base } else { at.nth(n - 1)? };
-        let end = table(image).enumerate().skip(start + 1).find(|(_, (id, _))| *id == b".profile").map(|(i, _)| i);
-        Some(Pe { image, base, own: (start, end.unwrap_or(usize::MAX)) })
-    }
-
-    fn sections(self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
-        let (lo, hi) = self.own;
-        let own = move |i: usize| lo < i && i < hi;
-        let mine = table(self.image).enumerate().any(|(i, (id, _))| own(i) && id == name);
-        table(self.image)
-            .enumerate()
-            .filter(move |&(i, (id, _))| id == name && if mine { own(i) } else { i < self.base })
-            .filter_map(|(_, (_, d))| d)
-    }
-
-    fn section(self, name: &'a [u8]) -> Option<&'a [u8]> {
-        self.sections(name).next()
-    }
-}
-
-fn section<'a>(image: &'a [u8], name: &'a [u8]) -> Option<&'a [u8]> {
-    Pe::whole(image).section(name)
-}
-
-unsafe fn pages_of(bs: &BootServices, len: usize, ty: MemoryType) -> Result<*mut u8, Status> {
-    let mut a = 0;
-    match unsafe { (bs.allocate_pages)(AllocateType::ANY_PAGES, ty, len.div_ceil(4096).max(1), &mut a) } {
-        Status::SUCCESS => Ok(a as *mut u8),
-        s => Err(s),
-    }
-}
-
-unsafe fn pages(bs: &BootServices, len: usize) -> Result<*mut u8, Status> {
-    unsafe { pages_of(bs, len, MemoryType::LOADER_DATA) }
-}
-
 /// The initrd registered before this stub ran, taken off its device path.
 unsafe fn previous(bs: &BootServices) -> Result<&'static [u8], Status> {
     unsafe {
@@ -198,21 +116,6 @@ unsafe fn previous(bs: &BootServices) -> Result<&'static [u8], Status> {
         ok((bs.uninstall_protocol_interface)(h, &DevicePathProtocol::GUID, path))?;
         Ok(core::slice::from_raw_parts(buf, len))
     }
-}
-
-/// The protocol `guid`'s first instance.
-unsafe fn locate<T>(bs: &BootServices, guid: &Guid) -> Option<*mut T> {
-    let mut p: *mut c_void = null_mut();
-    let s = unsafe { (bs.locate_protocol)(guid, null_mut(), &mut p) };
-    (s == Status::SUCCESS && !p.is_null()).then_some(p.cast())
-}
-
-fn secure_boot(st: &SystemTable) -> bool {
-    let name = b"SecureBoot\0".map(u16::from);
-    let (mut v, mut n, mut attr) = (0u8, 1, Default::default());
-    let rt = unsafe { &*st.runtime_services };
-    let s = unsafe { (rt.get_variable)(name.as_ptr(), &VariableVendor::GLOBAL_VARIABLE.0, &mut attr, &mut n, &mut v) };
-    s == Status::SUCCESS && v == 1
 }
 
 /// Loads an image: under Secure Boot one shim's keys pass too, and a
@@ -366,7 +269,7 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
     let linux = this.section(b".linux").ok_or(Status::LOAD_ERROR)?;
     let loader = unsafe { vars::export(table, bs, li, profile) };
     // Under Secure Boot only what was verified: this image's sections, the drivers' and the addons'.
-    let sb = secure_boot(table);
+    let sb = efi::secure_boot(table);
     if loader {
         unsafe { drivers::load(bs, image, li, sb) };
     }
@@ -531,7 +434,7 @@ unsafe fn measure<'a, I: Iterator<Item = &'a [u8]>>(
         if n > 0 {
             add(unsafe { tpm::measure(bs, 12, words(&w[..=n]), b"Addon load options") });
         }
-        let _ = unsafe { (bs.free_pages)(p as u64, (len + 1).div_ceil(2048).max(1)) };
+        unsafe { efi::free_pages(bs, p, (len + 1) * 2) };
     }
     (image == Some(true), params == Some(true))
 }

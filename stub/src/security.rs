@@ -1,6 +1,6 @@
 //! LoadImage with the firmware's Security and Security2 checks hooked while a [`Hooks`] lives: the image this stub
 //! vouches for passes, and under Secure Boot what shim's keys pass; the rest goes to the firmware.
-use crate::locate;
+use crate::efi::locate;
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use uefi_raw::protocol::device_path::DevicePathProtocol;

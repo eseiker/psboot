@@ -4,20 +4,19 @@
 //! CD's own EFI/BOOT/BOOT<arch>.EFI) starts with that as its device, else the El Torito image's. Version 2 names
 //! files a FAT disk is made of (vfat.rs). Taken once.
 use crate::devpath::{self, Node};
-use crate::{ok, pages};
+use crate::efi::{self, Handles, ok, pages};
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use psboot_chain::{Part, Request};
 use uefi_raw::protocol::block::{BlockIoMedia, BlockIoProtocol, Lba};
 use uefi_raw::protocol::device_path::{DevicePathProtocol, DeviceSubType, DeviceType};
-use uefi_raw::table::boot::{BootServices, InterfaceType, MemoryType};
+use uefi_raw::table::boot::{BootServices, InterfaceType};
 use uefi_raw::table::runtime::VariableAttributes;
 use uefi_raw::table::system::SystemTable;
 use uefi_raw::{Boolean, Guid, Handle, Status, guid};
 
 const PSBOOT: Guid = guid!("db576f29-6644-409e-b03d-2342b173d529");
 const CD: u64 = 2048;
-const BY_PROTOCOL: i32 = 2;
 #[cfg(target_arch = "x86_64")]
 const FILE: &str = "\\EFI\\BOOT\\BOOTX64.EFI";
 #[cfg(not(target_arch = "x86_64"))]
@@ -169,7 +168,7 @@ unsafe fn read_parent(bs: &BootServices, p: *const BlockIoProtocol, at: u64, buf
         let from = unsafe { core::slice::from_raw_parts(tmp.add((at - first) as usize), buf.len()) };
         buf.copy_from_slice(from);
     }
-    let _ = unsafe { (bs.free_pages)(tmp as u64, (last - first).div_ceil(4096) as usize) };
+    unsafe { efi::free_pages(bs, tmp, (last - first) as usize) };
     s
 }
 
@@ -183,7 +182,7 @@ pub unsafe fn take(st: &SystemTable, bs: &'static BootServices, image: Handle) -
     if s != Status::BUFFER_TOO_SMALL {
         return None;
     }
-    let v = unsafe { crate::pages_of(bs, len, MemoryType::LOADER_DATA) }.ok()?;
+    let v = unsafe { pages(bs, len) }.ok()?;
     ok(unsafe { (rt.get_variable)(name.as_ptr(), &PSBOOT, &mut attr, &mut len, v) }).ok()?;
     // Once, whatever comes of it.
     let _ = unsafe { (rt.set_variable)(name.as_ptr(), &PSBOOT, attr, 0, null()) };
@@ -214,7 +213,7 @@ pub unsafe fn partition_of(bs: &BootServices, part: &Part) -> Result<*const Bloc
     match unsafe { partition(bs, part) } {
         Some(p) => Ok(p),
         None => {
-            unsafe { connect_all(bs) };
+            efi::connect_all(bs);
             unsafe { partition(bs, part) }.ok_or(("no partition with the file", Status::SUCCESS))
         }
     }
@@ -281,30 +280,6 @@ pub unsafe fn run(
     }
 }
 
-/// Connects every handle.
-unsafe fn connect_all(bs: &BootServices) {
-    let (mut n, mut list): (usize, *mut Handle) = (0, null_mut());
-    if unsafe { (bs.locate_handle_buffer)(0, null(), null(), &mut n, &mut list) } == Status::SUCCESS {
-        for i in 0..n {
-            let _ = unsafe { (bs.connect_controller)(*list.add(i), null_mut(), null(), Boolean(1)) };
-        }
-    }
-}
-
-/// The handles with `proto`, and their device paths' nodes.
-unsafe fn handles(bs: &BootServices, proto: &Guid) -> impl Iterator<Item = (Handle, &'static [u8])> {
-    let (mut n, mut list): (usize, *mut Handle) = (0, null_mut());
-    if unsafe { (bs.locate_handle_buffer)(BY_PROTOCOL, proto, null(), &mut n, &mut list) } != Status::SUCCESS {
-        n = 0;
-    }
-    (0..n).filter_map(move |i| unsafe {
-        let h = *list.add(i);
-        let mut dp: *mut c_void = null_mut();
-        ok((bs.handle_protocol)(h, &DevicePathProtocol::GUID, &mut dp)).ok()?;
-        Some((h, devpath::of(dp.cast())?))
-    })
-}
-
 /// The last node of `path` of type `ty`, `sub`.
 fn last(path: &[u8], ty: DeviceType, sub: DeviceSubType) -> Option<Node<'_>> {
     devpath::nodes(path).filter(|n| n.is(ty, sub)).last()
@@ -322,19 +297,19 @@ unsafe fn partition(bs: &BootServices, part: &Part) -> Option<*const BlockIoProt
             }
     };
     let hd = |p: &[u8]| last(p, DeviceType::MEDIA, DeviceSubType::MEDIA_HARD_DRIVE).is_some_and(is);
-    let (h, _) = unsafe { handles(bs, &BlockIoProtocol::GUID) }.find(|(_, p)| hd(p))?;
-    let mut io: *mut c_void = null_mut();
-    ok(unsafe { (bs.handle_protocol)(h, &BlockIoProtocol::GUID, &mut io) }).ok()?;
-    Some(io as *const BlockIoProtocol)
+    let disks = Handles::new(bs, Some(&BlockIoProtocol::GUID));
+    let h = disks.iter().find(|&h| unsafe { efi::device_path(bs, h) }.is_some_and(hd))?;
+    unsafe { efi::protocol::<BlockIoProtocol>(bs, h, &BlockIoProtocol::GUID) }.map(|p| p as *const _)
 }
 
 /// `file` (ASCII, `/` or `\\` between names) on the child of psboot's disk whose path ends in a media node `sub` (El Torito's CD, a hard
 /// drive's partition), else on the disk.
 pub unsafe fn path(bs: &BootServices, sub: DeviceSubType, file: &str) -> Result<*const DevicePathProtocol, Fail> {
     let mine = &PATH[..20];
-    let all = || unsafe { handles(bs, &DevicePathProtocol::GUID) }.filter(|(_, p)| p.starts_with(mine));
-    let (_, nodes) = all()
-        .find(|(_, p)| last(p, DeviceType::MEDIA, sub).is_some())
+    let paths = Handles::new(bs, Some(&DevicePathProtocol::GUID));
+    let all = || paths.iter().filter_map(|h| unsafe { efi::device_path(bs, h) }).filter(|p| p.starts_with(mine));
+    let nodes = all()
+        .find(|p| last(p, DeviceType::MEDIA, sub).is_some())
         .or_else(|| all().next())
         .ok_or(("no device path for the disk", Status::SUCCESS))?;
     let lead = !file.starts_with(['/', '\\']);

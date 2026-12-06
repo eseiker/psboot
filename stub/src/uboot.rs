@@ -15,7 +15,7 @@ static mut HOOK: usize = 0;
 pub unsafe fn find(st: &SystemTable) {
     let v = st.firmware_vendor;
     let uboot = !v.is_null() && (0..10).all(|i| unsafe { *v.add(i) } == b"Das U-Boot"[i] as u16);
-    if !uboot || crate::secure_boot(st) {
+    if !uboot || crate::efi::secure_boot(st) {
         return;
     }
     let (magic, f) =

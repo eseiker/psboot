@@ -2,7 +2,7 @@
 //! Started from its PE entry, the kernel's EFI stub would load the initrd from LoadFile2 and describe it in an
 //! INITRD config table, which outlives it, and which kernels kexec'd later read and wipe, over whatever is there by
 //! then.
-use crate::pages;
+use crate::efi::{le16, le32, pages};
 use core::ptr;
 use uefi_raw::protocol::loaded_image::LoadedImageProtocol;
 use uefi_raw::table::boot::BootServices;
@@ -41,12 +41,10 @@ mod bp {
 
 /// Where the kernel's 64-bit EFI handover entry is from its image's start.
 pub fn entry(linux: &[u8]) -> Option<usize> {
-    let u16_at = |o: usize| linux.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
-    let u32_at = |o: usize| linux.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let ok = linux.get(bp::HEADER..bp::HEADER + 4) == Some(bp::MAGIC)
-        && u16_at(bp::VERSION)? >= bp::VERSION_HANDOVER
-        && u16_at(bp::XLOADFLAGS)? & bp::XLF_EFI_HANDOVER_64 != 0;
-    let off = u32_at(bp::HANDOVER_OFFSET).filter(|&o| ok && o != 0)?;
+        && le16(linux, bp::VERSION)? >= bp::VERSION_HANDOVER
+        && le16(linux, bp::XLOADFLAGS)? & bp::XLF_EFI_HANDOVER_64 != 0;
+    let off = le32(linux, bp::HANDOVER_OFFSET).filter(|&o| ok && o != 0)?;
     Some((*linux.get(bp::SETUP_SECTS)? as usize + 1) * 512 + off as usize + bp::HANDOVER_64)
 }
 

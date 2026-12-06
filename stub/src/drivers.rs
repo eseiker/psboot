@@ -2,11 +2,12 @@
 //! order before anything else is read, then every controller connected again so that they take effect. Only
 //! when this stub is the boot loader: one that started it has done this already.
 use crate::addon::{self, PATH, Path, ascii, ends};
+use crate::efi;
 use core::ffi::c_void;
-use core::ptr::{null, null_mut};
+use core::ptr::null_mut;
 use uefi_raw::protocol::loaded_image::LoadedImageProtocol;
 use uefi_raw::table::boot::{BootServices, MemoryType};
-use uefi_raw::{Boolean, Handle, Status};
+use uefi_raw::{Handle, Status};
 
 #[cfg(target_arch = "x86_64")]
 const END: &[u8] = b"x64.efi";
@@ -38,21 +39,7 @@ pub unsafe fn load(bs: &BootServices, image: Handle, li: &LoadedImageProtocol, s
         }
         let _ = ((*root).close)(root);
         if started > 0 {
-            connect_all(bs);
+            efi::connect_all(bs);
         }
-    }
-}
-
-unsafe fn connect_all(bs: &BootServices) {
-    unsafe {
-        let (mut n, mut handles): (usize, *mut Handle) = (0, null_mut());
-        // AllHandles: 0.
-        if (bs.locate_handle_buffer)(0, null(), null(), &mut n, &mut handles) != Status::SUCCESS {
-            return;
-        }
-        for i in 0..n {
-            let _ = (bs.connect_controller)(*handles.add(i), null_mut(), null(), Boolean(1));
-        }
-        let _ = (bs.free_pool)(handles as *mut u8);
     }
 }

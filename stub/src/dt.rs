@@ -1,5 +1,5 @@
 //! DeviceTrees from .dtb and .dtbauto sections, installed as systemd-stub does.
-use crate::pages_of;
+use crate::efi::{self, pages_of};
 use core::ffi::c_void;
 use core::ptr::{self, null_mut};
 use uefi_raw::table::boot::{BootServices, MemoryType};
@@ -85,14 +85,14 @@ pub unsafe fn install(bs: &BootServices, dtb: &[u8]) -> Result<(), Status> {
         loop {
             let buf = pages_of(bs, size, MemoryType::ACPI_RECLAIM)?;
             ptr::copy_nonoverlapping(dtb.as_ptr(), buf, dtb.len());
-            let mut room = size.div_ceil(4096) * 4096;
+            let mut room = size.next_multiple_of(efi::PAGE);
             // EFI_DT_APPLY_FIXUPS | EFI_DT_RESERVE_MEMORY
             match f.map_or(Status::SUCCESS, |f| ((*f).fixup)(f, buf as *mut c_void, &mut room, 3)) {
                 Status::BUFFER_TOO_SMALL if room > size => {
-                    let _ = (bs.free_pages)(buf as u64, size.div_ceil(4096));
+                    efi::free_pages(bs, buf, size);
                     size = room;
                 }
-                Status::SUCCESS => return crate::ok((bs.install_configuration_table)(&DT, buf as *const c_void)),
+                Status::SUCCESS => return efi::ok((bs.install_configuration_table)(&DT, buf as *const c_void)),
                 s => return Err(s),
             }
         }
