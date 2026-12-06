@@ -1,13 +1,16 @@
 //! DeviceTrees from .dtb and .dtbauto sections, installed as systemd-stub does.
 use crate::efi::{self, pages_of};
 use core::ffi::c_void;
-use core::ptr::{self, null_mut};
+use core::ptr;
 use uefi_raw::table::boot::{BootServices, MemoryType};
 use uefi_raw::table::system::SystemTable;
 use uefi_raw::{Guid, Status, guid};
 
 const DT: Guid = guid!("b1b621d5-f19c-41a5-830b-d9152c69aae0");
 const FIXUP: Guid = guid!("e617d64c-fe08-46da-f4dc-bbd5870c7300");
+const EFI_DT_APPLY_FIXUPS: u32 = 1;
+const EFI_DT_RESERVE_MEMORY: u32 = 2;
+const FDT_MAGIC: usize = 0xd00d_feed;
 
 #[repr(C)]
 struct Fixup {
@@ -24,12 +27,12 @@ pub fn firmware(st: &SystemTable) -> Option<&'static [u8]> {
     let t = unsafe { core::slice::from_raw_parts(st.configuration_table, st.number_of_configuration_table_entries) };
     let p = t.iter().find(|t| t.vendor_guid == DT)?.vendor_table as *const u8;
     let head = unsafe { core::slice::from_raw_parts(p, 8) };
-    (be32(head, 0)? == 0xd00d_feed).then(|| unsafe { core::slice::from_raw_parts(p, be32(head, 4).unwrap()) })
+    (be32(head, 0)? == FDT_MAGIC).then(|| unsafe { core::slice::from_raw_parts(p, be32(head, 4).unwrap()) })
 }
 
 /// Its properties, with their nodes' depths (the root's: 1), names and values.
 fn props(d: &[u8]) -> impl Iterator<Item = (usize, &[u8], &[u8])> {
-    let ok = be32(d, 0) == Some(0xd00d_feed);
+    let ok = be32(d, 0) == Some(FDT_MAGIC);
     let strings = be32(d, 12).unwrap_or(0);
     let cstr = move |at: usize| d.get(at..).map(|s| &s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())]);
     let (mut i, mut depth) = (be32(d, 8).unwrap_or(0), 0);
@@ -76,18 +79,14 @@ pub fn spin_table(d: &[u8]) -> bool {
 /// Installs `dtb`, with the firmware's fixups.
 pub unsafe fn install(bs: &BootServices, dtb: &[u8]) -> Result<(), Status> {
     unsafe {
-        let mut f: *mut c_void = null_mut();
-        let f = match (bs.locate_protocol)(&FIXUP, null_mut(), &mut f) {
-            Status::SUCCESS => Some(f as *mut Fixup),
-            _ => None,
-        };
+        let f = efi::locate::<Fixup>(bs, &FIXUP);
         let mut size = dtb.len();
         loop {
             let buf = pages_of(bs, size, MemoryType::ACPI_RECLAIM)?;
             ptr::copy_nonoverlapping(dtb.as_ptr(), buf, dtb.len());
             let mut room = size.next_multiple_of(efi::PAGE);
-            // EFI_DT_APPLY_FIXUPS | EFI_DT_RESERVE_MEMORY
-            match f.map_or(Status::SUCCESS, |f| ((*f).fixup)(f, buf as *mut c_void, &mut room, 3)) {
+            let flags = EFI_DT_APPLY_FIXUPS | EFI_DT_RESERVE_MEMORY;
+            match f.map_or(Status::SUCCESS, |f| ((*f).fixup)(f, buf as *mut c_void, &mut room, flags)) {
                 Status::BUFFER_TOO_SMALL if room > size => {
                     efi::free_pages(bs, buf, size);
                     size = room;

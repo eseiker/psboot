@@ -1,6 +1,7 @@
 //! Device paths, walked within bounds.
 use crate::efi::pages;
 use uefi_raw::Status;
+use uefi_raw::protocol::device_path::media::HardDrive;
 use uefi_raw::protocol::device_path::{DevicePathProtocol, DeviceSubType, DeviceType};
 use uefi_raw::table::boot::BootServices;
 
@@ -8,9 +9,15 @@ use uefi_raw::table::boot::BootServices;
 const MAX: usize = 0x1_0000;
 const END: [u8; 4] = [DeviceType::END.0, DeviceSubType::END_ENTIRE.0, 4, 0];
 
+/// A hard drive node's signature_type.
+pub const SIGNATURE_MBR: u8 = 1;
+pub const SIGNATURE_GUID: u8 = 2;
+
+#[derive(Clone, Copy)]
 pub struct Node<'a> {
     pub ty: DeviceType,
     pub sub: DeviceSubType,
+    pub bytes: &'a [u8],
     /// After the header.
     pub data: &'a [u8],
 }
@@ -49,10 +56,15 @@ pub fn nodes(mut path: &[u8]) -> impl Iterator<Item = Node<'_>> {
         if ty == DeviceType::END.0 || len < 4 || len > path.len() {
             return None;
         }
-        let data = &path[4..len];
-        path = &path[len..];
-        Some(Node { ty: DeviceType(ty), sub: DeviceSubType(sub), data })
+        let (bytes, rest) = path.split_at(len);
+        path = rest;
+        Some(Node { ty: DeviceType(ty), sub: DeviceSubType(sub), bytes, data: &bytes[4..] })
     })
+}
+
+pub fn hard_drive(n: Node) -> Option<HardDrive> {
+    let ok = n.is(DeviceType::MEDIA, DeviceSubType::MEDIA_HARD_DRIVE) && n.bytes.len() >= size_of::<HardDrive>();
+    ok.then(|| unsafe { core::ptr::read_unaligned(n.bytes.as_ptr().cast()) })
 }
 
 /// `device`'s nodes, then a file path node of `name` (UCS-2, without its NUL), then the end; in pages.

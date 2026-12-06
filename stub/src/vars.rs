@@ -4,9 +4,11 @@
 //! in StubDevicePartMBR as Linux's PARTUUID has it. An image from memory, no partition on its device's
 //! path, sets none. Also as systemd-stub: StubInfo, StubFeatures and the firmware's LoaderFirmwareInfo
 //! and LoaderFirmwareType; and LoaderFeatures, which psboot's are, when this stub is the loader.
-use crate::addon::{PATH, Path, file_path};
+use crate::addon::file_path;
+use crate::devpath::Node;
 use crate::efi::{self, le16, le32};
 use crate::security::SHIM_LOCK;
+use crate::text::{Path, Text};
 use crate::{devpath, tpm};
 use core::ffi::c_void;
 use core::ptr::null_mut;
@@ -19,6 +21,10 @@ use uefi_raw::{Guid, Status, guid};
 
 const LOADER: Guid = guid!("4a67b082-0a4c-41cf-b6c7-440b29bb8c4f");
 const HII_DATABASE: Guid = guid!("ef9fc172-a1b2-4693-b327-6d32fc416042");
+/// EFI_HII_KEYBOARD_LAYOUT's LayoutLength and LayoutDescriptorStringOffset, and its fixed part's size.
+const LAYOUT_LENGTH: usize = 0;
+const LAYOUT_DESCRIPTIONS: usize = 18;
+const LAYOUT_HEADER: usize = 23;
 
 #[repr(C)]
 struct HiiDatabase {
@@ -30,13 +36,10 @@ struct HiiDatabase {
 /// systemd-boot reports it. Many firmwares have none (U-Boot's HII database has no keyboard layouts).
 unsafe fn keyboard_layout(bs: &BootServices) -> Option<Text> {
     unsafe {
-        let mut p: *mut c_void = null_mut();
-        if (bs.locate_protocol)(&HII_DATABASE, null_mut(), &mut p) != Status::SUCCESS {
-            return None;
-        }
-        let db = p as *mut HiiDatabase;
+        let db = efi::locate::<HiiDatabase>(bs, &HII_DATABASE)?;
         let mut len = 0u16;
-        if ((*db).keyboard_layout)(db, null_mut(), &mut len, null_mut()) != Status::BUFFER_TOO_SMALL || len < 23 {
+        let s = ((*db).keyboard_layout)(db, null_mut(), &mut len, null_mut());
+        if s != Status::BUFFER_TOO_SMALL || (len as usize) < LAYOUT_HEADER {
             return None;
         }
         let buf = crate::efi::pages(bs, len as usize).ok()?;
@@ -44,11 +47,10 @@ unsafe fn keyboard_layout(bs: &BootServices) -> Option<Text> {
         if ((*db).keyboard_layout)(db, null_mut(), &mut got, buf) != Status::SUCCESS || got != len {
             return None;
         }
-        // EFI_HII_KEYBOARD_LAYOUT: its length at 0, the offset of its descriptions at 18; there, a count and
-        // UCS-2 "<language> <description>".
+        // At the descriptions: a count, then UCS-2 "<language> <description>".
         let b = core::slice::from_raw_parts(buf, len as usize);
-        let off = le32(b, 18)? as usize;
-        if le16(b, 0)? != len || le16(b, off)? == 0 {
+        let off = le32(b, LAYOUT_DESCRIPTIONS)? as usize;
+        if le16(b, LAYOUT_LENGTH)? != len || le16(b, off)? == 0 {
             return None;
         }
         let mut t = Text::new();
@@ -63,55 +65,45 @@ unsafe fn keyboard_layout(bs: &BootServices) -> Option<Text> {
     }
 }
 
-/// `bytes` in hex, a `-` before the ones at `dashes`, and a NUL.
-fn hex(bytes: &[u8], dashes: &[usize]) -> [u16; 37] {
-    let mut text = [0; 37];
-    let mut n = 0;
-    for (i, b) in bytes.iter().enumerate() {
-        if dashes.contains(&i) {
-            text[n] = b'-' as u16;
-            n += 1;
-        }
-        for h in [b >> 4, b & 15] {
-            text[n] = b"0123456789abcdef"[h as usize] as u16;
-            n += 1;
-        }
-    }
-    text
-}
-
 /// The partition on the device's path, as text: a GPT one's GUID, or (true) an MBR one's disk signature and
-/// number.
-unsafe fn partition(bs: &BootServices, li: &LoadedImageProtocol) -> Option<([u16; 37], bool)> {
-    // The hard drive node: the partition's number at 0, its signature at 20, that one's kind at 37.
-    let hd = unsafe { node(bs, li, DeviceType::MEDIA, DeviceSubType::MEDIA_HARD_DRIVE) }?;
-    let hd = hd.get(..38)?;
-    let n = u32::from_le_bytes(hd[..4].try_into().ok()?);
-    let g = &hd[20..36];
-    match hd[37] {
-        2 => Some((hex(&[3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15].map(|i| g[i]), &[4, 6, 8, 10]), false)),
-        1 if g[..4] != [0; 4] && n < 256 => Some((hex(&[g[3], g[2], g[1], g[0], n as u8], &[4]), true)),
+/// number as Linux's PARTUUID has it.
+unsafe fn partition(bs: &BootServices, li: &LoadedImageProtocol) -> Option<(Text, bool)> {
+    let hd = devpath::hard_drive(unsafe { node(bs, li, DeviceType::MEDIA, DeviceSubType::MEDIA_HARD_DRIVE) }?)?;
+    let (n, g) = (hd.partition_number, hd.partition_signature);
+    let be = |r: core::ops::Range<usize>| g[r].iter().fold(0, |v, &b| v << 8 | b as u64);
+    let le = |r: core::ops::Range<usize>| g[r].iter().rev().fold(0, |v, &b| v << 8 | b as u64);
+    let mut t = Text::new();
+    match hd.signature_type {
+        devpath::SIGNATURE_GUID => {
+            let dash = b'-' as u16;
+            t.hex(le(0..4), 8).push(dash).hex(le(4..6), 4).push(dash).hex(le(6..8), 4).push(dash);
+            t.hex(be(8..10), 4).push(dash).hex(be(10..16), 12);
+            Some((t, false))
+        }
+        devpath::SIGNATURE_MBR if le(0..4) != 0 && n < 256 => {
+            Some((*t.hex(le(0..4), 8).push(b'-' as u16).hex(n as u64, 2), true))
+        }
         _ => None,
     }
 }
 
-/// The data of the first node of `ty` and `sub` on the path of the device the image came from.
-unsafe fn node(
+/// The first node of `ty` and `sub` on the path of the device the image came from.
+unsafe fn node<'a>(
     bs: &BootServices,
     li: &LoadedImageProtocol,
     ty: DeviceType,
     sub: DeviceSubType,
-) -> Option<&'static [u8]> {
+) -> Option<Node<'a>> {
     if li.device_handle.is_null() {
         return None;
     }
-    devpath::nodes(unsafe { efi::device_path(bs, li.device_handle) }?).find(|n| n.is(ty, sub)).map(|n| n.data)
+    devpath::nodes(unsafe { efi::device_path(bs, li.device_handle) }?).find(|n| n.is(ty, sub))
 }
 
 /// The URL it was loaded from over HTTP: the URI node, as UCS-2 with its NUL in `out`. None when there is none, or
 /// it does not fit.
 unsafe fn url<'a>(bs: &BootServices, li: &LoadedImageProtocol, out: &'a mut [u16; 1024]) -> Option<&'a [u16]> {
-    let uri = unsafe { node(bs, li, DeviceType::MESSAGING, DeviceSubType::MESSAGING_URI) }?;
+    let uri = unsafe { node(bs, li, DeviceType::MESSAGING, DeviceSubType::MESSAGING_URI) }?.data;
     if uri.is_empty() || uri.len() >= out.len() {
         return None;
     }
@@ -133,62 +125,6 @@ unsafe fn set<T>(rt: &RuntimeServices, name: &[u16], value: &[T], always: bool) 
                 == Status::SUCCESS;
         }
         false
-    }
-}
-
-/// UCS-2 text with its NUL, made a piece at a time.
-#[derive(Clone, Copy)]
-pub struct Text {
-    c: [u16; 128],
-    n: usize,
-}
-
-impl Text {
-    pub fn new() -> Self {
-        Text { c: [0; 128], n: 0 }
-    }
-    fn push(&mut self, c: u16) -> &mut Self {
-        if self.n < self.c.len() - 1 {
-            self.c[self.n] = c;
-            self.n += 1;
-        }
-        self
-    }
-    pub fn ascii(&mut self, s: &[u8]) -> &mut Self {
-        s.iter().for_each(|&c| _ = self.push(c as u16));
-        self
-    }
-    /// Up to its NUL.
-    unsafe fn ucs2(&mut self, s: *const u16) -> &mut Self {
-        let mut p = s;
-        while !p.is_null() && unsafe { *p } != 0 && self.n < self.c.len() - 1 {
-            self.push(unsafe { *p });
-            p = unsafe { p.add(1) };
-        }
-        self
-    }
-    /// `v` in decimal, at least `width` digits.
-    fn num(&mut self, v: u32, width: usize) -> &mut Self {
-        let mut d = [0u8; 10];
-        let (mut v, mut i) = (v, 0);
-        while v > 0 || i < width.max(1) {
-            d[i] = b'0' + (v % 10) as u8;
-            (v, i) = (v / 10, i + 1);
-        }
-        d[..i].iter().rev().for_each(|&c| _ = self.push(c as u16));
-        self
-    }
-    /// `v` in hex, 8 digits.
-    fn hex(&mut self, v: u32) -> &mut Self {
-        (0..8).rev().for_each(|i| _ = self.push(b"0123456789abcdef"[(v >> (4 * i)) as usize & 15] as u16));
-        self
-    }
-    /// A version as UEFI packs one: major in the high half, minor in the low one.
-    fn version(&mut self, v: u32) -> &mut Self {
-        self.num(v >> 16, 1).push(b'.' as u16).num(v & 0xffff, 2)
-    }
-    pub fn get(&self) -> &[u16] {
-        &self.c[..=self.n]
     }
 }
 
@@ -245,8 +181,7 @@ pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtoc
         if loader {
             set(rt, &b"LoaderFeatures\0".map(u16::from), &[LOADER_FEATURES], true);
             // As systemd-boot: shim keeps its protocol when this image starts the kernel, for the addons.
-            let mut shim: *mut c_void = null_mut();
-            if (bs.locate_protocol)(&SHIM_LOCK, null_mut(), &mut shim) == Status::SUCCESS {
+            if efi::locate::<c_void>(bs, &SHIM_LOCK).is_some() {
                 let attr = VariableAttributes::BOOTSERVICE_ACCESS | VariableAttributes::RUNTIME_ACCESS;
                 let name = b"ShimRetainProtocol\0".map(u16::from);
                 let _ = (rt.set_variable)(name.as_ptr(), &SHIM_LOCK, attr, 1, [1u8].as_ptr().cast());
@@ -257,7 +192,7 @@ pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtoc
                 measured(st, true, true, true);
             }
         }
-        let banks = *Text::new().ascii(b"0x").hex(tpm::active_banks(bs));
+        let banks = *Text::new().ascii(b"0x").hex(tpm::active_banks(bs) as u64, 8);
         set(rt, &b"LoaderTpm2ActivePcrBanks\0".map(u16::from), banks.get(), false);
         if let Some(lang) = keyboard_layout(bs) {
             set(rt, &b"LoaderKeyboardLayout\0".map(u16::from), lang.get(), false);
@@ -272,15 +207,15 @@ pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtoc
         let stub = *Text::new().ascii(b"psboot-stub ").ascii(env!("CARGO_PKG_VERSION").as_bytes());
         set(rt, &b"StubInfo\0".map(u16::from), stub.get(), true);
         set(rt, &b"StubFeatures\0".map(u16::from), &[STUB_FEATURES], true);
-        set(rt, &b"StubProfile\0".map(u16::from), Text::new().num(profile as u32, 1).get(), true);
+        set(rt, &b"StubProfile\0".map(u16::from), Text::new().num(profile as u64, 1).get(), true);
         let info = *Text::new().ucs2(st.firmware_vendor).push(b' ' as u16).version(st.firmware_revision);
         set(rt, &b"LoaderFirmwareInfo\0".map(u16::from), info.get(), false);
         let kind = *Text::new().ascii(b"UEFI ").version(st.header.revision.0);
         set(rt, &b"LoaderFirmwareType\0".map(u16::from), kind.get(), false);
         let Some((part, mbr)) = partition(bs, li) else { return loader };
-        let part = &part[..=part.iter().position(|&c| c == 0).unwrap_or(36)];
-        let mut image = Path { c: [0; PATH], n: 0 };
-        let image = file_path(li.file_path, &mut image).then(|| &image.c[..=image.n]);
+        let part = part.get();
+        let mut image = Path::new();
+        let image = file_path(li.file_path, &mut image).then(|| image.get());
         if mbr {
             set(rt, &b"StubDevicePartMBR\0".map(u16::from), part, true);
         } else {

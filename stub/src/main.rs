@@ -21,6 +21,7 @@ mod efi;
 mod handover;
 mod pe;
 mod security;
+mod text;
 mod tpm;
 #[cfg(all(feature = "uboot", target_arch = "x86_64"))]
 mod uboot;
@@ -353,7 +354,7 @@ static mut SYSTEM: *const SystemTable = null();
 fn panic(_: &core::panic::PanicInfo) -> ! {
     if let Some(st) = unsafe { SYSTEM.as_ref() } {
         // Not the message: its locations would bring the build's paths into the image.
-        let t = *vars::Text::new().ascii(b"psboot-stub: internal error, restarting\r\n");
+        let t = *text::Text::new().ascii(b"psboot-stub: internal error, restarting\r\n");
         unsafe {
             if !st.stdout.is_null() {
                 let _ = ((*st.stdout).output_string)(st.stdout, t.get().as_ptr());

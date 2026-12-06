@@ -1,8 +1,9 @@
 //! systemd-boot's drop-in drivers: the EFI drivers in \EFI\systemd\drivers\ named *<arch>.efi, started in name
 //! order before anything else is read, then every controller connected again so that they take effect. Only
 //! when this stub is the boot loader: one that started it has done this already.
-use crate::addon::{self, PATH, Path, ascii, ends};
+use crate::addon::{self, ascii, ends};
 use crate::efi;
+use crate::text::Path;
 use core::ffi::c_void;
 use core::ptr::null_mut;
 use uefi_raw::protocol::loaded_image::LoadedImageProtocol;
@@ -19,8 +20,8 @@ const END: &[u8] = b"\0";
 pub unsafe fn load(bs: &BootServices, image: Handle, li: &LoadedImageProtocol, sb: bool) {
     unsafe {
         let Some(root) = addon::root(bs, li) else { return };
-        let mut dir = Path { c: [0; PATH], n: 0 };
-        dir.push(ascii("\\EFI\\systemd\\drivers"));
+        let mut dir = Path::new();
+        dir.extend(ascii("\\EFI\\systemd\\drivers"));
         let mut started = 0;
         for p in addon::list(bs, root, &dir, |n| ends(n, END)).iter() {
             let Some(h) = addon::one(bs, image, li.device_handle, root, p, sb) else { continue };

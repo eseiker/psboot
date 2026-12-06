@@ -7,6 +7,7 @@
 use crate::devpath;
 use crate::efi::{self, PAGE, pages};
 use crate::pe::{loaded, section};
+use crate::text::Path;
 use core::ffi::c_void;
 use core::ptr::{self, null_mut};
 use uefi_raw::protocol::device_path::{DevicePathProtocol, DeviceSubType, DeviceType};
@@ -18,8 +19,6 @@ use uefi_raw::{Handle, Status};
 pub const MAX: usize = 32;
 /// Where EFI_FILE_INFO's name starts.
 const NAME: usize = core::mem::offset_of!(FileInfo, file_name);
-/// A path's UCS-2 characters, its NUL included.
-pub const PATH: usize = 256;
 
 /// The addons' images as loaded, in order.
 pub struct Addons {
@@ -33,25 +32,6 @@ impl Addons {
     }
 }
 
-pub struct Path {
-    pub c: [u16; PATH],
-    pub n: usize,
-}
-
-impl Path {
-    pub fn push(&mut self, s: impl IntoIterator<Item = u16>) -> bool {
-        for c in s {
-            if self.n + 1 >= PATH {
-                return false;
-            }
-            self.c[self.n] = c;
-            self.n += 1;
-        }
-        self.c[self.n] = 0;
-        true
-    }
-}
-
 pub fn ascii(s: &str) -> impl Iterator<Item = u16> + '_ {
     s.bytes().map(u16::from)
 }
@@ -62,14 +42,14 @@ pub unsafe fn file_path(dp: *const DevicePathProtocol, p: &mut Path) -> bool {
     for n in devpath::nodes(path).filter(|n| n.is(DeviceType::MEDIA, DeviceSubType::MEDIA_FILE_PATH)) {
         let s = n.data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0);
         let lead = s.clone().next() == Some(b'\\' as u16);
-        if (p.n == 0 || p.c[p.n - 1] != b'\\' as u16) && !lead && !p.push(ascii("\\")) {
-            return false;
+        if p.chars().last() != Some(&(b'\\' as u16)) && !lead {
+            p.push(b'\\' as u16);
         }
-        if !p.push(s) {
+        if !p.extend(s).whole() {
             return false;
         }
     }
-    p.n > 0
+    !p.chars().is_empty()
 }
 
 /// The root directory of the file system the image `li` came from.
@@ -92,11 +72,11 @@ pub unsafe fn load(bs: &BootServices, image: Handle, li: &LoadedImageProtocol, s
     unsafe {
         let Some(root) = root(bs, li) else { return a };
         let uname = section(loaded(li), b".uname");
-        let mut dir = Path { c: [0; PATH], n: 0 };
-        dir.push(ascii("\\loader\\addons"));
+        let mut dir = Path::new();
+        dir.extend(ascii("\\loader\\addons"));
         from(bs, image, li.device_handle, root, &dir, sb, uname, &mut a);
-        let mut dir = Path { c: [0; PATH], n: 0 };
-        if file_path(li.file_path, &mut dir) && dir.push(ascii(".extra.d")) {
+        let mut dir = Path::new();
+        if file_path(li.file_path, &mut dir) && dir.extend(ascii(".extra.d")).whole() {
             from(bs, image, li.device_handle, root, &dir, sb, uname, &mut a);
         }
         let _ = ((*root).close)(root);
@@ -120,7 +100,7 @@ pub unsafe fn list(
 ) -> &'static mut [Path] {
     unsafe {
         let mut d = null_mut();
-        if ((*root).open)(root, &mut d, dir.c.as_ptr(), FileMode::READ, FileAttribute::empty()) != Status::SUCCESS {
+        if ((*root).open)(root, &mut d, dir.get().as_ptr(), FileMode::READ, FileAttribute::empty()) != Status::SUCCESS {
             return &mut [];
         }
         let (Ok(names), Ok(info)) = (pages(bs, MAX * size_of::<Path>()), pages(bs, PAGE)) else {
@@ -138,15 +118,15 @@ pub unsafe fn list(
             let name = &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())];
             let is_dir = (*(info as *const FileInfo)).attribute.contains(FileAttribute::DIRECTORY);
             if !is_dir && keep(name) {
-                ptr::write(&mut names[n], Path { c: [0; PATH], n: 0 });
-                if names[n].push(dir.c[..dir.n].iter().copied().chain(ascii("\\")).chain(name.iter().copied())) {
+                ptr::write(&mut names[n], Path::new());
+                if names[n].extend(dir.chars().iter().copied().chain(ascii("\\")).chain(name.iter().copied())).whole() {
                     n += 1;
                 }
             }
         }
         let _ = ((*d).close)(d);
         let names = &mut names[..n];
-        names.sort_unstable_by(|x, y| x.c[..x.n].cmp(&y.c[..y.n]));
+        names.sort_unstable_by(|x, y| x.chars().cmp(y.chars()));
         names
     }
 }
@@ -201,7 +181,7 @@ pub unsafe fn one(
 ) -> Option<Handle> {
     unsafe {
         let mut f = null_mut();
-        if ((*root).open)(root, &mut f, p.c.as_ptr(), FileMode::READ, FileAttribute::empty()) != Status::SUCCESS {
+        if ((*root).open)(root, &mut f, p.get().as_ptr(), FileMode::READ, FileAttribute::empty()) != Status::SUCCESS {
             return None;
         }
         let mut len = 0u64;
@@ -227,7 +207,7 @@ pub unsafe fn one(
         let data = data?;
         // Its device path: the device's, then the file's.
         let device = efi::device_path(bs, dev).unwrap_or_default();
-        let path = devpath::with_file(bs, device, p.c[..p.n].iter().copied()).ok()?;
+        let path = devpath::with_file(bs, device, p.chars().iter().copied()).ok()?;
         crate::load(bs, image, path, data, sb, false).ok()
     }
 }

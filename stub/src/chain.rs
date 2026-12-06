@@ -5,6 +5,7 @@
 //! files a FAT disk is made of (vfat.rs). Taken once.
 use crate::devpath::{self, Node};
 use crate::efi::{self, Handles, ok, pages};
+use crate::text::Text;
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use psboot_chain::{Part, Request};
@@ -196,14 +197,14 @@ pub unsafe fn take(st: &SystemTable, bs: &'static BootServices, image: Handle) -
 }
 
 fn say(st: &SystemTable, e: &str, s: Status) {
-    let mut w = [0u16; 128];
-    let mut code = *b" (status 0x0000000000000000)";
-    (0..16).for_each(|i| code[25 - i] = b"0123456789abcdef"[(s.0 >> (4 * i)) & 15]);
-    let code = if s == Status::SUCCESS { &[][..] } else { &code[..] };
-    let msg = b"psboot-stub: cannot start the image: ".iter().chain(e.as_bytes()).chain(code).chain(b"\r\n");
-    msg.take(w.len() - 1).enumerate().for_each(|(i, &b)| w[i] = b as u16);
+    let mut t = Text::new();
+    t.ascii(b"psboot-stub: cannot start the image: ").ascii(e.as_bytes());
+    if s != Status::SUCCESS {
+        t.ascii(b" (status 0x").hex(s.0 as u64, 16).ascii(b")");
+    }
+    let t = t.ascii(b"\r\n");
     if !st.stdout.is_null() {
-        let _ = unsafe { ((*st.stdout).output_string)(st.stdout, w.as_ptr()) };
+        let _ = unsafe { ((*st.stdout).output_string)(st.stdout, t.get().as_ptr()) };
     }
 }
 
@@ -287,14 +288,15 @@ fn last(path: &[u8], ty: DeviceType, sub: DeviceSubType) -> Option<Node<'_>> {
 
 /// The partition `part` names whose hard drive node ends its path.
 unsafe fn partition(bs: &BootServices, part: &Part) -> Option<*const BlockIoProtocol> {
-    // The hard drive node's data: the partition's number at 0, its signature at 20, that one's kind at 37.
-    let is = |hd: Node| {
-        hd.data.len() >= 38
-            && match (part.gpt, hd.data[37]) {
-                (true, 2) => hd.data[20..36] == part.sig,
-                (false, 1) => hd.data[20..24] == part.sig[..4] && hd.data[..4] == part.n.to_le_bytes(),
+    let is = |n: Node| {
+        devpath::hard_drive(n).is_some_and(|hd| {
+            let sig = hd.partition_signature;
+            match (part.gpt, hd.signature_type) {
+                (true, devpath::SIGNATURE_GUID) => sig == part.sig,
+                (false, devpath::SIGNATURE_MBR) => sig[..4] == part.sig[..4] && { hd.partition_number } == part.n,
                 _ => false,
             }
+        })
     };
     let hd = |p: &[u8]| last(p, DeviceType::MEDIA, DeviceSubType::MEDIA_HARD_DRIVE).is_some_and(is);
     let disks = Handles::new(bs, Some(&BlockIoProtocol::GUID));

@@ -1,6 +1,5 @@
 //! The firmware's TPM, through EFI_TCG2_PROTOCOL, when it has one.
 use core::ffi::c_void;
-use core::ptr::null_mut;
 use uefi_raw::table::boot::BootServices;
 use uefi_raw::{Guid, Status, guid};
 
@@ -34,13 +33,11 @@ pub struct Tcg2 {
 /// The protocol, with its version, when a TPM is there.
 pub unsafe fn find(bs: &BootServices) -> Option<(*mut Tcg2, [u8; 2])> {
     unsafe {
-        let mut p: *mut c_void = null_mut();
-        if (bs.locate_protocol)(&TCG2, null_mut(), &mut p) != Status::SUCCESS {
-            return None;
-        }
-        let t = p as *mut Tcg2;
+        let t = crate::efi::locate::<Tcg2>(bs, &TCG2)?;
         let mut c = Capability { size: size_of::<Capability>() as u8, ..Default::default() };
-        let ok = ((*t).capability)(t, &mut c) == Status::SUCCESS && c.size >= 17 && c.present != 0;
+        // A capability too short to say whether a TPM is there says none.
+        let present = core::mem::offset_of!(Capability, present) as u8;
+        let ok = ((*t).capability)(t, &mut c) == Status::SUCCESS && c.size > present && c.present != 0;
         ok.then_some((t, c.protocol_version))
     }
 }
@@ -61,16 +58,23 @@ pub unsafe fn active_banks(bs: &BootServices) -> u32 {
     }
 }
 
-/// EFI_TCG2_EVENT: its size, a header (its size, version, the PCR, the event type) and what is logged.
+#[repr(C, packed)]
+struct EventHeader {
+    size: u32,
+    version: u16,
+    pcr: u32,
+    kind: u32,
+}
+
+/// EFI_TCG2_EVENT, with up to 64 bytes logged.
 #[repr(C, packed)]
 struct Event {
     size: u32,
-    header_size: u32,
-    header_version: u16,
-    pcr: u32,
-    kind: u32,
+    header: EventHeader,
     what: [u8; 64],
 }
+
+const EV_IPL: u32 = 0xd;
 
 /// Extends PCR `pcr` with `data` in every active bank and logs it as an EV_IPL event described by `what`, as
 /// systemd's tpm_log_ipl_event; whether it did.
@@ -78,7 +82,9 @@ pub unsafe fn measure(bs: &BootServices, pcr: u32, data: &[u8], what: &[u8]) -> 
     unsafe {
         let Some((t, _)) = find(bs) else { return false };
         let n = what.len().min(64);
-        let mut e = Event { size: (18 + n) as u32, header_size: 14, header_version: 1, pcr, kind: 0xd, what: [0; 64] };
+        let header = EventHeader { size: size_of::<EventHeader>() as u32, version: 1, pcr, kind: EV_IPL };
+        let size = (size_of::<Event>() - 64 + n) as u32;
+        let mut e = Event { size, header, what: [0; 64] };
         e.what[..n].copy_from_slice(&what[..n]);
         let data_at = data.as_ptr() as u64;
         ((*t).hash_log_extend)(t, 0, data_at, data.len() as u64, (&raw const e).cast()) == Status::SUCCESS
