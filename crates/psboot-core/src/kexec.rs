@@ -1,4 +1,4 @@
-//! kexec_file_load; PSBOOT_KEXEC names a kexec-tools stand-in for tests.
+//! kexec_file_load, and whether the kernel is locked down.
 use crate::disk::{sys_mount, umount};
 use std::ffi::{CStr, CString};
 use std::fs::File;
@@ -14,8 +14,13 @@ const SYS_KEXEC_FILE_LOAD: libc::c_long = 294;
 #[cfg(not(target_arch = "aarch64"))]
 const SYS_KEXEC_FILE_LOAD: libc::c_long = libc::SYS_kexec_file_load;
 
+/// A kexec-tools stand-in that tests name in PSBOOT_KEXEC; never one when the kernel is locked down.
+fn stand_in() -> Option<String> {
+    std::env::var("PSBOOT_KEXEC").ok().filter(|_| !locked_down())
+}
+
 pub fn load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
-    if let Ok(k) = std::env::var("PSBOOT_KEXEC") {
+    if let Some(k) = stand_in() {
         let st = Command::new(&k)
             .arg("-l")
             .arg(kernel)
@@ -24,7 +29,7 @@ pub fn load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
             .status()?;
         return if st.success() { Ok(()) } else { Err(io::Error::other("kexec -l failed")) };
     }
-    let kernel = crate::image::plain(kernel, Path::new("/tmp/psboot"))?;
+    let kernel = crate::image::plain(kernel, Path::new(crate::SCRATCH))?;
     if let Some(dtb) = crate::devicetree::take().filter(|_| cfg!(target_arch = "aarch64")) {
         match crate::devicetree::load(&kernel, initrd, cmdline, &dtb) {
             Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
@@ -50,7 +55,7 @@ pub fn load(kernel: &Path, initrd: &Path, cmdline: &str) -> io::Result<()> {
 
 /// Forgets the kernel loaded.
 pub fn unload() {
-    if let Ok(k) = std::env::var("PSBOOT_KEXEC") {
+    if let Some(k) = stand_in() {
         let _ = Command::new(&k).arg("-u").status();
         return;
     }
@@ -58,8 +63,8 @@ pub fn unload() {
     unsafe { libc::syscall(SYS_KEXEC_FILE_LOAD, -1, -1, 0, 0, 1 as libc::c_ulong) };
 }
 
-/// Whether the kernel is locked down, as Secure Boot makes it: kexec then
-/// loads only kernels signed by a key it trusts.
+/// Whether the kernel is locked down, as Secure Boot makes it: kexec then loads only kernels signed by a key it
+/// trusts.
 pub fn locked_down() -> bool {
     static LOCKED: OnceLock<bool> = OnceLock::new();
     *LOCKED.get_or_init(read_lockdown)
@@ -98,7 +103,7 @@ pub fn exec(
     }
     umount(crate::MNT_C);
     before();
-    if let Ok(k) = std::env::var("PSBOOT_KEXEC") {
+    if let Some(k) = stand_in() {
         Command::new(&k).arg("-e").status()?;
         return Err(io::Error::other("kexec -e returned"));
     }

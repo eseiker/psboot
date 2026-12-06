@@ -112,8 +112,13 @@ pub fn is_block(p: &Path) -> bool {
 /// Linux: /sys/class/block and /dev. NVMe last.
 pub struct Sysfs;
 
+/// /sys/class/block, or PSBOOT_SYS for tests: never when the kernel is locked down, or does not say it is not.
 fn sys() -> PathBuf {
-    PathBuf::from(std::env::var("PSBOOT_SYS").unwrap_or_else(|_| "/sys/class/block".into()))
+    let open = || fs::read_to_string("/sys/kernel/security/lockdown").is_ok_and(|s| s.contains("[none]"));
+    match std::env::var_os("PSBOOT_SYS") {
+        Some(p) if open() => p.into(),
+        _ => "/sys/class/block".into(),
+    }
 }
 
 fn ordered(mut v: Vec<String>) -> Vec<String> {
