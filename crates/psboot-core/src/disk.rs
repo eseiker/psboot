@@ -136,6 +136,9 @@ pub(crate) fn peek_as(dev: &Path, at: &CStr, top: bool, kind: Option<&'static st
 
 /// Read-only without replaying a journal or log, else read-only as it is.
 fn peek_raw(dev: &Path, at: &CStr, fs: FsKind, data: Option<&str>) -> io::Result<()> {
+    if dev.is_dir() {
+        return bind_ro(dev, at);
+    }
     let Some(keep) = fs.no_replay else { return mount_raw(dev, at, libc::MS_RDONLY, fs, data) };
     let with = data.map_or_else(|| keep.to_string(), |d| format!("{keep},{d}"));
     mount_raw(dev, at, libc::MS_RDONLY, fs, Some(&with)).or_else(|e| {
@@ -152,6 +155,13 @@ fn mount_raw(dev: &Path, at: &CStr, flags: libc::c_ulong, fs: FsKind, data: Opti
     }
     let (kind, data) = (c(fs.name)?, data.map(c).transpose()?);
     sys_mount(Some(&node), at, Some(&kind), flags | KEPT, data.as_deref())
+}
+
+/// A read-only bind mount of the directory `dir`: a bind takes MS_RDONLY only when it is remounted.
+fn bind_ro(dir: &Path, at: &CStr) -> io::Result<()> {
+    mount_raw(dir, at, 0, BIND, None)?;
+    let ro = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | KEPT;
+    sys_mount(None, at, None, ro, None).inspect_err(|_| umount(at))
 }
 
 /// A root= value's node: LABEL=, UUID=, PARTUUID=, /dev/disk/by-*,
@@ -463,13 +473,15 @@ mod tests {
         for (dir, top) in [(&dev, false), (&tree, true)] {
             peek_at(dir, at.to_str().unwrap(), top).unwrap();
             assert!(bls::Root(&at).found());
-            // A directory is bound as it is.
-            assert_eq!(fs::write(at.join("x"), "").is_err(), !top);
+            // A directory too is bound read-only.
+            assert_eq!(fs::write(at.join("x"), "").unwrap_err().raw_os_error(), Some(libc::EROFS), "{top}");
             umount(&at_c);
         }
-        mount_at(&dev, at.to_str().unwrap(), 0).unwrap();
-        fs::write(at.join("x"), "").unwrap();
-        umount(&at_c);
+        for dir in [&dev, &tree] {
+            mount_at(dir, at.to_str().unwrap(), 0).unwrap();
+            fs::write(at.join("x"), "").unwrap();
+            umount(&at_c);
+        }
         sh(&format!("losetup -d {}", dev.display()));
         fs::remove_dir_all(d).unwrap();
     }
