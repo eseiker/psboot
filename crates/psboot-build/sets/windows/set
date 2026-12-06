@@ -1,0 +1,2 @@
+# Windows on the disks in the menu, started by the firmware after a restart (plugins/windows): real UEFI only.
+bin PSBOOT_WINDOWS usr/lib/psboot/plugins/windows.so

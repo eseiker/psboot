@@ -326,11 +326,16 @@ impl Plugin for Power {
     }
 
     fn picked(&self, _place: Place, n: usize) -> Picked {
-        stop();
-        unsafe { libc::sync() };
-        unsafe { libc::reboot(if n == 0 { libc::RB_AUTOBOOT } else { libc::RB_POWER_OFF }) };
-        fail(format!("cannot restart or shut down: {}", io::Error::last_os_error()))
+        fail(power(n != 0))
     }
+}
+
+/// Stops every plugin and restarts the machine, or shuts it down; returns why it did not.
+pub fn power(off: bool) -> String {
+    stop();
+    unsafe { libc::sync() };
+    unsafe { libc::reboot(if off { libc::RB_POWER_OFF } else { libc::RB_AUTOBOOT }) };
+    format!("cannot restart or shut down: {}", io::Error::last_os_error())
 }
 
 /// The plugins built in, by their cargo features. A feature's drivers are in the initramfs or come in a `.psb`.

@@ -2,7 +2,7 @@
 # builds psboot static and with std.
 [workspace]
 resolver = "3"
-members = ["bootc", "files", "https"]
+members = ["bootc", "files", "https", "windows"]
 
 [workspace.package]
 version = "0.1.0"
