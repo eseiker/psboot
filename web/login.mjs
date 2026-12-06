@@ -4,7 +4,7 @@
 // first, through the registry proxy (registry-proxy/), as the page does,
 // and says where the boot's time went.
 // Usage: node login.mjs <psboot for aarch64, static> <disk.img | image> <minutes> [proxy]
-//   (the proxy: REGISTRY_PROXY by default)
+//   (the proxy: REGISTRY_PROXY, else registry-proxy/url)
 import { existsSync, mkdtempSync, readFileSync, truncateSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,7 +13,7 @@ import { pull, relabel } from "./container.mjs";
 import { pullStage, stage1 as stage1Of } from "./cpio.mjs";
 import { boot } from "./host.mjs";
 
-const [psboot, what, minutes, proxy = process.env.REGISTRY_PROXY] = process.argv.slice(2);
+const [psboot, what, minutes, proxy = process.env.REGISTRY_PROXY || readFileSync(new URL("registry-proxy/url", import.meta.url), "utf8").trim()] = process.argv.slice(2);
 const kernel = await WebAssembly.compile(readFileSync(new URL(import.meta.resolve("unkernel/unkernel.wasm"))));
 const stage1 = stage1Of(psboot);
 const t0 = Date.now();
@@ -27,7 +27,6 @@ const timer = setTimeout(() => {
 let disk;
 if (existsSync(what)) disk = await openDisk(what, { readOnly: false });
 else {
-  if (!proxy) throw new Error("no registry proxy: give one, or REGISTRY_PROXY");
   // The proxy answers pages: a browser would send the Origin.
   const fetch0 = globalThis.fetch;
   globalThis.fetch = (u, o = {}) => fetch0(u, { ...o, headers: { ...o.headers, origin: "http://localhost" } });

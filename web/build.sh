@@ -4,14 +4,14 @@
 # distros (from its release), and the sample disks in samples.json: Alpine
 # for arm64 with its own kernel (alpine-arm64.sh). Run `npm ci` in web/ first.
 # Usage: web/build.sh <psboot for aarch64, static> <out>
-#   REGISTRY_PROXY=<registry-proxy/'s URL>, GITHUB_REPOSITORY=<owner/repo> for the Source link
+#   REGISTRY_PROXY=<proxy URL, default registry-proxy/url>, GITHUB_REPOSITORY=<owner/repo> for the Source link
 #   (needs sfdisk, mkfs.ext4, curl, node, podman with arm64 emulation)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PSBOOT="$(realpath "$1")"
 OUT="$(realpath -m "$2")"
-REGISTRY_PROXY="${REGISTRY_PROXY:-https://psboot-registry.eseiker.workers.dev}"
+REGISTRY_PROXY="${REGISTRY_PROXY:-$(cat "$HERE/registry-proxy/url")}"
 GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-eseiker/psboot}"
 UNKERNEL="$HERE/node_modules/unkernel"
 VERSION="$(node -p "require('$UNKERNEL/package.json').version")"
