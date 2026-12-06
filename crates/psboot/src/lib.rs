@@ -9,6 +9,7 @@ mod bootc;
 mod commands;
 #[cfg(any(feature = "bt", feature = "wifi"))]
 mod connection;
+mod firmware;
 #[cfg(feature = "handoff")]
 mod handoff;
 #[cfg(feature = "net")]
@@ -359,6 +360,7 @@ pub fn builtin() -> Vec<&'static dyn Plugin> {
         &uefi::Uefi,
         #[cfg(feature = "bootc")]
         &bootc::Bootc,
+        &firmware::Firmware,
         &Power,
     ]
 }
@@ -671,6 +673,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     bli::read_conf(&dev);
     bli::apply(&mut o);
     let screen = if off(&o) { None } else { screen.or_else(|| Some(ui::start(|| load_modules("menu")))) };
+    firmware::auto(screen.is_some());
     roots.extend(self::plugins().iter().flat_map(|p| p.roots()));
     // A plugin's root that it then did not bring.
     if (dev.is_dir() || !dev.exists()) && !roots.iter().any(|r| r.dev == dev) {
@@ -746,6 +749,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     let list = bls::entries();
     let (conf, e) = bls::pick(&list, &want).unwrap_or_else(|e| fail(format!("{e} on {}", dev.display())));
     bli::report(&list, &(conf.clone(), e.clone()));
+    let e = &uki_url(e.clone()).unwrap_or_else(|e| fail(e));
     let (kernel, initrd, options, extra) = match edited {
         Some((kernel, initrd, options)) => (kernel, initrd, options, vec![]),
         None => {
@@ -769,6 +773,21 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     let (id, title) = (bls::entry_id(conf, e), bls::title(conf, e));
     bli::before_boot(&dev, conf);
     launch(Boot { spec, id, title, dev, kernel, initrd, options, extra, file: conf.clone() })
+}
+
+/// An entry's `uki-url` fetched to a file, which it then boots.
+fn uki_url(mut e: bls::Entry) -> Result<bls::Entry, String> {
+    let Some(url) = e.uki_url.clone() else { return Ok(e) };
+    #[cfg(feature = "net")]
+    {
+        let to = PathBuf::from("/tmp/psboot/uki-url.efi");
+        log!("fetching {url}");
+        network::fetch(&url, &to)?;
+        e.fetched = Some(to);
+        Ok(e)
+    }
+    #[cfg(not(feature = "net"))]
+    Err(format!("{url}: psboot is built without the network"))
 }
 
 /// What systemd-stub adds to the UKI `uki` ([`psboot_core::extras`]): the initrd with the credentials and

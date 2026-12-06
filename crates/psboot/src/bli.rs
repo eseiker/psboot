@@ -29,11 +29,72 @@ struct Asked {
     last: Option<String>,
 }
 
-/// loader.conf's.
+/// loader.conf's, and the Secure Boot keys beside it.
 #[derive(Default)]
 struct Conf {
     default: Option<String>,
     menu: Option<u64>,
+    enroll: Enroll,
+}
+
+/// loader.conf's secure-boot-enroll, -action and -timeout-sec, and loader/keys/: as systemd-boot reads them.
+pub struct Enroll {
+    pub mode: Mode,
+    pub shut_down: bool,
+    /// Seconds to change one's mind where it is not safe; none: not asked.
+    pub wait: Option<u64>,
+    pub keys: Vec<Keys>,
+}
+
+impl Default for Enroll {
+    fn default() -> Self {
+        Enroll { mode: Mode::IfSafe, shut_down: false, wait: Some(15), keys: vec![] }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mode {
+    Off,
+    Manual,
+    IfSafe,
+    Force,
+}
+
+/// A directory of loader/keys/: its name and the authenticated variables in it (db.auth and so on), read.
+pub struct Keys {
+    pub name: String,
+    pub vars: Vec<(&'static str, Vec<u8>)>,
+}
+
+/// The keys of loader/keys/ under `at`, each directory's with its db, KEK and PK at least, in name order.
+fn keys(at: &Path) -> Vec<Keys> {
+    let Ok(dirs) = fs::read_dir(at) else { return vec![] };
+    let mut v: Vec<Keys> = dirs
+        .flatten()
+        .filter(|d| d.path().is_dir() && !d.file_name().to_string_lossy().starts_with('.'))
+        .filter_map(|d| {
+            let vars: Vec<_> = ["db", "dbx", "KEK", "PK"]
+                .into_iter()
+                .filter_map(|v| {
+                    Some((
+                        v,
+                        psboot_core::read_all(fs::File::open(d.path().join(format!("{v}.auth"))).ok()?, 1 << 20)
+                            .ok()?,
+                    ))
+                })
+                .collect();
+            let have = |n| vars.iter().any(|(v, _)| *v == n);
+            (have("db") && have("KEK") && have("PK"))
+                .then(|| Keys { name: d.file_name().to_string_lossy().into(), vars })
+        })
+        .collect();
+    v.sort_by(|a, b| a.name.cmp(&b.name));
+    v
+}
+
+/// What loader.conf and loader/keys/ say of enrolling Secure Boot keys.
+pub fn enroll() -> &'static Enroll {
+    &CONF.get_or_init(Conf::default).enroll
 }
 
 static ASKED: OnceLock<Asked> = OnceLock::new();
@@ -81,11 +142,14 @@ pub fn read_conf(dev: &Path) {
         {
             return Conf::default();
         }
-        let text = ["loader/loader.conf", "boot/loader/loader.conf"]
-            .iter()
-            .find_map(|f| psboot_core::read_text(Path::new(AT).join(f), 64 << 10).ok());
+        let at = ["loader", "boot/loader"].iter().map(|d| Path::new(AT).join(d)).find(|d| d.is_dir());
+        let text = at.as_ref().and_then(|d| psboot_core::read_text(d.join("loader.conf"), 64 << 10).ok());
+        let mut c = text.map(|t| conf(&t)).unwrap_or_default();
+        if c.enroll.mode != Mode::Off {
+            c.enroll.keys = at.map(|d| keys(&d.join("keys"))).unwrap_or_default();
+        }
         disk::umount(c"/tmp/psboot-loader");
-        text.map(|t| conf(&t)).unwrap_or_default()
+        c
     });
 }
 
@@ -95,6 +159,23 @@ fn conf(text: &str) -> Conf {
         match line.split_once(char::is_whitespace).map(|(k, v)| (k, v.trim())) {
             Some(("default", v)) => c.default = Some(v.into()),
             Some(("timeout", v)) => c.menu = timeout(v),
+            Some(("secure-boot-enroll", v)) => {
+                c.enroll.mode = match v {
+                    "off" => Mode::Off,
+                    "manual" => Mode::Manual,
+                    "force" => Mode::Force,
+                    _ => Mode::IfSafe,
+                }
+            }
+            Some(("secure-boot-enroll-action", v)) => c.enroll.shut_down = v == "shutdown",
+            Some(("secure-boot-enroll-timeout-sec", v)) => match v {
+                "hidden" => c.enroll.wait = None,
+                n => match n.parse() {
+                    Ok(0) => c.enroll.wait = None,
+                    Ok(s) => c.enroll.wait = Some(s),
+                    Err(_) => {}
+                },
+            },
             _ => {}
         }
     }
@@ -250,6 +331,12 @@ mod tests {
         let mut x = o(None, Some(2));
         with(&mut x, &asked(None, None, Some("def"), None), &c);
         assert_eq!((x.default.as_deref(), x.menu), (Some("def"), 2));
+        let c = conf(
+            "secure-boot-enroll force\nsecure-boot-enroll-action shutdown\nsecure-boot-enroll-timeout-sec hidden\n",
+        );
+        assert_eq!((c.enroll.mode, c.enroll.shut_down, c.enroll.wait), (Mode::Force, true, None));
+        let c = conf("secure-boot-enroll-timeout-sec 5\n");
+        assert_eq!((c.enroll.mode, c.enroll.shut_down, c.enroll.wait), (Mode::IfSafe, false, Some(5)));
         assert_eq!(
             [timeout("menu-force"), timeout("menu-hidden"), timeout("5"), timeout("x")],
             [Some(FOREVER), Some(0), Some(5), None]
