@@ -57,7 +57,8 @@ pub fn wrap(
     } else {
         // The file system psboot read DIR from, wherever the system has it mounted (an ESP maybe not at all).
         // In a btrfs subvolume (the default one, which psboot mounts), named for the save to mount the same one.
-        let seen = match (fs_uuid(dev), fs_root(root)) {
+        let sub = psboot_core::disk::fs_root(root).filter(|r| r != "/");
+        let seen = match (fs_uuid(dev), sub) {
             (Some(uuid), Some(sub)) => format!("{rel} {uuid} {sub}"),
             (Some(uuid), None) => format!("{rel} {uuid}"),
             (None, _) => path,
@@ -85,19 +86,6 @@ pub fn wrap(
     let out = tmp.join("esp.img");
     esp(&files, &out)?;
     Ok(Some(Boot { kernel: shim, initrd: out, cmdline, shim: true }))
-}
-
-/// The directory of its file system mounted on `at` when that is not its top: a btrfs subvolume.
-fn fs_root(at: &Path) -> Option<String> {
-    let info = fs::read_to_string("/proc/self/mountinfo").ok()?;
-    fs_root_in(&info, at)
-}
-
-fn fs_root_in(info: &str, at: &Path) -> Option<String> {
-    let at = at.to_str()?;
-    let root = info.lines().filter_map(|l| l.split(' ').nth(3).zip(l.split(' ').nth(4))).rfind(|(_, m)| *m == at)?.0;
-    // Escaped (a space, say) it is no word of the unit's command line.
-    (root != "/" && !root.contains('\\')).then(|| root.to_string())
 }
 
 /// UUID= of the file system on `dev`.
@@ -591,14 +579,6 @@ mod tests {
         let b = with_var(&b, "B", g, 7, None);
         assert_eq!(names(&b), [("A".into(), b"\x07\0\0\0three".to_vec())]);
         assert_eq!(with_var(b"not U-Boot's", "A", g, 7, None).len(), 24);
-    }
-
-    #[test]
-    fn the_subvolume_mounted() {
-        let info = "22 1 0:21 / /sys rw - sysfs sysfs rw\n40 1 0:33 /@ /mnt ro - btrfs /dev/vda2 ro\n";
-        assert_eq!(fs_root_in(info, Path::new("/mnt")).as_deref(), Some("/@"));
-        assert_eq!(fs_root_in(info, Path::new("/sys")), None);
-        assert_eq!(fs_root_in("41 1 0:33 /a\\040b /mnt ro - btrfs x ro\n", Path::new("/mnt")), None);
     }
 
     #[test]

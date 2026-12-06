@@ -624,7 +624,7 @@ fn boot_entry(o: &Opts, roots: &[Root], args: &[String], c: menu::Chosen) -> ! {
     let from_disk = !dev.is_dir() && dev.exists() && e.uki_url.is_none();
     let trusted = c.edited.is_none() && from_disk && (!policy().locked || bls::mounted().uki_file(e).is_some());
     let e = &uki_url(e.clone()).unwrap_or_else(|e| fail(e));
-    let (kernel, initrd, options, extra, stub) = match c.edited {
+    let (kernel, initrd, mut options, mut extra, stub) = match c.edited {
         Some((kernel, initrd, options)) => (kernel, initrd, options, vec![], Stub::entry(None)),
         None => {
             for p in plugins() {
@@ -644,7 +644,10 @@ fn boot_entry(o: &Opts, roots: &[Root], args: &[String], c: menu::Chosen) -> ! {
     };
     let spec = roots.iter().find(|r| r.dev == dev).map_or_else(|| dev.display().to_string(), |r| r.spec.clone());
     let (id, title) = (bls::mounted().entry_id(conf, e), bls::title(conf, e));
-    stub.before(&dev, conf);
+    if let Some(a) = stub.before(&dev, conf) {
+        options.push(a.clone());
+        extra.push(a);
+    }
     stub.keep();
     launch(Boot { spec, id, title, dev, kernel, initrd, options, extra, file: conf.clone(), trusted })
 }

@@ -66,6 +66,12 @@ so loader.conf's `timeout` does not shorten it; give psboot-build `psboot.menu=<
 | `psboot.handoff=vsock:<port>` | a host boots the entry (psboot in a browser) |
 | `psboot.uefi=0` | boot without U-Boot's UEFI |
 | `psboot.quiet=1` | its messages only in the kernel's log until the menu; kernel command line only |
+| `psboot.count=always` | count boots (`+3`, systemd-boot's boot counting) without EFI variables too |
+
+An entry whose boot psboot counts gets `psboot.counted=<file system UUID>:<path>`: the entry file as renamed, its
+path from the top of the file system (a btrfs one's top level), for the system to rename it once it is up, as
+systemd-bless-boot does with LoaderBootCountPath. Without EFI variables nothing else tells it, so psboot counts
+only with `psboot.count=always`. An entry out of tries is shown "(failed)" and sorted last.
 
 ## Plugins
 

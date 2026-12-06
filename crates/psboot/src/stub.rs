@@ -60,11 +60,18 @@ impl Stub {
         (initrd, options)
     }
 
-    /// It is about to boot from root `dev` on /mnt, its entry in `file`.
-    pub fn before(&self, dev: &Path, file: &Path) {
-        if self.steps.contains(&Step::Seed) {
-            bli::before_boot(dev, file);
+    /// It is about to boot from root `dev` on /mnt, its entry in `file`: a kernel argument for it, naming the
+    /// entry whose boot was counted. A signed UKI's command line is left as it is, locked down.
+    pub fn before(&self, dev: &Path, file: &Path) -> Option<String> {
+        if !self.steps.contains(&Step::Seed) {
+            return None;
         }
+        let arg = bli::before_boot(dev, file)?;
+        if self.uki.is_some() && crate::policy().locked {
+            log!("Secure Boot: {arg} left out of the UKI's own command line");
+            return None;
+        }
+        Some(arg)
     }
 
     /// Keeps it for [`kept`].

@@ -70,6 +70,18 @@ pub fn peek_at(dev: &Path, at: &str, top: bool) -> io::Result<()> {
     peek_as(dev, &c(at)?, top, kind(dev))
 }
 
+/// The directory of its file system mounted on `at`: `/`, or a btrfs subvolume's path from the top level. None
+/// when mountinfo has it escaped (a space, say).
+pub fn fs_root(at: &Path) -> Option<String> {
+    fs_root_in(&fs::read_to_string("/proc/self/mountinfo").ok()?, at)
+}
+
+fn fs_root_in(info: &str, at: &Path) -> Option<String> {
+    let at = at.to_str()?;
+    let root = info.lines().filter_map(|l| l.split(' ').nth(3).zip(l.split(' ').nth(4))).rfind(|(_, m)| *m == at)?.0;
+    (!root.contains('\\')).then(|| root.to_string())
+}
+
 /// The file system on `dev`, as [`probe`] names it.
 fn kind(dev: &Path) -> Option<&'static str> {
     probe(dev).map(|f| f.kind)
@@ -410,7 +422,11 @@ pub fn scan(each: &mut dyn FnMut(&Path, &Path)) -> Vec<Root> {
                 .map(|(c, e)| Entry {
                     id: bls::mounted().entry_id(c, e),
                     name: bls::loader_id(c, e),
-                    title: bls::title(c, e),
+                    // As systemd-boot sorts it: last, out of tries.
+                    title: match e.tries {
+                        Some((0, _)) => format!("{} (failed)", bls::title(c, e)),
+                        _ => bls::title(c, e),
+                    },
                     look: look(e, &dev, &mut looks),
                 })
                 .collect();
@@ -424,6 +440,15 @@ pub fn scan(each: &mut dyn FnMut(&Path, &Path)) -> Vec<Root> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_subvolume_mounted() {
+        let info = "22 1 0:21 / /sys rw - sysfs sysfs rw\n40 1 0:33 /@ /mnt ro - btrfs /dev/vda2 ro\n";
+        assert_eq!(fs_root_in(info, Path::new("/mnt")).as_deref(), Some("/@"));
+        assert_eq!(fs_root_in(info, Path::new("/sys")).as_deref(), Some("/"));
+        assert_eq!(fs_root_in(info, Path::new("/run")), None);
+        assert_eq!(fs_root_in("41 1 0:33 /a\\040b /mnt ro - btrfs x ro\n", Path::new("/mnt")), None);
+    }
 
     #[test]
     fn a_directory_as_a_root() {
