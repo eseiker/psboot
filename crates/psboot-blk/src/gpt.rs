@@ -9,8 +9,36 @@ pub const XBOOTLDR: &str = "bc13c2ff-59e6-4262-a352-b275fd6f7172";
 pub const ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
 pub const ROOT_X86_64: &str = "4f68bce3-e8cd-4db1-96e7-fbcaf984b709";
 pub const ROOT_AARCH64: &str = "b921b045-1df0-41c3-af44-4c6f280d3fae";
-/// This machine's root.
-pub const ROOT: &str = if cfg!(target_arch = "aarch64") { ROOT_AARCH64 } else { ROOT_X86_64 };
+/// This machine's root; empty for an architecture the specification has none for.
+pub const ROOT: &str = if cfg!(target_arch = "x86_64") {
+    ROOT_X86_64
+} else if cfg!(target_arch = "aarch64") {
+    ROOT_AARCH64
+} else if cfg!(target_arch = "x86") {
+    "44479540-f297-41b2-9af7-d131d5f0458a"
+} else if cfg!(target_arch = "arm") {
+    "69dad710-2ce4-4e3c-b16c-21a1d49abed3"
+} else if cfg!(target_arch = "riscv32") {
+    "60d5a7fe-8e7d-435c-b714-3dd8162144e1"
+} else if cfg!(target_arch = "riscv64") {
+    "72ec70a6-cf74-40e6-bd49-4bda08e8f224"
+} else if cfg!(target_arch = "loongarch64") {
+    "77055800-792c-4f94-b39a-98c91b762bb6"
+} else if cfg!(all(target_arch = "mips", target_endian = "little")) {
+    "37c58c8a-d913-4156-a25f-48b1b64e07f0"
+} else if cfg!(all(target_arch = "mips64", target_endian = "little")) {
+    "700bda43-7a34-4507-b179-eeb93d7a7ca3"
+} else if cfg!(target_arch = "powerpc") {
+    "1de3f1ef-fa98-47b5-8dcd-4a860a654d78"
+} else if cfg!(all(target_arch = "powerpc64", target_endian = "little")) {
+    "c31c45e6-3f39-412e-80fb-4809c4980599"
+} else if cfg!(target_arch = "powerpc64") {
+    "912ade1d-a839-4913-8964-a10eee08fbd2"
+} else if cfg!(target_arch = "s390x") {
+    "5eead9a9-fe09-4a1e-a1d7-520d00531306"
+} else {
+    ""
+};
 pub const LINUX_DATA: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
 
 pub const SIGNATURE: &[u8] = b"EFI PART";
@@ -184,6 +212,7 @@ mod tests {
     #[test]
     fn guids() {
         assert_eq!(guid(&guid_bytes(ROOT_X86_64)), ROOT_X86_64);
+        assert_eq!(guid(&guid_bytes(ROOT)), ROOT);
     }
 
     #[test]
