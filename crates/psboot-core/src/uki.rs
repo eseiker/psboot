@@ -117,9 +117,10 @@ pub fn info_at(f: &mut (impl Read + Seek), n: u32) -> io::Result<Info> {
     Ok(Info { cmdline, osrel, profiles: profiles(&all), profile })
 }
 
-/// An os-release value, unquoted.
+/// An os-release value, unquoted; the last, when a key is given twice.
 pub fn osrel<'a>(osrel: &'a str, key: &str) -> Option<&'a str> {
-    osrel.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).map(|v| v.trim().trim_matches(['"', '\'']))
+    let v = osrel.lines().filter_map(|l| l.strip_prefix(key)?.strip_prefix('=')).next_back()?;
+    Some(v.trim().trim_matches(['"', '\'']))
 }
 
 /// The sections systemd-stub measures into PCR 11, in its order: its unified sections but .pcrsig, and

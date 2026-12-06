@@ -200,16 +200,24 @@ fn uki_info(root: &Path, efi: &str, n: u32) -> Option<uki::Info> {
     uki::info_at(&mut crate::open_file(&resolve_in(root, efi)?, 0).ok()?, n).ok()
 }
 
-/// A UKI's own command line, when its entry gives none, its title and its os-release; the title as
+/// The first of `keys` an os-release has: systemd-boot's name, version and sort-key of a UKI.
+fn first<'a>(osrel: &'a str, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| uki::osrel(osrel, k))
+}
+
+const NAME: [&str; 4] = ["PRETTY_NAME", "IMAGE_ID", "NAME", "ID"];
+const VERSION: [&str; 4] = ["IMAGE_VERSION", "VERSION", "VERSION_ID", "BUILD_ID"];
+const SORT_KEY: [&str; 2] = ["IMAGE_ID", "ID"];
+
+/// A UKI's own command line, when its entry gives none, its title and version, and its os-release; the title as
 /// systemd-boot gives a profile's.
 fn with_uki(mut e: Entry, info: Option<uki::Info>) -> Entry {
     let Some(i) = info else { return e };
     if e.options.is_empty() && !i.cmdline.is_empty() {
         e.options.push(i.cmdline);
     }
-    let name = uki::osrel(&i.osrel, "PRETTY_NAME").or_else(|| uki::osrel(&i.osrel, "NAME"));
     if e.title.is_none()
-        && let Some(n) = name
+        && let Some(n) = first(&i.osrel, &NAME)
     {
         let (title, id) = (uki::osrel(&i.profile, "TITLE"), uki::osrel(&i.profile, "ID"));
         e.title = Some(match (title, id) {
@@ -220,11 +228,7 @@ fn with_uki(mut e: Entry, info: Option<uki::Info>) -> Entry {
         });
     }
     e.profile_id = uki::osrel(&i.profile, "ID").map(str::to_lowercase);
-    if e.version.is_none()
-        && let Some(v) = uki::osrel(&i.osrel, "VERSION_ID")
-    {
-        e.version = Some(v.to_string());
-    }
+    e.version = e.version.or_else(|| first(&i.osrel, &VERSION).map(String::from));
     e.osrel = Some(i.osrel);
     e
 }
@@ -250,18 +254,20 @@ fn type1(root: &Path, dir: &Path) -> Vec<(PathBuf, Entry)> {
         .collect()
 }
 
-/// UKIs found on their own, as systemd-boot finds them: an entry for each profile whose conditions hold.
+/// UKIs found on their own, as systemd-boot finds them: an entry for each profile whose conditions hold and whose
+/// os-release names it.
 fn type2(root: &Path, dir: &Path) -> Vec<(PathBuf, Entry)> {
     let mut v = vec![];
     for p in files(dir, "efi") {
         let Some(efi) = p.strip_prefix(root).ok().map(|r| format!("/{}", r.to_string_lossy())) else { continue };
         let Ok(own) = uki::info(&p) else { continue };
-        let id = uki::osrel(&own.osrel, "IMAGE_ID").or_else(|| uki::osrel(&own.osrel, "ID")).map(String::from);
+        let tries = counter(&p.file_name().unwrap_or_default().to_string_lossy()).1;
         for n in 0..own.profiles {
             // The file that boots is the one resolve() finds by this name: one in boot/ comes first.
-            let Some(i) = uki_info(root, &efi, n).filter(|i| shown(&i.profile)) else { continue };
-            let tries = counter(&p.file_name().unwrap_or_default().to_string_lossy()).1;
-            let e = Entry { efi: Some(efi.clone()), sort_key: id.clone(), profile: n, tries, ..Default::default() };
+            let shown = |i: &uki::Info| shown(&i.profile) && first(&i.osrel, &NAME).is_some();
+            let Some(i) = uki_info(root, &efi, n).filter(shown) else { continue };
+            let sort_key = first(&i.osrel, &SORT_KEY).map(String::from);
+            let e = Entry { efi: Some(efi.clone()), sort_key, profile: n, tries, ..Default::default() };
             v.push((p.clone(), with_uki(e, Some(i))));
         }
     }
@@ -835,7 +841,7 @@ mod tests {
         fs::create_dir_all(d.join("boot/EFI/Linux")).unwrap();
         let boot = uki::tests::fake(&d.join("boot/EFI/Linux"), &[(".osrel", b"NAME=Other\nID=boot"), (".linux", b"K")]);
         let made: Vec<_> = entries_in(&d).into_iter().map(|(_, e)| (e.sort_key.unwrap(), e.title.unwrap())).collect();
-        assert_eq!(made, [("boot".to_string(), "Other".to_string()), ("fedora".into(), "Other".into())]);
+        assert_eq!(made, [("boot".to_string(), "Other".to_string()), ("boot".into(), "Other".into())]);
         fs::remove_file(boot).unwrap();
         fs::remove_file(uki).unwrap();
         assert!(!found_in(&d) && entries_in(&d).is_empty());
@@ -873,6 +879,26 @@ mod tests {
         assert_eq!(path, "\\loader\\entries\\new+1-2.conf");
         assert!(d.join("boot/loader/entries/new+1-2.conf").is_file());
         assert!(count_boot(&d, &list[0].0).is_none());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn names_and_versions_of_a_unified_kernel_image() {
+        let made = |osrel: &str| {
+            let i = uki::Info { cmdline: String::new(), osrel: osrel.into(), profiles: 1, profile: String::new() };
+            let e = with_uki(Entry::default(), Some(i));
+            (e.title, e.version)
+        };
+        let some = |t: &str, v: &str| (Some(t.to_string()), Some(v.to_string()));
+        assert_eq!(made("ID=os\nBUILD_ID=7\nNAME=N\nVERSION_ID=1"), some("N", "1"));
+        assert_eq!(made("ID=os\nIMAGE_ID=img\nVERSION=2 (two)\nIMAGE_VERSION=3"), some("img", "3"));
+        assert_eq!(made("ID=os\nBUILD_ID=7"), some("os", "7"));
+        assert_eq!(made("ID=a\nID=b"), (Some("b".into()), None), "the last of a key");
+        // One that its os-release does not name is not found on its own.
+        let d = root("unnamed", &[]);
+        fs::create_dir_all(d.join("EFI/Linux")).unwrap();
+        uki::tests::fake(&d.join("EFI/Linux"), &[(".osrel", b"VERSION_ID=1"), (".linux", b"K")]);
+        assert!(entries_in(&d).is_empty());
         fs::remove_dir_all(d).unwrap();
     }
 
