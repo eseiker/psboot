@@ -369,6 +369,7 @@ fn answer(m: FromPlugin) -> ToPlugin {
             | FromPlugin::Tell { .. }
             | FromPlugin::Show { .. }
             | FromPlugin::Boot { .. }
+            | FromPlugin::Restart
     );
     if shows && !picked {
         return ToPlugin::Error("only once one of its items is picked".into());
@@ -435,6 +436,7 @@ fn answer(m: FromPlugin) -> ToPlugin {
         FromPlugin::Boot { title: what, kernel, initrd, cmdline, root } => {
             ToPlugin::Error(boot(what, &kernel, &initrd, &cmdline, &root))
         }
+        FromPlugin::Restart => ToPlugin::Error(crate::power(false)),
     }
 }
 

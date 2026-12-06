@@ -20,6 +20,8 @@
 #   HOSTAP=<build/hostap.sh's out>     network boot over Wi-Fi (mac80211_hwsim, hostapd, WPA3)
 #   UBOOT_SHIM=<uefi/build.sh's out>   through U-Boot's UEFI; with PSBOOT_OUT, a BIOS PC's disk whose MBR starts the shim
 #   PSBOOT_FILES=<libpsboot_files.so>  boots the root's kernel from the Advanced menu's file browser
+#   PSBOOT_WINDOWS=<libpsboot_windows.so>  with OVMF, Windows in the menu: BootNext and a restart into a disk's
+#                                      bootmgfw.efi (a UKI of the test's)
 #   STUB=<psboot-stub.efi>             psboot's UKIs on it; through U-Boot, one with a cpio appended
 set -euo pipefail
 
@@ -166,10 +168,11 @@ INIT
     echo "file /init $W/init 755"
     echo "file /bin/psboot $PSBOOT 755"
     for m in "$W"/mods/*.ko; do echo "file /lib/${m##*/} $m 644"; done
-    if [ -n "${PSBOOT_FILES:-}" ]; then
-        printf '%s\n' "dir /usr 755" "dir /usr/lib 755" "dir /usr/lib/psboot 755" "dir /usr/lib/psboot/plugins 755" \
-            "file /usr/lib/psboot/plugins/files.so $(realpath "$PSBOOT_FILES") 644"
+    if [ -n "${PSBOOT_FILES:-}${PSBOOT_WINDOWS:-}" ]; then
+        printf '%s\n' "dir /usr 755" "dir /usr/lib 755" "dir /usr/lib/psboot 755" "dir /usr/lib/psboot/plugins 755"
     fi
+    [ -z "${PSBOOT_FILES:-}" ] || echo "file /usr/lib/psboot/plugins/files.so $(realpath "$PSBOOT_FILES") 644"
+    [ -z "${PSBOOT_WINDOWS:-}" ] || echo "file /usr/lib/psboot/plugins/windows.so $(realpath "$PSBOOT_WINDOWS") 644"
     if [ -n "${HOSTAP:-}" ]; then
         printf '%s\n' "${WIFI[@]}" "dir /srv 755" "dir /srv/loader 755" "dir /srv/loader/entries 755" \
             "file /srv/final.img $W/final.img 644"
@@ -346,6 +349,19 @@ vars() {
     cp "$(vars_in)" "$W/vars.fd"
 }
 
+# Windows as the windows plugin finds it: an ESP with EFI/Microsoft/Boot/bootmgfw.efi, here a UKI of the test's.
+win_disk() {
+    local esp="$W/win.img@@1M"
+    ukify build --efi-arch $EFI --linux "$PE" --initrd "$W/final.img" --cmdline "console=$CON psboot-test=windows" \
+        --output "$W/bootmgfw.efi" > /dev/null
+    rm -f "$W/win.img"
+    truncate -s 66M "$W/win.img"
+    printf 'label: gpt\nstart=2048, size=131072, type=uefi\n' | sfdisk -q "$W/win.img"
+    mformat -i "$esp" -T 131072 -v WIN ::
+    mmd -i "$esp" ::/EFI ::/EFI/Microsoft ::/EFI/Microsoft/Boot
+    mcopy -i "$esp" "$W/bootmgfw.efi" ::/EFI/Microsoft/Boot/bootmgfw.efi
+}
+
 # psboot on a FAT partition of an MBR disk, started by SYSLINUX.
 bios_disk() { # <kernel arguments>
     rm -f "$W/fat.img" "$W/boot.img"
@@ -468,13 +484,15 @@ bios_pc_disk() { # <kernel arguments>
     cargo run -q --locked --manifest-path "$HERE/../Cargo.toml" -p psboot-build -- bios "$W/biospc.img" "$UBOOT_SHIM" "$1"
 }
 
-run() { # <name> <what the serial log must show at the end> <extra kernel arguments>; FW=uefi|bios: from a disk, FW=pc|board: PSBOOT_OUT
+run() { # <name> <what the serial log must show at the end> <extra kernel arguments>; FW=uefi|bios: from a disk, FW=pc|board: PSBOOT_OUT; WIN=<disk>: that one only, and restarts
     local name="$1" want="$2" args="$3" ok=0 ui=fb n=0 boot keys="${KEYS:-}" gpu=(-device "$GPU") serial=(-serial "file:$W/serial")
     local cmdline="console=$CON panic=-1 psboot.menu=6 $args"
     local disks=(-drive "file=$W/root.img,format=raw,if=virtio" -drive "file=$W/esp.img,format=raw,if=virtio"
         ${BOOTC_DISK:+-drive "file=$BOOTC_DISK,format=raw,if=virtio,snapshot=${SNAPSHOT:-on}"}
         ${CRYPT:+-drive "file=$W/crypt.img,format=raw,if=virtio,snapshot=on"}
         ${WRITTEN:+-drive "file=$WRITTEN,format=raw,if=virtio,readonly=on"})
+    local reboot=(-no-reboot)
+    [ -z "${WIN:-}" ] || { disks=(-drive "file=$WIN,format=raw,if=virtio"); reboot=(); }
     [[ "$args" == *psboot.ui=kms* ]] && ui=kms
     rm -f "$W/serial" "$W/qmp" "$W/console"
     if [[ "${FW:-}" = pc || "${FW:-}" = board ]]; then
@@ -514,7 +532,7 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
     # NET=<URL>: a NIC whose DHCP server gives that as the boot file; the wifi run has no NIC.
     [ -z "${NET:-}" ] || disks+=(-nic "user,model=virtio-net-pci,bootfile=$NET${TFTP:+,tftp=$TFTP}")
     [[ "$args" != *psboot-test.wifi* ]] || disks+=(-nic none)
-    "${QEMU[@]}" -m 2048 -smp 2 -no-reboot -display none "${gpu[@]}" -device virtio-tablet-pci "${disks[@]}" "${boot[@]}" \
+    "${QEMU[@]}" -m 2048 -smp 2 "${reboot[@]}" -display none "${gpu[@]}" -device virtio-tablet-pci "${disks[@]}" "${boot[@]}" \
         "${serial[@]}" -qmp "unix:$W/qmp,server,nowait" -pidfile "$W/pid" -daemonize
     # An entry given on the command line skips the menu.
     if [[ "$args" == *psboot.entry=* ]]; then
@@ -626,6 +644,14 @@ if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ]; then
     TABLE=dos FW=uefi run uefi-kms "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.ui=kms"
     [ -z "${STUB:-}" ] || grep -aq "psboot: plugin boot.psb" "$OUT/uefi-kms.log" ||
         { echo "uefi-kms: not the plugin next to psboot.efi"; grep -aE "psboot: (plugin|its directory|no )" "$OUT/uefi-kms.log"; exit 1; }
+    # Windows, the menu's first with no entries: BootNext to the Boot#### the plugin makes, the firmware having none for
+    # it, then a restart into it.
+    if [ -n "${PSBOOT_WINDOWS:-}" ]; then
+        win_disk
+        WIN="$W/win.img" KEYS=ret FW=uefi run windows "PSBOOT-QEMU-FINAL console=$CON psboot-test=windows" "psboot.root=LABEL=WIN"
+        grep -aqE "psboot: booting Windows on /dev/vd[a-z]1: Boot[0-9A-F]{4} next" "$OUT/windows.log" ||
+            { echo "windows: not by BootNext"; grep -a "psboot: \(windows\|booting\)" "$OUT/windows.log"; exit 1; }
+    fi
     # The entry's kernel still has EFI runtime services after the kexec.
     grep -aE "^\[ +[0-9.]+\] efi: EFI v" "$OUT/uefi.log" | tail -1
     [ "$(grep -acE "^\[ +[0-9.]+\] efi: EFI v" "$OUT/uefi.log")" -ge 2 ] || { echo "uefi: no EFI after the kexec"; exit 1; }

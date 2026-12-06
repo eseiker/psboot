@@ -269,6 +269,8 @@ pub enum FromPlugin {
         headers: Vec<String>,
     },
     Log(String),
+    /// Stops psboot and restarts the machine; answered by Error when it cannot.
+    Restart,
     /// The plugin panicked: psboot ends.
     Panic(String),
 }
@@ -592,6 +594,7 @@ impl FromPlugin {
             }
             FromPlugin::Get { url, to, max, headers } => fields(&[("get", get_json(url, to, *max, headers))]),
             FromPlugin::Log(t) => fields(&[("log", q(t))]),
+            FromPlugin::Restart => fields(&[("restart", "true".into())]),
         }
     }
 
@@ -637,6 +640,7 @@ impl FromPlugin {
                 FromPlugin::Get { url, to, max, headers }
             }
             "log" => FromPlugin::Log(text()),
+            "restart" => FromPlugin::Restart,
             _ => return None,
         })
     }
@@ -764,6 +768,14 @@ pub fn boot(title: &str, kernel: &str, initrd: &str, cmdline: &str, root: &str) 
     }
 }
 
+/// Restarts the machine; returns why it did not.
+pub fn restart() -> String {
+    match call(&FromPlugin::Restart) {
+        Some(ToPlugin::Error(e)) => e,
+        _ => "psboot did not restart".into(),
+    }
+}
+
 /// A plugin's allocator: psboot's.
 pub struct Alloc;
 
@@ -861,6 +873,7 @@ mod tests {
             },
             FromPlugin::Get { url: "http://r/v2/".into(), to: "/x".into(), max: 9, headers: vec!["A: b".into()] },
             FromPlugin::Log("hi".into()),
+            FromPlugin::Restart,
         ];
         for m in from {
             assert_eq!(FromPlugin::parse(&m.line()), Some(m));

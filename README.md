@@ -42,7 +42,7 @@ x86_64 and arm64, unsigned:
 | `psboot-<arch>.efi` | a unified kernel image, for UEFI |
 | `psboot-<arch>.linux`, `.initrd` | for what starts a kernel itself (SYSLINUX, U-Boot's extlinux.conf) |
 | `psboot-<arch>-minimal.efi`, `-minimal.initrd` | disks, USB, input and file systems only |
-| `psboot-<arch>-<name>.psb` | plugins: `bt`, `net`, `pad`, `wifi`, `files`, `https`, and `uefi` on x86_64 |
+| `psboot-<arch>-<name>.psb` | plugins: `bt`, `net`, `pad`, `wifi`, `files`, `https`, `bootc`, `windows`, and `uefi` on x86_64 |
 
 To try it, copy `psboot-x86_64.efi` to `EFI/BOOT/BOOTX64.EFI` (arm64:
 `BOOTAA64.EFI`) on a FAT USB drive. To install it next to the boot loader
@@ -101,7 +101,8 @@ that psboot loads into itself and that has the hooks of a built-in
 through one function (`crates/psboot-plugin`). It adds roots, kernel
 arguments and items to the menu, changes the entry about to boot, runs work
 on a thread of its own, and once its item is picked asks for lists and
-prompts and hands back a kernel, initrd and command line to boot.
+prompts and hands back a kernel, initrd and command line to boot, or has
+psboot restart the machine.
 `plugins/files` is one: a read-only file browser that boots a kernel, UKI,
 BLS entry file or ISO image, with exFAT, NTFS and ISO 9660. Its ISO images
 item lists every `.iso` up to three folders deep, and the disks an image was
@@ -126,6 +127,13 @@ first boot setup), or makes a user (an administrator, in wheel or sudo),
 sets root's password, or logs root in on the consoles without one. Nothing
 is written to a disk, and what changes is gone at the next boot. It needs about 2.4 times the compressed layers' size in memory, and
 an image of at most 4 GiB unpacked.
+
+`plugins/windows` (`PSBOOT_WINDOWS=<libpsboot_windows.so>`) puts Windows in
+the menu for each FAT partition with `EFI/Microsoft/Boot/bootmgfw.efi`, on
+a disk or a USB drive (Windows To Go). Picked, it sets BootNext to the
+firmware's Boot#### for that file and restarts, and the firmware starts
+Windows once; when the firmware has none, it makes one, which it deletes
+the next time psboot runs. Real UEFI only, not U-Boot's.
 
 Under Secure Boot a plugin brings programs and code only when signed with a
 key whose certificate is in db or the MOK list (and not in dbx or MokListX):
