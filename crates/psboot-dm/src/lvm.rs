@@ -179,31 +179,29 @@ pub fn pv(dev: &Path) -> Option<(String, String)> {
         }
         lists.last_mut()?.push((off, size));
     }
-    let mut best: Option<(u64, String)> = None;
-    for &(mda, mda_size) in lists.get(1)? {
-        let mut m = [0u8; 64];
-        f.read_exact_at(&mut m, mda).ok()?;
-        if &m[4..20] != MDA_MAGIC {
-            continue;
-        }
-        let (off, size) = (le(&m, 40, 8), le(&m, 48, 8));
-        // Within its area.
-        if off < 512 || off >= mda_size || size > mda_size.min(METADATA_MAX) {
-            continue;
-        }
-        let (size, from) = (size as usize, mda.checked_add(off)?);
-        let mut text = vec![0u8; size];
-        // A ring after the 512-byte header.
-        let first = size.min((mda_size - off) as usize);
-        f.read_exact_at(&mut text[..first], from).ok()?;
-        f.read_exact_at(&mut text[first..], mda + 512).ok()?;
-        let text = String::from_utf8_lossy(&text).trim_end_matches('\0').to_string();
-        let seqno = parse(&text).and_then(|v| v.sections().next().and_then(|(_, vg)| vg.n("seqno")));
-        if let Some(s) = seqno.filter(|&s| best.as_ref().is_none_or(|b| s > b.0)) {
-            best = Some((s, text));
-        }
+    // An area that cannot be read is passed over: LVM keeps a second one for that.
+    let texts = lists.get(1)?.iter().filter_map(|&(mda, mda_size)| area(&f, mda, mda_size));
+    Some((uuid, texts.max_by_key(|t| t.0)?.1))
+}
+
+/// The metadata text in the area at `mda`, and its seqno.
+fn area(f: &File, mda: u64, mda_size: u64) -> Option<(u64, String)> {
+    let mut m = [0u8; 64];
+    f.read_exact_at(&mut m, mda).ok()?;
+    let (off, size) = (le(&m, 40, 8), le(&m, 48, 8));
+    // Within its area.
+    if &m[4..20] != MDA_MAGIC || off < 512 || off >= mda_size || size > mda_size.min(METADATA_MAX) {
+        return None;
     }
-    Some((uuid, best?.1))
+    let (size, from) = (size as usize, mda.checked_add(off)?);
+    let mut text = vec![0u8; size];
+    // A ring after the 512-byte header.
+    let first = size.min((mda_size - off) as usize);
+    f.read_exact_at(&mut text[..first], from).ok()?;
+    f.read_exact_at(&mut text[first..], mda.checked_add(512)?).ok()?;
+    let text = String::from_utf8_lossy(&text).trim_end_matches('\0').to_string();
+    let seqno = parse(&text)?.sections().next()?.1.n("seqno")?;
+    Some((seqno, text))
 }
 
 /// The device mapper's name for vg/lv.
@@ -249,24 +247,42 @@ fn table(vg: &V, lv: &V, pvs: &BTreeMap<&str, (PathBuf, u64)>) -> Result<Vec<dm:
 /// Volumes that could not be made, tried once.
 static FAILED: Mutex<Vec<String>> = Mutex::new(vec![]);
 
+/// The newest metadata of each volume group in `texts`, by its id: (id, name, group).
+fn groups<'a>(texts: impl Iterator<Item = &'a str>) -> Vec<(String, String, V)> {
+    let mut vgs: BTreeMap<String, (u64, String, V)> = BTreeMap::new();
+    for top in texts.filter_map(parse) {
+        let V::Sec(top) = top else { continue };
+        for (name, vg) in top.into_iter().filter(|(_, v)| matches!(v, V::Sec(_))) {
+            let (id, seq) = (vg.s("id").unwrap_or_default().to_string(), vg.n("seqno").unwrap_or(0));
+            if vgs.get(&id).is_none_or(|(s, ..)| seq > *s) {
+                vgs.insert(id, (seq, name, vg));
+            }
+        }
+    }
+    vgs.into_iter().map(|(id, (_, name, vg))| (id, name, vg)).collect()
+}
+
+/// The group each name stands for: the first seen with it. A second group's volumes would have the same names.
+static NAMES: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+fn owns(names: &mut BTreeMap<String, String>, name: &str, id: &str) -> bool {
+    names.entry(name.into()).or_insert_with(|| id.into()) == id
+}
+
 /// Makes every visible logical volume it can; returns the new ones.
 pub fn activate() -> Vec<PathBuf> {
     let found: Vec<(PathBuf, String, String)> =
         Sysfs.devices().into_iter().filter_map(|d| pv(&d).map(|(u, t)| (d, u, t))).collect();
     let mut made = vec![];
-    // The newest metadata of each VG, by its id.
-    let mut vgs: BTreeMap<String, (u64, V)> = BTreeMap::new();
-    for (_, _, text) in &found {
-        let Some(V::Sec(top)) = parse(text) else { continue };
-        for (name, vg) in top.into_iter().filter(|(_, v)| matches!(v, V::Sec(_))) {
-            let (id, seq) = (vg.s("id").unwrap_or_default().to_string(), vg.n("seqno").unwrap_or(0));
-            if vgs.get(&id).is_none_or(|(s, _)| seq > *s) {
-                vgs.insert(id, (seq, V::Sec(vec![(name, vg)])));
+    for (id, name, vg) in &groups(found.iter().map(|f| f.2.as_str())) {
+        if !owns(&mut NAMES.lock().unwrap(), name, id) {
+            let said = format!("{name} {id}");
+            if !FAILED.lock().unwrap().contains(&said) {
+                log!("{name}: another volume group has this name; the one with id {id} is left alone");
+                FAILED.lock().unwrap().push(said);
             }
+            continue;
         }
-    }
-    for (_, top) in vgs.values() {
-        let Some((name, vg)) = top.sections().next() else { continue };
         let mut pvs = BTreeMap::new();
         for (pv, p) in vg.get("physical_volumes").map(|v| v.sections().collect::<Vec<_>>()).unwrap_or_default() {
             let id = p.s("id").unwrap_or_default().replace('-', "");
@@ -372,6 +388,19 @@ version = 1
     }
 
     #[test]
+    fn groups_by_id_and_name() {
+        let vg = |name: &str, id: &str, seqno: u32| format!("{name} {{\nid = \"{id}\"\nseqno = {seqno}\n}}\n");
+        let texts = [vg("a", "id1", 2), vg("a", "id1", 5), vg("a", "id2", 9), vg("b", "id0", 1)];
+        let found = groups(texts.iter().map(String::as_str));
+        let found: Vec<_> = found.iter().map(|(i, n, v)| (i.as_str(), n.as_str(), v.n("seqno").unwrap())).collect();
+        assert_eq!(found, [("id0", "b", 1), ("id1", "a", 5), ("id2", "a", 9)]);
+        let mut names = BTreeMap::new();
+        let owners: Vec<bool> = found.iter().map(|(id, name, _)| owns(&mut names, name, id)).collect();
+        assert_eq!(owners, [true, true, false]);
+        assert!(owns(&mut names, "a", "id1") && !owns(&mut names, "a", "id2"));
+    }
+
+    #[test]
     fn sizes_past_what_is_there() {
         let img = std::env::temp_dir().join(format!("psboot-lvm-bad-{}", std::process::id()));
         let mut b = vec![0u8; 8192];
@@ -394,6 +423,12 @@ version = 1
         std::fs::write(&img, &b).unwrap();
         assert!(pv(&img).is_none());
         put(&mut b, 512 + 20, &32u32.to_le_bytes());
+        std::fs::write(&img, &b).unwrap();
+        assert_eq!(pv(&img).unwrap().1, "v{seqno=1}");
+        // A first metadata area past the end of the disk, before that one.
+        put(&mut b, 544 + 72, &(1u64 << 30).to_le_bytes());
+        put(&mut b, 544 + 88, &4096u64.to_le_bytes());
+        put(&mut b, 544 + 96, &4096u64.to_le_bytes());
         std::fs::write(&img, &b).unwrap();
         assert_eq!(pv(&img).unwrap().1, "v{seqno=1}");
         std::fs::remove_file(&img).unwrap();
