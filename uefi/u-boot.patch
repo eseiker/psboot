@@ -302,6 +302,19 @@ diff --git a/drivers/video/coreboot.c b/drivers/video/coreboot.c
  	if (ret) {
  		ret = log_msg_ret("setup", ret);
  		goto err;
+diff --git a/lib/efi_loader/efi_gop.c b/lib/efi_loader/efi_gop.c
+--- a/lib/efi_loader/efi_gop.c
++++ b/lib/efi_loader/efi_gop.c
+@@ -527,7 +527,8 @@
+ 	gopobj->mode.info = &gopobj->info;
+ 	gopobj->mode.info_size = sizeof(gopobj->info);
+ 
+-	gopobj->mode.fb_base = (uintptr_t)priv->fb;
++	/* With VIDEO_COPY, priv->fb is U-Boot's copy: the OS needs the screen's own */
++	gopobj->mode.fb_base = plat->copy_base ? plat->copy_base : (uintptr_t)priv->fb;
+ 	gopobj->mode.fb_size = fb_size;
+ 
+ 	gopobj->info.version = 0;
 diff --git a/include/configs/psboot-arm64.h b/include/configs/psboot-arm64.h
 new file mode 100644
 index 00000000..aa4b5b42
