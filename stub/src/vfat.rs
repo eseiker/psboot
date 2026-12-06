@@ -119,6 +119,8 @@ pub unsafe fn start(bs: &'static BootServices, image: uefi_raw::Handle, v: &'sta
                 _ => {
                     let size = if let Src::Wim(w) = src { w.size() } else { size };
                     let (size, src) = if last { (size, src) } else { (0, Src::Dir) };
+                    // A directory entry's size has 32 bits.
+                    u32::try_from(size).map_err(|_| ("a file of 4 GiB or more", Status::SUCCESS))?;
                     f.nodes[f.n] = Node { parent: dir, name, size, first: 0, clusters: 0, src };
                     f.n += 1;
                     f.n - 1
@@ -136,6 +138,7 @@ pub unsafe fn start(bs: &'static BootServices, image: uefi_raw::Handle, v: &'sta
     f.fat = ((clusters + 2) * 4).div_ceil(S);
     f.data = RESERVED + 2 * f.fat;
     f.sectors = f.data + clusters * SPC;
+    u32::try_from(PART + f.sectors).map_err(|_| ("too much for a FAT32 disk", Status::SUCCESS))?;
     f.media.last_block = PART + f.sectors - 1;
     f.io.media = &raw const f.media;
     unsafe { chain::install(bs, &raw const f.io) }?;

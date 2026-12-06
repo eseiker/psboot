@@ -41,13 +41,18 @@ fn alloc(bs: &BootServices, len: usize) -> Result<&'static mut [u8], Fail> {
     Ok(unsafe { core::slice::from_raw_parts_mut(p, len) })
 }
 
+/// A resource's size, which the tail keeps in 32 bits.
+fn len32(raw: u64) -> Result<u32, Fail> {
+    u32::try_from(raw).map_err(|_| ("boot.wim has a part of 4 GiB or more", Status::SUCCESS))
+}
+
 impl Wim {
     /// The WIM `size` bytes in `file`, `program` in it.
     pub unsafe fn new(bs: &'static BootServices, file: Extents, size: u64, program: &[u8]) -> Result<Wim, Fail> {
         let r = &mut On(bs, file);
         let h = Header::read(r).map_err(why)?;
         let (boot, lookup) = (h.boot(), h.lookup());
-        let (meta_len, lookup_len) = (boot.raw as usize, lookup.raw as usize);
+        let (meta_len, lookup_len) = (len32(boot.raw)? as usize, len32(lookup.raw)? as usize);
         let (lookup_at, program_at) = wim::layout(meta_len, lookup_len);
         let chunk = alloc(bs, 32768)?;
         let first = alloc(bs, program_at)?;
@@ -56,13 +61,14 @@ impl Wim {
         let at = wim::find(&first[..meta_len], &["Windows", "System32", "winpeshl.exe"]).ok_or(why(Error::NoFile))?;
         let hash = wim::hash(&first[..meta_len], at).ok_or(why(Error::Corrupt))?;
         let orig = wim::entry(&first[lookup_at..lookup_at + lookup_len], &hash).ok_or(why(Error::Corrupt))?;
+        let orig_len = len32(orig.raw)?;
         let orig_at = program_at + program.len();
-        let len = orig_at + orig.raw as usize + 12;
+        let len = orig_at + orig_len as usize + 12;
         let tail = alloc(bs, len)?;
         tail[..program_at].copy_from_slice(first);
         tail[program_at..orig_at].copy_from_slice(program);
         h.resource(r, &orig, &mut tail[orig_at..len - 12], chunk).map_err(why)?;
-        tail[len - 12..len - 8].copy_from_slice(&(orig.raw as u32).to_le_bytes());
+        tail[len - 12..len - 8].copy_from_slice(&orig_len.to_le_bytes());
         tail[len - 8..].copy_from_slice(MAGIC);
         let p = wim::patch(&h, size, tail, at).map_err(why)?;
         let header = alloc(bs, HEADER)?;
