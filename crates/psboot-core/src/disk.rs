@@ -229,7 +229,8 @@ fn c(s: &str) -> io::Result<CString> {
 const TOP: &CStr = c"/tmp/psboot-top";
 
 /// The btrfs subvolume on `dev` that has the entries when its default one has none: the first below the
-/// top level that does (Fedora's root, Ubuntu's @), found once.
+/// top level that does (Fedora's root, Ubuntu's @), found once. Its entries' paths are then as
+/// [`crate::fslayout::BtrfsSubvolume`] has them.
 fn boot_subvol(dev: &Path) -> Option<String> {
     static SEEN: Mutex<Vec<(PathBuf, Option<String>)>> = Mutex::new(Vec::new());
     if let Some((_, s)) = SEEN.lock().unwrap().iter().find(|(d, _)| d == dev) {

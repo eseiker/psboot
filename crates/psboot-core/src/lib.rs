@@ -8,6 +8,7 @@ pub mod efivar;
 pub mod extras;
 pub mod fdt;
 pub mod firmware;
+pub mod fslayout;
 pub mod home;
 pub mod icon;
 pub mod image;
