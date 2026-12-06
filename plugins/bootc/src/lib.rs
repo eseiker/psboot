@@ -23,7 +23,11 @@ const LIVE: &str = "/usr/lib/psboot/live";
 /// The modules the live /init needs, when the image's kernel has them as modules.
 const MODULES: [&str; 3] = ["/loop.ko", "/squashfs.ko", "/overlay.ko"];
 /// cpio's limit for one file.
-const MAX: u64 = u32::MAX as u64;
+const CPIO_MAX: u64 = u32::MAX as u64;
+/// Memory for each byte of layers: the image is about their size, built in memory and copied again by kexec.
+const MEMORY_PER_LAYER: (u64, u64) = (12, 5);
+/// Memory beside the image and the layer being read: psboot, the kernel, buffers.
+const MEMORY_SPARE: u64 = 256 << 20;
 
 /// The image's platform, and the kernel's name for the architecture (bootc's match-architectures).
 #[cfg(target_arch = "x86_64")]
@@ -210,8 +214,8 @@ fn boot(r: &str, login: &str) -> Option<String> {
     };
     let total: u64 = layers.iter().map(|l| l.size).sum();
     let biggest = layers.iter().map(|l| l.size).max().unwrap_or(0);
-    // The image is about as big as its layers; it is in memory, then copied by kexec, with one layer beside it.
-    let need = total / 5 * 12 + biggest + (256 << 20);
+    let (n, d) = MEMORY_PER_LAYER;
+    let need = total / d * n + biggest + MEMORY_SPARE;
     let free = files::meminfo("MemAvailable").unwrap_or(0);
     if need > free {
         return Some(format!("{} of layers needs about {} of memory; {} is free", mib(total), mib(need), mib(free)));
@@ -257,7 +261,7 @@ fn build(
     }
     let kver = kept.kver().ok_or("no kernel in /usr/lib/modules")?;
     let (mut out, size) = w.finish(0)?;
-    if size > MAX {
+    if size > CPIO_MAX {
         return Err(format!("the image is {}: more than one initrd file holds", mib(size)));
     }
     // The image's size in its cpio header, then the rest of the initrd.

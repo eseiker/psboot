@@ -19,6 +19,15 @@ pub struct Ref {
     pub reference: String,
 }
 
+/// Docker Hub, the registry of names without one, its API's host and the namespace of names without one.
+const DOCKER_HUB: &str = "docker.io";
+const DOCKER_HUB_API: &str = "registry-1.docker.io";
+const OFFICIAL: &str = "library";
+const DEFAULT_TAG: &str = "latest";
+/// The largest manifest, config or token taken.
+const MAX_JSON: u64 = 4 << 20;
+const MAX_TOKEN: u64 = 64 << 10;
+
 /// `[http://]registry/name[:tag][@digest]`, as Docker reads one: alpine is docker.io/library/alpine:latest.
 /// http:// is for a registry without TLS (one on the LAN).
 pub fn parse(s: &str) -> Result<Ref, String> {
@@ -36,16 +45,16 @@ pub fn parse(s: &str) -> Result<Ref, String> {
     let registry = if parts.len() > 1 && (first.contains(['.', ':']) || first == "localhost") {
         parts.remove(0)
     } else {
-        "docker.io"
+        DOCKER_HUB
     };
     let last = parts.pop().filter(|l| !l.is_empty()).ok_or("no image name")?;
-    let (last, tag) = last.split_once(':').unwrap_or((last, "latest"));
+    let (last, tag) = last.split_once(':').unwrap_or((last, DEFAULT_TAG));
     let mut repo: Vec<&str> = parts;
-    if registry == "docker.io" && repo.is_empty() {
-        repo.push("library");
+    if registry == DOCKER_HUB && repo.is_empty() {
+        repo.push(OFFICIAL);
     }
     repo.push(last);
-    let host = if registry == "docker.io" { "registry-1.docker.io" } else { registry };
+    let host = if registry == DOCKER_HUB { DOCKER_HUB_API } else { registry };
     Ok(Ref { base: format!("{scheme}://{host}/v2/{}", repo.join("/")), reference: digest.unwrap_or(tag).into() })
 }
 
@@ -139,7 +148,7 @@ impl Client {
             }
         }
         let to = files::tmp("token");
-        host::get(&url, &to, 1 << 16, &[])?;
+        host::get(&url, &to, MAX_TOKEN, &[])?;
         let j = Json::parse(&files::text(&to)?).ok_or("the registry's token is not JSON")?;
         files::remove(&to);
         j.str("token").or(j.str("access_token")).map(String::from).ok_or_else(|| "the registry sent no token".into())
@@ -147,7 +156,7 @@ impl Client {
 
     fn manifest(&mut self, reference: &str) -> Result<Json, String> {
         let to = files::tmp("manifest");
-        self.get(&format!("manifests/{reference}"), &to, 4 << 20, Some(MANIFESTS))?;
+        self.get(&format!("manifests/{reference}"), &to, MAX_JSON, Some(MANIFESTS))?;
         // A tag has no ':'.
         if reference.contains(':') && files::digest(&to)? != sha256(reference)? {
             return Err(format!("{reference}: the registry sent something else"));
@@ -170,7 +179,7 @@ impl Client {
             // Without an index, only its config says what an image is for.
             sha256(&c)?;
             let to = files::tmp("config");
-            self.get(&format!("blobs/{c}"), &to, 4 << 20, None)?;
+            self.get(&format!("blobs/{c}"), &to, MAX_JSON, None)?;
             if files::digest(&to)? != c {
                 return Err(format!("{c}: the registry sent something else"));
             }
