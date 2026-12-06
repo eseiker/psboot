@@ -40,6 +40,7 @@ first() { for f in "$@"; do [ -e "$f" ] && echo "$f" && return; done; }
 group() { [ -z "${GROUP:-}" ] || [ "$GROUP" = "$1" ]; }
 # What psboot said in a run's log, without the kernel's own lines in the middle of its.
 said() { sed -zE 's/\[ *[0-9]+\.[0-9]+\] [^\n]*\n//g' "$OUT/$1.log"; }
+told() { said "$1" | grep -a "${@:2}" > /dev/null; } # <name> <grep arguments>: whether psboot said it
 VMLINUZ="$(first "$TREE"/boot/vmlinuz-* "$TREE"/usr/lib/modules/*/vmlinuz)"
 KVER="$(basename "$(first "$TREE"/usr/lib/modules/* "$TREE"/lib/modules/*)")"
 # GPT partition types.
@@ -548,7 +549,8 @@ bios_pc_disk() { # <kernel arguments>
 
 run() { # <name> <what the serial log must show at the end> <extra kernel arguments>; FW=uefi|bios: from a disk, FW=pc|board: PSBOOT_OUT; WIN=<disk>: that one only, EXTRA=<disk>: that one too; both restart
     local name="$1" want="$2" args="$3" ok=0 ui=fb n=0 boot keys="${KEYS:-}" gpu=(-device "$GPU") serial=(-serial "file:$W/serial")
-    local cmdline="${PROFILE:-}console=$CON panic=-1 psboot.menu=6 $args"
+    # printk.time=1: psboot's kernel has no timestamps, and said() knows the kernel's lines by theirs.
+    local cmdline="${PROFILE:-}console=$CON panic=-1 printk.time=1 psboot.menu=6 $args"
     local disks=(-drive "file=$W/root.img,format=raw,if=virtio" -drive "file=$W/esp.img,format=raw,if=virtio"
         ${BOOTC_DISK:+-drive "file=$BOOTC_DISK,format=raw,if=virtio,snapshot=${SNAPSHOT:-on}"}
         ${CRYPT:+-drive "file=$W/crypt.img,format=raw,if=virtio,snapshot=on"}
@@ -637,7 +639,7 @@ addons() { # <name> <the end>
 
 # Nothing from the root's psboot/: a plugin, a theme, config.
 other() { # <name>
-    ! grep -aqE "psboot: plugin old\.psb|psboot: themes: old|psboot-test\.old" "$OUT/$1.log" ||
+    ! told "$1" -E "psboot: plugin old\.psb|psboot: themes: old|psboot-test\.old" ||
         { echo "$1: read what is not psboot's own"; grep -aE "psboot: (plugin|themes)|psboot-test\.old" "$OUT/$1.log"; exit 1; }
 }
 
@@ -662,14 +664,14 @@ pcr11() { # <UKI>
 }
 
 signed() { # <name>
-    grep -aqE "psboot: plugin signed\.psb.?$" "$OUT/$1.log" && grep -aq "psboot: plugin unsigned.psb left out" "$OUT/$1.log" ||
+    told "$1" -E "psboot: plugin signed\.psb.?$" && told "$1" "psboot: plugin unsigned.psb left out" ||
         { echo "$1: not only the signed plugin"; grep -a "psboot: plugin" "$OUT/$1.log"; exit 1; }
 }
 
 # arm64 (emulated, slow) runs only what differs by architecture: uki, dt, and the pc and board runs.
 if group menu; then
     run uki "PSBOOT-QEMU-FINAL.*psboot-test=uki-entry" "psboot.root=LABEL=KESP psboot.dir=LABEL=KESP"
-    grep -aq "psboot: plugin test.psb" "$OUT/uki.log" && grep -aq "psboot: plugin other.psb left out: its modules are for 0.0-other" "$OUT/uki.log" ||
+    told uki "psboot: plugin test.psb" && told uki "psboot: plugin other.psb left out: its modules are for 0.0-other" ||
         { echo "uki: plugins"; grep -a "psboot: plugin" "$OUT/uki.log"; exit 1; }
     other uki
 fi
@@ -687,7 +689,7 @@ if [ "$ARCH" != aarch64 ] && group menu; then
     # The command line: Tab completes, sh runs other lines, Up brings one back, output scrolls; Esc back to the menu.
     KEYS=c STEPS='psboot: Command?:=lsm,tab,ret,=uname,ret;psboot: $ uname:up,ret,=hel,tab,ret,pgup,pgdn,esc;psboot: $ help:ret' \
         run fb "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
-    said fb | grep -aqE 'psboot: \$ lsmod.?$' && [ "$(said fb | grep -acE 'psboot: \$ uname.?$')" = 2 ] ||
+    told fb -E 'psboot: \$ lsmod.?$' && [ "$(said fb | grep -acE 'psboot: \$ uname.?$')" = 2 ] ||
         { echo "fb: no commands, completed and brought back"; grep -a 'psboot: \$' "$OUT/fb.log"; exit 1; }
     # The editor: an argument after the kernel's path, another at the end of the linux line; Ctrl-x boots it.
     KEYS=e STEPS="psboot: editing :home,ctrl-right,ctrl-right,= psboot-test.first=1,down,up,end,= psboot-test.edited=1,ctrl-x" \
@@ -698,11 +700,11 @@ if [ "$ARCH" != aarch64 ] && group menu; then
     # Any entry but the highlighted one; the theme from the ESP, whose tile it looks for.
     POINT=1 run pointer "PSBOOT-QEMU-FINAL.*psboot-test=(own|unsigned|uki-entry|uki-type2)" \
         "psboot.root=LABEL=kroot psboot.theme=classic psboot.dir=LABEL=KESP"
-    grep -aq "psboot: themes: classic" "$OUT/pointer.log" || { echo "pointer: no theme from the ESP"; exit 1; }
+    told pointer "psboot: themes: classic" || { echo "pointer: no theme from the ESP"; exit 1; }
     # As systemd-stub: the credential beside the UKI, the SMBIOS command line, the ESP's random seed.
     SMBIOS="type=11,value=io.systemd.stub.kernel-cmdline-extra=psboot-test.smbios=1" \
         run uki-type2 "PSBOOT-QEMU-FINAL.*psboot-test=uki-type2.* psboot-test.smbios=1" "psboot.root=LABEL=KESP psboot.entry=test.efi"
-    grep -aq "PSBOOT-QEMU-CRED beside" "$OUT/uki-type2.log" && grep -aqE "psboot: random seed (made|used and replaced)" "$OUT/uki-type2.log" ||
+    grep -aq "PSBOOT-QEMU-CRED beside" "$OUT/uki-type2.log" && told uki-type2 -E "psboot: random seed (made|used and replaced)" ||
         { echo "uki-type2: no credential or random seed"; grep -a "CRED\|seed" "$OUT/uki-type2.log"; exit 1; }
     # Advanced, File systems, the root, /boot, its kernel, its initrd, more kernel arguments.
     if [ -n "${PSBOOT_FILES:-}" ]; then
@@ -740,18 +742,18 @@ if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ] && group uefi; then
         done
     fi
     # Its own is where the firmware started it from: not the ESP's psboot/, another disk's here.
-    grep -aq "psboot: plugin boot.psb" "$OUT/uefi.log" && ! grep -aqE "psboot: (plugin test\.psb|themes: classic)" "$OUT/uefi.log" ||
+    told uefi "psboot: plugin boot.psb" && ! told uefi -E "psboot: (plugin test\.psb|themes: classic)" ||
         { echo "uefi: not the plugin next to psboot.efi"; grep -aE "psboot: (plugin|themes|its directory|no )" "$OUT/uefi.log"; exit 1; }
     other uefi
     # On an MBR disk only psboot's stub names the partition.
     TABLE=dos FW=uefi run uefi-kms "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.ui=kms"
-    [ -z "${STUB:-}" ] || grep -aq "psboot: plugin boot.psb" "$OUT/uefi-kms.log" ||
+    [ -z "${STUB:-}" ] || told uefi-kms "psboot: plugin boot.psb" ||
         { echo "uefi-kms: not the plugin next to psboot.efi"; grep -aE "psboot: (plugin|its directory|no )" "$OUT/uefi-kms.log"; exit 1; }
     # Windows, the menu's first with no entries: BootNext to a Boot#### the plugin makes, then a restart.
     if [ -n "${PSBOOT_WINDOWS:-}" ]; then
         win_disk
         WIN="$W/win.img" KEYS=ret FW=uefi run windows "PSBOOT-QEMU-FINAL console=$CON psboot-test=windows" "psboot.root=LABEL=WIN"
-        grep -aqE "psboot: booting Windows on /dev/vd[a-z]1: Boot[0-9A-F]{4} next" "$OUT/windows.log" ||
+        told windows -E "psboot: booting Windows on /dev/vd[a-z]1: Boot[0-9A-F]{4} next" ||
             { echo "windows: not by BootNext"; grep -a "psboot: \(windows\|booting\)" "$OUT/windows.log"; exit 1; }
         # A WIM in the file browser: after a restart psboot-stub serves boot manager, BCD, boot.sdi and WIM on FAT.
         if [ -n "${PSBOOT_FILES:-}" ] && [ -n "${STUB:-}" ]; then
@@ -760,7 +762,7 @@ if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ] && group uefi; then
             mcopy -i "$W/win.img@@1M" "$W/boot.sdi" "$W/boot.wim" ::/
             WIN="$W/win.img" KEYS=end,left,ret STEPS="psboot: Advanced:ret;psboot: File systems:end,ret;psboot: WIN: /:end,ret" \
                 FW=uefi run wim "PSBOOT-QEMU-FINAL console=$CON psboot-test=windows" "psboot.root=LABEL=WIN"
-            grep -aq "psboot: booting .*/boot.wim through Windows' boot manager" "$OUT/wim.log" ||
+            told wim "psboot: booting .*/boot.wim through Windows' boot manager" ||
                 { echo "wim: not by psboot"; grep -a "psboot: \(windows\|booting\|Cannot\)" "$OUT/wim.log"; exit 1; }
         fi
     fi
@@ -769,13 +771,13 @@ if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ] && group uefi; then
         efi_iso_disk
         EXTRA="$W/isodisk.img" KEYS=end,left,ret STEPS="psboot: Advanced:down,ret;psboot: ISO images:down,ret;psboot: win.iso:ret" \
             FW=uefi run chain "PSBOOT-QEMU-FINAL console=$CON psboot-test=chain" "psboot.root=LABEL=kroot"
-        grep -aq "psboot: booting win.iso through the firmware" "$OUT/chain.log" || { echo "chain: not by psboot"; exit 1; }
+        told chain "psboot: booting win.iso through the firmware" || { echo "chain: not by psboot"; exit 1; }
         # Install Windows: psboot-stub serves boot.wim with the helper as its winpeshl.exe.
         if [ -n "${PSBOOT_WINDOWS:-}" ] && [ -n "${PSBOOT_WINPE:-}" ]; then
             setup_iso_disk
             EXTRA="$W/setupdisk.img" KEYS=end,left,ret STEPS="psboot: Advanced:down,ret;psboot: ISO images:down,ret;psboot: setup.iso:ret" \
                 FW=uefi run setup "PSBOOT-QEMU-FINAL console=$CON psboot-test=setup" "psboot.root=LABEL=kroot"
-            grep -aq "psboot: booting .*/setup.iso through its Windows Setup" "$OUT/setup.log" ||
+            told setup "psboot: booting .*/setup.iso through its Windows Setup" ||
                 { echo "setup: not by psboot"; grep -a "psboot: \(windows\|booting\|Cannot\)" "$OUT/setup.log"; exit 1; }
         fi
     fi
@@ -799,7 +801,7 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ] && group misc; then
     # The shim first, psboot (kernel and initramfs, then a UKI) as its initrd; the entry keeps U-Boot's UEFI.
     wrap() { # <name> <initrd>
         KERNEL="$UBOOT_SHIM" INITRD="$2" run "$1" "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
-        [ "$(grep -acE "efi: EFI v.* by Das U-Boot" "$OUT/$1.log")" -ge 2 ] && ! grep -aq "booting through UEFI" "$OUT/$1.log" &&
+        [ "$(grep -acE "efi: EFI v.* by Das U-Boot" "$OUT/$1.log")" -ge 2 ] && ! told "$1" "booting through UEFI" &&
             grep -aq "PSBOOT-QEMU-EFIVARS ExecStart=" "$OUT/$1.log" || { echo "$1: not booted by psboot under U-Boot's UEFI"; exit 1; }
     }
     cat "$KERNEL" "$W/psboot-uefi.img" > "$W/wrap.rd"
@@ -841,13 +843,13 @@ if [ -n "${OVMF_SB:-}" ] && [ -n "${OVMF:-}" ] && group uefi; then
     SB=1 FW=uefi run sb-own "PSBOOT-QEMU-FINAL.*psboot-test=own" "psboot.root=LABEL=kroot psboot.entry=old-own"
     addons sb-own psboot-test.addon=signed
     signed sb-own
-    grep -q "psboot: locked down" "$OUT/sb-own.log" || { echo "sb-own: not locked down"; exit 1; }
+    told sb-own "psboot: locked down" || { echo "sb-own: not locked down"; exit 1; }
     # Kernel messages printed from their own thread would split psboot's line.
     SB=1 FW=uefi run sb-unsigned "kexec refused [^ ]*vmlinuz-unsigned" \
         "psboot.root=LABEL=kroot psboot.entry=old-unsigned loglevel=1"
     # A UKI is checked as the firmware checks one: all of it, by its own signature.
     SB=1 FW=uefi run sb-uki "PSBOOT-QEMU-FINAL.*psboot-test=uki-own" "psboot.root=LABEL=KESP psboot.entry=uki-own"
-    grep -aqF 'counting this boot of uki-own+3.conf: \loader\entries\uki-own+2-1.conf' "$OUT/sb-uki.log" ||
+    told sb-uki -F 'counting this boot of uki-own+3.conf: \loader\entries\uki-own+2-1.conf' ||
         { echo "sb-uki: boot not counted"; grep -a "count" "$OUT/sb-uki.log"; exit 1; }
     SB=1 FW=uefi run sb-uki-changed "Secure Boot refused [^ ]*bad.efi: it is not what was signed" \
         "psboot.root=LABEL=KESP psboot.entry=uki-bad loglevel=1"
@@ -884,17 +886,17 @@ if [ -n "${PSBOOT_OUT:-}" ] && group pc; then
     SERIAL_KEYS+="psboot: \$ linux|initrd /boot/final.img\\n|psboot: \$ initrd|boot\\n"
     FW=board run board "PSBOOT-QEMU-FINAL console=$CON psboot-test=typed" "psboot.dir=LABEL=pcroot:psboot"
     unset SERIAL_KEYS
-    grep -aq "psboot: dropping to a shell" "$OUT/board.log" || { echo "board: no shell"; exit 1; }
-    said board | grep -aq "psboot/config on .*: psboot.wait=1 psboot-test.config=1" ||
+    told board "psboot: dropping to a shell" || { echo "board: no shell"; exit 1; }
+    told board "psboot/config on .*: psboot.wait=1 psboot-test.config=1" ||
         { echo "board: not saved"; grep -a "psboot/config\|psboot: \\$ save" "$OUT/board.log"; exit 1; }
-    grep -aq "psboot: plugin psboot-$ARCH-bt.psb" "$OUT/board.log" ||
+    told board "psboot: plugin psboot-$ARCH-bt.psb" ||
         { echo "board: no Bluetooth plugin"; grep -a "psboot: plugin" "$OUT/board.log"; exit 1; }
     # Locked down: no shell from the menu or the command line; halt ends it.
     SERIAL_KEYS="\\r|no shell; the menu again||Arrows:|c|Command|sh\\n|only psboot's commands|uname\\n|psboot: \$ uname|halt\\n"
     FW=board run board-locked "Secure Boot: no shell, only psboot's commands" "lockdown=integrity psboot.dir=LABEL=pcroot:psboot"
     unset SERIAL_KEYS
-    grep -aq "psboot: Secure Boot: no shell; the menu again" "$OUT/board-locked.log" &&
-        ! grep -aq "psboot: dropping to a shell" "$OUT/board-locked.log" || { echo "board-locked: a shell"; exit 1; }
+    told board-locked "psboot: Secure Boot: no shell; the menu again" &&
+        ! told board-locked "psboot: dropping to a shell" || { echo "board-locked: a shell"; exit 1; }
     # Network boot: the wired drivers from the plugin on the disk, entries, kernel and initrd over HTTP.
     mkdir -p "$W/http/loader/entries"
     cp "$VMLINUZ" "$W/http/vmlinuz"
@@ -917,7 +919,7 @@ if [ -n "${PSBOOT_OUT:-}" ] && group pc; then
         "psboot.root=net psboot.dir=LABEL=pcroot:psboot"
     unset SERIAL_KEYS
     kill $!
-    grep -aq "psboot: network: entries from http://10.0.2.2:8088/entries.txt" "$OUT/net.log" ||
+    told net "psboot: network: entries from http://10.0.2.2:8088/entries.txt" ||
         { echo "net: no entries from the network"; grep -a "psboot: \(plugin\|network\)" "$OUT/net.log"; exit 1; }
     # PXE: PXELINUX's configuration beside the boot file, the default entry's files by TFTP from QEMU's server.
     mkdir -p "$W/tftp/pxe/pxelinux.cfg"
@@ -928,7 +930,7 @@ if [ -n "${PSBOOT_OUT:-}" ] && group pc; then
         "  APPEND initrd=/final.img console=$CON psboot-test=pxe-linux" "  IPAPPEND 2" > "$W/tftp/pxe/pxelinux.cfg/default"
     TFTP="$W/tftp" NET=pxe/pxelinux.0 FW=board run pxe "PSBOOT-QEMU-FINAL.*psboot-test=pxe-linux.*BOOTIF=01-52-54-00" \
         "psboot.root=net psboot.entry=pxe-linux psboot.dir=LABEL=pcroot:psboot"
-    grep -aq "psboot: network: entries from tftp://10.0.2.2/pxe/pxelinux.cfg/default" "$OUT/pxe.log" ||
+    told pxe "psboot: network: entries from tftp://10.0.2.2/pxe/pxelinux.cfg/default" ||
         { echo "pxe: no entries by PXE"; grep -a "psboot: \(plugin\|network\)" "$OUT/pxe.log"; exit 1; }
     # The same over HTTPS, by the plugin.
     if [ -e "$W/https.crt" ]; then
@@ -937,7 +939,7 @@ if [ -n "${PSBOOT_OUT:-}" ] && group pc; then
         NET=https://10.0.2.2:8443/entries.txt FW=board run https "PSBOOT-QEMU-FINAL.*psboot-test=net-1" \
             "psboot.root=net psboot.entry=net-1 psboot.dir=LABEL=pcroot:psboot"
         kill $!
-        grep -aq "psboot: network: entries from https://10.0.2.2:8443/entries.txt" "$OUT/https.log" ||
+        told https "psboot: network: entries from https://10.0.2.2:8443/entries.txt" ||
             { echo "https: no entries"; grep -a "psboot: \(plugin\|network\|https\)" "$OUT/https.log"; exit 1; }
     fi
     # A bootc image from a registry, run in memory: Advanced, Container image, its name, its kernel arguments.
