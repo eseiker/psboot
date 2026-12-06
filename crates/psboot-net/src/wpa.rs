@@ -15,9 +15,10 @@ pub fn key(psk: Option<&str>) -> io::Result<Vec<(&'static str, String)>> {
     if !(8..=63).contains(&p.len()) {
         return Err(invalid("a passphrase has 8 to 63 characters"));
     }
-    // A quote would end the value early in a configuration file, where `#` after it starts a comment.
-    if p.chars().any(|c| c.is_control() || c == '"') {
-        return Err(invalid("a passphrase has no quotes or control characters"));
+    // wpa_supplicant ends a quoted value at its last quote, but in a configuration file (2.10's) a `#` after the
+    // second quote of the line starts a comment.
+    if p.chars().any(|c| c.is_control()) || p.split_once('"').is_some_and(|(_, after)| after.contains('#')) {
+        return Err(invalid("a passphrase has no control characters, nor a # after a quote"));
     }
     Ok(vec![("psk", format!("\"{p}\"")), ("key_mgmt", "WPA-PSK WPA-PSK-SHA256 SAE".into()), ("ieee80211w", "1".into())])
 }
@@ -64,5 +65,6 @@ mod tests {
         }
         assert!(network(b"", None).is_err() && network(&[b'a'; 33], None).is_err());
         assert!(key(Some("café au lait")).is_ok());
+        assert_eq!(key(Some("pa#ss\"wo\"rd")).unwrap()[0].1, "\"pa#ss\"wo\"rd\"");
     }
 }
