@@ -25,7 +25,7 @@ jobs:
     outputs:
       v: ${{ steps.v.outputs.v }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - id: v
         run: |
           v="$(curl -fsSL https://www.kernel.org/releases.json | jq -r --arg cur "$(cat kernel/version)" '
@@ -49,14 +49,14 @@ jobs:
             runner: ubuntu-26.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - env:
           V: ${{ needs.version.outputs.v }}
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq build-essential bison flex bc libelf-dev >/dev/null
           bash build/kernel.sh update "$V"
           git diff --stat
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: config-${{ matrix.arch }}
           path: kernel/${{ matrix.arch }}.config
@@ -73,8 +73,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       V: ${{ needs.version.outputs.v }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: config-*
           merge-multiple: true
