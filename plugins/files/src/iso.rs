@@ -118,14 +118,17 @@ pub fn boot(d: &Disk, top: &str, iso: &str) -> Option<String> {
         return None;
     }
     let file = |p: &str| join(&mnt, p.trim_start_matches('/'));
+    // An entry that names the image's path, which a kernel argument cannot carry: see [`SPACED`].
+    let cut = |e: &Entry| spaced(&rel) && e.options.contains(rel.as_str());
     let mut last = 0;
     loop {
         let mut items: Vec<Item> = list
             .iter()
             .map(|e| Item {
                 title: e.title.clone(),
-                sub: e.kernel.clone(),
+                sub: if cut(e) { SPACED.into() } else { e.kernel.clone() },
                 icon: "kernel".into(),
+                off: cut(e),
                 ..Default::default()
             })
             .collect();
@@ -152,6 +155,10 @@ pub fn boot(d: &Disk, top: &str, iso: &str) -> Option<String> {
             };
         }
         let e = &list[n];
+        if cut(e) {
+            host::tell(&format!("Cannot boot {}", e.title), &format!("{rel}: {SPACED}"));
+            continue;
+        }
         let missing = core::iter::once(&e.kernel).chain(&e.initrd).find(|f| !is_file(&file(f)));
         if let Some(f) = missing {
             return Some(format!("{f}: not in the image"));
@@ -164,6 +171,13 @@ pub fn boot(d: &Disk, top: &str, iso: &str) -> Option<String> {
         let initrd: Vec<String> = e.initrd.iter().map(|i| file(i)).collect();
         return Some(host::boot(&e.title, &file(&e.kernel), &initrd.join("\n"), &args, &d.dev));
     }
+}
+
+/// Why an entry is refused when the image's path has spaces or quotes: initrds split the command line at spaces.
+const SPACED: &str = "Its path has a space or a quote, which a kernel argument cannot carry: rename the file";
+
+fn spaced(p: &str) -> bool {
+    p.contains(|c: char| c.is_whitespace() || c == '"' || c.is_control())
 }
 
 /// The image's Linux entries, from the first of its menus that has some; `iso` is empty for a disk it was written to.
@@ -227,6 +241,7 @@ mod tests {
 
     #[test]
     fn where_the_image_is() {
+        assert!(spaced("/My ISOs/f.iso") && spaced("/a\"b.iso") && !spaced("/isos/f-1_2.iso"));
         assert_eq!(
             with_iso("root=live:CDLABEL=Fedora rd.live.image quiet", "/i/f.iso", "u"),
             "root=live:CDLABEL=Fedora rd.live.image quiet iso-scan/filename=/i/f.iso"
