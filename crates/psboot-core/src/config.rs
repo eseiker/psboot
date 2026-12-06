@@ -5,7 +5,7 @@ use crate::disk::{mount_at, sys_mount, umount};
 use crate::text;
 use std::ffi::{CStr, CString};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -96,10 +96,34 @@ pub fn save() -> io::Result<(PathBuf, PathBuf)> {
     let (dev, file, ws) = c.as_ref().ok_or_else(|| io::Error::other(NONE))?;
     fs::create_dir_all(text(AT))?;
     mount_at(dev, text(AT), 0)?;
-    let r = fs::write(Path::new(text(AT)).join(file), ws.join(" ") + "\n");
-    unsafe { libc::sync() };
+    let r = replace(&Path::new(text(AT)).join(file), (ws.join(" ") + "\n").as_bytes());
     umount(AT);
     r.map(|()| (file.clone(), dev.clone()))
+}
+
+/// `path` with `data` in it, all or nothing: a new file renamed over it. Not through a link.
+fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = path.parent().filter(|d| fs::symlink_metadata(d).is_ok_and(|m| m.is_dir()));
+    let dir = dir.ok_or_else(|| io::Error::other(format!("{} is not in a directory", path.display())))?;
+    if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
+        return Err(io::Error::other(format!("{} is not a regular file", path.display())));
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.new"));
+    let _ = fs::remove_file(&tmp);
+    let mut f = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp)?;
+    let written = f.write_all(data).and_then(|()| f.sync_all()).and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written?;
+    fs::File::open(dir)?.sync_all()
 }
 
 /// [`dir`]/once: arguments for one boot only, which the booted system can write
@@ -193,5 +217,22 @@ mod tests {
         std::os::unix::fs::symlink(".", d.join("boot")).unwrap();
         assert_eq!(dir(&d), "psboot");
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn replaced_whole_and_not_through_a_link() {
+        let d = std::env::temp_dir().join(format!("psboot-replace-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        replace(&d.join("config"), b"one\n").unwrap();
+        replace(&d.join("config"), b"two\n").unwrap();
+        assert_eq!(fs::read(d.join("config")).unwrap(), b"two\n");
+        fs::write(d.join("elsewhere"), "kept").unwrap();
+        std::os::unix::fs::symlink("elsewhere", d.join("link")).unwrap();
+        assert!(replace(&d.join("link"), b"x").is_err());
+        std::os::unix::fs::symlink(".", d.join("dir")).unwrap();
+        assert!(replace(&d.join("dir/config"), b"x").is_err());
+        assert_eq!(fs::read(d.join("elsewhere")).unwrap(), b"kept");
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 4);
+        fs::remove_dir_all(d).unwrap();
     }
 }
