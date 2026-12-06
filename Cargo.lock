@@ -684,6 +684,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "psboot-selinux"
+version = "0.1.0"
+
+[[package]]
 name = "psboot-sig"
 version = "0.1.0"
 dependencies = [

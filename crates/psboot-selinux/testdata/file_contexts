@@ -1,0 +1,26 @@
+# A policy's file contexts, as a few lines of Fedora's.
+/.*				system_u:object_r:default_t:s0
+/			-d	system_u:object_r:root_t:s0
+/\.journal			<<none>>
+/usr(/.*)?			system_u:object_r:usr_t:s0
+/usr/bin(/.*)?			system_u:object_r:bin_t:s0
+/usr/bin/ls		--	system_u:object_r:ls_exec_t:s0
+/usr/bin/l[a-z]		--	system_u:object_r:l_exec_t:s0
+/usr/lib/systemd/systemd	--	system_u:object_r:init_exec_t:s0
+/usr/lib/[^/]*/deep(/.*)?	system_u:object_r:deep_t:s0
+/a/b/c/d/e		--	system_u:object_r:deep_file_t:s0
+/etc(/.*)?			system_u:object_r:etc_t:s0
+/etc/shadow.*		--	system_u:object_r:shadow_t:s0
+/etc/passwd[-\+]?	--	system_u:object_r:passwd_file_t:s0
+/etc/foo\.conf		--	system_u:object_r:foo_conf_t:s0
+/etc/hosts		--	system_u:object_r:net_conf_t:s0
+/etc/systemd/system(/.*)?	system_u:object_r:systemd_unit_file_t:s0
+/dev			-d	system_u:object_r:device_t:s0
+/dev/.*				<<none>>
+/dev/null		-c	system_u:object_r:null_device_t:s0
+/proc			-d	<<none>>
+/proc/.*			<<none>>
+/run(/.*)?			system_u:object_r:var_run_t:s0
+/www(/.*)?			system_u:object_r:www_t:s0
+/home(/.*)?			system_u:object_r:home_root_t:s0
+/(usr/)?s?bin/tool	--	system_u:object_r:tool_exec_t:s0

@@ -23,6 +23,7 @@ psboot-ui = { path = "crates/psboot-ui", default-features = false }
 psboot-json = { path = "crates/psboot-json" }
 psboot-bootcfg = { path = "crates/psboot-bootcfg" }
 psboot-plugin = { path = "crates/psboot-plugin" }
+psboot-selinux = { path = "crates/psboot-selinux" }
 libc = "0.2"
 serde_json = "1"
 
