@@ -2,6 +2,7 @@
 //! tables at the end. No fragments, no export table; extended inodes throughout, so any can have xattrs.
 use crate::lz4;
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -284,6 +285,46 @@ impl<O: Out> Writer<O> {
         self.nodes[n].links += 1;
         self.child(dir, name, n);
         Ok(())
+    }
+
+    /// Sets the xattr `name` of each node to what `value` gives for its path (`/` the root) and file type (st_mode's
+    /// bits); None leaves the node as it is. Returns how many it set. A node with hard links goes by its first path,
+    /// and /sysroot comes last: an ostree layer's files are hard links into its repository there.
+    pub fn relabel(&mut self, name: &str, value: &mut dyn FnMut(&str, u32) -> Option<Vec<u8>>) -> usize {
+        let mut seen = vec![false; self.nodes.len()];
+        let mut stack = vec![(0, String::from("/"))];
+        let mut set = 0;
+        while let Some((n, path)) = stack.pop() {
+            if core::mem::replace(&mut seen[n], true) {
+                continue;
+            }
+            let mode = match &self.nodes[n].kind {
+                Kind::Dir(d) => {
+                    let base = if n == 0 { "" } else { &path };
+                    let at = stack.len();
+                    stack.extend(d.iter().rev().map(|(k, &c)| (c, format!("{base}/{k}"))));
+                    if n == 0
+                        && let Some(i) = stack[at..].iter().position(|s| s.1 == "/sysroot")
+                    {
+                        let s = stack.remove(at + i);
+                        stack.insert(at, s);
+                    }
+                    0o040000
+                }
+                Kind::File { .. } => 0o100000,
+                Kind::Symlink(_) => 0o120000,
+                Kind::Block(_) => 0o060000,
+                Kind::Char(_) => 0o020000,
+                Kind::Fifo => 0o010000,
+            };
+            let Some(v) = value(&path, mode) else { continue };
+            let mut x = self.sets.get(self.nodes[n].xattrs as usize).cloned().unwrap_or_default();
+            x.retain(|(k, _)| k != name);
+            x.push((name.to_string(), v));
+            self.nodes[n].xattrs = self.set(&x);
+            set += 1;
+        }
+        set
     }
 
     /// More of the file last added.

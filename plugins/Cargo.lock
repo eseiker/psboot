@@ -137,6 +137,7 @@ dependencies = [
  "miniz_oxide",
  "psboot-json",
  "psboot-plugin",
+ "psboot-selinux",
  "rustix",
  "ruzstd",
  "sha2",
@@ -189,6 +190,10 @@ version = "0.1.0"
 dependencies = [
  "psboot-json",
 ]
+
+[[package]]
+name = "psboot-selinux"
+version = "0.1.0"
 
 [[package]]
 name = "psboot-windows"

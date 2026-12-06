@@ -8,6 +8,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use psboot_plugin::{self as host, Item, Picked, Place};
+use psboot_selinux as selinux;
 
 mod blob;
 mod files;
@@ -104,7 +105,8 @@ fn mib(n: u64) -> String {
     format!("{} MiB", n.div_ceil(1 << 20))
 }
 
-/// What goes aside from the image: kernels, modules.dep, the modules the live /init loads, bootc's kargs.d.
+/// What goes aside from the image: kernels, modules.dep, the modules the live /init loads, bootc's kargs.d, the
+/// SELinux policy's config and file contexts.
 #[derive(Default)]
 struct Kept {
     files: BTreeMap<String, Vec<u8>>,
@@ -119,7 +121,7 @@ impl layer::Keep for Kept {
                 MODULES.iter().any(|m| f.contains(m))
             };
         }
-        p.starts_with("usr/lib/bootc/kargs.d/") && p.ends_with(".toml")
+        p.starts_with("usr/lib/bootc/kargs.d/") && p.ends_with(".toml") || selinux::wanted(p)
     }
 
     fn got(&mut self, p: &str, data: Vec<u8>) {
@@ -228,6 +230,19 @@ fn boot(r: &str, login: &str, selinux: &str) -> Option<String> {
     }
 }
 
+/// Labels the image's files from its own SELinux policy, whatever their layers said, as bootc deploys it: the
+/// policy, or why there is none to label with.
+fn label<O: squashfs::Out>(w: &mut squashfs::Writer<O>, kept: &Kept) -> Result<Option<selinux::Policy>, String> {
+    let policy = selinux::policy(&mut |p| kept.files.get(p).cloned())?;
+    if let Some(p) = &policy {
+        w.relabel(selinux::XATTR, &mut |path, mode| {
+            // As setfiles writes it.
+            p.labels.lookup(path, selinux::Kind::of(mode)).map(|c| [c.as_bytes(), b"\0"].concat())
+        });
+    }
+    Ok(policy)
+}
+
 /// The kernel, initrd and arguments; None for Esc.
 fn build(
     c: &mut registry::Client,
@@ -262,6 +277,11 @@ fn build(
         files::remove(&at);
     }
     let kver = kept.kver().ok_or("no kernel in /usr/lib/modules")?;
+    if kept.files.contains_key("etc/selinux/config") {
+        host::busy(&format!("{r}: labelling its files for SELinux"));
+    }
+    // Why there are none matters once Enforcing can be picked.
+    let _ = label(&mut w, &kept);
     let (mut out, size) = w.finish(0)?;
     if size > CPIO_MAX {
         return Err(format!("the image is {}: more than one initrd file holds", mib(size)));
@@ -349,5 +369,58 @@ mod tests {
         assert_eq!(&h[..6], b"070701");
         assert_eq!(&h[54..62], b"00000005");
         assert_eq!(h.len() % 4, 0);
+    }
+
+    /// A layer's files labelled in the squashfs from the image's file_contexts, over the labels the layer had.
+    #[test]
+    fn selinux_labels() {
+        let dir = std::env::temp_dir().join(format!("psboot-selinux-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sh = |s: &str| {
+            let r = std::process::Command::new("sh").arg("-ec").arg(s).current_dir(&dir).output().unwrap();
+            assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        };
+        sh("f=l/etc/selinux/targeted/contexts/files; mkdir -p $f l/usr/bin l/sysroot/ostree/repo/objects/aa
+            printf 'SELINUX=enforcing\nSELINUXTYPE=targeted\n' > l/etc/selinux/config
+            printf '%s\n' '/.* system_u:object_r:default_t:s0' '/ -d system_u:object_r:root_t:s0' \
+                '/usr/bin(/.*)? system_u:object_r:bin_t:s0' '/usr/bin/sh -l system_u:object_r:sh_link_t:s0' \
+                '/etc(/.*)? system_u:object_r:etc_t:s0' '/keep <<none>>' > $f/file_contexts
+            # As an ostree layer has it: the file in the repository, its real path a hard link to it.
+            o=l/sysroot/ostree/repo/objects/aa/bb.file; echo x > $o; ln $o l/usr/bin/tool
+            ln -s tool l/usr/bin/sh; echo k > l/keep
+            tar --format=pax --sort=name --pax-option='SCHILY.xattr.security.selinux:=system_u:object_r:layer_t:s0' \
+                -C l -cf layer.tar .");
+        let mut w = squashfs::Writer::new(vec![], 0);
+        let mut kept = Kept::default();
+        let open = || blob::Blob::new(files::open(dir.join("layer.tar").to_str().unwrap()).unwrap());
+        let mut tar = blob::Tar::new("tar", open()).unwrap();
+        layer::unpack(&mut tar, &mut w, &mut layer::Gone::default(), &mut kept).unwrap();
+        let p = label(&mut w, &kept).unwrap().unwrap();
+        assert_eq!((p.mode.as_str(), p.name.as_str()), ("enforcing", "targeted"));
+        let (out, size) = w.finish(0).unwrap();
+        std::fs::write(dir.join("img"), &out[..size as usize]).unwrap();
+        let x = dir.join("x");
+        let r = std::process::Command::new("unsquashfs").arg("-d").arg(&x).arg(dir.join("img")).output().unwrap();
+        let root = std::fs::read_to_string("/proc/self/status").unwrap().lines().any(|l| l.starts_with("Uid:\t0\t"));
+        if !r.status.success() && !root {
+            // Writing security.* xattrs takes CAP_SYS_ADMIN.
+            eprintln!("selinux_labels: not checked, not root");
+            return;
+        }
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        let get = |p: &str| {
+            let mut b = [0u8; 256];
+            let n = rustix::fs::lgetxattr(x.join(p).to_str().unwrap(), "security.selinux", &mut b).unwrap();
+            String::from_utf8(b[..n].to_vec()).unwrap()
+        };
+        assert_eq!(get(""), "system_u:object_r:root_t:s0\0");
+        assert_eq!(get("etc/selinux/config"), "system_u:object_r:etc_t:s0\0");
+        assert_eq!(get("usr/bin/tool"), "system_u:object_r:bin_t:s0\0");
+        assert_eq!(get("sysroot/ostree/repo/objects/aa/bb.file"), "system_u:object_r:bin_t:s0\0");
+        assert_eq!(get("usr/bin/sh"), "system_u:object_r:sh_link_t:s0\0");
+        assert_eq!(get("sysroot"), "system_u:object_r:default_t:s0\0");
+        assert_eq!(get("keep"), "system_u:object_r:layer_t:s0");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
