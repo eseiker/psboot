@@ -502,10 +502,13 @@ fn scan() -> Vec<Root> {
 pub(crate) type Files = (PathBuf, PathBuf, Vec<String>);
 
 /// Root `dev` mounted on /mnt, its entries, and the one whose file [`bls::loader_id`] names `name`: no other.
-pub(crate) fn entry_on(dev: &Path, name: &str) -> Result<(Vec<(PathBuf, bls::Entry)>, usize), String> {
+/// Of two by that name, the one with psboot's `id`.
+pub(crate) fn entry_on(dev: &Path, name: &str, id: &str) -> Result<(Vec<(PathBuf, bls::Entry)>, usize), String> {
     mount(dev).map_err(|e| format!("cannot mount {}: {e}", dev.display()))?;
     let list = bls::mounted().entries();
-    match list.iter().position(|(p, e)| bls::loader_id(p, e) == name) {
+    let named = |(p, e): &(PathBuf, bls::Entry)| bls::loader_id(p, e) == name;
+    let same = |(p, e): &(PathBuf, bls::Entry)| bls::mounted().entry_id(p, e) == id;
+    match list.iter().position(|x| named(x) && same(x)).or_else(|| list.iter().position(named)) {
         Some(at) => Ok((list, at)),
         None => {
             disk::umount(psboot_core::MNT_C);
@@ -682,7 +685,7 @@ fn uki_url(e: bls::Entry) -> Result<bls::Entry, String> {
         let to = Path::new(scratch::TMP).join("uki-url.efi");
         log!("fetching {url}");
         network::fetch(&url, &to)?;
-        Ok(bls::Entry { fetched: Some(to), ..e })
+        Ok(bls::Entry { file: Some(to), ..e })
     }
     #[cfg(not(feature = "net"))]
     Err(format!("{url}: psboot is built without the network"))

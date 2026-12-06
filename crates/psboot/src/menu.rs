@@ -13,6 +13,8 @@ use std::sync::OnceLock;
 struct At {
     dev: PathBuf,
     name: String,
+    /// psboot's id: two entries may have one systemd-boot name.
+    id: String,
     title: String,
     why: Option<String>,
 }
@@ -119,7 +121,7 @@ fn listed<'a>(roots: impl Iterator<Item = &'a Root>) -> (Vec<ui::Item>, Vec<At>)
                 warn: why.is_some(),
                 ..Default::default()
             });
-            at.push(At { dev: r.dev.clone(), name: e.name.clone(), title: e.title.clone(), why });
+            at.push(At { dev: r.dev.clone(), name: e.name.clone(), id: e.id.clone(), title: e.title.clone(), why });
         }
     }
     (shown, at)
@@ -345,7 +347,7 @@ pub(crate) fn choose(
 
 /// The entry `a` names, on its root now on /mnt; None, and a note, when it is no longer there.
 fn found(a: &At, edited: Option<Files>) -> Option<Chosen> {
-    match crate::entry_on(&a.dev, &a.name) {
+    match crate::entry_on(&a.dev, &a.name, &a.id) {
         Ok((list, at)) => Some(Chosen { dev: a.dev.clone(), list, at, edited }),
         Err(e) => {
             log!("{e}");
@@ -377,7 +379,7 @@ fn edit(o: &Opts, args: &[String], a: &At) -> Option<Files> {
         return None;
     }
     let dev = &a.dev;
-    let (list, at) = match crate::entry_on(dev, &a.name) {
+    let (list, at) = match crate::entry_on(dev, &a.name, &a.id) {
         Ok(found) => found,
         Err(e) => {
             log!("{e}");
