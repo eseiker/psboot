@@ -270,7 +270,7 @@ impl Out {
     pub(crate) fn step(&self, sel: usize, n: usize, down: bool) -> usize {
         match &self.pic {
             Some(p) => p.layout.step(sel, down),
-            None if down => (sel + 1).min(n - 1),
+            None if down => (sel + 1).min(n.saturating_sub(1)),
             None => sel.saturating_sub(1),
         }
     }

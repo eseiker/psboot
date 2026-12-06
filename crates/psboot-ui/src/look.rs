@@ -42,7 +42,7 @@ impl Layout {
         let row = |c: &Option<Rect>| c.map(|c| c.y);
         let next = self.cells.iter().filter_map(row).filter(|&cy| if down { cy > y } else { cy < y });
         let Some(ny) = (if down { next.reduce(f32::min) } else { next.reduce(f32::max) }) else {
-            return if down { (sel + 1).min(self.cells.len() - 1) } else { sel.saturating_sub(1) };
+            return if down { (sel + 1).min(self.cells.len().saturating_sub(1)) } else { sel.saturating_sub(1) };
         };
         (0..self.cells.len())
             .filter(|&i| row(&self.cells[i]) == Some(ny))
@@ -702,6 +702,7 @@ mod tests {
         assert_eq!(l.step(0, true), l.cells.iter().position(|c| c.unwrap().y > ys[0]).unwrap());
         let many = layout(1920.0, 150.0, 80, 80.0, 900.0, 79);
         assert!(many.cells[79].is_some() && many.cells[0].is_none());
+        assert_eq!((Layout::default().step(0, true), Layout::default().step(0, false)), (0, 0));
     }
 
     #[test]

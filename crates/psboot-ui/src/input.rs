@@ -170,7 +170,7 @@ impl Inputs {
                     }
                     true
                 }
-                Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
+                Err(e) => matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted),
             }
         });
         (out, acts)

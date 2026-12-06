@@ -63,6 +63,7 @@ impl Osk {
     }
 
     fn row(&self, row: usize) -> Vec<Cap> {
+        let row = row.min(HEIGHT - 1);
         self.caps().into_iter().filter(|c| c.row == row).collect()
     }
 
@@ -142,5 +143,8 @@ mod tests {
         o.step(&Key::Down);
         o.step(&Key::Down);
         assert_eq!(o.at().label, "@");
+        o.row = HEIGHT + 3;
+        o.step(&Key::Right);
+        assert_eq!(o.at().row, HEIGHT - 1);
     }
 }
