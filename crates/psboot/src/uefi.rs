@@ -15,6 +15,12 @@ impl Plugin for Uefi {
         &["uefi"]
     }
 
+    fn found(&self, dev: &Path) {
+        if psboot_core::option("uefi").as_deref() != Some("0") {
+            efi::restore_from(dev)
+        }
+    }
+
     fn boot(&self, b: &Boot) {
         if psboot_core::option("uefi").as_deref() == Some("0") {
             return;

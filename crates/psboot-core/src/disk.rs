@@ -242,6 +242,8 @@ pub struct Root {
 
 pub struct Entry {
     pub id: String,
+    /// Its file, which systemd-boot names it by ([`bls::named`]).
+    pub file: PathBuf,
     pub title: String,
     pub look: icon::Look,
 }
@@ -261,7 +263,12 @@ pub fn dir_root(dir: &Path, name: &str, look: &icon::Look) -> Option<Root> {
     let file = |c: &Path| Path::new(MNT).join(c.strip_prefix(dir).unwrap_or(c));
     let entries: Vec<Entry> = bls::entries_in(dir)
         .iter()
-        .map(|(c, e)| Entry { id: bls::entry_id_in(dir, c, e), title: bls::title(&file(c), e), look: look.clone() })
+        .map(|(c, e)| Entry {
+            id: bls::entry_id_in(dir, c, e),
+            file: c.clone(),
+            title: bls::title(&file(c), e),
+            look: look.clone(),
+        })
         .collect();
     let spec = dir.display().to_string();
     (!entries.is_empty()).then(|| Root { dev: dir.into(), spec, name: name.into(), entries })
@@ -291,6 +298,7 @@ pub fn scan(each: &mut dyn FnMut(&Path, &Path)) -> Vec<Root> {
                 .iter()
                 .map(|(c, e)| Entry {
                     id: bls::entry_id(c, e),
+                    file: c.clone(),
                     title: bls::title(c, e),
                     look: look(e, &dev, &mut looks),
                 })
