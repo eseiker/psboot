@@ -32,6 +32,63 @@ const FREE: u64 = RESV + 0xc0000;
 const UBOOT: u64 = 0x90_0000;
 /// The coreboot table.
 const CB: u64 = 0x500;
+/// COM1's line status register.
+const COM1_LSR: u16 = 0x3fd;
+const IA32_PAT: u32 = 0x277;
+
+/// struct boot_params (arch/x86/include/uapi/asm/bootparam.h).
+mod bp {
+    pub const ACPI_RSDP_ADDR: u64 = 0x070;
+    pub const EXT_RAMDISK_IMAGE: u64 = 0x0c0;
+    pub const EXT_RAMDISK_SIZE: u64 = 0x0c4;
+    pub const EXT_CMD_LINE_PTR: u64 = 0x0c8;
+    /// efi_info.efi_loader_signature.
+    pub const EFI_LOADER_SIGNATURE: u64 = 0x1c0;
+    pub const E820_ENTRIES: u64 = 0x1e8;
+    pub const RAMDISK_IMAGE: u64 = 0x218;
+    pub const RAMDISK_SIZE: u64 = 0x21c;
+    pub const CMD_LINE_PTR: u64 = 0x228;
+    pub const E820_TABLE: u64 = 0x2d0;
+}
+
+/// struct screen_info (include/uapi/linux/screen_info.h), at the start of boot_params.
+mod si {
+    pub const ORIG_VIDEO_IS_VGA: u64 = 0x0f;
+    pub const LFB_WIDTH: u64 = 0x12;
+    pub const LFB_HEIGHT: u64 = 0x14;
+    pub const LFB_DEPTH: u64 = 0x16;
+    pub const LFB_BASE: u64 = 0x18;
+    pub const LFB_LINELENGTH: u64 = 0x24;
+    pub const RED_SIZE: u64 = 0x26;
+    pub const RED_POS: u64 = 0x27;
+    pub const GREEN_SIZE: u64 = 0x28;
+    pub const GREEN_POS: u64 = 0x29;
+    pub const BLUE_SIZE: u64 = 0x2a;
+    pub const BLUE_POS: u64 = 0x2b;
+    pub const RSVD_SIZE: u64 = 0x2c;
+    pub const RSVD_POS: u64 = 0x2d;
+    pub const CAPABILITIES: u64 = 0x36;
+    pub const EXT_LFB_BASE: u64 = 0x3a;
+    pub const VIDEO_TYPE_VLFB: u8 = 0x23;
+    pub const VIDEO_TYPE_EFI: u8 = 0x70;
+    pub const CAPABILITY_64BIT_BASE: u32 = 1 << 1;
+}
+
+/// coreboot's table (src/commonlib/include/commonlib/coreboot_tables.h): tags, and memory range types.
+mod lb {
+    pub const MEMORY: u32 = 0x01;
+    pub const SERIAL: u32 = 0x0f;
+    pub const FRAMEBUFFER: u32 = 0x12;
+    pub const TSC_INFO: u32 = 0x32;
+    pub const ACPI_RSDP: u32 = 0x43;
+    pub const MEM_RAM: u32 = 1;
+    pub const MEM_RESERVED: u32 = 2;
+    pub const MEM_ACPI: u32 = 3;
+    pub const MEM_UNUSABLE: u32 = 5;
+    pub const MEM_TABLE: u32 = 16;
+    pub const SERIAL_IO_MAPPED: u32 = 1;
+    pub const SERIAL_MEMORY_MAPPED: u32 = 2;
+}
 
 /// BDA scratch that U-Boot's preboot and bootcmd read (psboot_defconfig).
 pub mod bda {
@@ -287,8 +344,8 @@ unsafe fn write_combining(pt: *mut u64, a: u64, n: u64) {
         }
     }
     let (lo, hi): (u32, u32);
-    asm!("rdmsr", in("ecx") 0x277, out("eax") lo, out("edx") hi, options(nomem, nostack));
-    asm!("wrmsr", in("ecx") 0x277, in("eax") lo & !0xff00 | 0x100, in("edx") hi, options(nomem, nostack));
+    asm!("rdmsr", in("ecx") IA32_PAT, out("eax") lo, out("edx") hi, options(nomem, nostack));
+    asm!("wrmsr", in("ecx") IA32_PAT, in("eax") lo & !0xff00 | 0x100, in("edx") hi, options(nomem, nostack));
 }
 
 /// The loader's command line (cmdline.txt, then the payload's one-shot part)
@@ -296,7 +353,8 @@ unsafe fn write_combining(pt: *mut u64, a: u64, n: u64) {
 /// LoaderCmdline variable; the last psboot.uefi.entry= also becomes
 /// LoaderEntryOneShot.
 unsafe fn cmdline(bp: u64) {
-    let cl = (rd::<u32>(bp + 0x228) as u64 | (rd::<u32>(bp + 0xc8) as u64) << 32) as *const u8;
+    let cl =
+        (rd::<u32>(bp + bp::CMD_LINE_PTR) as u64 | (rd::<u32>(bp + bp::EXT_CMD_LINE_PTR) as u64) << 32) as *const u8;
     ptr::copy_nonoverlapping(b"bootargs=".as_ptr(), CMDBUF as *mut u8, 9);
     let cb = (CMDBUF + 9) as *mut u8;
     let mut cn = 0;
@@ -378,17 +436,20 @@ pub unsafe fn main(bp: u64, platform: unsafe fn(u64) -> Platform) -> u64 {
     // The map to hand on. A warm reboot through an EFI-booted kernel brings
     // U-Boot's own map ("EL64" = booted via EFI), so reuse the first one seen.
     let sv = MAPSAVE as *mut Saved;
-    if rd::<[u8; 4]>(bp + 0x1c0) != *b"EL64" || (*sv).magic != *b"SHIMMAP1" {
-        let n = (rd::<u8>(bp + 0x1e8) as usize).min(128);
+    if rd::<[u8; 4]>(bp + bp::EFI_LOADER_SIGNATURE) != *b"EL64" || (*sv).magic != *b"SHIMMAP1" {
+        let n = (rd::<u8>(bp + bp::E820_ENTRIES) as usize).min(128);
         ptr::write_bytes(sv, 0, 1);
-        ptr::copy((bp + 0x2d0) as *const E820, (*sv).map.as_mut_ptr(), n);
+        ptr::copy((bp + bp::E820_TABLE) as *const E820, (*sv).map.as_mut_ptr(), n);
         (*sv).n = n as u32;
         (*sv).magic = *b"SHIMMAP1";
     }
     let map = &(&(*sv).map)[..((*sv).n as usize).min(128)];
 
-    let rdsz = rd::<u32>(bp + 0x21c) as u64 | (rd::<u32>(bp + 0xc4) as u64) << 32;
-    let rda = if rdsz == 0 { 0 } else { rd::<u32>(bp + 0x218) as u64 | (rd::<u32>(bp + 0xc0) as u64) << 32 };
+    let rdsz = rd::<u32>(bp + bp::RAMDISK_SIZE) as u64 | (rd::<u32>(bp + bp::EXT_RAMDISK_SIZE) as u64) << 32;
+    let rda = match rdsz {
+        0 => 0,
+        _ => rd::<u32>(bp + bp::RAMDISK_IMAGE) as u64 | (rd::<u32>(bp + bp::EXT_RAMDISK_IMAGE) as u64) << 32,
+    };
     // The initrd is an EFI application (a UKI, or a kernel with its initramfs
     // after it) or an ESP image; what follows either is the application's
     // initrd or goes after the ESP's initrd.img. A cpio the loader put
@@ -421,10 +482,10 @@ pub unsafe fn main(bp: u64, platform: unsafe fn(u64) -> Platform) -> u64 {
     wr(bda::ENV, if n != 0 { ENV } else { 0 });
     wr(bda::ENV_LEN, n as u64);
     // Out of U-Boot's RAM.
-    let esp = ((rda & !0xfff), (rda + rdsz + 0xfff) & !0xfff, 2);
-    let acpi = (p.acpi[0], p.acpi[0] + p.acpi[1], 3);
+    let esp = ((rda & !0xfff), (rda + rdsz + 0xfff) & !0xfff, lb::MEM_RESERVED);
+    let acpi = (p.acpi[0], p.acpi[0] + p.acpi[1], lb::MEM_ACPI);
     let (mut holes, mut nh) = ([(0u64, 0u64, 0u32); 3], 0);
-    for h in [(RESV, RESV + RESV_SIZE, 16), esp, acpi] {
+    for h in [(RESV, RESV + RESV_SIZE, lb::MEM_TABLE), esp, acpi] {
         if h.0 < h.1 && holes[..nh].iter().all(|o| h.1 <= o.0 || h.0 >= o.1) {
             holes[nh] = h;
             nh += 1;
@@ -435,14 +496,15 @@ pub unsafe fn main(bp: u64, platform: unsafe fn(u64) -> Platform) -> u64 {
 
     let mut t = Table { len: 24, n: 0 };
     let rec = t.len;
-    t.p32(1);
+    t.p32(lb::MEMORY);
     t.p32(0);
     for e in map {
         let (a, s) = (e.addr, e.size);
+        // E820's types up to 5 are coreboot's too.
         match e.ty {
-            1 => t.ram(a, a + s, holes),
-            ty @ 0..=5 => t.range(a, s, ty),
-            _ => t.range(a, s, 2),
+            lb::MEM_RAM => t.ram(a, a + s, holes),
+            ty @ 0..=lb::MEM_UNUSABLE => t.range(a, s, ty),
+            _ => t.range(a, s, lb::MEM_RESERVED),
         }
     }
     wr(CB + rec + 4, (t.len - rec) as u32);
@@ -452,41 +514,47 @@ pub unsafe fn main(bp: u64, platform: unsafe fn(u64) -> Platform) -> u64 {
     // input: LSR (+20) says the transmitter is empty.
     ptr::write_bytes(NOUART as *mut u8, 0, 32);
     wr(NOUART + 20, 0x60u32);
-    let (kind, base, width) = if p.ram_uart || inb(0x3fd) == 0xff { (2, NOUART, 4) } else { (1, 0x3f8, 1) };
-    for v in [0xf, 32, kind, base as u32, 115200, width, 1843200, 0] {
+    let (kind, base, width) = match p.ram_uart || inb(COM1_LSR) == 0xff {
+        true => (lb::SERIAL_MEMORY_MAPPED, NOUART, 4),
+        false => (lb::SERIAL_IO_MAPPED, COM1_LSR as u64 - 5, 1),
+    };
+    for v in [lb::SERIAL, 32, kind, base as u32, 115200, width, 1843200, 0] {
         t.p32(v);
     }
     t.n += 1;
-    let rsdp = match rd::<u64>(bp + 0x70) {
+    let rsdp = match rd::<u64>(bp + bp::ACPI_RSDP_ADDR) {
         0 => find_rsdp(),
         a => a,
     };
     if rsdp != 0 {
-        t.p32(0x43);
+        t.p32(lb::ACPI_RSDP);
         t.p32(16);
         t.p64(rsdp);
         t.n += 1;
     }
     if p.tsc_khz != 0 {
-        t.p32(0x32);
+        t.p32(lb::TSC_INFO);
         t.p32(12);
         t.p32(p.tsc_khz);
         t.n += 1;
     }
     // A VESA or EFI GOP framebuffer.
     let mut fb = (0, 0);
-    if matches!(rd::<u8>(bp + 0x0f), 0x23 | 0x70) {
-        fb = (rd::<u32>(bp + 0x18) as u64, rd::<u16>(bp + 0x24) as u64 * rd::<u16>(bp + 0x14) as u64);
-        if rd::<u32>(bp + 0x36) & 2 != 0 {
-            fb.0 |= (rd::<u32>(bp + 0x3a) as u64) << 32;
+    if matches!(rd::<u8>(bp + si::ORIG_VIDEO_IS_VGA), si::VIDEO_TYPE_VLFB | si::VIDEO_TYPE_EFI) {
+        let size = rd::<u16>(bp + si::LFB_LINELENGTH) as u64 * rd::<u16>(bp + si::LFB_HEIGHT) as u64;
+        fb = (rd::<u32>(bp + si::LFB_BASE) as u64, size);
+        if rd::<u32>(bp + si::CAPABILITIES) & si::CAPABILITY_64BIT_BASE != 0 {
+            fb.0 |= (rd::<u32>(bp + si::EXT_LFB_BASE) as u64) << 32;
         }
-        t.p32(0x12);
+        t.p32(lb::FRAMEBUFFER);
         t.p32(40);
         t.p64(fb.0);
-        for o in [0x12, 0x14, 0x24] {
+        for o in [si::LFB_WIDTH, si::LFB_HEIGHT, si::LFB_LINELENGTH] {
             t.p32(rd::<u16>(bp + o) as u32);
         }
-        for o in [0x16, 0x27, 0x26, 0x29, 0x28, 0x2b, 0x2a, 0x2d, 0x2c] {
+        let (red, green, blue, rsvd) = (si::RED_POS, si::GREEN_POS, si::BLUE_POS, si::RSVD_POS);
+        let (r, g, b, x) = (si::RED_SIZE, si::GREEN_SIZE, si::BLUE_SIZE, si::RSVD_SIZE);
+        for o in [si::LFB_DEPTH, red, r, green, g, blue, b, rsvd, x] {
             t.pb(rd::<u8>(bp + o));
         }
         for _ in 0..3 {

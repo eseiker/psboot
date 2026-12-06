@@ -36,8 +36,11 @@ bad=$(readelf -SW shim.elf | awk '$8 ~ /A/ && $2 !~ /^\.(text|rodata|got|bss)$/ 
 [ -z "$bad" ] || { echo "shim.elf: unexpected $bad" >&2; exit 1; }
 # The hook runs copied elsewhere (hook()): no calls (a memset through the GOT) or %rip addressing.
 sym() { nm shim.elf | awk -v s="$1" '$3 == s {print "0x" $1}'; }
-! objdump -d --start-address="$(sym hook_start)" --stop-address="$(sym hook_end)" shim.elf | grep -E 'call|%rip' ||
-    { echo "shim.elf: the hook reaches outside itself" >&2; exit 1; }
+start=$(sym hook_start) stop=$(sym hook_end)
+if [ "$start" != "$stop" ] && objdump -d --start-address="$start" --stop-address="$stop" shim.elf | grep -E 'call|%rip'; then
+    echo "shim.elf: the hook reaches outside itself" >&2
+    exit 1
+fi
 objcopy -O binary shim.elf shim.bin
 gcc -c "$here/setup.S" -o setup.o
 ld -Ttext=0 -static setup.o -o setup.elf
