@@ -4,9 +4,9 @@ use crate::evdev::*;
 use crate::line::{self, Decoder, History, Key, Line, Lines};
 use crate::osk::{Osk, Press};
 use crate::pointer::{Act, Cursor};
-use crate::{Inputs, OnScreen, Out, QUIET, Raw, TTY, Term, connected, look, pad, quiet, safe, serial, size};
+use crate::{CONSOLE, Inputs, OnScreen, Out, QUIET, Raw, Term, look, menu_tty, pad, quiet, safe, serial, size};
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
@@ -189,14 +189,10 @@ pub fn edit_entry(
     complete: &dyn Fn(&str) -> Vec<String>,
 ) -> Edited {
     const PAD: Pad = Pad { l1: Key::Left, r1: Key::Right, select: Some(Key::PageDown), done: Key::Boot };
-    let on_screen = connected();
-    let open = |p| OpenOptions::new().write(true).open(p);
-    let Ok(tty) = (if on_screen { open(TTY).or_else(|_| open("/dev/console")) } else { open("/dev/console") }) else {
-        return Edited::Back;
-    };
+    let Some((tty, screen)) = menu_tty() else { return Edited::Back };
     let was = QUIET.load(Ordering::Relaxed);
     quiet(true);
-    let mut out = if on_screen { Out::open(tty) } else { Out::text(tty) };
+    let mut out = Out::new(tty, screen);
     let mut keys = Keys::new(&out, serial().then(Term::open).flatten());
     let mut lines = Lines::new(lines);
     let (mut note, mut dirty) = (note.to_string(), true);
@@ -273,7 +269,7 @@ impl Stdin {
     ) -> Option<String> {
         let _raw = Raw::on(0)?;
         let prompt = &safe(prompt);
-        let cols = File::open("/dev/console").map_or(80, |c| size(&c).1);
+        let cols = File::open(CONSOLE).map_or(80, |c| size(&c).1);
         let room = cols.saturating_sub(prompt.chars().count());
         let mut line = Line::new(text);
         let mut out = io::stdout();

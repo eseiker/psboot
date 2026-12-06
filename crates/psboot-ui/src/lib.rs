@@ -36,6 +36,7 @@ mod typing;
 pub use typing::{Console, Edited, ask, ask_text, edit, edit_entry};
 
 const TTY: &str = "/dev/tty0";
+const CONSOLE: &str = "/dev/console";
 const KDFONTOP: libc::Ioctl = 0x4b72;
 
 #[derive(Clone, Default)]
@@ -322,7 +323,7 @@ struct Term {
 
 impl Term {
     fn open() -> Option<Term> {
-        let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open("/dev/console").ok()?;
+        let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(CONSOLE).ok()?;
         Some(Term { _raw: Raw::on(file.as_raw_fd())?, file, keys: Default::default() })
     }
 }
@@ -562,6 +563,11 @@ impl Out {
         Out::text(tty)
     }
 
+    /// A picture when `screen`, else text.
+    fn new(tty: File, screen: bool) -> Out {
+        if screen { Out::open(tty) } else { Out::text(tty) }
+    }
+
     fn text(mut tty: File) -> Out {
         let _ = tty.write_all(b"\x1b[2J");
         Out { tty, pic: None, pad: None }
@@ -786,6 +792,15 @@ impl Out {
     }
 }
 
+/// The terminal for a menu or editor that may be text on the serial console, and whether there is a screen. A
+/// screen without virtual terminals (unkernel's) has the console only.
+fn menu_tty() -> Option<(File, bool)> {
+    let screen = connected();
+    let open = |p| OpenOptions::new().write(true).open(p);
+    let tty = if screen { open(TTY).or_else(|_| open(CONSOLE)) } else { open(CONSOLE) };
+    Some((tty.ok()?, screen))
+}
+
 /// The screen for one thing shown on it, the kernel's messages quiet meanwhile; dropped, the console is back
 /// and they are as before.
 struct OnScreen {
@@ -871,18 +886,9 @@ pub fn choose(menu: Menu) -> Choice {
     let n = entries.len();
     let mut items = entries.to_vec();
     let pick = |i: usize| if i < n { Choice::Boot(i) } else { Choice::Tool(i - n) };
-    let screen = connected();
-    // A screen without virtual terminals (unkernel's) has the console only.
-    let open = |p| OpenOptions::new().write(true).open(p);
-    let Ok(tty) = (if screen { open(TTY).or_else(|_| open("/dev/console")) } else { open("/dev/console") }) else {
-        return Choice::Boot(default);
-    };
+    let Some((tty, screen)) = menu_tty() else { return Choice::Boot(default) };
     // The screen the menu had when it went for news: shown again without going back to the console.
-    let mut out = match KEPT.with(|k| k.borrow_mut().take()) {
-        Some(out) => out,
-        None if screen => Out::open(tty),
-        None => Out::text(tty),
-    };
+    let mut out = KEPT.with(|k| k.borrow_mut().take()).unwrap_or_else(|| Out::new(tty, screen));
     let mut cur = out.cursor();
     let mut inputs = Inputs::new(serial().then(Term::open).flatten());
     inputs.scan();
@@ -1031,7 +1037,7 @@ pub fn confirm(title: &str, label: &str, note: &str) -> bool {
     let mut screen = OnScreen::open();
     let mut console = match screen {
         Some(_) => None,
-        None => OpenOptions::new().write(true).open("/dev/console").ok().map(Out::text),
+        None => OpenOptions::new().write(true).open(CONSOLE).ok().map(Out::text),
     };
     let Some(out) = screen.as_deref_mut().or(console.as_mut()) else { return false };
     let mut inputs = Inputs::new(serial().then(Term::open).flatten());
