@@ -24,7 +24,8 @@
 #                                      bootmgfw.efi (a UKI of the test's)
 #   PSBOOT_WINPE=<psboot-winpe.exe>    with it, PSBOOT_FILES and STUB, Windows Setup from an installer ISO (its boot manager
 #                                      a UKI of the test's, boot.wim made by wimlib)
-#   STUB=<psboot-stub.efi>             psboot's UKIs on it; through U-Boot, one with a cpio appended
+#   STUB=<psboot-stub.efi>             psboot's UKIs on it; through U-Boot, one with a cpio appended and two profiles
+#   DRIVER=<EFI driver>                tests/driver's, a drop-in driver the stub starts
 #   GROUP=menu|uefi|misc|pc|bootc      only that group of runs (CI runs them side by side); default: all
 set -euo pipefail
 
@@ -158,6 +159,14 @@ done
     echo "PSBOOT-QEMU-EFIVARS $(/bin/busybox grep ExecStart= /etc/systemd/system/psboot-efivars-setup.service)"
 [ -e /psboot-test-extra ] && echo PSBOOT-QEMU-EXTRA
 [ -e /.extra/credentials/psboot.cred ] && echo "PSBOOT-QEMU-CRED $(/bin/busybox cat /.extra/credentials/psboot.cred)"
+# What the stub and its drivers said, in the Boot Loader Interface's variables.
+if [ -d /sys/firmware/efi ] || /bin/busybox mount -t sysfs sys /sys && [ -d /sys/firmware/efi ]; then
+    /bin/busybox mount -t efivarfs efivarfs /sys/firmware/efi/efivars
+    for v in StubProfile LoaderTpm2ActivePcrBanks LoaderKeyboardLayout PsbootTestDriver; do
+        f=/sys/firmware/efi/efivars/$v-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+        [ -e "$f" ] && echo "PSBOOT-QEMU-VAR $v=$(/bin/busybox tail -c +5 "$f" | /bin/busybox tr -d '\0')"
+    done
+fi
 echo "PSBOOT-QEMU-FINAL $(/bin/busybox cat /proc/cmdline)"
 # poweroff -f does not wait for the serial port to send it.
 /bin/busybox sleep 1
@@ -319,7 +328,7 @@ fi
 # the test's key. On STUB when given, with two of systemd-stub's addons, one signed (with SB) and one not.
 uefi_disk() { # <kernel arguments>
     local sign=() esp="$W/boot.img@@1M"
-    [ -z "${SB:-}" ] || sign=(--secureboot-private-key "$W/db.key" --secureboot-certificate "$W/db.crt")
+    [ -z "${SB:-}" ] || [ "$SB" = setup ] || sign=(--secureboot-private-key "$W/db.key" --secureboot-certificate "$W/db.crt")
     ukify build --efi-arch $EFI ${STUB:+--stub "$STUB"} --linux "$PE" --initrd "$W/psboot.img" --cmdline "$1" "${sign[@]}" --output "$W/psboot.efi" > /dev/null
     rm -f "$W/boot.img"
     truncate -s 162M "$W/boot.img"
@@ -335,6 +344,11 @@ uefi_disk() { # <kernel arguments>
         mmd -i "$esp" ::/loader ::/loader/addons
         mcopy -i "$esp" "$W/a.addon.efi" "$W/b.addon.efi" ::/loader/addons/
     fi
+    # A drop-in driver, which the stub starts as the boot loader.
+    if [ -n "${DRIVER:-}" ]; then
+        mmd -i "$esp" ::/EFI/systemd ::/EFI/systemd/drivers
+        mcopy -i "$esp" "$DRIVER" "::/EFI/systemd/drivers/test$EFI.efi"
+    fi
     local g=6b6f6f74-0000-4000-8000-000000000001
     if [ "${SB:-}" = shim ]; then
         # Microsoft's keys start the distribution's shim, which starts psboot
@@ -345,7 +359,7 @@ uefi_disk() { # <kernel arguments>
         return
     fi
     mcopy -i "$esp" "$W/psboot.efi" "::/EFI/BOOT/$BOOTEFI"
-    if [ -n "${SB:-}" ]; then
+    if [ -n "${SB:-}" ] && [ "$SB" != setup ]; then
         virt-fw-vars -i "$(vars_in)" -o "$W/vars.fd" --set-pk $g "$W/db.crt" --add-kek $g "$W/db.crt" --add-db $g "$W/db.crt" \
             --sb > /dev/null 2>&1
     else
@@ -542,7 +556,7 @@ bios_pc_disk() { # <kernel arguments>
 
 run() { # <name> <what the serial log must show at the end> <extra kernel arguments>; FW=uefi|bios: from a disk, FW=pc|board: PSBOOT_OUT; WIN=<disk>: that one only, EXTRA=<disk>: that one too; both restart
     local name="$1" want="$2" args="$3" ok=0 ui=fb n=0 boot keys="${KEYS:-}" gpu=(-device "$GPU") serial=(-serial "file:$W/serial")
-    local cmdline="console=$CON panic=-1 psboot.menu=6 $args"
+    local cmdline="${PROFILE:-}console=$CON panic=-1 psboot.menu=6 $args"
     local disks=(-drive "file=$W/root.img,format=raw,if=virtio" -drive "file=$W/esp.img,format=raw,if=virtio"
         ${BOOTC_DISK:+-drive "file=$BOOTC_DISK,format=raw,if=virtio,snapshot=${SNAPSHOT:-on}"}
         ${CRYPT:+-drive "file=$W/crypt.img,format=raw,if=virtio,snapshot=on"}
@@ -606,7 +620,7 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
         sleep 1
     done
     cp "$W/serial" "$OUT/$name.log"
-    [ $ok = 0 ] || { echo "$name: $ok"; sed "s/\x1b\[[0-9;]*[a-zA-Z]//g" "$W/serial" | grep -aE "psboot|Command line|EFI|Bds|panic|Failed|Timed out|root|composefs|drm|fb" | tail -40; return 1; }
+    [ $ok = 0 ] || { echo "$name: $ok"; grep -a "psboot: " "$W/serial" | tail -30 || :; echo "--- the serial port's end:"; tail -c 3000 "$W/serial" | tr -cd "\11\12\40-\176" || :; echo; sed "s/\x1b\[[0-9;]*[a-zA-Z]//g" "$W/serial" | grep -aE "psboot|Command line|EFI|Bds|panic|Failed|Timed out|root|composefs|drm|fb" | tail -40 || :; return 1; }
     local menu="psboot: menu through $ui"
     [ "$ui" = serial ] && menu="psboot: no screen; the boot menu on the serial console"
     # Kernels without FB_DEVICE (Fedora's) have no /dev/fb0.
@@ -700,6 +714,13 @@ if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ] && group uefi; then
     # fb0 and KMS both find virtio-gpu's output unlit after it took over from the firmware's.
     FW=uefi run uefi "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
     addons uefi "psboot-test.addon=signed psboot-test.addon=unsigned"
+    # As systemd-boot: the drop-in driver started, the TPM's banks (none here) reported, the first profile.
+    if [ -n "${STUB:-}" ]; then
+        for v in "PsbootTestDriver=started" "LoaderTpm2ActivePcrBanks=0x00000000" "StubProfile=0"; do
+            [ "$v" = PsbootTestDriver=started ] && [ -z "${DRIVER:-}" ] && continue
+            grep -aq "PSBOOT-QEMU-VAR $v" "$OUT/uefi.log" || { echo "uefi: no $v"; grep -a "PSBOOT-QEMU-VAR" "$OUT/uefi.log"; exit 1; }
+        done
+    fi
     # Its own is where the firmware started it from: not the ESP's psboot/, another disk's here.
     grep -aq "psboot: plugin boot.psb" "$OUT/uefi.log" && ! grep -aqE "psboot: (plugin test\.psb|themes: classic)" "$OUT/uefi.log" ||
         { echo "uefi: not the plugin next to psboot.efi"; grep -aE "psboot: (plugin|themes|its directory|no )" "$OUT/uefi.log"; exit 1; }
@@ -774,12 +795,17 @@ if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ] && group misc; then
     cat "$KERNEL" "$W/psboot-uefi.img" > "$W/wrap.rd"
     wrap wrap "$W/wrap.rd"
     if [ -n "${STUB:-}" ]; then
-        ukify build --efi-arch $EFI --stub "$STUB" --linux "$PE" --initrd "$W/psboot.img" --output "$W/wrap.efi" > /dev/null
+        # Two profiles: "@1" before U-Boot's arguments boots the second, as systemd-stub's.
+        ukify build --efi-arch $EFI --profile "ID=second" --output "$W/second.efi" > /dev/null
+        ukify build --efi-arch $EFI --stub "$STUB" --linux "$PE" --initrd "$W/psboot.img" --profile "ID=first" \
+            --join-profile "$W/second.efi" --output "$W/wrap.efi" > /dev/null
         cat "$W/uefi.cpio" "$W/wrap.efi" > "$W/wrap-uki.rd"
     else
         ukify build --efi-arch $EFI --linux "$PE" --initrd "$W/psboot-uefi.img" --output "$W/wrap-uki.rd" > /dev/null
     fi
-    wrap wrap-uki "$W/wrap-uki.rd"
+    PROFILE="${STUB:+@1 }" wrap wrap-uki "$W/wrap-uki.rd"
+    [ -z "${STUB:-}" ] || grep -aq "PSBOOT-QEMU-VAR StubProfile=1" "$OUT/wrap-uki.log" && ! grep -aq "Command line: @1" "$OUT/wrap-uki.log" ||
+        { echo "wrap-uki: not its second profile"; grep -a "PSBOOT-QEMU-VAR\|Command line:" "$OUT/wrap-uki.log"; exit 1; }
 fi
 if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" = aarch64 ] && group misc; then
     # A board whose firmware boots a Linux kernel, its DeviceTree in x0 and
@@ -817,6 +843,15 @@ if [ -n "${OVMF_SB:-}" ] && [ -n "${OVMF:-}" ] && group uefi; then
     # boots the distribution's kernel, whose CA shim hands on.
     [ -z "${SHIM:-}" ] || { SB=shim FW=uefi run sb-shim "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot" &&
         addons sb-shim psboot-test.addon=signed && signed sb-shim; }
+    # In setup mode, the keys in loader/keys/auto are enrolled by themselves in a virtual machine, then it restarts.
+    # (efitools: OVMF refuses a PK that sbvarsign signed.)
+    cert-to-efi-sig-list -g 6b6f6f74-0000-4000-8000-000000000001 "$W/db.crt" "$W/db.esl"
+    mmd -i "$W/esp.img" ::/loader/keys ::/loader/keys/auto
+    for v in PK KEK db; do
+        sign-efi-sig-list -k "$W/db.key" -c "$W/db.crt" $v "$W/db.esl" "$W/$v.auth" > /dev/null
+        mcopy -i "$W/esp.img" "$W/$v.auth" ::/loader/keys/auto/
+    done
+    SB=setup FW=uefi run sb-enroll "psboot: Secure Boot keys of auto enrolled; restarting" "psboot.root=LABEL=KESP psboot.entry=2"
 fi
 if [ -n "${PSBOOT_OUT:-}" ] && group pc; then
     MINIMAL=psboot-$ARCH-minimal
