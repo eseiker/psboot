@@ -5,6 +5,11 @@ edition = "2024"
 license = "Apache-2.0"
 publish = false
 
+[features]
+default = ["chain"]
+# An image in a file (a CD), started after a restart: Windows' and other EFI ISOs.
+chain = []
+
 [dependencies]
 uefi-raw = "0.13"
 

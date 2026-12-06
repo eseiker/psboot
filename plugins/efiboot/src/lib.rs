@@ -1,4 +1,7 @@
-//! The firmware's boot options (Boot####, BootOrder, BootNext) in efivarfs, and the device paths in them.
+//! For psboot's plugins: the firmware's boot options (Boot####, BootOrder, BootNext) in efivarfs, the device
+//! paths in them, and a restart into psboot-stub that has it start a file's image ([`Chain`]).
+#![cfg_attr(not(test), no_std)]
+extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -8,6 +11,11 @@ use rustix::io::Errno;
 
 /// The UEFI specification's own variables.
 const GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+/// psboot's own.
+const PSBOOT: &str = "db576f29-6644-409e-b03d-2342b173d529";
+/// What psboot-stub starts next time, once ([`Chain`]).
+const CHAIN: &str = "PsbootChain";
+pub const VARS: &str = "/sys/firmware/efi/efivars";
 /// Non-volatile, for boot and runtime services.
 const NV_BS_RT: u32 = 7;
 const ACTIVE: u32 = 1;
@@ -123,7 +131,8 @@ pub struct Vars<'a>(pub &'a str);
 
 impl Vars<'_> {
     fn path(&self, name: &str) -> String {
-        format!("{}/{name}-{GLOBAL}", self.0)
+        let guid = if name == CHAIN { PSBOOT } else { GLOBAL };
+        format!("{}/{name}-{guid}", self.0)
     }
 
     /// Its data, after the attributes.
@@ -173,7 +182,7 @@ impl Vars<'_> {
 
     /// The numbers of Boot####, BootOrder's first in its order.
     pub fn boots(&self) -> Vec<u16> {
-        let mut all: Vec<u16> = crate::list(self.0)
+        let mut all: Vec<u16> = list(self.0)
             .iter()
             .filter_map(|n| n.strip_suffix(GLOBAL)?.strip_suffix('-')?.strip_prefix("Boot"))
             .filter(|h| h.len() == 4 && h.bytes().all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(&c)))
@@ -229,6 +238,89 @@ impl Vars<'_> {
 
 pub fn boot(n: u16) -> String {
     format!("Boot{n:04X}")
+}
+
+/// An image in a file psboot-stub starts after a restart, through the boot option psboot was started by: a CD
+/// (blocks of 2048 bytes) whose `file` (offset, length) it starts, else the CD's El Torito EFI image's.
+pub struct Chain<'a> {
+    pub part: &'a Part,
+    pub size: u64,
+    pub file: (u64, u64),
+    /// Where the file is on `part`: (offset, length) in bytes, in its order.
+    pub extents: &'a [(u64, u64)],
+}
+
+impl Chain<'_> {
+    fn bytes(&self) -> Vec<u8> {
+        let mut b = b"PSBCHAIN".to_vec();
+        b.extend(1u32.to_le_bytes());
+        b.extend(self.part.n.to_le_bytes());
+        b.extend(self.part.sig);
+        b.extend([self.part.gpt as u8, 0, 0, 0]);
+        b.extend(2048u32.to_le_bytes());
+        for v in [self.size, self.file.0, self.file.1] {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend((self.extents.len() as u32).to_le_bytes());
+        for (at, len) in self.extents {
+            b.extend(at.to_le_bytes());
+            b.extend(len.to_le_bytes());
+        }
+        b
+    }
+
+    /// Sets it, and BootNext to BootCurrent.
+    pub fn set(&self, v: &Vars) -> Result<(), String> {
+        let current = v.get("BootCurrent").filter(|b| b.len() == 2).ok_or("psboot was not started by a boot option")?;
+        v.set(CHAIN, &self.bytes())?;
+        v.set("BootNext", &current)
+    }
+}
+
+/// The firmware's variables, not U-Boot's, which it forgets.
+pub fn here() -> bool {
+    !list(VARS).is_empty() && fs::stat(format!("{VARS}/VarToFile-b2ac5fc9-92b7-4acd-aeac-11e818c3130c")).is_err()
+}
+
+/// The partition `dev` as Linux sees it, and whether it is on USB.
+pub fn partition(dev: &str) -> Option<(Part, bool)> {
+    let sys = format!("/sys/class/block/{}", dev.rsplit('/').next()?);
+    let uevent = read(&format!("{sys}/uevent"))?;
+    let key = |k: &str| uevent.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('='));
+    let num = |f: &str| read(&format!("{sys}/{f}"))?.trim().parse::<u64>().ok();
+    let link = fs::readlink(sys.as_str(), Vec::new()).ok()?.into_string().ok()?;
+    let disk = link.rsplit('/').nth(1)?;
+    let sector = read(&format!("/sys/class/block/{disk}/queue/logical_block_size"))
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&s| s >= 512)
+        .unwrap_or(512);
+    let at = |n: u64| n * 512 / sector;
+    let part = Part::new(key("PARTUUID")?, key("PARTN")?.parse().ok()?, at(num("start")?), at(num("size")?))?;
+    Some((part, link.contains("/usb")))
+}
+
+fn read(p: &str) -> Option<String> {
+    let fd = fs::open(p, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).ok()?;
+    let mut b = vec![0; 4096];
+    let n = rustix::io::read(&fd, &mut b).ok()?;
+    b.truncate(n);
+    String::from_utf8(b).ok()
+}
+
+/// Its entries' names.
+fn list(dir: &str) -> Vec<String> {
+    let Ok(fd) = fs::open(dir, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()) else {
+        return Vec::new();
+    };
+    let Ok(mut d) = fs::Dir::read_from(&fd) else { return Vec::new() };
+    let mut out = Vec::new();
+    while let Some(Ok(e)) = d.read() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n != "." && n != ".." {
+            out.push(n);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -310,6 +402,15 @@ mod tests {
         // The firmware's own.
         v.set("Boot0003", &option("Windows Boot Manager", &p, FILE)).unwrap();
         assert_eq!(v.boot_for(&p, FILE, "Windows (psboot)"), Ok(3));
+        // Started by Boot0003: the chain, then that again.
+        let c = Chain { part: &p, size: 4096, file: (2048, 100), extents: &[(1 << 20, 4096)] };
+        assert!(c.set(&v).is_err());
+        v.set("BootCurrent", &[3, 0]).unwrap();
+        c.set(&v).unwrap();
+        assert_eq!(v.get("BootNext"), Some(vec![3, 0]));
+        let b = v.get("PsbootChain").unwrap();
+        assert_eq!((&b[..8], b.len()), (&b"PSBCHAIN"[..], 68 + 16));
+        assert_eq!((&b[40..48], &b[48..56]), (&4096u64.to_le_bytes()[..], &2048u64.to_le_bytes()[..]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

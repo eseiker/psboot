@@ -2,7 +2,7 @@
 # builds psboot static and with std.
 [workspace]
 resolver = "3"
-members = ["bootc", "files", "https", "windows"]
+members = ["bootc", "efiboot", "files", "https", "windows"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,7 @@ publish = false
 
 [workspace.dependencies]
 psboot-plugin = { path = "../crates/psboot-plugin" }
+psboot-efiboot = { path = "efiboot" }
 psboot-bootcfg = { path = "../crates/psboot-bootcfg" }
 psboot-json = { path = "../crates/psboot-json" }
 

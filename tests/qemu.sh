@@ -369,6 +369,29 @@ win_disk() {
     mcopy -i "$esp" "$W/bootmgfw.efi" ::/EFI/Microsoft/Boot/bootmgfw.efi
 }
 
+# An EFI image psboot cannot boot itself, as Windows' are, in isos/ on FAT: its own EFI/BOOT loader, and El
+# Torito's, which is not the one to start.
+efi_iso_disk() {
+    local esp="$W/isodisk.img@@1M" e
+    rm -rf "$W/efiiso" "$W/eltorito.img" "$W/isodisk.img"
+    mkdir -p "$W/efiiso/EFI/BOOT"
+    for e in chain eltorito; do
+        ukify build --efi-arch $EFI --linux "$PE" --initrd "$W/final.img" --cmdline "console=$CON psboot-test=$e" \
+            --output "$W/$e.efi" > /dev/null
+    done
+    mv "$W/chain.efi" "$W/efiiso/EFI/BOOT/$BOOTEFI"
+    mformat -i "$W/eltorito.img" -C -T $(($(stat -c %s "$W/eltorito.efi") / 512 + 2048)) ::
+    mmd -i "$W/eltorito.img" ::/EFI ::/EFI/BOOT
+    mcopy -i "$W/eltorito.img" "$W/eltorito.efi" "::/EFI/BOOT/$BOOTEFI"
+    cp "$W/eltorito.img" "$W/efiiso/efiboot.img"
+    xorriso -as mkisofs -quiet -R -V PSBOOT_EFI -e efiboot.img -no-emul-boot -o "$W/win.iso" "$W/efiiso"
+    truncate -s 160M "$W/isodisk.img"
+    printf 'label: gpt\nstart=2048, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7\n' | sfdisk -q "$W/isodisk.img"
+    mformat -i "$esp" -T 323584 -v ISOS ::
+    mmd -i "$esp" ::/isos
+    mcopy -i "$esp" "$W/win.iso" ::/isos/win.iso
+}
+
 # psboot on a FAT partition of an MBR disk, started by SYSLINUX.
 bios_disk() { # <kernel arguments>
     rm -f "$W/fat.img" "$W/boot.img"
@@ -491,7 +514,7 @@ bios_pc_disk() { # <kernel arguments>
     cargo run -q --locked --manifest-path "$HERE/../Cargo.toml" -p psboot-build -- bios "$W/biospc.img" "$UBOOT_SHIM" "$1"
 }
 
-run() { # <name> <what the serial log must show at the end> <extra kernel arguments>; FW=uefi|bios: from a disk, FW=pc|board: PSBOOT_OUT; WIN=<disk>: that one only, and restarts
+run() { # <name> <what the serial log must show at the end> <extra kernel arguments>; FW=uefi|bios: from a disk, FW=pc|board: PSBOOT_OUT; WIN=<disk>: that one only, EXTRA=<disk>: that one too; both restart
     local name="$1" want="$2" args="$3" ok=0 ui=fb n=0 boot keys="${KEYS:-}" gpu=(-device "$GPU") serial=(-serial "file:$W/serial")
     local cmdline="console=$CON panic=-1 psboot.menu=6 $args"
     local disks=(-drive "file=$W/root.img,format=raw,if=virtio" -drive "file=$W/esp.img,format=raw,if=virtio"
@@ -500,6 +523,7 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
         ${WRITTEN:+-drive "file=$WRITTEN,format=raw,if=virtio,readonly=on"})
     local reboot=(-no-reboot)
     [ -z "${WIN:-}" ] || { disks=(-drive "file=$WIN,format=raw,if=virtio"); reboot=(); }
+    [ -z "${EXTRA:-}" ] || { disks+=(-drive "file=$EXTRA,format=raw,if=virtio,readonly=on"); reboot=(); }
     [[ "$args" == *psboot.ui=kms* ]] && ui=kms
     rm -f "$W/serial" "$W/qmp" "$W/console"
     if [[ "${FW:-}" = pc || "${FW:-}" = board ]]; then
@@ -663,6 +687,14 @@ if [ -n "${OVMF:-}" ] && [ "$ARCH" != aarch64 ]; then
         WIN="$W/win.img" KEYS=ret FW=uefi run windows "PSBOOT-QEMU-FINAL console=$CON psboot-test=windows" "psboot.root=LABEL=WIN"
         grep -aqE "psboot: booting Windows on /dev/vd[a-z]1: Boot[0-9A-F]{4} next" "$OUT/windows.log" ||
             { echo "windows: not by BootNext"; grep -a "psboot: \(windows\|booting\)" "$OUT/windows.log"; exit 1; }
+    fi
+    # The image psboot cannot boot: Advanced, ISO images, the second, Start with the firmware. After a restart
+    # psboot-stub starts the image's own EFI/BOOT loader from a CD made of the file.
+    if [ -n "${PSBOOT_FILES:-}" ] && [ -n "${STUB:-}" ]; then
+        efi_iso_disk
+        EXTRA="$W/isodisk.img" KEYS=end,left,ret STEPS="psboot: Advanced:down,ret;psboot: ISO images:down,ret;psboot: win.iso:ret" \
+            FW=uefi run chain "PSBOOT-QEMU-FINAL console=$CON psboot-test=chain" "psboot.root=LABEL=kroot"
+        grep -aq "psboot: booting win.iso through the firmware" "$OUT/chain.log" || { echo "chain: not by psboot"; exit 1; }
     fi
     # The entry's kernel still has EFI runtime services after the kexec.
     grep -aE "^\[ +[0-9.]+\] efi: EFI v" "$OUT/uefi.log" | tail -1

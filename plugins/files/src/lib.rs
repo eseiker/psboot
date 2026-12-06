@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use psboot_plugin::{self as host, Disk, Item, Picked, Place};
 use rustix::fs::{self as fs, FileType, Mode, OFlags};
 
+mod firmware;
 mod iso;
 
 #[derive(Clone, Copy, PartialEq)]

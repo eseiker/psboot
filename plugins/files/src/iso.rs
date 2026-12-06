@@ -96,14 +96,15 @@ pub fn boot(d: &Disk, top: &str, iso: &str) -> Option<String> {
         }
     };
     let list = entries(&mnt, &rel, &d.uuid);
-    if list.is_empty() {
+    let fw = !rel.is_empty() && firmware::can(&mnt);
+    if list.is_empty() && !fw {
         folder(title, d, &mnt, &mnt);
         return None;
     }
     let file = |p: &str| join(&mnt, p.trim_start_matches('/'));
     let mut last = 0;
     loop {
-        let items = list
+        let mut items: Vec<Item> = list
             .iter()
             .map(|e| Item {
                 title: e.title.clone(),
@@ -112,8 +113,27 @@ pub fn boot(d: &Disk, top: &str, iso: &str) -> Option<String> {
                 ..Default::default()
             })
             .collect();
+        if fw {
+            let sub = "Its own boot loader, after a restart".into();
+            items.push(Item {
+                title: "Start with the firmware".into(),
+                sub,
+                icon: "disk".into(),
+                ..Default::default()
+            });
+        }
+        if list.is_empty() {
+            items.push(Item { title: "Browse files".into(), icon: "folder".into(), ..Default::default() });
+        }
         let n = host::choose(title, items, last)?;
         last = n;
+        if n >= list.len() {
+            if fw && n == list.len() {
+                return Some(firmware::boot(d, iso, &mnt));
+            }
+            folder(title, d, &mnt, &mnt);
+            return None;
+        }
         let e = &list[n];
         let missing = core::iter::once(&e.kernel).chain(&e.initrd).find(|f| !is_file(&file(f)));
         if let Some(f) = missing {

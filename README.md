@@ -112,7 +112,13 @@ else by its GRUB or ISOLINUX menu with what tells its initrd where the image
 is: `iso-scan/filename=` for dracut (Fedora) and casper (Ubuntu), `findiso=`
 for live-boot (Debian), `img_dev= img_loop=` for archiso. The image has to be
 on a file system that initrd reads (NTFS only with ntfs3 in it); an image
-with no menu psboot knows opens in the browser. Windows images do not boot.
+with no menu psboot knows opens in the browser. Start with the firmware, under
+real UEFI, starts an image's own EFI boot loader instead (Windows' and other
+images psboot cannot boot itself): psboot puts where the file is on its
+partition in an EFI variable and restarts through the boot option it was
+started by, and psboot-stub (its `chain` feature) makes the file a CD and
+starts `EFI/BOOT/BOOTX64.EFI` from it. Not on btrfs, and Windows' installer
+does not find its files yet.
 
 `plugins/bootc` (`PSBOOT_BOOTC=<libpsboot_bootc.so>` and
 `PSBOOT_LIVE=<psboot-live>` for `psboot-build`) runs a bootc container image
