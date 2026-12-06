@@ -1,6 +1,5 @@
-//! A psboot plugin: Windows on a disk or a USB drive (Windows To Go) in the menu. Picked, the firmware starts its
-//! boot manager after a restart, once (BootNext), through a Boot#### of its own when the firmware has none for it.
-//! Real UEFI only: U-Boot's forgets its variables. Also WIMs, VHD(X)s and installer ISOs that the file browser hands it.
+//! A psboot plugin: Windows on a disk or USB drive, started once by the firmware (BootNext) after a restart; also
+//! WIMs, VHD(X)s and installer ISOs the file browser hands it. Real UEFI only.
 #![cfg_attr(not(test), no_std)]
 extern crate alloc;
 use alloc::format;

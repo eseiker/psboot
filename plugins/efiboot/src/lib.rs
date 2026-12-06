@@ -1,5 +1,5 @@
-//! For psboot's plugins: the firmware's boot options (Boot####, BootOrder, BootNext) in efivarfs, the device
-//! paths in them, and a restart into psboot-stub that has it start a file's image ([`Chain`]).
+//! For psboot's plugins: the firmware's boot options in efivarfs, and a restart into psboot-stub that has it
+//! start a file's image ([`Chain`], [`Files`]).
 #![cfg_attr(not(test), no_std)]
 extern crate alloc;
 use alloc::format;

@@ -1,5 +1,5 @@
-//! A layer's tar into the image: read top layer first, an entry is kept only when no upper layer has its path or
-//! whited it out (`.wh.<name>`, `.wh..wh..opq` for the rest of a directory). So nothing is unpacked twice.
+//! A layer's tar into the image, top layer first: an entry is kept only when no upper layer has its path or
+//! whited it out, so nothing is unpacked twice.
 use crate::squashfs::{self, Kind, Meta, Out, Writer};
 use alloc::collections::BTreeSet;
 use alloc::format;

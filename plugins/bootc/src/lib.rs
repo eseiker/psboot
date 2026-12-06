@@ -1,6 +1,5 @@
-//! A psboot plugin: a bootc (OCI) container image pulled from its registry into memory and booted. Its layers,
-//! top first, become one squashfs (LZ4) in an initrd with psboot's live /init, which mounts it under a tmpfs
-//! overlay and starts the image's systemd with the image's kernel. Nothing is written to a disk.
+//! A psboot plugin: a bootc (OCI) image pulled into memory as one squashfs and booted with its own kernel under
+//! psboot's live /init, in a tmpfs overlay; nothing is written to a disk.
 #![cfg_attr(not(test), no_std)]
 extern crate alloc;
 use alloc::collections::BTreeMap;

@@ -1,6 +1,5 @@
-//! WIM images, as far as psboot-stub needs them to start Windows' installer from an ISO: the boot image's
-//! `Windows\System32\winpeshl.exe` swapped for another program, with what it replaces after it ([`Patch`]). The
-//! metadata and lookup table are rewritten past the WIM's end; the rest of the file stays as it is.
+//! WIM images, as far as psboot-stub needs them: the boot image's winpeshl.exe swapped for another program
+//! ([`patch`]), with new metadata and lookup table past the WIM's end.
 #![no_std]
 pub mod lzx;
 mod sha1;

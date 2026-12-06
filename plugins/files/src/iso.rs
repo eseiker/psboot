@@ -1,6 +1,5 @@
-//! ISO images: a distribution's live or install image booted from the file, by its GRUB loopback.cfg, else by its
-//! GRUB or ISOLINUX menu with the argument that tells its initrd where the image is. The image has to stay on a
-//! file system that initrd reads. A disk an ISO image was written to (dd) boots by its own menus.
+//! ISO images, booted from the file by their own menu plus the argument that tells the initrd where the image is;
+//! a disk an image was written to boots by its own menus.
 use super::*;
 use psboot_bootcfg::{grub, syslinux};
 use psboot_plugin::Disk;

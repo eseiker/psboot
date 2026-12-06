@@ -1,6 +1,5 @@
-//! An image's manifest and layers from its registry (the OCI distribution API): anonymous pulls, a bearer token
-//! when the registry asks for one. A manifest named by a digest is checked against it; layers are checked as they
-//! are read (crate::blob).
+//! An image's manifest and layers from its registry (OCI distribution API), anonymously or with the bearer token
+//! it asks for; everything is checked against its sha256 digest.
 use crate::files;
 use alloc::format;
 use alloc::string::{String, ToString};

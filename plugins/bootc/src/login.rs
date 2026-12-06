@@ -1,5 +1,4 @@
-//! How one logs in to the image, picked before it boots: as the image has it (its own first boot setup), a new
-//! user, root's password, or root on the consoles without one. The live /init reads the answer from /login.
+//! How one logs in to the image, picked before it boots; the live /init reads the answer from /login.
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;

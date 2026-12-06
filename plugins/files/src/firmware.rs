@@ -1,6 +1,4 @@
-//! An ISO image started by the firmware after a restart, as a CD: psboot-stub gets where the file is on its
-//! partition (psboot_efiboot::Chain) and starts the image's EFI boot loader. Windows' installers and other images
-//! psboot cannot boot itself; real UEFI only.
+//! An ISO image the firmware starts after a restart, as a CD, through psboot-stub ([`Chain`]); real UEFI only.
 use super::*;
 use psboot_efiboot::{self as efi, Chain, VARS, Vars, block, extents};
 

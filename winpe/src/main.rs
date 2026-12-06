@@ -1,6 +1,5 @@
-//! psboot's Windows installer helper: psboot-stub puts it in boot.wim as `Windows\System32\winpeshl.exe`, with the
-//! file it replaces and the ISO psboot started after it. It mounts the ISO, where Setup finds its files, puts the
-//! real winpeshl.exe back and starts it. What it does goes to X:\psboot.log.
+//! psboot's Windows installer helper, boot.wim's `Windows\System32\winpeshl.exe`: it mounts the ISO named after
+//! it, puts the real winpeshl.exe back and starts it, logging to X:\psboot.log.
 #![no_std]
 #![no_main]
 use core::ffi::c_void;
