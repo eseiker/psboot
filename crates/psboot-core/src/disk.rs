@@ -8,6 +8,7 @@ use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// A file system with BLS entries on it.
 pub fn bootable(dev: &Path) -> bool {
@@ -87,7 +88,7 @@ pub(crate) fn peek_as(dev: &Path, at: &CStr, top: bool, kind: Option<&'static st
         if let Some(k) = keep {
             log!("{}: no {k} ({e}); mounting it read-only as it is", dev.display());
         }
-        mount_with(dev, at, libc::MS_RDONLY, None, kind)
+        mount_with(dev, at, libc::MS_RDONLY, top.then_some("subvolid=5").filter(|_| kind == Some("btrfs")), kind)
     })
 }
 
@@ -175,8 +176,69 @@ fn c(s: &str) -> io::Result<CString> {
     CString::new(s).map_err(io::Error::other)
 }
 
-/// `kind`: the file system [`probe`] found on `dev`.
+/// `kind`: the file system [`probe`] found on `dev`. On btrfs, unless `data` names a subvolume, the one
+/// [`boot_subvol`] finds.
 fn mount_with(dev: &Path, at: &CStr, flags: libc::c_ulong, data: Option<&str>, kind: Option<&str>) -> io::Result<()> {
+    let sub = (kind == Some("btrfs") && !dev.is_dir() && !data.is_some_and(|d| d.contains("subvol")))
+        .then(|| boot_subvol(dev))
+        .flatten()
+        .map(|s| format!("subvol={s}"));
+    let data = match (data, sub) {
+        (Some(d), Some(s)) => Some(format!("{d},{s}")),
+        (d, s) => s.or(d.map(String::from)),
+    };
+    mount_raw(dev, at, flags, data.as_deref(), kind)
+}
+
+/// Where [`boot_subvol`] looks.
+const TOP: &CStr = c"/tmp/psboot-top";
+
+/// The btrfs subvolume on `dev` that has the entries when its default one has none: the first below the
+/// top level that does (Fedora's root, Ubuntu's @), found once.
+fn boot_subvol(dev: &Path) -> Option<String> {
+    static SEEN: Mutex<Vec<(PathBuf, Option<String>)>> = Mutex::new(Vec::new());
+    if let Some((_, s)) = SEEN.lock().unwrap().iter().find(|(d, _)| d == dev) {
+        return s.clone();
+    }
+    let at = Path::new(text(TOP));
+    let peek = |data: &str| {
+        fs::create_dir_all(at).is_ok()
+            && (mount_raw(dev, TOP, libc::MS_RDONLY, Some(&format!("rescue=nologreplay,{data}")), Some("btrfs"))
+                .is_ok()
+                || mount_raw(dev, TOP, libc::MS_RDONLY, Some(data).filter(|d| !d.is_empty()), Some("btrfs")).is_ok())
+    };
+    let mut found = None;
+    if peek("") {
+        let default = bls::found_in(at);
+        umount(TOP);
+        if !default && peek("subvolid=5") {
+            found = subvol_with_entries(at);
+            umount(TOP);
+        }
+    }
+    if let Some(s) = &found {
+        log!("{}: entries in the btrfs subvolume {s}", dev.display());
+    }
+    SEEN.lock().unwrap().push((dev.into(), found.clone()));
+    found
+}
+
+/// The first subvolume right below `top` with entries, by name.
+fn subvol_with_entries(top: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    // A subvolume's own directory is inode 256 (BTRFS_FIRST_FREE_OBJECTID).
+    let mut subs: Vec<_> = fs::read_dir(top)
+        .ok()?
+        .flatten()
+        .filter(|e| fs::symlink_metadata(e.path()).is_ok_and(|m| m.is_dir() && m.ino() == 256))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.contains(','))
+        .collect();
+    subs.sort();
+    subs.into_iter().find(|n| bls::found_in(&top.join(n)))
+}
+
+fn mount_raw(dev: &Path, at: &CStr, flags: libc::c_ulong, data: Option<&str>, kind: Option<&str>) -> io::Result<()> {
     let node = c(dev.to_str().ok_or_else(|| io::Error::other("a name that is not text"))?)?;
     if dev.is_dir() {
         return sys_mount(Some(&node), at, None, libc::MS_BIND, None);

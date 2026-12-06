@@ -361,29 +361,31 @@ bios_disk() { # <kernel arguments>
     dd if="$SYSLINUX/mbr/mbr.bin" of="$W/boot.img" bs=440 count=1 conv=notrunc status=none
 }
 
-# A PC's disk: GPT, a btrfs root partition with two entries and a plugin.
+# A PC's disk: GPT, a btrfs root partition with two entries and a plugin, all in its subvolume root below a default
+# top level that has none (Fedora's layout).
 pc_disk() {
-    mkdir -p "$W/pc/boot/loader/entries" "$W/pc/psboot/plugins"
-    cp "$PSBOOT_OUT/psboot-$ARCH-bt.psb" "$PSBOOT_OUT/psboot-$ARCH-net.psb" "$W/pc/psboot/plugins/"
-    [ ! -e "$PSBOOT_OUT/psboot-$ARCH-bootc.psb" ] || cp "$PSBOOT_OUT/psboot-$ARCH-bootc.psb" "$W/pc/psboot/plugins/"
+    local P="$W/pc/root"
+    mkdir -p "$P/boot/loader/entries" "$P/psboot/plugins"
+    cp "$PSBOOT_OUT/psboot-$ARCH-bt.psb" "$PSBOOT_OUT/psboot-$ARCH-net.psb" "$P/psboot/plugins/"
+    [ ! -e "$PSBOOT_OUT/psboot-$ARCH-bootc.psb" ] || cp "$PSBOOT_OUT/psboot-$ARCH-bootc.psb" "$P/psboot/plugins/"
     # With the https plugin, a certificate of the test's own for its server.
     if [ -e "$PSBOOT_OUT/psboot-$ARCH-https.psb" ]; then
-        cp "$PSBOOT_OUT/psboot-$ARCH-https.psb" "$W/pc/psboot/plugins/"
+        cp "$PSBOOT_OUT/psboot-$ARCH-https.psb" "$P/psboot/plugins/"
         openssl req -x509 -newkey rsa:2048 -nodes -days 7 -subj /CN=psboot-test-ca -keyout "$W/ca.key" -out "$W/ca.crt" 2> /dev/null
         openssl req -newkey rsa:2048 -nodes -subj /CN=psboot-test -keyout "$W/https.key" 2> /dev/null |
             openssl x509 -req -CA "$W/ca.crt" -CAkey "$W/ca.key" -days 7 -out "$W/https.crt" \
                 -extfile <(printf 'subjectAltName=IP:10.0.2.2\nextendedKeyUsage=serverAuth\n') 2> /dev/null
         printf '%s\n' "dir etc 755" "dir etc/psboot 755" "dir etc/psboot/certs 755" "file etc/psboot/certs/test.pem $W/ca.crt 644" |
-            t cpio > "$W/pc/psboot/plugins/certs.psb"
+            t cpio > "$P/psboot/plugins/certs.psb"
     fi
-    cp "$VMLINUZ" "$W/pc/boot/vmlinuz"
-    cp "$W/final.img" "$W/pc/boot/final.img"
+    cp "$VMLINUZ" "$P/boot/vmlinuz"
+    cp "$W/final.img" "$P/boot/final.img"
     for v in 1 2; do
         printf '%s\n' "title psboot PC entry $v" "version $v" "linux /boot/vmlinuz" "initrd /boot/final.img" \
-            "options console=$CON psboot-test=pc-$v" > "$W/pc/boot/loader/entries/pc-$v.conf"
+            "options console=$CON psboot-test=pc-$v" > "$P/boot/loader/entries/pc-$v.conf"
     done
     truncate -s 200M "$W/pcroot.img"
-    mkfs.btrfs -q -L pcroot --rootdir "$W/pc" "$W/pcroot.img"
+    mkfs.btrfs -q -L pcroot --rootdir "$W/pc" --subvol root "$W/pcroot.img"
     truncate -s 256M "$W/pc.img"
     printf 'label: gpt\nstart=2048, size=409600, type=%s\n' "$ROOT_TYPE" | sfdisk -q "$W/pc.img"
     dd if="$W/pcroot.img" of="$W/pc.img" bs=512 seek=2048 conv=notrunc status=none

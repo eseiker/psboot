@@ -321,7 +321,9 @@ pub fn tree(args: &[String]) -> PathBuf {
 /// Relative to /boot, which may be a directory of the root on `root`.
 pub fn resolve_in(root: &Path, p: &str) -> Option<PathBuf> {
     let p = p.trim_start_matches('/');
-    [root.join("boot").join(p), root.join(p)].into_iter().find(|f| f.is_file())
+    // From the btrfs top level when the root is mounted as its subvolume: /root/boot/vmlinuz on Fedora.
+    let below = p.split_once('/').map(|(_, rest)| rest);
+    [Some(p), below].into_iter().flatten().flat_map(|p| [root.join("boot").join(p), root.join(p)]).find(|f| f.is_file())
 }
 
 /// [`resolve_in`] the root on /mnt.
