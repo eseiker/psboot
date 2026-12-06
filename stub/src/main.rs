@@ -15,6 +15,7 @@ mod addon;
 mod chain;
 mod drivers;
 mod dt;
+mod security;
 mod tpm;
 mod vars;
 #[cfg(feature = "chain")]
@@ -25,6 +26,7 @@ mod wim;
 use core::ffi::c_void;
 use core::iter::once;
 use core::ptr::{self, null, null_mut};
+use security::Hooks;
 use uefi_raw::protocol::device_path::DevicePathProtocol;
 use uefi_raw::protocol::loaded_image::LoadedImageProtocol;
 use uefi_raw::protocol::media::LoadFile2Protocol;
@@ -193,64 +195,11 @@ unsafe fn previous(bs: &BootServices) -> Result<&'static [u8], Status> {
     }
 }
 
-#[repr(C)]
-struct Security {
-    auth: unsafe extern "efiapi" fn(*const Security, u32, *const DevicePathProtocol) -> Status,
-}
-
-#[repr(C)]
-struct Security2 {
-    auth: unsafe extern "efiapi" fn(*const Security2, *const DevicePathProtocol, *mut c_void, usize, Boolean) -> Status,
-}
-
-const SECURITY: Guid = guid!("a46423e3-4617-49f1-b9ff-d1bfa9115839");
-const SECURITY2: Guid = guid!("94ab2f58-1438-4ef1-9152-18941a3a0e68");
-const SHIM_LOCK: Guid = guid!("605dab50-e046-4300-abb6-3dd810dd8b23");
-
-#[cfg(target_arch = "x86_64")]
-type Verify = unsafe extern "sysv64" fn(*const c_void, u32) -> Status;
-#[cfg(not(target_arch = "x86_64"))]
-type Verify = unsafe extern "C" fn(*const c_void, u32) -> Status;
-
-/// shim's protocol: checks an image with its keys (its MOK list too).
-#[repr(C)]
-struct ShimLock {
-    verify: Verify,
-}
-
-/// .linux, which the firmware verified with the rest of this image, shim's check, and what checked images before.
-static mut TRUSTED: (*const u8, usize) = (null(), 0);
-static mut TRUSTED_PATH: *const DevicePathProtocol = null();
-static mut SHIM: Option<Verify> = None;
-static mut AUTH: Option<unsafe extern "efiapi" fn(*const Security, u32, *const DevicePathProtocol) -> Status> = None;
-static mut AUTH2: Option<
-    unsafe extern "efiapi" fn(*const Security2, *const DevicePathProtocol, *mut c_void, usize, Boolean) -> Status,
-> = None;
-
-unsafe extern "efiapi" fn auth(this: *const Security, st: u32, file: *const DevicePathProtocol) -> Status {
-    // Security has no buffer to compare: only the trusted image's own path passes.
-    match unsafe { (TRUSTED, TRUSTED_PATH, AUTH) } {
-        ((t, _), p, _) if !t.is_null() && file == p => Status::SUCCESS,
-        (.., Some(f)) => unsafe { f(this, st, file) },
-        _ => Status::SECURITY_VIOLATION,
-    }
-}
-
-unsafe extern "efiapi" fn auth2(
-    this: *const Security2,
-    file: *const DevicePathProtocol,
-    buf: *mut c_void,
-    size: usize,
-    boot: Boolean,
-) -> Status {
-    match unsafe { (TRUSTED, SHIM, AUTH2) } {
-        ((t, n), ..) if !t.is_null() && t == buf as *const u8 && n == size => Status::SUCCESS,
-        (_, Some(v), _) if u32::try_from(size).is_ok_and(|n| unsafe { v(buf, n) } == Status::SUCCESS) => {
-            Status::SUCCESS
-        }
-        (.., Some(f)) => unsafe { f(this, file, buf, size, boot) },
-        _ => Status::SECURITY_VIOLATION,
-    }
+/// The protocol `guid`'s first instance.
+unsafe fn locate<T>(bs: &BootServices, guid: &Guid) -> Option<*mut T> {
+    let mut p: *mut c_void = null_mut();
+    let s = unsafe { (bs.locate_protocol)(guid, null_mut(), &mut p) };
+    (s == Status::SUCCESS && !p.is_null()).then_some(p.cast())
 }
 
 fn secure_boot(st: &SystemTable) -> bool {
@@ -273,40 +222,14 @@ unsafe fn load(
     sb: bool,
     trusted: bool,
 ) -> Result<Handle, Status> {
-    unsafe {
-        let (mut s1, mut s2): (*mut c_void, *mut c_void) = (null_mut(), null_mut());
-        if sb || trusted {
-            TRUSTED = if trusted { (data.as_ptr(), data.len()) } else { (null(), 0) };
-            TRUSTED_PATH = path;
-            let mut shim: *mut c_void = null_mut();
-            if (bs.locate_protocol)(&SHIM_LOCK, null_mut(), &mut shim) == Status::SUCCESS {
-                SHIM = Some((*(shim as *const ShimLock)).verify);
-            }
-            if (bs.locate_protocol)(&SECURITY, null_mut(), &mut s1) == Status::SUCCESS {
-                let s = &mut *(s1 as *mut Security);
-                AUTH = Some(s.auth);
-                s.auth = auth;
-            }
-            if (bs.locate_protocol)(&SECURITY2, null_mut(), &mut s2) == Status::SUCCESS {
-                let s = &mut *(s2 as *mut Security2);
-                AUTH2 = Some(s.auth);
-                s.auth = auth2;
-            }
-        }
-        let mut kernel: Handle = null_mut();
-        let r = ok((bs.load_image)(Boolean(0), image, path, data.as_ptr(), data.len(), &mut kernel));
-        if let Some(f) = AUTH {
-            (*(s1 as *mut Security)).auth = f;
-        }
-        if let Some(f) = AUTH2 {
-            (*(s2 as *mut Security2)).auth = f;
-        }
-        (AUTH, AUTH2, SHIM, TRUSTED, TRUSTED_PATH) = (None, None, None, (null(), 0), null());
-        if r.is_err() && !kernel.is_null() {
-            let _ = (bs.unload_image)(kernel);
-        }
-        r.map(|_| kernel)
+    let hooks = (sb || trusted).then(|| unsafe { Hooks::install(bs, path, trusted.then_some(data)) });
+    let mut loaded: Handle = null_mut();
+    let r = ok(unsafe { (bs.load_image)(Boolean(0), image, path, data.as_ptr(), data.len(), &mut loaded) });
+    drop(hooks);
+    if r.is_err() && !loaded.is_null() {
+        let _ = unsafe { (bs.unload_image)(loaded) };
     }
+    r.map(|_| loaded)
 }
 
 /// Under U-Boot from psboot's uboot-shim: its platform's hook, which shows the steps of the boot.

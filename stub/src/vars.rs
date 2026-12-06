@@ -5,6 +5,7 @@
 //! path, sets none. Also as systemd-stub: StubInfo, StubFeatures and the firmware's LoaderFirmwareInfo
 //! and LoaderFirmwareType; and LoaderFeatures, which psboot's are, when this stub is the loader.
 use crate::addon::{PATH, Path, file_path};
+use crate::security::SHIM_LOCK;
 use crate::{rd, tpm};
 use core::ffi::c_void;
 use core::ptr::null_mut;
@@ -16,7 +17,6 @@ use uefi_raw::table::system::SystemTable;
 use uefi_raw::{Guid, Status, guid};
 
 const LOADER: Guid = guid!("4a67b082-0a4c-41cf-b6c7-440b29bb8c4f");
-const SHIM_LOCK: Guid = guid!("605dab50-e046-4300-abb6-3dd810dd8b23");
 const HII_DATABASE: Guid = guid!("ef9fc172-a1b2-4693-b327-6d32fc416042");
 
 #[repr(C)]
