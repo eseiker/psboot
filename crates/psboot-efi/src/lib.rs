@@ -62,7 +62,7 @@ pub fn wrap(
             (Some(uuid), None) => format!("{rel} {uuid}"),
             (None, _) => path,
         };
-        let saver = fs::read(EFIVARS).map(|s| saver(&s, &seen, fs::metadata(initrd).map_or(0, |m| m.len())));
+        let saver = fs::read(EFIVARS).and_then(|s| saver(&s, &seen, fs::metadata(initrd).map_or(0, |m| m.len())));
         (cmdline.to_string(), saver.unwrap_or_default())
     };
     fs::create_dir_all(tmp)?;
@@ -117,7 +117,7 @@ pub struct Boot {
 /// systemd in the initrd run `script setup seen`, which installs the unit
 /// saving the variables to `seen` (DIR and the UUID= of the file system it is
 /// on, or DIR as the booted system sees it) in /run.
-fn saver(script: &[u8], seen: &str, len: u64) -> Vec<u8> {
+fn saver(script: &[u8], seen: &str, len: u64) -> io::Result<Vec<u8>> {
     let unit = format!(
         "[Unit]\nDescription=Have psboot-efivars.service save U-Boot's EFI variables\nDefaultDependencies=no\n\
          Before=initrd.target\n\n[Service]\nType=oneshot\nExecStart=/bin/sh {EFIVARS} setup {seen}\n"
@@ -139,8 +139,8 @@ fn saver(script: &[u8], seen: &str, len: u64) -> Vec<u8> {
             cpio::LINK | 0o777,
             b"../psboot-efivars-setup.service",
         ),
-    ]));
-    b
+    ])?);
+    Ok(b)
 }
 
 #[derive(PartialEq)]
@@ -603,7 +603,7 @@ mod tests {
 
     #[test]
     fn saver_follows_the_initrd() {
-        let b = saver(b"script", "boot/psboot UUID=1234-ABCD", 5);
+        let b = saver(b"script", "boot/psboot UUID=1234-ABCD", 5).unwrap();
         assert_eq!(&b[..3], &[0; 3]);
         let d = std::env::temp_dir().join(format!("psboot-efi-saver-{}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
