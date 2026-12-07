@@ -1,5 +1,6 @@
 //! What systemd-stub adds to a UKI it starts, which psboot adds to the UKIs it boots: the credentials and
 //! extensions beside it as initrds under /.extra, and the SMBIOS OEM strings' kernel arguments.
+use crate::chid::Machine;
 use crate::cpio::{self, DIR, FILE};
 use crate::log;
 use crate::tpm::{KERNEL_CONFIG, SYSEXTS};
@@ -109,8 +110,8 @@ impl Addons {
 
 /// systemd-stub's addons for profile `n` of `uki`: `*.addon.efi` in its partition's loader/addons, then in
 /// `<uki>.extra.d`, by name. Left out: one `trusted` refuses (the firmware loads none Secure Boot does not
-/// trust), a UKI, one for another kernel release (.uname) than the UKI's.
-pub fn addons(uki: &Path, n: u32, trusted: &dyn Fn(&Path, &[u8]) -> bool) -> Addons {
+/// trust), a UKI, one for another kernel release (.uname) than the UKI's. Their DeviceTrees are for `machine`.
+pub fn addons(uki: &Path, n: u32, machine: &Machine, trusted: &dyn Fn(&Path, &[u8]) -> bool) -> Addons {
     let mut a = Addons::default();
     let uname = crate::open_file(uki, 0).and_then(|mut f| crate::uki::section(&mut f, n, ".uname", 1 << 16));
     let uname = uname.ok().flatten().map(|u| String::from_utf8_lossy(&u).trim_end_matches('\0').trim().to_string());
@@ -121,7 +122,7 @@ pub fn addons(uki: &Path, n: u32, trusted: &dyn Fn(&Path, &[u8]) -> bool) -> Add
             if name.starts_with('.') || !name.is_ascii() || !trusted(&path, &b) {
                 continue;
             }
-            let x = match crate::uki::addon(&b) {
+            let x = match crate::uki::addon(&b, machine) {
                 Ok(x) => x,
                 Err(e) => {
                     log!("{}: left out: {e}", path.display());
@@ -131,12 +132,6 @@ pub fn addons(uki: &Path, n: u32, trusted: &dyn Fn(&Path, &[u8]) -> bool) -> Add
             if uname.is_some() && x.uname.is_some() && x.uname != uname {
                 log!("{}: left out: for kernel {}", path.display(), x.uname.unwrap_or_default());
                 continue;
-            }
-            if x.dtbauto && x.dtb.is_none() {
-                log!(
-                    "{}: its .dtbauto is left out: psboot does not choose a DeviceTree by hardware ID",
-                    path.display()
-                );
             }
             cmdline.extend(x.cmdline.map(|c| mangle(&c)));
             a.trees.extend(x.dtb);
@@ -335,7 +330,7 @@ mod tests {
         fake(&[(".cmdline", b"efi=1\0")], &format!("{own}/plain.efi"));
         fake(&[(".sbat", b"sbat")], &format!("{own}/empty.addon.efi"));
         let uki = d.join("EFI/Linux/a+3.efi");
-        let a = addons(&uki, 0, &|p, _| !p.ends_with("refused.addon.efi"));
+        let a = addons(&uki, 0, &Machine::Ids(vec![]), &|p, _| !p.ends_with("refused.addon.efi"));
         let want = Addons {
             cmdline: "g=1 x g=2 own=1".into(),
             trees: vec![b"DT".to_vec()],
@@ -343,7 +338,9 @@ mod tests {
             initrds: vec![b"I1".to_vec()],
         };
         assert_eq!(a, want);
-        assert!(!a.is_empty() && addons(&d.join("EFI/Linux/none.efi"), 0, &|_, _| false).is_empty());
+        assert!(
+            !a.is_empty() && addons(&d.join("EFI/Linux/none.efi"), 0, &Machine::Ids(vec![]), &|_, _| false).is_empty()
+        );
         let b = embedded(&uki, 0);
         let e: Vec<_> = cpio::read(&b).unwrap().iter().map(|e| (e.name.to_string(), e.mode, e.data.to_vec())).collect();
         let dir = (".extra".to_string(), DIR | 0o555, vec![]);

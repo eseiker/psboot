@@ -18,7 +18,9 @@ say so of these: an EFI program that is not Linux (an entry's `efi`, `auto-efi-s
 silent under Secure Boot; `r` and `R` change no resolution, as the menu keeps the mode the kernel got;
 `LoaderTimeExecUSec`, set from Linux when the entry's kernel starts, is there only where `systemd-analyze` reads it,
 without an ACPI FPDT (on real UEFI then in NVRAM): with one, the loader time it shows ends when psboot's kernel
-starts; under uboot-shim the times count from the shim's start; `LoaderTimeMenuUSec`, read by nothing, is not set.
+starts; under uboot-shim the times count from the shim's start; `LoaderTimeMenuUSec`, read by nothing, is not set;
+a UKI's `.dtbauto` is chosen by the DeviceTree psboot's kernel has, a panel in its hardware IDs is the one Linux
+finds connected, not the firmware's EDID, and psboot's own UKI's by the DeviceTree alone.
 
 ## Files
 
@@ -104,9 +106,11 @@ systemd-bless-boot does with LoaderBootCountPath. Without EFI variables nothing 
 only with `psboot.count=always`, and not a signed UKI whose own command line takes no argument. An entry out of
 tries is shown "(failed)" and sorted last.
 
-A UKI it boots gets what systemd-stub would give it: its microcode first in the initrd; the credentials, extensions
-and addons (`*.addon.efi`, under Secure Boot only signed ones) beside it and in its partition's `loader/`; the SMBIOS
-command line; and its PCR signature and public key, os-release and profile in `/.extra`.
+A UKI it boots gets what systemd-stub would give it: its microcode first in the initrd; on arm64 its `.dtbauto` for
+the machine (by the compatible of the DeviceTree psboot's kernel has, else by hardware ID through its `.hwids`), else
+its `.dtb`; the credentials, extensions and addons (`*.addon.efi`, under Secure Boot only signed ones) beside it and
+in its partition's `loader/`; the SMBIOS command line; and its PCR signature and public key, os-release and profile in
+`/.extra`.
 
 ## Plugins
 

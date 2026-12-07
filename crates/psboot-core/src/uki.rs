@@ -3,6 +3,8 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::chid::{self, Machine};
+
 struct Section {
     name: String,
     at: u64,
@@ -77,6 +79,27 @@ fn profile(s: &[Section], n: u32) -> io::Result<Vec<&Section>> {
     Ok(own.iter().chain(base).collect())
 }
 
+/// The base sections (those before the first `.profile`) and profile `n`'s own, apart.
+fn groups(s: &[Section], n: u32) -> [&[Section]; 2] {
+    let marks: Vec<usize> = s.iter().enumerate().filter(|(_, x)| x.name == ".profile").map(|(i, _)| i).collect();
+    let end = |i: usize| marks.get(i).copied().unwrap_or(s.len());
+    let own = marks.get(n as usize).map_or(&s[..0], |&at| &s[at..end(n as usize + 1)]);
+    [&s[..end(0)], own]
+}
+
+/// The `.dtbauto` systemd-stub picks for `machine` in these groups of sections: in each, the first whose
+/// DeviceTree's first compatible is the one wanted, given the group's `.hwids`; a later group's pick wins.
+fn dtbauto<'a>(f: &mut (impl Read + Seek), groups: &[&'a [Section]], machine: &Machine) -> Option<&'a Section> {
+    let mut picked = None;
+    for g in groups.iter().filter(|g| g.iter().any(|x| x.name == ".dtbauto")) {
+        let hwids = g.iter().find(|x| x.name == ".hwids").and_then(|x| data(f, x, DTB_MAX).ok());
+        let Some(want) = machine.wanted(hwids.as_deref()) else { continue };
+        let mut fits = |x: &&Section| data(f, x, DTB_MAX).ok().and_then(|d| chid::compatible(&d)) == Some(want.clone());
+        picked = g.iter().filter(|x| x.name == ".dtbauto").find(&mut fits).or(picked);
+    }
+    picked
+}
+
 /// How many profiles a UKI has, from 1.
 fn profiles(s: &[Section]) -> u32 {
     (s.iter().filter(|x| x.name == ".profile").count() as u32).max(1)
@@ -130,23 +153,26 @@ pub fn osrel<'a>(osrel: &'a str, key: &str) -> Option<&'a str> {
     Some(v.trim().trim_matches(['"', '\'']))
 }
 
-/// The sections systemd-stub measures into PCR 11, in its order: its unified sections but .pcrsig, and
-/// .dtbauto, which psboot does not choose.
-const MEASURED: [&str; 13] = [
+/// The sections systemd-stub measures into PCR 11, in its order: its unified sections but .pcrsig; of the
+/// .dtbauto, the one it picks.
+const MEASURED: [&str; 14] = [
     ".linux", ".osrel", ".cmdline", ".initrd", ".ucode", ".splash", ".dtb", ".uname", ".sbat", ".pcrpkey", ".profile",
-    ".hwids", ".efifw",
+    ".dtbauto", ".hwids", ".efifw",
 ];
 
-/// What systemd-stub measures of profile `n`, to `each`: each section's name and its data as it has it in memory.
+/// What systemd-stub measures of profile `n` on `machine`, to `each`: each section's name and its data as it
+/// has it in memory.
 pub fn measured(
     f: &mut (impl Read + Seek),
     n: u32,
+    machine: &Machine,
     mut each: impl FnMut(&str, &mut dyn Read) -> io::Result<()>,
 ) -> io::Result<()> {
     let all = sections(f)?;
     let s = profile(&all, n)?;
+    let auto = dtbauto(f, &groups(&all, n), machine);
     for name in MEASURED {
-        let Some(x) = find(&s, name) else { continue };
+        let Some(x) = (if name == ".dtbauto" { auto } else { find(&s, name) }) else { continue };
         f.seek(SeekFrom::Start(x.at))?;
         each(name, &mut f.by_ref().take(x.len).chain(io::repeat(0).take(x.virt.saturating_sub(x.len))))?;
     }
@@ -171,9 +197,14 @@ pub fn section(f: &mut (impl Read + Seek), n: u32, name: &str, max: u64) -> io::
     find(&profile(&all, n)?, name).map(|x| data(f, x, max)).transpose()
 }
 
-/// Profile `n`'s DeviceTree (.dtb), if it has one.
-pub fn dtb(path: &Path, n: u32) -> io::Result<Option<Vec<u8>>> {
-    section(&mut crate::open_file(path, 0)?, n, ".dtb", DTB_MAX)
+/// Profile `n`'s DeviceTree as systemd-stub installs it, if it has one: its .dtbauto for `machine`, else its .dtb.
+pub fn dtb(path: &Path, n: u32, machine: &Machine) -> io::Result<Option<Vec<u8>>> {
+    let f = &mut crate::open_file(path, 0)?;
+    let all = sections(f)?;
+    match dtbauto(f, &groups(&all, n), machine) {
+        Some(x) => data(f, x, DTB_MAX).map(Some),
+        None => find(&profile(&all, n)?, ".dtb").map(|x| data(f, x, DTB_MAX)).transpose(),
+    }
 }
 
 /// What a systemd-stub addon (`*.addon.efi`) brings: a PE with some of a UKI's sections and no kernel.
@@ -185,12 +216,11 @@ pub struct Addon {
     pub initrd: Option<Vec<u8>>,
     /// The kernel release it is for, when it names one.
     pub uname: Option<String>,
-    /// A .dtbauto, which psboot does not choose from.
-    pub dtbauto: bool,
 }
 
-/// The addon in `b`; an error for a UKI (it has a .linux), which is none.
-pub fn addon(b: &[u8]) -> io::Result<Addon> {
+/// The addon in `b`, its DeviceTree its .dtbauto for `machine` else its .dtb; an error for a UKI (it has a
+/// .linux), which is none.
+pub fn addon(b: &[u8], machine: &Machine) -> io::Result<Addon> {
     let f = &mut io::Cursor::new(b);
     let all = sections(f)?;
     let s: Vec<&Section> = all.iter().collect();
@@ -200,15 +230,12 @@ pub fn addon(b: &[u8]) -> io::Result<Addon> {
     let max = b.len() as u64;
     let mut blob = |name| find(&s, name).map(|x| data(f, x, max)).transpose();
     let (dtb, ucode, initrd) = (blob(".dtb")?, blob(".ucode")?, blob(".initrd")?);
+    let dtb = match dtbauto(f, &[&all[..]], machine) {
+        Some(x) => Some(data(f, x, max)?),
+        None => dtb,
+    };
     let mut text = |name| find(&s, name).map(|x| text(f, x)).transpose();
-    Ok(Addon {
-        cmdline: text(".cmdline")?,
-        uname: text(".uname")?,
-        dtb,
-        ucode,
-        initrd,
-        dtbauto: find(&s, ".dtbauto").is_some(),
-    })
+    Ok(Addon { cmdline: text(".cmdline")?, uname: text(".uname")?, dtb, ucode, initrd })
 }
 
 /// The kernel and initrd as files in `dir`: its microcode (.ucode) first in the initrd, as systemd-stub puts
@@ -404,16 +431,96 @@ pub(crate) mod tests {
         let p = fake(&dir, &[(".ucode", b"UCODE"), (".linux", b"KERNEL")]);
         assert_eq!(fs::read(split(&p, &dir.join("out")).unwrap().1).unwrap(), b"UCODE\0\0\0");
         // An addon has some of the sections, and no kernel.
-        assert!(addon(&fs::read(p).unwrap()).is_err() && addon(b"MZ").is_err());
-        let a = fake(&dir, &[(".cmdline", b" a=1\tb\n\0"), (".uname", b"6.1\0"), (".dtb", b"DT"), (".dtbauto", b"X")]);
-        let want = Addon {
+        let none = &Machine::Ids(vec![]);
+        assert!(addon(&fs::read(p).unwrap(), none).is_err() && addon(b"MZ", none).is_err());
+        let auto = tree("vendor,a");
+        let a = fake(&dir, &[(".cmdline", b" a=1\tb\n\0"), (".uname", b"6.1\0"), (".dtb", b"DT"), (".dtbauto", &auto)]);
+        let mut want = Addon {
             cmdline: Some("a=1\tb".into()),
             uname: Some("6.1".into()),
             dtb: Some(b"DT".to_vec()),
-            dtbauto: true,
             ..Default::default()
         };
-        assert_eq!(addon(&fs::read(a).unwrap()).unwrap(), want);
+        let a = fs::read(a).unwrap();
+        assert_eq!(addon(&a, none).unwrap(), want);
+        want.dtb = Some(auto);
+        assert_eq!(addon(&a, &Machine::Tree(b"vendor,a".to_vec())).unwrap(), want);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A DeviceTree with a root and its compatible.
+    fn tree(compatible: &str) -> Vec<u8> {
+        let props = vec![("compatible".to_string(), [compatible.as_bytes(), b"\0vendor,soc\0"].concat())];
+        crate::fdt::Fdt { reserved: vec![], boot_cpu: 0, root: crate::fdt::Node { props, ..Default::default() } }
+            .write()
+    }
+
+    #[test]
+    fn dtbauto_as_systemd_stub() {
+        let dir = std::env::temp_dir().join(format!("psboot-uki-auto-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = (tree("vendor,a"), tree("test,device-2"), tree("vendor,c"));
+        // systemd's test .hwids: on "Second Vendor"'s machine, Device 2.
+        let hwids = crate::chid::tests::hwids(&[
+            (chid::DEVICETREE, "Device 1", "test,device-1", &["75caebc1-5b41-5d33-a262-154720304180"]),
+            (chid::DEVICETREE, "Device 2", "test,device-2", &["6ff16153-a32f-548a-9cd7-3574a5d0caa4"]),
+        ]);
+        let second = ["Second Vendor", "Laptop 2", "Device 2", "KD02", "Second ODM", "SODM2"];
+        let ids = Machine::Ids(crate::chid::tests::fields(second, None).chids());
+        let tree_of = |c: &str| Machine::Tree(c.as_bytes().to_vec());
+        let parts: [(&str, &[u8]); 6] = [
+            (".linux", b"K"),
+            (".dtb", b"PLAIN"),
+            (".dtbauto", &a),
+            (".dtbauto", &b),
+            (".dtbauto", &c),
+            (".hwids", &hwids),
+        ];
+        let p = fake(&dir, &parts);
+        // By the tree's compatible, else by hardware ID, else the .dtb.
+        assert_eq!(dtb(&p, 0, &tree_of("vendor,c")).unwrap(), Some(c.clone()));
+        assert_eq!(dtb(&p, 0, &ids).unwrap(), Some(b.clone()));
+        assert_eq!(dtb(&p, 0, &tree_of("vendor,x")).unwrap(), Some(b"PLAIN".to_vec()));
+        assert_eq!(dtb(&p, 0, &Machine::Ids(vec![])).unwrap(), Some(b"PLAIN".to_vec()));
+        // Measured: the one picked, after .profile and before .hwids.
+        let measure = |p: &Path, n, m: &Machine| {
+            let mut v = vec![];
+            measured(&mut File::open(p).unwrap(), n, m, |name, d| {
+                let mut b = vec![];
+                d.read_to_end(&mut b)?;
+                v.push((name.to_string(), b));
+                Ok(())
+            })
+            .unwrap();
+            v
+        };
+        let names = |v: Vec<(String, Vec<u8>)>| v.into_iter().map(|x| x.0).collect::<Vec<_>>();
+        assert_eq!(names(measure(&p, 0, &tree_of("vendor,x"))), [".linux", ".dtb", ".hwids"]);
+        let v = measure(&p, 0, &ids);
+        assert_eq!(v[2], (".dtbauto".to_string(), b.clone()));
+        assert_eq!(names(v), [".linux", ".dtb", ".dtbauto", ".hwids"]);
+        // A .hwids that is not one: no match, and no panic.
+        for bad in [&hwids[..30], &hwids[..hwids.len() - 1], &[0xff; 64][..]] {
+            let p = fake(&dir, &[(".linux", b"K"), (".dtbauto", &b), (".hwids", bad)]);
+            assert_eq!(dtb(&p, 0, &ids).unwrap(), None);
+        }
+        // Profiles: the base sections' .hwids is for the base's .dtbauto, the profile's own for its own,
+        // and a profile's own that fits wins.
+        let parts: [(&str, &[u8]); 7] = [
+            (".linux", b"K"),
+            (".dtbauto", &a),
+            (".hwids", &hwids),
+            (".dtbauto", &b),
+            (".profile", b"ID=one"),
+            (".profile", b"ID=two"),
+            (".dtbauto", &c),
+        ];
+        let p = fake(&dir, &parts);
+        assert_eq!(dtb(&p, 0, &tree_of("vendor,c")).unwrap(), None);
+        assert_eq!(dtb(&p, 1, &tree_of("vendor,c")).unwrap(), Some(c.clone()));
+        assert_eq!(dtb(&p, 1, &tree_of("vendor,a")).unwrap(), Some(a));
+        assert_eq!(dtb(&p, 1, &ids).unwrap(), Some(b));
+        assert_eq!(names(measure(&p, 1, &tree_of("vendor,c"))), [".linux", ".profile", ".dtbauto", ".hwids"]);
         fs::remove_dir_all(dir).unwrap();
     }
 }

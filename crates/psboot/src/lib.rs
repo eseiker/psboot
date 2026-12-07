@@ -816,10 +816,11 @@ fn devicetree(e: &bls::Entry) -> Result<Option<Vec<u8>>, String> {
             let tree = file.and_then(|f| psboot_core::read_file(f, DTB_MAX));
             Some(tree.map_err(|err| format!("devicetree {p}: {err}"))?)
         }
-        (None, Some(u)) if taken => psboot_core::uki::dtb(&u, e.profile).unwrap_or_else(|err| {
-            log!("{}: its DeviceTree: {err}; booting with the firmware's", u.display());
-            None
-        }),
+        (None, Some(u)) if taken => psboot_core::uki::dtb(&u, e.profile, psboot_core::chid::Machine::this())
+            .unwrap_or_else(|err| {
+                log!("{}: its DeviceTree: {err}; booting with the firmware's", u.display());
+                None
+            }),
         _ => None,
     };
     if tree.is_some() && !e.overlays.is_empty() {
