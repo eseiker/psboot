@@ -1,6 +1,6 @@
 //! Unified kernel images: the kernel, initrd and text sections kexec_file_load needs apart, and building one.
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 struct Section {
@@ -147,22 +147,66 @@ pub fn measured(
     Ok(())
 }
 
-/// Profile `n`'s DeviceTree (.dtb), if it has one.
-pub fn dtb(path: &Path, n: u32) -> io::Result<Option<Vec<u8>>> {
-    let mut f = crate::open_file(path, 0)?;
-    let all = sections(&mut f)?;
-    let Some(x) = find(&profile(&all, n)?, ".dtb") else { return Ok(None) };
-    if x.len > DTB_MAX {
-        return Err(bad("a .dtb that large"));
+/// A section whole, as systemd-stub has it in memory: zeros after its data to its virtual size.
+fn data(f: &mut (impl Read + Seek), x: &Section, max: u64) -> io::Result<Vec<u8>> {
+    if x.virt > max {
+        return Err(bad(&format!("a {} that large", x.name)));
     }
     let mut b = vec![0; x.len as usize];
     f.seek(SeekFrom::Start(x.at))?;
     f.read_exact(&mut b)?;
-    Ok(Some(b))
+    b.resize(x.virt as usize, 0);
+    Ok(b)
 }
 
-/// The kernel and initrd as files in `dir`. A UKI without an initrd gets an
-/// empty cpio archive: kexec_file_load wants one.
+/// Profile `n`'s section `name`, if it has one.
+pub fn section(f: &mut (impl Read + Seek), n: u32, name: &str, max: u64) -> io::Result<Option<Vec<u8>>> {
+    let all = sections(f)?;
+    find(&profile(&all, n)?, name).map(|x| data(f, x, max)).transpose()
+}
+
+/// Profile `n`'s DeviceTree (.dtb), if it has one.
+pub fn dtb(path: &Path, n: u32) -> io::Result<Option<Vec<u8>>> {
+    section(&mut crate::open_file(path, 0)?, n, ".dtb", DTB_MAX)
+}
+
+/// What a systemd-stub addon (`*.addon.efi`) brings: a PE with some of a UKI's sections and no kernel.
+#[derive(Default, PartialEq, Debug)]
+pub struct Addon {
+    pub cmdline: Option<String>,
+    pub dtb: Option<Vec<u8>>,
+    pub ucode: Option<Vec<u8>>,
+    pub initrd: Option<Vec<u8>>,
+    /// The kernel release it is for, when it names one.
+    pub uname: Option<String>,
+    /// A .dtbauto, which psboot does not choose from.
+    pub dtbauto: bool,
+}
+
+/// The addon in `b`; an error for a UKI (it has a .linux), which is none.
+pub fn addon(b: &[u8]) -> io::Result<Addon> {
+    let f = &mut io::Cursor::new(b);
+    let all = sections(f)?;
+    let s: Vec<&Section> = all.iter().collect();
+    if find(&s, ".linux").is_some() {
+        return Err(bad("a UKI, not an addon"));
+    }
+    let max = b.len() as u64;
+    let mut blob = |name| find(&s, name).map(|x| data(f, x, max)).transpose();
+    let (dtb, ucode, initrd) = (blob(".dtb")?, blob(".ucode")?, blob(".initrd")?);
+    let mut text = |name| find(&s, name).map(|x| text(f, x)).transpose();
+    Ok(Addon {
+        cmdline: text(".cmdline")?,
+        uname: text(".uname")?,
+        dtb,
+        ucode,
+        initrd,
+        dtbauto: find(&s, ".dtbauto").is_some(),
+    })
+}
+
+/// The kernel and initrd as files in `dir`: its microcode (.ucode) first in the initrd, as systemd-stub puts
+/// it. A UKI with neither gets an empty cpio archive: kexec_file_load wants one.
 pub fn split(path: &Path, dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
     split_at(&mut crate::open_file(path, 0)?, dir, 0)
 }
@@ -173,17 +217,21 @@ pub fn split_at(f: &mut (impl Read + Seek), dir: &Path, n: u32) -> io::Result<(P
     let s = profile(&all, n)?;
     fs::create_dir_all(dir)?;
     let (kernel, initrd) = (dir.join("linux"), dir.join("initrd"));
-    let mut copy = |name: &str, to: &Path| -> io::Result<bool> {
+    let mut copy = |name: &str, to: &mut File| -> io::Result<bool> {
         let Some(x) = find(&s, name) else { return Ok(false) };
         f.seek(SeekFrom::Start(x.at))?;
-        let n = io::copy(&mut f.by_ref().take(x.len), &mut File::create(to)?)?;
+        let n = io::copy(&mut f.by_ref().take(x.len), to)?;
         if n == x.len { Ok(true) } else { Err(bad("section past the end of the file")) }
     };
-    if !copy(".linux", &kernel)? {
+    if !copy(".linux", &mut File::create(&kernel)?)? {
         return Err(bad("no .linux"));
     }
-    if !copy(".initrd", &initrd)? {
-        fs::write(&initrd, crate::cpio::EMPTY)?;
+    let out = &mut File::create(&initrd)?;
+    let ucode = copy(".ucode", out)?;
+    let at = out.stream_position()?;
+    out.write_all(&[0; 3][..(at.next_multiple_of(4) - at) as usize])?;
+    if !copy(".initrd", out)? && !ucode {
+        out.write_all(crate::cpio::EMPTY)?;
     }
     Ok((kernel, initrd))
 }
@@ -333,6 +381,33 @@ pub(crate) mod tests {
         fs::write(&p, pe).unwrap();
         File::options().write(true).open(&p).unwrap().set_len(5 << 30).unwrap();
         assert!(info(&p).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn microcode_and_addons() {
+        let dir = std::env::temp_dir().join(format!("psboot-uki-more-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // Microcode goes first, the initrd at the next multiple of 4 after it.
+        let p = fake(&dir, &[(".ucode", b"UCODE"), (".linux", b"KERNEL"), (".initrd", b"CPIO"), (".pcrsig", b"{}")]);
+        let (k, r) = split(&p, &dir.join("out")).unwrap();
+        assert_eq!((fs::read(k).unwrap(), fs::read(r).unwrap()), (b"KERNEL".to_vec(), b"UCODE\0\0\0CPIO".to_vec()));
+        let f = &mut File::open(&p).unwrap();
+        assert_eq!(section(f, 0, ".pcrsig", 2).unwrap(), Some(b"{}".to_vec()));
+        assert!(section(f, 0, ".pcrpkey", 2).unwrap().is_none() && section(f, 0, ".pcrsig", 1).is_err());
+        let p = fake(&dir, &[(".ucode", b"UCODE"), (".linux", b"KERNEL")]);
+        assert_eq!(fs::read(split(&p, &dir.join("out")).unwrap().1).unwrap(), b"UCODE\0\0\0");
+        // An addon has some of the sections, and no kernel.
+        assert!(addon(&fs::read(p).unwrap()).is_err() && addon(b"MZ").is_err());
+        let a = fake(&dir, &[(".cmdline", b" a=1\tb\n\0"), (".uname", b"6.1\0"), (".dtb", b"DT"), (".dtbauto", b"X")]);
+        let want = Addon {
+            cmdline: Some("a=1\tb".into()),
+            uname: Some("6.1".into()),
+            dtb: Some(b"DT".to_vec()),
+            dtbauto: true,
+            ..Default::default()
+        };
+        assert_eq!(addon(&fs::read(a).unwrap()).unwrap(), want);
         fs::remove_dir_all(dir).unwrap();
     }
 }
