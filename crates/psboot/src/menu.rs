@@ -1,8 +1,8 @@
 //! The boot menu: the roots' entries, the plugins' items, Advanced and the plugins' own menus, and an entry's
 //! editor.
 use crate::{
-    Files, Opts, Picked, Place, Plugin, Root, Submenu, Want, bli, bls, disk, each, keys, log, plugins, policy, scratch,
-    title, typed, ui,
+    Files, Opts, Picked, Place, Plugin, Root, Submenu, Want, bli, bls, disk, each, keys, log, plugins, policy, program,
+    scratch, title, typed, ui,
 };
 use psboot_core::MNT;
 use std::cell::RefCell;
@@ -19,6 +19,8 @@ struct At {
     id: String,
     title: String,
     why: Option<String>,
+    /// Why it cannot start: it is grey.
+    off: Option<&'static str>,
 }
 
 enum Pick {
@@ -162,15 +164,18 @@ fn listed<'a>(roots: impl Iterator<Item = &'a Root>) -> (Vec<ui::Item>, Vec<At>)
     for r in roots {
         for (n, e) in r.entries.iter().enumerate() {
             let why = plugins().iter().find_map(|p| p.untrusted(r, n));
+            let off = (e.program && !program::startable()).then_some(program::NEEDS);
             shown.push(ui::Item {
                 title: e.title.clone(),
-                root: r.name.clone(),
+                root: off.map_or_else(|| r.name.clone(), String::from),
                 look: e.look.clone(),
-                edit,
+                edit: edit && !e.program,
                 warn: why.is_some(),
+                off: off.is_some(),
                 ..Default::default()
             });
-            at.push(At { dev: r.dev.clone(), name: e.name.clone(), id: e.id.clone(), title: e.title.clone(), why });
+            let (dev, name, id, title) = (r.dev.clone(), e.name.clone(), e.id.clone(), e.title.clone());
+            at.push(At { dev, name, id, title, why, off });
         }
     }
     (shown, at)
@@ -204,8 +209,12 @@ fn notes() -> Vec<String> {
     NO_ROOT.get().cloned().into_iter().chain(locked).collect()
 }
 
-/// Asks before an entry that is not to be trusted boots.
+/// Asks before an entry that is not to be trusted boots; says why one that cannot start does not.
 fn sure(a: &At) -> bool {
+    if let Some(why) = a.off {
+        ui::tell(title(), &format!("Cannot start {}", a.title), &format!("An EFI program that is not Linux {why}."));
+        return false;
+    }
     a.why.as_ref().is_none_or(|why| ui::confirm(title(), &format!("Boot {}?", a.title), why))
 }
 
@@ -571,6 +580,7 @@ mod tests {
             look: Default::default(),
             uki_url: None,
             bad,
+            program: false,
         };
         let entries = [e("a.conf", false), e("b-2.conf", true), e("b-1.conf", false)];
         let w = |name: &str, good| Want { name: name.into(), good, once: false };

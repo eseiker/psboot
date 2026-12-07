@@ -17,6 +17,7 @@ mod menu;
 mod network;
 #[cfg(feature = "plugins")]
 mod plugins;
+mod program;
 mod scratch;
 #[cfg(feature = "plugins")]
 mod so;
@@ -516,6 +517,7 @@ pub fn builtin() -> Vec<&'static dyn Plugin> {
         &uefi::Uefi,
         #[cfg(feature = "bootc")]
         &Systems { name: "bootc", not_passed: psboot_bootc_layout::NOT_PASSED, layout: &psboot_bootc_layout::Bootc },
+        &program::Programs,
         &firmware::Firmware,
         &PowerMenu,
     ]
@@ -731,6 +733,14 @@ fn boot_entry(o: &Opts, roots: &[Root], args: &[String], c: menu::Chosen) -> ! {
     let (conf, e) = &c.list[c.at];
     let dev = c.dev;
     bli::report(&c.list, &menu::item_ids(), &c.list[c.at]);
+    if e.program {
+        let file = e.efi.as_deref().and_then(|f| bls::mounted().resolve(f));
+        let Some(file) = file.as_deref().and_then(|f| f.strip_prefix(MNT).ok()) else {
+            fail(format!("EFI program of {} not found", conf.display()))
+        };
+        let (title, file) = (bls::title(conf, e), file.to_string_lossy());
+        failed_boot(program::start(&title, &dev, Path::new(MNT), &file, &e.options.join(" ")));
+    }
     // Locked down, a UKI is verified whole below; a Type #1 entry's initrd and arguments are not.
     let from_disk = disk::Kind::of(&dev) == disk::Kind::Disk && e.uki_url.is_none();
     let trusted = c.edited.is_none() && from_disk && (!policy().locked || bls::mounted().uki_file(e).is_some());

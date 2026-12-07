@@ -176,7 +176,7 @@ const BUILTIN: &[(&[&str], Option<Gradient>, &str)] = &[
     (&["refresh", "restart"], Some(GREY), include_str!("../icons/refresh.svg")),
     (&["locked"], Some(GREY), include_str!("../icons/locked.svg")),
     (&["advanced"], Some(GREY), include_str!("../icons/advanced.svg")),
-    (&["terminal"], Some(GREY), include_str!("../icons/terminal.svg")),
+    (&["terminal", "efi-shell"], Some(GREY), include_str!("../icons/terminal.svg")),
     (&["file"], Some(GREY), include_str!("../icons/file.svg")),
     (&["disk"], Some(GREY), include_str!("../icons/disk.svg")),
     (&["warning"], None, include_str!("../icons/warning.svg")),

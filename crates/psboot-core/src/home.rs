@@ -27,6 +27,11 @@ pub fn started_from(name: &str) -> bool {
     h.at.as_ref().and_then(|(dev, _)| dev.file_name()?.to_str()).is_some_and(|dev| disk(dev) == disk(name))
 }
 
+/// Whether `dev` is its device.
+pub fn is(dev: &Path) -> bool {
+    HOME.lock().unwrap().at.as_ref().is_some_and(|a| a.0 == dev)
+}
+
 /// Looks for its device, before the disks are scanned, unless it was [`set`].
 pub fn find() {
     static PLACE: OnceLock<Option<(String, PathBuf)>> = OnceLock::new();
