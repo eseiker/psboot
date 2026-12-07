@@ -110,9 +110,19 @@ fn records(k: &mut impl io::Write, level: u8, line: &str) -> io::Result<()> {
 
 static LOUD: AtomicBool = AtomicBool::new(false);
 
+static HEARD: OnceLock<fn(&str)> = OnceLock::new();
+
+/// Every line of [`log!`] goes to `f` too, as it is given: a screen that shows the log itself.
+pub fn listen(f: fn(&str)) {
+    let _ = HEARD.set(f);
+}
+
 /// A line of [`log!`]: on the console, or with psboot.quiet=1 on the kernel's command line only in the kernel's
 /// log (a boot logo stays) until [`loud`]. Not psboot/config's: reading it logs.
 pub fn say(line: &str) {
+    if let Some(f) = HEARD.get() {
+        f(line);
+    }
     if hushed() && kmsg(5, line).is_ok() {
         return;
     }
