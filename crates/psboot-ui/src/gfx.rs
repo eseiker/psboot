@@ -88,7 +88,12 @@ impl Canvas {
         to
     }
 
-    /// Puts back the pixels of `a` that [`Canvas::arrow`] drew over.
+    /// The pixels of `a`, for [`Canvas::restore`].
+    pub fn grab(&self, a: Area) -> Vec<u32> {
+        (a.y..a.y + a.h).flat_map(|y| &self.px[y * self.w + a.x..][..a.w]).copied().collect()
+    }
+
+    /// Puts back the pixels of `a` that were drawn over.
     pub fn restore(&mut self, a: Area, px: &[u32]) {
         for (y, row) in (a.y..).zip(px.chunks_exact(a.w.max(1))) {
             self.px[y * self.w + a.x..][..a.w].copy_from_slice(row);
@@ -193,7 +198,7 @@ impl Canvas {
         let (x0, y0) = ((x - 2.0).max(0.0) as usize, (y - 2.0).max(0.0) as usize);
         let (x1, y1) = (((x + 13.0 * k + 2.0) as usize).min(self.w), ((y + 21.0 * k + 2.0) as usize).min(self.h));
         let a = Area { x: x0, y: y0, w: x1.saturating_sub(x0), h: y1.saturating_sub(y0) };
-        let under = (y0..y1).flat_map(|py| &self.px[py * self.w + x0..][..a.w]).copied().collect();
+        let under = self.grab(a);
         for py in y0 as i64..y1 as i64 {
             for px in x0 as i64..x1 as i64 {
                 let (cx, cy) = (px as f32 + 0.5, py as f32 + 0.5);

@@ -221,13 +221,13 @@ impl Out {
         self.pic.as_ref().map_or(Cursor::new(0, 0), |p| Cursor::new(p.c.w, p.c.h).turned(p.turn))
     }
 
-    /// `left`: seconds left, of how many; `back`: Esc goes back.
+    /// `left`: the countdown's seconds, and how much of it, of 1; `back`: Esc goes back.
     pub(crate) fn draw(
         &mut self,
         title: &str,
         items: &[Item],
         sel: usize,
-        left: Option<(u64, u64)>,
+        left: Option<(u64, f32)>,
         notes: &[String],
         back: bool,
         cur: &Cursor,
@@ -235,11 +235,27 @@ impl Out {
         match &mut self.pic {
             Some(p) => {
                 let (c, f, cache, t) = (&mut p.c, &mut p.f, &mut p.cache, &p.theme);
-                p.layout = look::frame(c, f, cache, t, title, items, sel, left, notes, back);
+                p.layout = look::frame(c, f, cache, t, title, items, sel, left.map(|l| l.1), notes, back);
                 self.fresh(cur);
             }
             None => draw(&mut self.tty, self.pad.as_ref(), title, items, sel, left.map(|l| l.0), notes, back),
         }
+    }
+
+    /// The countdown's ring alone with `left` of it, between the seconds; false: no picture has one.
+    pub(crate) fn ring(&mut self, left: f32, cur: &Cursor) -> bool {
+        let Some(p) = &mut self.pic else { return false };
+        let Some(ring) = &p.layout.ring else { return false };
+        let was = p.under.take().map(|(a, px)| {
+            p.c.restore(a, &px);
+            a
+        });
+        let a = look::ring(&mut p.c, &p.theme, ring, left);
+        p.under = cur.shown.then(|| p.c.arrow(cur.x, cur.y, ARROW * p.c.scale()));
+        for a in was.into_iter().chain([a]).chain(p.under.as_ref().map(|u| u.0)) {
+            p.px.show(&p.c, p.turn, a);
+        }
+        true
     }
 
     /// The picture was drawn again: all of it to the screen, the cursor on it.

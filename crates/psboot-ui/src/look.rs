@@ -2,7 +2,7 @@
 //! counts down.
 use crate::Item;
 use crate::bind::{self, Shown};
-use crate::gfx::{Canvas, Fonts, Rect};
+use crate::gfx::{Area, Canvas, Fonts, Rect};
 use crate::icons::{self, Sprite};
 use crate::osk::{self, Osk};
 use crate::pad::Profile;
@@ -29,6 +29,15 @@ fn foot(c: &Canvas) -> f32 {
 pub struct Layout {
     pub cells: Vec<Option<Rect>>,
     icon: usize,
+    /// The countdown, to draw again alone ([`ring`]).
+    pub ring: Option<Ring>,
+}
+
+/// The countdown's ring: its middle, radius and line, and the picture under it.
+pub struct Ring {
+    at: (f32, f32, f32, f32),
+    area: Area,
+    under: Vec<u32>,
 }
 
 impl Layout {
@@ -264,7 +273,7 @@ pub fn frame(
     title: &str,
     items: &[Item],
     sel: usize,
-    left: Option<(u64, u64)>,
+    left: Option<f32>,
     notes: &[String],
     back: bool,
 ) -> Layout {
@@ -316,7 +325,7 @@ pub fn frame(
         let x = w - 36.0 * s - tw * (tools.len() - k) as f32;
         cells[i] = Some(Rect { x, y: 24.0 * s, w: tw, h: th });
     }
-    let l = Layout { cells, icon: entries.icon };
+    let mut l = Layout { cells, icon: entries.icon, ring: None };
     let icon = l.icon as f32;
     for (i, (it, cell)) in items.iter().zip(&l.cells).enumerate() {
         let Some(Rect { x: cx, y: cy, w: cw, h: ch }) = *cell else { continue };
@@ -377,23 +386,35 @@ pub fn frame(
         centre(c, f, on, 0.17 * icon, m, cy + NAME_AT * icon, t.text, &it.title, room);
         centre(c, f, false, 0.14 * icon, m, cy + ROOT_AT * icon, t.dim, &it.root, room);
         if on {
-            button(c, f, t, m, cy + BUTTON_AT * icon, 0.16 * icon, left);
+            l.ring = button(c, f, t, m, cy + BUTTON_AT * icon, 0.16 * icon, left);
         }
     }
     l
 }
 
-/// The round button that starts the picked entry, a ring round it counting down.
-fn button(c: &mut Canvas, f: &mut Fonts, t: &Theme, x: f32, y: f32, r: f32, left: Option<(u64, u64)>) {
+/// The round button that starts the picked entry, a ring round it with `left` of the countdown.
+fn button(c: &mut Canvas, f: &mut Fonts, t: &Theme, x: f32, y: f32, r: f32, left: Option<f32>) -> Option<Ring> {
     c.rounded(x - r, y - r, 2.0 * r, 2.0 * r, r, t.selection, (t.selection_alpha * 1.6).min(1.0));
     let size = r * 1.3;
     let aw = f.width(true, size, "→");
     f.text(c, true, size, x - aw / 2.0, y + size * 0.36, t.text, "→");
-    if let Some((left, of)) = left.filter(|l| l.1 > 0) {
-        let line = (r * 0.16).max(2.5);
-        c.arc(x, y, r + line * 1.8, line, 1.0, t.dim, 0.3);
-        c.arc(x, y, r + line * 1.8, line, left as f32 / of as f32, t.text, 0.95);
-    }
+    let line = (r * 0.16).max(2.5);
+    let (at, o) = ((x, y, r + line * 1.8, line), r + line * 2.8 + 1.0);
+    let (x0, y0) = ((x - o).max(0.0) as usize, (y - o).max(0.0) as usize);
+    let (x1, y1) = (((x + o).ceil() as usize).min(c.w), ((y + o).ceil() as usize).min(c.h));
+    let area = Area { x: x0, y: y0, w: x1.saturating_sub(x0), h: y1.saturating_sub(y0) };
+    let ring = Ring { at, area, under: c.grab(area) };
+    self::ring(c, t, &ring, left?);
+    Some(ring)
+}
+
+/// The countdown's ring with `left` of it, over what was under it; where that is.
+pub fn ring(c: &mut Canvas, t: &Theme, ring: &Ring, left: f32) -> Area {
+    let (x, y, r, line) = ring.at;
+    c.restore(ring.area, &ring.under);
+    c.arc(x, y, r, line, 1.0, t.dim, 0.3);
+    c.arc(x, y, r, line, left.clamp(0.0, 1.0), t.text, 0.95);
+    ring.area
 }
 
 /// Rows of cells centred between `top` and `bottom`, smaller when many;
@@ -428,7 +449,7 @@ fn layout(width: f32, icon: f32, n: usize, top: f32, bottom: f32, sel: usize) ->
             Some(Rect { x: x0 + col as f32 * cw + gap, y: y0 + (r - first) as f32 * ch, w: cw - 2.0 * gap, h: ch })
         })
         .collect();
-    Layout { cells, icon: (icon * k).round() as usize }
+    Layout { cells, icon: (icon * k).round() as usize, ring: None }
 }
 
 fn wrap(f: &mut Fonts, size: f32, text: &str, max: f32) -> Vec<String> {
@@ -879,7 +900,16 @@ mod tests {
         let notes =
             ["Bluetooth: connected to DualSense Wireless Controller".to_string(), "Network: eth0: 192.168.7.20".into()];
         let (t, mut cache) = (theme(), Cache::default());
-        let l = frame(&mut c, &mut f, &mut cache, &t, "ps5-bootc", &items, 1, Some((5, 8)), &notes, false);
+        let l = frame(&mut c, &mut f, &mut cache, &t, "ps5-bootc", &items, 1, Some(5.0 / 8.0), &notes, false);
+        // The ring drawn again alone is the frame's own; with less of it left, nothing outside its box changes.
+        let (was, ring) = (c.px.clone(), l.ring.as_ref().unwrap());
+        let a = self::ring(&mut c, &t, ring, 5.0 / 8.0);
+        assert!(c.px == was);
+        self::ring(&mut c, &t, ring, 0.5);
+        let changed: Vec<usize> = (0..was.len()).filter(|&i| c.px[i] != was[i]).collect();
+        let inside = |i: &usize| (a.x..a.x + a.w).contains(&(i % c.w)) && (a.y..a.y + a.h).contains(&(i / c.w));
+        assert!(!changed.is_empty() && changed.iter().all(inside));
+        self::ring(&mut c, &t, ring, 5.0 / 8.0);
         let Rect { x, y, w, h } = l.cells[1].unwrap();
         assert_eq!(l.hit(x + w / 2.0, y + h / 2.0), Some(1));
         assert_eq!(l.hit(1.0, 1.0), None);

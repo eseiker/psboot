@@ -116,6 +116,8 @@ pub fn choose(menu: Menu) -> Choice {
         if left == Some(0) {
             break if sel < n { Choice::Waited(sel) } else { pick(sel) };
         }
+        // How much of the countdown is left, for its ring.
+        let part = secs.filter(|_| counting).map(|s| 1.0 - start.elapsed().as_secs_f32() / (s as f32).max(1.0));
         // Each second too, for the notes and icons.
         let now = (sel, left, start.elapsed().as_secs());
         if shown != Some(now) {
@@ -126,9 +128,11 @@ pub fn choose(menu: Menu) -> Choice {
             items.extend(tools().into_iter().map(|t| Item { tool: true, ..t }));
             sel = sel.min(items.len().saturating_sub(1));
             let notes: Vec<String> = notes().into_iter().chain(note.clone()).collect();
-            out.draw(title, &items, sel, left.map(|l| (l, secs.unwrap_or(0))), &notes, back, &cur);
+            out.draw(title, &items, sel, left.zip(part), &notes, back, &cur);
             shown = Some(now);
         }
+        // Between the seconds the ring alone, so that it turns evenly.
+        let even = part.is_some_and(|p| out.ring(p, &cur));
         // systemd-boot's beeps, as many as the picked entry's place: each second of the countdown, and at a key.
         if beeped != Some((sel, left)) {
             beep::beep(sel + 1);
@@ -142,7 +146,7 @@ pub fn choose(menu: Menu) -> Choice {
             shown = None;
         }
         let mut picked = None;
-        let (events, acts) = inputs.events(Duration::from_millis(100), &mut cur);
+        let (events, acts) = inputs.events(Duration::from_millis(if even { 33 } else { 100 }), &mut cur);
         if !acts.is_empty() {
             counting = false;
             // Pointing picks the entry under the cursor, clicking boots it.
