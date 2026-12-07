@@ -172,7 +172,8 @@ done
 # What the stub and its drivers said, in the Boot Loader Interface's variables.
 if [ -d /sys/firmware/efi ] || /bin/busybox mount -t sysfs sys /sys && [ -d /sys/firmware/efi ]; then
     /bin/busybox mount -t efivarfs efivarfs /sys/firmware/efi/efivars
-    for v in StubProfile LoaderTpm2ActivePcrBanks LoaderKeyboardLayout PsbootTestDriver StubPcrKernelImage LoaderPcrSMBIOS; do
+    for v in StubProfile LoaderTpm2ActivePcrBanks LoaderKeyboardLayout PsbootTestDriver StubPcrKernelImage LoaderPcrSMBIOS \
+        LoaderEntrySelected LoaderEntries; do
         f=/sys/firmware/efi/efivars/$v-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
         [ -e "$f" ] && echo "PSBOOT-QEMU-VAR $v=$(/bin/busybox tail -c +5 "$f" | /bin/busybox tr -d '\0')"
     done
@@ -789,6 +790,10 @@ if [ "$ARCH" != aarch64 ] && group uefi && have "uefi, uefi-kms, windows, wim, c
             [ "$v" = PsbootTestDriver=started ] && ! have "uefi: the drop-in driver" DRIVER && continue
             told uefi "PSBOOT-QEMU-VAR $v" || { echo "uefi: no $v"; grep -a "PSBOOT-QEMU-VAR" "$OUT/uefi.log"; exit 1; }
         done
+        # As the boot loader: the entry booted and what there is, its own items by systemd-boot's ids last.
+        told uefi "PSBOOT-QEMU-VAR LoaderEntrySelected=test.conf" &&
+            told uefi -E "PSBOOT-QEMU-VAR LoaderEntries=test\.conf.*auto-rebootauto-poweroff" ||
+            { echo "uefi: no entries or entry booted in the variables"; grep -a "PSBOOT-QEMU-VAR\|cannot set" "$OUT/uefi.log"; exit 1; }
     fi
     # Its own is where the firmware started it from: not the ESP's psboot/, another disk's here.
     told uefi "psboot: plugin boot.psb" && ! told uefi -E "psboot: (plugin test\.psb|themes: classic)" ||

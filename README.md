@@ -53,13 +53,17 @@ themes and `connection.json` only there. Options for the next boot only, from Li
 ```
 
 The menu waits 8 s (systemd-boot: 0) unless `psboot.menu=`, then `bootctl set-timeout`, then loader.conf's
-`timeout` says otherwise.
+`timeout` says otherwise. loader.conf's `preferred`, `default`, `editor`, `auto-entries`, `auto-firmware`,
+`auto-reboot`, `auto-poweroff` and `reboot-on-error` (without it `no`: back to the menu) are systemd-boot's, and
+Windows, the firmware's setup, Restart and Shut down have its ids (`auto-windows`,
+`auto-reboot-to-firmware-setup`, `auto-reboot`, `auto-poweroff`) for `bootctl` and `systemctl reboot
+--boot-loader-entry=`; the last three only for one boot.
 
 | Option | |
 |---|---|
 | `psboot.root=` | the root to boot: `LABEL=`, `UUID=`, `PARTUUID=`, a node, or `net`; not found, nothing boots by itself. Without it: the first root by its partition type, on the disk psboot was started from, then removable and USB disks, then the rest |
 | `psboot.dir=` | its directory, `<file system>[:<directory>]`, else the EFI variables name it; kernel command line only |
-| `psboot.entry=` | the entry to boot, by its file name, not its place in the menu |
+| `psboot.entry=` | the entry to boot, by its file name, not its place in the menu; or `auto-windows` |
 | `psboot.menu=` | seconds the menu waits (8); 0 for no menu |
 | `psboot.wait=` | seconds to wait for the root (30) |
 | `psboot.shell` | a shell on the console; not under Secure Boot |

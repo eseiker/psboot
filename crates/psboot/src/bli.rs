@@ -1,12 +1,13 @@
 //! systemd's Boot Loader Interface: the EFI variables bootctl and systemctl set for the next boot, and loader.conf,
 //! as systemd-boot takes them; where psboot stands in for the firmware, also the entries there are and the one
 //! booted. And psboot's own PsbootOptionsOneShot.
-use crate::{Opts, log, scratch};
+use crate::{Opts, Want, log, scratch};
 use psboot_core::bls::{self, Entry};
 use psboot_core::{disk, efivar};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// A timeout of menu-force: the menu waits.
 pub const FOREVER: u64 = u64::MAX;
@@ -22,7 +23,11 @@ const AUTH_MAX: u64 = 1 << 20;
 struct Asked {
     entry: Option<String>,
     menu_once: Option<u64>,
+    /// LoaderEntryPreferred.
+    preferred: Option<String>,
     default: Option<String>,
+    /// LoaderEntrySysFail, when the stub found the last firmware update failed (LoaderSysFailReason).
+    sysfail: Option<String>,
     menu: Option<u64>,
     /// LoaderEntryLastBooted.
     last: Option<String>,
@@ -32,24 +37,79 @@ struct Asked {
 
 /// loader.conf's, and the Secure Boot keys beside it.
 struct Conf {
+    preferred: Option<String>,
     default: Option<String>,
     menu: Option<u64>,
     /// `editor`: false takes the editor and the command line away.
     editor: bool,
     enroll: Enroll,
+    /// auto-entries, auto-firmware, auto-reboot and auto-poweroff, where it says: psboot shows them all.
+    auto: [Option<bool>; 4],
+    on_error: OnError,
     /// As read, which systemd-boot measures.
     text: Option<String>,
 }
 
 impl Default for Conf {
     fn default() -> Self {
-        Conf { default: None, menu: None, editor: true, enroll: Enroll::default(), text: None }
+        Conf {
+            preferred: None,
+            default: None,
+            menu: None,
+            editor: true,
+            enroll: Enroll::default(),
+            auto: [None; 4],
+            on_error: OnError::No,
+            text: None,
+        }
     }
 }
 
 /// loader.conf's `editor`, once it is read.
 pub fn editor() -> bool {
     CONF.get().is_none_or(|c| c.editor)
+}
+
+/// loader.conf's `reboot-on-error`: what follows an entry that did not start.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum OnError {
+    /// Restart.
+    Yes,
+    /// Back to psboot's menu; psboot's own default, where systemd-boot's is `auto`: it has a menu to go back to.
+    No,
+    /// Restart when the entry's boot was counted and it has tries left.
+    Auto,
+}
+
+/// The tries left of the entry whose boot was counted ([`count`]); none counted: `u32::MAX`.
+static TRIES_LEFT: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Whether to restart after the entry did not start.
+pub fn restart_on_error() -> bool {
+    let left = Some(TRIES_LEFT.load(Ordering::Relaxed)).filter(|l| *l != u32::MAX);
+    restarts(CONF.get().map_or(OnError::No, |c| c.on_error), left)
+}
+
+fn restarts(on_error: OnError, tries_left: Option<u32>) -> bool {
+    on_error == OnError::Yes || (on_error == OnError::Auto && tries_left.is_some_and(|l| l > 0))
+}
+
+/// Whether the item with systemd-boot's `id` is in the menu: loader.conf's auto-firmware, auto-reboot and
+/// auto-poweroff take theirs away, auto-entries the other `auto-` ones (Windows).
+pub fn shown(id: &str) -> bool {
+    CONF.get().is_none_or(|c| hides(&c.auto, id) != Some(true))
+}
+
+fn hides(auto: &[Option<bool>; 4], id: &str) -> Option<bool> {
+    let [entries, firmware, reboot, poweroff] = *auto;
+    let on = match id {
+        "auto-reboot-to-firmware-setup" => firmware,
+        "auto-reboot" => reboot,
+        "auto-poweroff" => poweroff,
+        _ if id.starts_with("auto-") => entries,
+        _ => None,
+    };
+    on.map(|on| !on)
 }
 
 /// loader.conf's secure-boot-enroll, -action and -timeout-sec, and loader/keys/: as systemd-boot reads them.
@@ -135,7 +195,12 @@ fn asked() -> &'static Asked {
             menu_once: once("LoaderConfigTimeoutOneShot", efivar::LOADER)
                 .and_then(|t| timeout(&t))
                 .map(|t| if t == 0 { FOREVER } else { t }),
+            preferred: efivar::text("LoaderEntryPreferred"),
             default: efivar::text("LoaderEntryDefault"),
+            sysfail: efivar::text("LoaderSysFailReason").and_then(|why| {
+                log!("the firmware reports a failure: {why}");
+                efivar::text("LoaderEntrySysFail")
+            }),
             menu: efivar::text("LoaderConfigTimeout").and_then(|t| timeout(&t)),
             last: efivar::text("LoaderEntryLastBooted"),
             args: once(efivar::OPTIONS_ONE_SHOT, efivar::PSBOOT).map(|w| crate::one_shot(&w)).unwrap_or_default(),
@@ -188,9 +253,22 @@ fn conf(text: &str) -> Conf {
     let mut c = Conf::default();
     for line in text.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
         match line.split_once(char::is_whitespace).map(|(k, v)| (k, v.trim())) {
+            Some(("preferred", v)) => c.preferred = Some(v.into()),
             Some(("default", v)) => c.default = Some(v.into()),
             Some(("timeout", v)) => c.menu = timeout(v),
             Some(("editor", v)) => c.editor = psboot_core::boolean(v).unwrap_or(c.editor),
+            Some((k @ ("auto-entries" | "auto-firmware" | "auto-reboot" | "auto-poweroff"), v)) => {
+                let n = ["auto-entries", "auto-firmware", "auto-reboot", "auto-poweroff"].iter().position(|a| *a == k);
+                c.auto[n.unwrap_or_default()] = psboot_core::boolean(v).or(c.auto[n.unwrap_or_default()]);
+            }
+            Some(("reboot-on-error", v)) => {
+                c.on_error = match (v, psboot_core::boolean(v)) {
+                    ("auto", _) => OnError::Auto,
+                    (_, Some(true)) => OnError::Yes,
+                    (_, Some(false)) => OnError::No,
+                    _ => c.on_error,
+                }
+            }
             Some(("secure-boot-enroll", v)) => {
                 c.enroll.mode = match v {
                     "off" => Mode::Off,
@@ -224,18 +302,27 @@ fn timeout(t: &str) -> Option<u64> {
 }
 
 /// `o` with what was asked: the entry once before psboot.entry=; the timeout once before psboot.menu=, and
-/// the variable's and loader.conf's after it; the default entry when no entry is named.
+/// the variable's and loader.conf's after it; where the menu starts when no entry is named, in systemd-boot's
+/// order: the preferred entry that has tries left, the variable's before loader.conf's, then the default one.
 pub fn apply(o: &mut Opts) {
     with(o, asked(), CONF.get_or_init(Conf::default));
 }
 
 fn with(o: &mut Opts, a: &Asked, c: &Conf) {
+    o.once = a.entry.is_some();
     o.entry = a.entry.clone().or(o.entry.take());
-    o.default = a.default.clone().or(c.default.clone());
-    if o.default.as_deref() == Some(SAVED) {
-        o.default = a.last.clone();
-    }
+    let want = |name: &Option<String>, good| {
+        let name = if name.as_deref() == Some(SAVED) { a.last.clone() } else { name.clone() };
+        name.map(|name| Want { name, good, once: false })
+    };
+    let wants = [want(&a.preferred, true), want(&c.preferred, true), want(&a.default, false), want(&c.default, false)];
+    o.default = wants.into_iter().flatten().collect();
     o.menu = a.menu_once.or(o.menu).or(a.menu).or(c.menu);
+}
+
+/// LoaderEntrySysFail after a failure of the firmware: before anything else asked for.
+pub fn sysfail() -> Option<Want> {
+    asked().sysfail.clone().map(|name| Want { name, good: false, once: false })
 }
 
 /// Whether the default is the entry booted last, and LoaderEntryLastBooted is to be kept: systemd-boot writes
@@ -245,16 +332,24 @@ fn saving() -> bool {
     asked().default.as_deref().or(c.default.as_deref()) == Some(SAVED)
 }
 
-/// The entry booted: LoaderEntryLastBooted when the default is `@saved`; and, standing in for the firmware
-/// ([`crate::Plugin::uefi_stand_in`]), the entries of its root and that one.
-pub fn report(list: &[(PathBuf, Entry)], booted: &(PathBuf, Entry)) {
+/// Whether psboot is the boot loader the variables speak of: where it stands in for the firmware
+/// ([`crate::Plugin::uefi_stand_in`]), or its stub said so (LoaderInfo), no other loader having started it.
+fn the_loader() -> bool {
+    crate::uefi_stand_in() || (efivar::there() && efivar::text("LoaderInfo").is_some_and(|i| i.starts_with("psboot")))
+}
+
+/// The entry booted: LoaderEntryLastBooted when the default is `@saved`; and, as the boot loader, the entries
+/// of its root, the `items` with systemd-boot's ids after them, and that one. systemd-boot sets these two for
+/// one boot; from Linux only a variable that stays can be made, so they are written when they change.
+pub fn report(list: &[(PathBuf, Entry)], items: &[String], booted: &(PathBuf, Entry)) {
     let id = bls::loader_id(&booted.0, &booted.1);
     let mut vars = vec![];
     if saving() && efivar::there() {
         vars.push(("LoaderEntryLastBooted", efivar::utf16([id.as_str()])));
     }
-    if crate::uefi_stand_in() {
-        let names: Vec<String> = list.iter().map(|(p, e)| bls::loader_id(p, e)).collect();
+    if the_loader() {
+        let mut names: Vec<String> = list.iter().map(|(p, e)| bls::loader_id(p, e)).collect();
+        names.extend(items.iter().cloned());
         vars.push(("LoaderEntries", efivar::utf16(names.iter().map(String::as_str))));
         vars.push(("LoaderEntrySelected", efivar::utf16([id.as_str()])));
     }
@@ -383,6 +478,8 @@ fn count(dev: &Path, root: &Path, file: &Path, how: Tell) -> Option<Counted> {
         }
         return None;
     }
+    let left = bls::counter(&to.file_name().unwrap_or_default().to_string_lossy()).1.map_or(u32::MAX, |t| t.0);
+    TRIES_LEFT.store(left, Ordering::Relaxed);
     log!("counting this boot of {name}: {}", path.unwrap_or_else(|| to.display().to_string()));
     Some(Counted { file: to, arg })
 }
@@ -404,12 +501,14 @@ mod tests {
             default: default.map(String::from),
             menu,
             last: Some("last.conf".into()),
-            args: vec![],
+            ..Default::default()
         };
+        let names = |o: &Opts| o.default.iter().map(|w| (w.name.clone(), w.good)).collect::<Vec<_>>();
         let none = Conf::default();
         let mut x = o(Some("cmdline"), Some(3));
         with(&mut x, &asked(Some("once"), None, Some("def"), Some(9)), &none);
-        assert_eq!((x.entry.as_deref(), x.default.as_deref(), x.menu), (Some("once"), Some("def"), Some(3)));
+        assert_eq!((x.entry.as_deref(), x.once, x.menu), (Some("once"), true, Some(3)));
+        assert_eq!(names(&x), [("def".to_string(), false)]);
         let mut x = o(None, None);
         with(&mut x, &asked(None, None, None, Some(9)), &none);
         assert_eq!((x.entry, x.menu), (None, Some(9)));
@@ -421,10 +520,30 @@ mod tests {
         assert!(!c.editor && Conf::default().editor && conf("editor yes").editor);
         let mut x = o(None, None);
         with(&mut x, &asked(None, None, None, None), &c);
-        assert_eq!((x.default.as_deref(), x.menu), (Some("last.conf"), Some(4)));
-        let mut x = o(None, Some(2));
+        assert_eq!((names(&x), x.menu), (vec![("last.conf".to_string(), false)], Some(4)));
+        let mut x = o(Some("cmdline"), Some(2));
         with(&mut x, &asked(None, None, Some("def"), None), &c);
-        assert_eq!((x.default.as_deref(), x.menu), (Some("def"), Some(2)));
+        assert_eq!((x.entry.as_deref(), x.once, x.menu), (Some("cmdline"), false, Some(2)));
+        assert_eq!(names(&x), [("def".to_string(), false), ("last.conf".to_string(), false)]);
+        // The preferred entries first, which pass over one out of tries: the variable's, then loader.conf's.
+        let c = conf("preferred conf-*\ndefault @saved\nauto-reboot no\nauto-entries off\nreboot-on-error auto\n");
+        let a = Asked { preferred: Some("@saved".into()), ..asked(None, None, None, None) };
+        let mut x = o(None, None);
+        with(&mut x, &a, &c);
+        let want: Vec<_> =
+            [("last.conf", true), ("conf-*", true), ("last.conf", false)].map(|(n, g)| (n.into(), g)).into();
+        assert_eq!(names(&x), want);
+        assert_eq!((c.auto, c.on_error), ([Some(false), None, Some(false), None], OnError::Auto));
+        assert_eq!(conf("reboot-on-error yes").on_error, OnError::Yes);
+        assert_eq!((conf("reboot-on-error x").on_error, Conf::default().on_error), (OnError::No, OnError::No));
+        // What loader.conf does not say stays as psboot shows it.
+        let hidden = |id| hides(&c.auto, id) == Some(true);
+        assert!(hidden("auto-reboot") && hidden("auto-windows") && hidden("auto-windows-2"));
+        assert!(!hidden("auto-poweroff") && !hidden("auto-reboot-to-firmware-setup") && !hidden("a.conf"));
+        assert_eq!(hides(&conf("auto-firmware no").auto, "auto-reboot-to-firmware-setup"), Some(true));
+        // A restart after an entry that did not start: when asked for, or its boot was counted and tries are left.
+        assert!(restarts(OnError::Yes, None) && restarts(OnError::Auto, Some(2)));
+        assert!(!restarts(OnError::Auto, Some(0)) && !restarts(OnError::Auto, None) && !restarts(OnError::No, Some(2)));
         let c = conf(
             "secure-boot-enroll force\nsecure-boot-enroll-action shutdown\nsecure-boot-enroll-timeout-sec hidden\n",
         );

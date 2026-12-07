@@ -83,14 +83,27 @@ const STUB_ARGS: &[&str] = if cfg!(target_arch = "aarch64") { &["nr_cpus"] } els
 /// The boot menu's countdown when nothing says.
 const MENU_SECS: u64 = 8;
 
+/// An entry asked for: by the id systemd-boot gives it, which may be a glob, or by psboot's.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Want {
+    pub name: String,
+    /// Not one out of tries (LoaderEntryPreferred).
+    pub good: bool,
+    /// For this boot only: it may also be to restart or shut down.
+    pub once: bool,
+}
+
 /// What the command line asks of the boot loader ([`OWN`] names every option); a plugin reads its own with
 /// [`psboot_core::option`]. `pass` is for the entry's kernel.
 #[derive(Default)]
 pub struct Opts {
     pub root: Option<String>,
     pub(crate) entry: Option<String>,
-    /// The entry the menu starts on, as LoaderEntryDefault names it ([`bli`]).
-    pub(crate) default: Option<String>,
+    /// `entry` is for this boot only (LoaderEntryOneShot).
+    pub(crate) once: bool,
+    /// What the menu starts on, the first of them there is: LoaderEntryPreferred, LoaderEntryDefault and
+    /// loader.conf's ([`bli`]).
+    pub(crate) default: Vec<Want>,
     /// Seconds the boot menu waits; 0: no menu, [`bli::FOREVER`]: no countdown; none: [`MENU_SECS`].
     pub(crate) menu: Option<u64>,
     pub wait: Option<u64>,
@@ -439,12 +452,18 @@ impl Plugin for PowerMenu {
     }
 
     fn items(&self, place: Place) -> Vec<ui::Item> {
-        let item = |icon, title: &str| ui::Item {
+        let item = |icon, title: &str, id: &str| ui::Item {
             title: title.into(),
             look: ui::Look::system(icon, title, ui::accent::SYSTEM),
+            id: id.into(),
             ..Default::default()
         };
-        if place == Place::Power { vec![item("restart", "Restart"), item("power", "Shut down")] } else { vec![] }
+        match place {
+            Place::Power => {
+                vec![item("restart", "Restart", "auto-reboot"), item("power", "Shut down", "auto-poweroff")]
+            }
+            _ => vec![],
+        }
     }
 
     fn picked(&self, _place: Place, n: usize) -> Picked {
@@ -588,14 +607,27 @@ pub(crate) fn entry_on(dev: &Path, name: &str, id: &str) -> Result<(Vec<(PathBuf
     }
 }
 
-/// Root `dev` mounted on /mnt, its entries, and the one `want` names as psboot.entry= does ([`bls::pick`]).
-fn picked_on(dev: &Path, want: Option<&str>) -> (Vec<(PathBuf, bls::Entry)>, usize) {
+/// Root `dev` mounted on /mnt, its entries, and the first one that one of `wants` names as psboot.entry= does
+/// ([`bls::named`]), with tries left where it is to be good; else the first.
+fn picked_on(dev: &Path, wants: &[Want]) -> (Vec<(PathBuf, bls::Entry)>, usize) {
     mount(dev).unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
     let list = bls::mounted().entries();
-    let at = match bls::mounted().pick(&list, want) {
-        Ok(found) => list.iter().position(|x| std::ptr::eq(x, found)).unwrap_or_default(),
-        Err(e) => fail(format!("{e} on {}", dev.display())),
+    if list.is_empty() {
+        fail(format!("no BLS entries on {}", dev.display()));
+    }
+    let at = |w: &Want| {
+        let named = |(p, e): &(PathBuf, bls::Entry)| {
+            bls::named(&bls::mounted().entry_id(p, e), &bls::loader_id(p, e), &w.name)
+                && !(w.good && e.tries.is_some_and(|t| t.0 == 0))
+        };
+        list.iter().position(named)
     };
+    let at = wants.iter().find_map(at).unwrap_or_else(|| {
+        if let Some(w) = wants.first() {
+            log!("no BLS entry {}; booting the default one", w.name);
+        }
+        0
+    });
     (list, at)
 }
 
@@ -668,6 +700,9 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
         fail(format!("no entries from {}", o.root.as_deref().unwrap_or("the root")));
     }
     let args: Vec<String> = self::plugins().iter().flat_map(|p| p.arguments(&roots)).collect();
+    if let (None, Ok(dev)) = (&screen, &dev) {
+        menu::pick_item(&roots, dev, &menu::wanted(&o));
+    }
     let chosen = screen.and_then(|s| menu::choose(s, &mut o, &mut roots, dev.as_deref().ok(), &args));
     psboot_core::firmware::release();
     let chosen = match (chosen, dev) {
@@ -678,7 +713,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
                 mount(&dev).unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
                 fail("psboot.shell is set; root is mounted on /mnt".to_string());
             }
-            let (list, at) = picked_on(&dev, menu::wanted(&o).as_deref());
+            let (list, at) = picked_on(&dev, &menu::wanted(&o));
             menu::Chosen { dev, list, at, edited: None }
         }
     };
@@ -692,7 +727,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
 fn boot_entry(o: &Opts, roots: &[Root], args: &[String], c: menu::Chosen) -> ! {
     let (conf, e) = &c.list[c.at];
     let dev = c.dev;
-    bli::report(&c.list, &c.list[c.at]);
+    bli::report(&c.list, &menu::item_ids(), &c.list[c.at]);
     // Locked down, a UKI is verified whole below; a Type #1 entry's initrd and arguments are not.
     let from_disk = disk::Kind::of(&dev) == disk::Kind::Disk && e.uki_url.is_none();
     let trusted = c.edited.is_none() && from_disk && (!policy().locked || bls::mounted().uki_file(e).is_some());
@@ -804,13 +839,26 @@ pub(crate) fn exec_boot(b: &Boot, kernel: &Path, initrd: &Path, cmdline: &str) -
         Some(libc::EPERM | libc::EKEYREJECTED | libc::ENOKEY | libc::EBADMSG | libc::ENODATA)
     );
     if unsigned && policy().locked {
-        fail(format!(
+        failed_boot(format!(
             "kexec refused {} ({err}): the kernel is locked down (Secure Boot) and loads only kernels signed by \
              a key it trusts: built in, in the firmware's db, or in shim's MOK list",
             kernel.display()
         ));
     }
-    fail(format!("kexec failed for {}: {err}", b.file.display()))
+    failed_boot(format!("kexec failed for {}: {err}", b.file.display()))
+}
+
+/// The entry did not start, for `why`: back to the menu, or the restart loader.conf's reboot-on-error asks
+/// for, after 5 s as systemd-boot's.
+fn failed_boot(why: String) -> ! {
+    if !bli::restart_on_error() {
+        fail(why);
+    }
+    ui::quiet(false);
+    log!("{why}");
+    log!("restarting in 5s (loader.conf: reboot-on-error)");
+    sleep(Duration::from_secs(5));
+    fail(power(Power::Restart))
 }
 
 /// A read-only device (LVM, LUKS) cannot replay a journal.

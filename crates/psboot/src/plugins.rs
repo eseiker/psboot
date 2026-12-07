@@ -360,6 +360,8 @@ fn ui_item(i: &Item) -> ui::Item {
         root: i.sub.clone(),
         look: ui::Look::system(icon, &i.title, ui::accent::DEVICE),
         off: i.off,
+        // One that systemd-boot has too, by its name there.
+        id: Some(&i.id).filter(|id| id.starts_with("auto-")).cloned().unwrap_or_default(),
         ..Default::default()
     }
 }

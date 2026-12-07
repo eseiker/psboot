@@ -25,6 +25,11 @@ struct Found {
     usb: bool,
 }
 
+/// The `n`th Windows as the Boot Loader Interface names it: systemd-boot's `auto-windows`, then `auto-windows-2`.
+fn id(n: usize) -> String {
+    if n == 0 { "auto-windows".into() } else { format!("auto-windows-{}", n + 1) }
+}
+
 /// What it found, once asked.
 struct Windows(host::Lock<Option<Vec<Found>>>);
 
@@ -57,12 +62,12 @@ impl host::Plugin for Windows {
         if place != Place::Entries {
             return Vec::new();
         }
-        let item = |f: &Found| {
+        let item = |(n, f): (usize, &Found)| {
             let name = f.dev.trim_start_matches("/dev/");
             let sub = if f.usb { format!("USB drive, {name}") } else { name.to_string() };
-            Item { id: f.dev.clone(), title: "Windows".into(), sub, icon: "windows".into(), off: false }
+            Item { id: id(n), title: "Windows".into(), sub, icon: "windows".into(), off: false }
         };
-        self.found().iter().map(item).collect()
+        self.found().iter().enumerate().map(item).collect()
     }
 
     fn open(&self, file: &str) -> Option<Picked> {
@@ -76,7 +81,7 @@ impl host::Plugin for Windows {
 
     fn picked(&self, _place: Place, id: &str) -> Picked {
         let found = self.found();
-        let Some(f) = found.iter().find(|f| f.dev == id) else { return Picked::Nothing };
+        let Some(f) = (0..found.len()).find(|&n| self::id(n) == id).map(|n| &found[n]) else { return Picked::Nothing };
         let file = format!("\\{}", BOOTMGR.replace('/', "\\"));
         let vars = Vars(VARS);
         let next = vars.boot_for(&f.part, &file, MINE).and_then(|n| {

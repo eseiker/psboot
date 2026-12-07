@@ -445,6 +445,8 @@ pub struct Entry {
     pub look: icon::Look,
     /// Its `uki-url`: what it boots is fetched from there.
     pub uki_url: Option<String>,
+    /// Out of tries: LoaderEntryPreferred passes it over.
+    pub bad: bool,
 }
 
 /// How psboot.root= names a file system: PARTUUID=, else UUID=, else its node.
@@ -469,6 +471,7 @@ pub fn dir_root(dir: &Path, name: &str, look: &icon::Look) -> Option<Root> {
             title: bls::title(&file(c), e),
             look: look.clone(),
             uki_url: e.uki_url.clone(),
+            bad: e.tries.is_some_and(|t| t.0 == 0),
         })
         .collect();
     let spec = dir.display().to_string();
@@ -520,6 +523,7 @@ pub fn scan(each: &mut dyn FnMut(&Path, &Path)) -> Vec<Root> {
                     },
                     look: look(e, &dev, &mut looks),
                     uki_url: e.uki_url.clone(),
+                    bad: e.tries.is_some_and(|t| t.0 == 0),
                 })
                 .collect();
             roots.push(Root { dev: dev.clone(), spec, name, entries });

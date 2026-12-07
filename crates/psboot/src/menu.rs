@@ -1,8 +1,8 @@
 //! The boot menu: the roots' entries, the plugins' items, Advanced and the plugins' own menus, and an entry's
 //! editor.
 use crate::{
-    Files, Opts, Picked, Place, Plugin, Root, Submenu, bli, bls, disk, each, log, plugins, policy, scratch, title,
-    typed, ui,
+    Files, Opts, Picked, Place, Plugin, Root, Submenu, Want, bli, bls, disk, each, log, plugins, policy, scratch,
+    title, typed, ui,
 };
 use psboot_core::MNT;
 use std::cell::RefCell;
@@ -57,13 +57,54 @@ struct Found {
     item: ui::Item,
 }
 
-/// The plugins' items for `place`.
+/// The plugins' items for `place`, but those loader.conf takes away ([`bli::shown`]).
 fn items(place: Place) -> Vec<Found> {
     let of = |p: &&'static dyn Plugin| {
         let plugin = *p;
         p.items(place).into_iter().enumerate().map(move |(n, item)| Found { plugin, n, item })
     };
-    plugins().iter().flat_map(of).collect()
+    plugins().iter().flat_map(of).filter(|f| bli::shown(&f.item.id)).collect()
+}
+
+/// The places whose items systemd-boot has entries for; behind the power icon, those that restart or shut down.
+const NAMED: [Place; 2] = [Place::Entries, Place::Power];
+
+/// The ids of the items systemd-boot has too, for LoaderEntries.
+pub(crate) fn item_ids() -> Vec<String> {
+    let ids = NAMED.into_iter().flat_map(items).map(|f| f.item.id);
+    ids.filter(|id| !id.is_empty()).collect()
+}
+
+/// The item `w` names by its id: one to restart or shut down only when asked for once, which a setting that
+/// stays would do at every start.
+fn item_at(w: &Want) -> Option<(Place, usize)> {
+    let named = |f: &Found| !f.item.id.is_empty() && bls::named(&f.item.id, &f.item.id, &w.name);
+    let places = NAMED.into_iter().filter(|p| *p == Place::Entries || w.once);
+    places.into_iter().find_map(|p| Some((p, items(p).iter().position(named)?)))
+}
+
+/// What the first of `wants` that names something names: an entry of the root to boot, or a plugin's item.
+enum Spot {
+    Entry(usize),
+    Item(Place, usize),
+}
+
+fn spot(entries: &[disk::Entry], wants: &[Want]) -> Option<Spot> {
+    wants
+        .iter()
+        .find_map(|w| entry_at(entries, w).map(Spot::Entry).or_else(|| item_at(w).map(|(p, k)| Spot::Item(p, k))))
+}
+
+/// Without a menu: when what is asked for is a plugin's item (`auto-windows`, or once `auto-reboot`) and not
+/// an entry of root `dev`, it is picked as in the menu; back from it, it did not start.
+pub(crate) fn pick_item(roots: &[Root], dev: &Path, wants: &[Want]) {
+    let entries = roots.iter().find(|r| r.dev == dev).map_or(&[][..], |r| &r.entries);
+    if let Some(Spot::Item(place, k)) = spot(entries, wants) {
+        let f = items(place).swap_remove(k);
+        log!("{}, as asked for ({})", f.item.title, f.item.id);
+        f.plugin.picked(place, f.n);
+        crate::fail(format!("{} did not start", f.item.title));
+    }
 }
 
 /// A menu of the plugins' items for `place`.
@@ -135,9 +176,10 @@ fn listed<'a>(roots: impl Iterator<Item = &'a Root>) -> (Vec<ui::Item>, Vec<At>)
     (shown, at)
 }
 
-/// Where `want` (psboot.entry=, LoaderEntryDefault) is in a root's entries: the one [`bls::named`]; else the first.
-fn at_entry(entries: &[disk::Entry], want: Option<&str>) -> usize {
-    want.and_then(|w| entries.iter().position(|e| bls::named(&e.id, &e.name, w))).unwrap_or(0)
+/// Where `w` (psboot.entry=, LoaderEntryDefault) is in a root's entries: the first [`bls::named`], with tries
+/// left when it is to be good.
+fn entry_at(entries: &[disk::Entry], w: &Want) -> Option<usize> {
+    entries.iter().position(|e| bls::named(&e.id, &e.name, &w.name) && !(w.good && e.bad))
 }
 
 /// The seconds went by: the configuration's choice, not asked about.
@@ -206,8 +248,9 @@ fn opened(p: &dyn Plugin, m: &Submenu, roots: &[Root], secs: Option<u64>) -> Pic
     }
 }
 
-/// The boot menu, starting on entry `want` of root `dev`, else on the first.
-fn menu(roots: &[Root], dev: Option<&Path>, want: Option<&str>, r: Resume) -> Pick {
+/// The boot menu, starting on the first of `wants` there is, an entry of root `dev` or an item after the
+/// entries, else on that root's first.
+fn menu(roots: &[Root], dev: Option<&Path>, wants: &[Want], r: Resume) -> Pick {
     let menus = submenus();
     let behind = |x: &Root| menus.iter().find(|(p, _)| p.behind(x));
     let own = || roots.iter().filter(|x| behind(x).is_none());
@@ -227,8 +270,11 @@ fn menu(roots: &[Root], dev: Option<&Path>, want: Option<&str>, r: Resume) -> Pi
         (false, None) => 0,
         (false, Some(dev)) => {
             let before: usize = own().take_while(|x| x.dev != dev).map(|x| x.entries.len()).sum();
-            let n = roots.iter().find(|x| x.dev == dev).map_or(0, |x| at_entry(&x.entries, want));
-            (before + n).min(entries.saturating_sub(1))
+            match roots.iter().find(|x| x.dev == dev).and_then(|x| spot(&x.entries, wants)) {
+                Some(Spot::Item(Place::Entries, k)) => entries + k,
+                Some(Spot::Entry(n)) => (before + n).min(entries.saturating_sub(1)),
+                _ => before.min(entries.saturating_sub(1)),
+            }
         }
     };
     if advanced {
@@ -282,9 +328,11 @@ fn menu(roots: &[Root], dev: Option<&Path>, want: Option<&str>, r: Resume) -> Pi
     }
 }
 
-/// psboot.entry=, else LoaderEntryDefault or loader.conf's `default`; none: the first.
-pub(crate) fn wanted(o: &Opts) -> Option<String> {
-    o.entry.clone().or(o.default.clone())
+/// What to boot or start on, the first of them there is: LoaderEntrySysFail after a failure of the firmware,
+/// psboot.entry= or LoaderEntryOneShot, then the preferred and default entries ([`bli::apply`]).
+pub(crate) fn wanted(o: &Opts) -> Vec<Want> {
+    let entry = o.entry.clone().map(|name| Want { name, good: false, once: o.once });
+    bli::sysfail().into_iter().chain(entry).chain(o.default.iter().cloned()).collect()
 }
 
 /// The menu on `screen` until an entry is picked and found again; None when the screen goes. `o` is read
@@ -308,7 +356,7 @@ pub(crate) fn choose(
     let mut want = wanted(o);
     while screen.up() {
         roots.extend(plugins().iter().flat_map(|p| p.late()));
-        match menu(roots, dev, want.as_deref(), std::mem::take(&mut resume)) {
+        match menu(roots, dev, &want, std::mem::take(&mut resume)) {
             Pick::More(more, r) => {
                 roots.extend(more);
                 resume = r;
@@ -436,4 +484,35 @@ fn edit(o: &Opts, args: &[String], a: &At) -> Option<Files> {
         log!("{title} as edited: {}", lines.join("; "));
     }
     files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_entry_wanted_and_the_preferred_one_with_tries_left() {
+        let e = |name: &str, bad| disk::Entry {
+            id: format!("id-{name}"),
+            name: name.into(),
+            title: name.into(),
+            look: Default::default(),
+            bad,
+        };
+        let entries = [e("a.conf", false), e("b-2.conf", true), e("b-1.conf", false)];
+        let w = |name: &str, good| Want { name: name.into(), good, once: false };
+        assert_eq!(entry_at(&entries, &w("B-*", false)), Some(1), "LoaderEntryDefault takes one out of tries");
+        assert_eq!(entry_at(&entries, &w("b-*", true)), Some(2), "LoaderEntryPreferred passes it over");
+        assert_eq!(
+            (entry_at(&entries, &w("id-a.conf", true)), entry_at(&entries, &w("b-2.conf", true))),
+            (Some(0), None)
+        );
+        // The first that names something: the preferred one is out of tries, so the default.
+        let at = |wants: &[Want]| match spot(&entries, wants) {
+            Some(Spot::Entry(n)) => Some(n),
+            _ => None,
+        };
+        assert_eq!(at(&[w("b-2.conf", true), w("gone.conf", false), w("a*", false)]), Some(0));
+        assert_eq!(at(&[w("auto-windows", false)]), None);
+    }
 }

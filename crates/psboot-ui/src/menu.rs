@@ -19,6 +19,8 @@ pub struct Item {
     pub edit: bool,
     /// A warning in the corner of its icon: not to be trusted.
     pub warn: bool,
+    /// The id systemd-boot gives such an entry (auto-reboot), where it has one: bootctl and systemctl ask for it by this.
+    pub id: String,
 }
 
 pub enum Choice {

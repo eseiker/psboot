@@ -114,7 +114,12 @@ impl Plugin for Firmware {
             ..Default::default()
         };
         match place {
-            Place::Power if setup_ui() => vec![item("advanced", "Firmware setup".into())],
+            Place::Power if setup_ui() => {
+                vec![ui::Item {
+                    id: "auto-reboot-to-firmware-setup".into(),
+                    ..item("advanced", "Firmware setup".into())
+                }]
+            }
             Place::Entries => {
                 offered().iter().map(|k| item("locked", format!("Enroll Secure Boot keys: {}", k.name))).collect()
             }
