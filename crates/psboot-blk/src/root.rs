@@ -6,6 +6,7 @@ use crate::probe::{Fs, probe};
 use std::fs;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Where BLS entries may be: /boot on its own first, then a root.
 pub const TYPES: [&str; 4] = [XBOOTLDR, ESP, ROOT, LINUX_DATA];
@@ -109,7 +110,7 @@ pub fn is_block(p: &Path) -> bool {
     fs::metadata(p).is_ok_and(|m| m.file_type().is_block_device())
 }
 
-/// Linux: /sys/class/block and /dev. NVMe last.
+/// Linux: /sys/class/block and /dev, in the order of [`rank`].
 pub struct Sysfs;
 
 /// /sys/class/block, or PSBOOT_SYS for tests: never when the kernel is locked down, or does not say it is not.
@@ -121,8 +122,54 @@ fn sys() -> PathBuf {
     }
 }
 
-fn ordered(mut v: Vec<String>) -> Vec<String> {
-    v.sort_by(|a, b| (a.starts_with("nvme"), a).cmp(&(b.starts_with("nvme"), b)));
+/// A disk that comes and goes is looked at before one built in: what was plugged in to boot from.
+pub const REMOVABLE: u8 = 1;
+pub const FIXED: u8 = 2;
+
+static RANK: OnceLock<fn(&str) -> Option<u8>> = OnceLock::new();
+
+/// Has [`Sysfs`] ask `f` where a block device (`sda`, `nvme0n1p2`) comes in its order, lower first; None, and
+/// without `f`: [`REMOVABLE`], then [`FIXED`]. Below 1 is for a disk to prefer. The first `f` given stays.
+pub fn rank(f: fn(&str) -> Option<u8>) {
+    let _ = RANK.set(f);
+}
+
+/// The whole disk the block device `name` is, or is a partition of.
+pub fn disk_of(name: &str) -> String {
+    disk_in(&sys(), name)
+}
+
+fn disk_in(sys: &Path, name: &str) -> String {
+    let dir = sys.join(name);
+    let disk = dir
+        .join("partition")
+        .exists()
+        .then(|| fs::canonicalize(&dir).ok()?.parent()?.file_name()?.to_str().map(String::from));
+    disk.flatten().unwrap_or_else(|| name.into())
+}
+
+/// Whether the disk of `name` comes and goes: sysfs says removable, or it is on a USB bus (a drive in a USB
+/// enclosure says it is not removable).
+fn removable(sys: &Path, name: &str) -> bool {
+    let disk = sys.join(disk_in(sys, name));
+    let usb = |c: std::path::Component| {
+        c.as_os_str().to_str().and_then(|c| c.strip_prefix("usb")).is_some_and(|n| n.parse::<u32>().is_ok())
+    };
+    fs::read_to_string(disk.join("removable")).is_ok_and(|r| r.trim() == "1")
+        || fs::canonicalize(&disk).is_ok_and(|d| d.components().any(usb))
+}
+
+fn ordered(v: Vec<String>) -> Vec<String> {
+    let sys = sys();
+    ordered_by(v, &|n| {
+        let asked = RANK.get().and_then(|f| f(n));
+        asked.unwrap_or_else(|| if removable(&sys, n) { REMOVABLE } else { FIXED })
+    })
+}
+
+/// By rank, then by name.
+fn ordered_by(mut v: Vec<String>, rank: &dyn Fn(&str) -> u8) -> Vec<String> {
+    v.sort_by_cached_key(|n| (rank(n), n.clone()));
     v
 }
 
@@ -178,10 +225,40 @@ mod tests {
         }
     }
 
+    /// sysfs as Linux has it: a USB drive that says it is not removable, a card that says it is, an NVMe disk.
     #[test]
-    fn nvme_last() {
-        let v = ordered(["nvme0n1", "sda", "loop1", "nvme0n1p1", "mmcblk0"].map(String::from).to_vec());
-        assert_eq!(v, ["loop1", "mmcblk0", "sda", "nvme0n1", "nvme0n1p1"]);
+    fn removable_and_usb_disks_first() {
+        let t = std::env::temp_dir().join(format!("psboot-rank-{}", std::process::id()));
+        let (sys, dev) = (t.join("class/block"), t.join("devices/pci0000:00"));
+        fs::create_dir_all(&sys).unwrap();
+        let block = |at: &str, name: &str, removable: &str, parts: &[&str]| {
+            let d = dev.join(at).join("block").join(name);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("removable"), removable).unwrap();
+            std::os::unix::fs::symlink(&d, sys.join(name)).unwrap();
+            for p in parts {
+                fs::create_dir_all(d.join(p)).unwrap();
+                fs::write(d.join(p).join("partition"), "1\n").unwrap();
+                std::os::unix::fs::symlink(d.join(p), sys.join(p)).unwrap();
+            }
+        };
+        block("0000:00:14.0/usb2/2-1/2-1:1.0/host6/target6:0:0/6:0:0:0", "sdb", "0\n", &["sdb1"]);
+        block("0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0", "sda", "0\n", &["sda1"]);
+        block("0000:00:1c.0/0000:01:00.0/nvme/nvme0", "nvme0n1", "0\n", &["nvme0n1p1"]);
+        block("0000:00:1d.0/mmc_host/mmc0/mmc0:aaaa", "mmcblk0", "1\n", &[]);
+        assert_eq!(
+            (disk_in(&sys, "sdb1"), disk_in(&sys, "nvme0n1p1"), disk_in(&sys, "sda")),
+            ("sdb".into(), "nvme0n1".into(), "sda".into())
+        );
+        let names = || ["nvme0n1", "sda", "sda1", "sdb", "sdb1", "nvme0n1p1", "mmcblk0"].map(String::from).to_vec();
+        let own = |n: &str| if removable(&sys, n) { REMOVABLE } else { FIXED };
+        assert_eq!(ordered_by(names(), &own), ["mmcblk0", "sdb", "sdb1", "nvme0n1", "nvme0n1p1", "sda", "sda1"]);
+        // What is asked wins: a disk to prefer, and a platform's own order.
+        let prefer = |n: &str| if disk_in(&sys, n) == "sda" { 0 } else { own(n) };
+        assert_eq!(ordered_by(names(), &prefer)[..3], ["sda", "sda1", "mmcblk0"]);
+        let nvme_last = |n: &str| n.starts_with("nvme") as u8;
+        assert_eq!(ordered_by(names(), &nvme_last), ["mmcblk0", "sda", "sda1", "sdb", "sdb1", "nvme0n1", "nvme0n1p1"]);
+        fs::remove_dir_all(t).unwrap();
     }
 
     #[test]

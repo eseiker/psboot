@@ -3,6 +3,7 @@
 use crate::{disk, efivar, log};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 struct Home {
@@ -18,9 +19,18 @@ pub fn set(dev: PathBuf, dir: PathBuf) {
     *HOME.lock().unwrap() = Home { given: true, at: Some((dev, clean(&dir))) };
 }
 
+/// Whether the block device `name` (`sda`, `sda2`) is on the disk psboot's image was started from, as far as that
+/// is known; not while it is being looked for.
+pub fn started_from(name: &str) -> bool {
+    let Ok(h) = HOME.try_lock() else { return false };
+    let disk = |n: &str| psboot_blk::root::disk_of(n);
+    h.at.as_ref().and_then(|(dev, _)| dev.file_name()?.to_str()).is_some_and(|dev| disk(dev) == disk(name))
+}
+
 /// Looks for its device, before the disks are scanned, unless it was [`set`].
 pub fn find() {
     static PLACE: OnceLock<Option<(String, PathBuf)>> = OnceLock::new();
+    static MISSED: AtomicBool = AtomicBool::new(false);
     let mut h = HOME.lock().unwrap();
     if h.given {
         return;
@@ -30,7 +40,10 @@ pub fn find() {
     match &at {
         Some((dev, dir)) if at != h.at => log!("its directory: /{} on {}", dir.display(), dev.display()),
         Some(_) => {}
-        None => log!("no {spec}, which its directory is on"),
+        None if h.at.is_some() || !MISSED.swap(true, Ordering::Relaxed) => {
+            log!("no {spec}, which its directory is on")
+        }
+        None => {}
     }
     h.at = at;
 }

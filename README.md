@@ -54,7 +54,7 @@ The menu waits 8 s (systemd-boot: 0) unless `psboot.menu=`, then `bootctl set-ti
 
 | Option | |
 |---|---|
-| `psboot.root=` | the root to boot: `LABEL=`, `UUID=`, `PARTUUID=`, a node, or `net`; not found, nothing boots by itself |
+| `psboot.root=` | the root to boot: `LABEL=`, `UUID=`, `PARTUUID=`, a node, or `net`; not found, nothing boots by itself. Without it: the first root by its partition type, on the disk psboot was started from, then removable and USB disks, then the rest |
 | `psboot.dir=` | its directory, `<file system>[:<directory>]`, else the EFI variables name it; kernel command line only |
 | `psboot.entry=` | the entry to boot, by its file name, not its place in the menu |
 | `psboot.menu=` | seconds the menu waits (8); 0 for no menu |
