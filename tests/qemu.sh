@@ -169,6 +169,7 @@ done
     echo "PSBOOT-QEMU-EFIVARS $(/bin/busybox grep ExecStart= /etc/systemd/system/psboot-efivars-setup.service)"
 [ -e /psboot-test-extra ] && echo PSBOOT-QEMU-EXTRA
 [ -e /.extra/credentials/psboot.cred ] && echo "PSBOOT-QEMU-CRED $(/bin/busybox cat /.extra/credentials/psboot.cred)"
+for f in os-release tpm2-pcr-signature.json; do [ -e "/.extra/$f" ] && echo "PSBOOT-QEMU-STUB $f"; done
 # What the stub and its drivers said, in the Boot Loader Interface's variables.
 if [ -d /sys/firmware/efi ] || /bin/busybox mount -t sysfs sys /sys && [ -d /sys/firmware/efi ]; then
     /bin/busybox mount -t efivarfs efivarfs /sys/firmware/efi/efivars
@@ -281,12 +282,17 @@ fat_disk() { # <image> <MiB> <label> [<type>]: one FAT partition at 1 MiB (TABLE
 }
 
 # The ESP as bootc's composefs backend fills it for systemd-boot: a type 1 entry naming a UKI, and a type 2 UKI.
-uki() { # <out> <name> <version> <psboot-test value>
+uki() { # <out> <name> <version> <psboot-test value> [<ukify's arguments>]
     printf '%s\n' ID=psboottest "PRETTY_NAME=\"$2\"" "VERSION_ID=$3" > "$W/osrel"
-    test_uki "$1" "$4" --os-release "@$W/osrel"
+    test_uki "$1" "$4" --os-release "@$W/osrel" "${@:5}"
+}
+addon() { # <out> <psboot-test.addon value> [<ukify's arguments>]: a systemd-stub addon with that kernel argument
+    ukify build --stub "/usr/lib/systemd/boot/efi/addon$EFI.efi.stub" --cmdline "psboot-test.addon=$2" "${@:3}" --output "$1" > /dev/null
 }
 uki "$W/entry.efi" "psboot UKI entry" 1 uki-entry
-uki "$W/type2.efi" "psboot UKI type 2" 2 uki-type2
+# With a signature of its PCRs, which systemd-stub hands the system in /.extra (no key made this one).
+echo '{}' > "$W/pcrsig"
+uki "$W/type2.efi" "psboot UKI type 2" 2 uki-type2 --section ".pcrsig:@$W/pcrsig"
 cat > "$W/bootc.conf" <<CONF
 uki /EFI/bootc/entry.efi
 sort-key bootc-psboottest-0
@@ -297,10 +303,11 @@ mkfs.vfat -n KESP "$W/esp.img" > /dev/null
 mmd -i "$W/esp.img" ::/EFI ::/EFI/Linux ::/EFI/bootc ::/loader ::/loader/entries
 mcopy -i "$W/esp.img" "$W/entry.efi" ::/EFI/bootc/entry.efi
 mcopy -i "$W/esp.img" "$W/type2.efi" ::/EFI/Linux/test.efi
-# A credential beside it, which psboot hands over in /.extra as systemd-stub does.
+# A credential beside it, which psboot hands over in /.extra as systemd-stub does, and an addon.
 echo beside > "$W/psboot.cred"
+addon "$W/beside.addon.efi" beside
 mmd -i "$W/esp.img" ::/EFI/Linux/test.efi.extra.d
-mcopy -i "$W/esp.img" "$W/psboot.cred" ::/EFI/Linux/test.efi.extra.d/
+mcopy -i "$W/esp.img" "$W/psboot.cred" "$W/beside.addon.efi" ::/EFI/Linux/test.efi.extra.d/
 mcopy -i "$W/esp.img" "$W/bootc.conf" ::/loader/entries/bootc_psboottest-1-0.conf
 # Plugins: one to unpack, one for another kernel to leave out (the runs name the ESP psboot's own with psboot.dir=).
 printf '%s\n' "dir etc 755" "dir etc/psboot 755" "dir etc/psboot/features 755" \
@@ -322,6 +329,11 @@ if [ -n "${OVMF_SB:-}" ]; then
         echo "uki /EFI/bootc/$k.efi" > "$W/uki-$k.conf"
         mcopy -i "$W/esp.img" "$W/$k.efi" ::/EFI/bootc/
     done
+    # Of the addons beside the signed one, only the one signed with such a key adds to its command line.
+    addon "$W/signed.addon.efi" signed --secureboot-private-key "$W/db.key" --secureboot-certificate "$W/db.crt"
+    addon "$W/unsigned.addon.efi" unsigned
+    mmd -i "$W/esp.img" ::/EFI/bootc/own.efi.extra.d
+    mcopy -i "$W/esp.img" "$W/signed.addon.efi" "$W/unsigned.addon.efi" ::/EFI/bootc/own.efi.extra.d/
     # The signed one's entry counts its boots.
     mcopy -i "$W/esp.img" "$W/uki-own.conf" "::/loader/entries/uki-own+3.conf"
     mcopy -i "$W/esp.img" "$W/uki-bad.conf" ::/loader/entries/
@@ -369,9 +381,8 @@ uefi_disk() { # <kernel arguments>
     mcopy -i "$esp" "$W/test.psb" ::/EFI/BOOT/boot.psb
     [ -z "${SB:-}" ] || mcopy -i "$esp" "$W/signed.psb" "$W/unsigned.psb" ::/psboot/plugins/
     if [ -n "${STUB:-}" ]; then
-        local a=/usr/lib/systemd/boot/efi/addon$EFI.efi.stub
-        ukify build --stub $a --cmdline psboot-test.addon=signed "${sign[@]}" --output "$W/a.addon.efi" > /dev/null
-        ukify build --stub $a --cmdline psboot-test.addon=unsigned --output "$W/b.addon.efi" > /dev/null
+        addon "$W/a.addon.efi" signed "${sign[@]}"
+        addon "$W/b.addon.efi" unsigned
         mmd -i "$esp" ::/loader ::/loader/addons
         mcopy -i "$esp" "$W/a.addon.efi" "$W/b.addon.efi" ::/loader/addons/
     fi
@@ -728,9 +739,11 @@ if [ "$ARCH" != aarch64 ] && group menu; then
     told pointer "psboot: themes: classic" || { echo "pointer: no theme from the ESP"; exit 1; }
     # As systemd-stub: the credential beside the UKI, the SMBIOS command line, the ESP's random seed.
     SMBIOS="type=11,value=io.systemd.stub.kernel-cmdline-extra=psboot-test.smbios=1" \
-        run uki-type2 "PSBOOT-QEMU-FINAL.*psboot-test=uki-type2.* psboot-test.smbios=1" "psboot.root=LABEL=KESP psboot.entry=test.efi"
+        run uki-type2 "PSBOOT-QEMU-FINAL.*psboot-test=uki-type2 psboot-test.addon=beside psboot-test.smbios=1" "psboot.root=LABEL=KESP psboot.entry=test.efi"
     told uki-type2 "PSBOOT-QEMU-CRED beside" && told uki-type2 -E "psboot: random seed (made|used and replaced)" ||
         { echo "uki-type2: no credential or random seed"; grep -a "CRED\|seed" "$OUT/uki-type2.log"; exit 1; }
+    told uki-type2 "PSBOOT-QEMU-STUB os-release" && told uki-type2 "PSBOOT-QEMU-STUB tpm2-pcr-signature.json" ||
+        { echo "uki-type2: not its os-release and PCR signature in /.extra"; grep -a "PSBOOT-QEMU-STUB\|passed on" "$OUT/uki-type2.log"; exit 1; }
     # Advanced, File systems, the root, /boot, its kernel, its initrd, more kernel arguments.
     if have "files, iso, written" PSBOOT_FILES; then
         KEYS=end,left,ret STEPS="psboot: Advanced:ret;psboot: File systems:ret;psboot: kroot: /:ret;psboot: kroot: /boot:right,right,ret;psboot: Initrd for vmlinuz:ret;psboot: Kernel arguments for vmlinuz?:= psboot-test=files,ret" \
@@ -947,9 +960,11 @@ if [ "$ARCH" != aarch64 ] && group uefi && have "sb-own, sb-unsigned, sb-uki, sb
     SB=1 FW=uefi run sb-unsigned "kexec refused [^ ]*vmlinuz-unsigned" \
         "psboot.root=LABEL=kroot psboot.entry=old-unsigned loglevel=1"
     # A UKI is checked as the firmware checks one: all of it, by its own signature.
-    SB=1 FW=uefi run sb-uki "PSBOOT-QEMU-FINAL.*psboot-test=uki-own" "psboot.root=LABEL=KESP psboot.entry=uki-own"
+    SB=1 FW=uefi run sb-uki "PSBOOT-QEMU-FINAL.*psboot-test=uki-own psboot-test.addon=signed" "psboot.root=LABEL=KESP psboot.entry=uki-own"
     told sb-uki -F 'counting this boot of uki-own+3.conf: \loader\entries\uki-own+2-1.conf' ||
         { echo "sb-uki: boot not counted"; grep -a "count" "$OUT/sb-uki.log"; exit 1; }
+    told sb-uki -E "psboot: Secure Boot refused [^ ]*unsigned.addon.efi" && ! told sb-uki "PSBOOT-QEMU-FINAL.*psboot-test.addon=unsigned" ||
+        { echo "sb-uki: the unsigned addon was not refused"; grep -a "addon" "$OUT/sb-uki.log"; exit 1; }
     SB=1 FW=uefi run sb-uki-changed "Secure Boot refused [^ ]*bad.efi: it is not what was signed" \
         "psboot.root=LABEL=KESP psboot.entry=uki-bad loglevel=1"
     # Through shim, psboot boots the distribution's kernel, whose CA shim hands on.
