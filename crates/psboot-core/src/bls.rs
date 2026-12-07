@@ -501,15 +501,20 @@ impl Root<'_> {
         self.0.join(tree_of(args).unwrap_or_default().trim_start_matches('/'))
     }
 
-    /// A file an entry names, relative to /boot, which may be a directory of the root, as it is or as a
-    /// [`crate::fslayout`] moves it; found as the root sees it ([`rooted::real`]), never out of it.
+    /// A file an entry names, relative to /boot, which may be a directory of the root, as it is or as the
+    /// root's btrfs subvolume moves it ([`crate::fslayout`]); found as the root sees it ([`rooted::real`]), never
+    /// out of it.
     pub fn resolve(self, p: &str) -> Option<PathBuf> {
+        self.resolve_in(p, crate::disk::subvolume(self.0).as_deref())
+    }
+
+    fn resolve_in(self, p: &str, subvolume: Option<&str>) -> Option<PathBuf> {
         let p = p.trim_start_matches('/');
         if Path::new(p).components().any(|c| c == std::path::Component::ParentDir) {
             return None;
         }
         let at = |p: &str| [Path::new("boot").join(p), p.into()];
-        crate::fslayout::paths(p).flat_map(at).filter_map(|p| self.real(p)).find(|f| f.is_file())
+        crate::fslayout::paths(p, subvolume).flat_map(at).filter_map(|p| self.real(p)).find(|f| f.is_file())
     }
 }
 
@@ -815,7 +820,8 @@ mod tests {
         assert_eq!(files(&d, a, ea), Ok((d.join("boot/vmlinuz-6.2"), d.join("boot/initrd-6.2"))));
         assert_eq!(Root(&d).resolve("/vmlinuz-6.10"), Some(d.join("vmlinuz-6.10")));
         // From a btrfs top level, the root mounted as its subvolume.
-        assert_eq!(Root(&d).resolve("/root/boot/vmlinuz-6.2"), Some(d.join("boot/vmlinuz-6.2")));
+        assert_eq!(Root(&d).resolve_in("/root/boot/vmlinuz-6.2", Some("/root")), Some(d.join("boot/vmlinuz-6.2")));
+        assert_eq!(Root(&d).resolve("/root/boot/vmlinuz-6.2"), None, "no subvolume: the path is as it says");
         let above = format!("/../../{}/vmlinuz-6.10", d.file_name().unwrap().display());
         assert_eq!(Root(&d).resolve(&above), None, "a path that climbs out, even back in");
         // Every initrd, in order, each padded to 4 bytes; none is an empty one.

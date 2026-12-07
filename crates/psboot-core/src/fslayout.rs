@@ -1,27 +1,11 @@
-//! How a root's file system may be laid out, where that moves the files its entries name.
+//! Where a root's file system moves the files its entries name.
 
-/// A layout of a root's file system: the path an entry's file has on a root laid out so.
-pub trait FsLayout: Sync {
-    /// `p` (relative to /boot or the root) on a root laid out so; None when this layout does not move it.
-    fn path<'a>(&self, p: &'a str) -> Option<&'a str>;
-}
-
-/// btrfs mounted as the subvolume with the entries ([`crate::disk`] finds it), whose entries name their files
-/// from the top level: /root/boot/vmlinuz on Fedora, whose root subvolume is `root`.
-pub struct BtrfsSubvolume;
-
-impl FsLayout for BtrfsSubvolume {
-    fn path<'a>(&self, p: &'a str) -> Option<&'a str> {
-        p.split_once('/').map(|(_, rest)| rest)
-    }
-}
-
-/// The layouts tried, in order, after the path as it is.
-const LAYOUTS: [&dyn FsLayout; 1] = [&BtrfsSubvolume];
-
-/// The paths `p` may have on a root: as it is, then as each layout has it.
-pub fn paths(p: &str) -> impl Iterator<Item = &str> {
-    std::iter::once(p).chain(LAYOUTS.iter().filter_map(move |l| l.path(p)))
+/// The paths `p` (relative to /boot or the root) may have on a root mounted as the btrfs subvolume `subvolume`
+/// (its path from the top level): as it is, then without the subvolume in front, for entries that name their
+/// files from the top level (/root/boot/vmlinuz on a root in the subvolume `root`).
+pub fn paths<'a>(p: &'a str, subvolume: Option<&str>) -> impl Iterator<Item = &'a str> {
+    let inside = subvolume.and_then(|s| p.strip_prefix(s.trim_matches('/'))?.strip_prefix('/'));
+    std::iter::once(p).chain(inside)
 }
 
 #[cfg(test)]
@@ -29,8 +13,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn btrfs_subvolume() {
-        assert_eq!(paths("root/boot/vmlinuz").collect::<Vec<_>>(), ["root/boot/vmlinuz", "boot/vmlinuz"]);
-        assert_eq!(paths("vmlinuz").collect::<Vec<_>>(), ["vmlinuz"]);
+    fn from_the_top_level_only_in_a_subvolume() {
+        let all = |p, s| paths(p, s).collect::<Vec<_>>();
+        assert_eq!(all("root/boot/vmlinuz", Some("/root")), ["root/boot/vmlinuz", "boot/vmlinuz"]);
+        assert_eq!(all("a/b/vmlinuz", Some("/a/b")), ["a/b/vmlinuz", "vmlinuz"]);
+        assert_eq!(all("rootfs/vmlinuz", Some("/root")), ["rootfs/vmlinuz"]);
+        assert_eq!(all("root/boot/vmlinuz", None), ["root/boot/vmlinuz"]);
+        assert_eq!(all("EFI/Linux/a.efi", Some("/@")), ["EFI/Linux/a.efi"]);
     }
 }
