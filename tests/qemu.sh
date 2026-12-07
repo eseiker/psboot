@@ -1033,8 +1033,8 @@ if [ "$ARCH" = aarch64 ] && group misc && have uboot-board UBOOT_SHIM; then
     [ -z "${STUB:-}" ] || loader_times uboot-board
 fi
 if [ "$ARCH" != aarch64 ] && group uefi && have logo OVMF; then
-    # psboot.logo_log=1: the firmware's logo stays as OVMF drew it, the log under it, for the entry's kernel.
-    LOGO=1 FW=uefi run logo "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.entry=test psboot.logo_log=1"
+    # By default the firmware's logo stays as OVMF drew it, the log under it, for the entry's kernel.
+    LOGO=1 FW=uefi run logo "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.entry=test"
 fi
 if [ "$ARCH" != aarch64 ] && group misc && have luks CRYPT; then
     # The root in LUKS: the passphrase typed in the menu goes on to the entry's initrd.

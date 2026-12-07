@@ -96,7 +96,7 @@ pub fn run(qmp: &str, serial: &str, out: &str, keys: Option<&str>) -> Result {
     Ok(())
 }
 
-/// psboot.logo_log=1 without a menu: once psboot boots the entry, a screen has the firmware's logo, as the first
+/// No menu, and psboot.logo_log not 0: once psboot boots the entry, a screen has the firmware's logo, as the first
 /// picture had it, and lines of the log under it. `<out>.png` is the last screen looked at.
 pub fn logo(qmp: &str, serial: &str, out: &str) -> Result {
     for _ in 0..100 {
