@@ -19,11 +19,12 @@ const TYPED: &str = scratch::NET_TYPED;
 /// What psboot fetches itself; a plugin takes other URLs (https://).
 const HTTP: &str = "http://";
 const TFTP: &str = "tftp://";
+const HTTPS: &str = "https://";
 /// The Network menu, for its Other; the plugin files' items for their place `network` are in it too.
 const MENU_ID: &str = "network";
 const MENU: Place = Place::Menu(MENU_ID);
 /// The URLs the Network menu takes.
-const SCHEMES: [&str; 3] = ["https://", HTTP, TFTP];
+const SCHEMES: [&str; 3] = [HTTPS, HTTP, TFTP];
 /// How long a link and an address, then the roots, are waited for when the network is asked for; and the roots
 /// when it is not but a cable is in.
 const ASKED: Duration = Duration::from_secs(30);
@@ -187,12 +188,22 @@ fn local<'a>(dir: &Path, f: &'a str) -> Result<(&'a str, PathBuf), String> {
     Ok((f, to))
 }
 
+/// Where the list at `base` has its file `f`. https vouches for a list and for what it names on https: a file
+/// it names elsewhere it must pin.
+fn file_url(base: &str, f: &str, pinned: bool) -> Result<String, String> {
+    let url = http::join(base, f);
+    if base.starts_with(HTTPS) && !url.starts_with(HTTPS) && !pinned {
+        return Err(format!("{url}: not https:// as its list is, and the list does not pin it"));
+    }
+    Ok(url)
+}
+
 /// The entry files a list names, into `dir`; the files it pins.
 fn listed(url: &str, list: &str, dir: &Path) -> Result<Pins, String> {
     let (files, pins) = parse(list, dir)?;
     for f in files {
         let (f, to) = local(dir, f)?;
-        file(&http::join(url, f), &to)?;
+        file(&file_url(url, f, pins.contains_key(&below(dir, &to)))?, &to)?;
         pinned(&pins, dir, f, &to)?;
     }
     Ok(pins)
@@ -413,7 +424,7 @@ fn origin(url: &str) -> &str {
 /// (`named`: psboot.url=) and https vouches for that server, or when Secure Boot checks all of it: a unified
 /// kernel image (`uki`), locked down (`locked`).
 fn doubt(base: &str, named: bool, uki: bool, locked: bool) -> Option<String> {
-    let https = base.starts_with("https://");
+    let https = base.starts_with(HTTPS);
     if (uki && locked) || (named && https) {
         return None;
     }
@@ -518,7 +529,7 @@ impl Plugin for Network {
         for f in files {
             let (f, to) = local(root, f)?;
             log!("network: {f}");
-            file(&http::join(&from.base, f), &to)?;
+            file(&file_url(&from.base, f, from.pins.contains_key(&below(root, &to)))?, &to)?;
             pinned(&from.pins, root, f, &to)?;
         }
         Ok(())
@@ -599,6 +610,14 @@ mod tests {
         assert!(doubt("http://10.0.2.2:8088/list", true, false, false).unwrap().contains("from http://10.0.2.2:8088:"));
         assert!(doubt("tftp://10.0.2.2/", false, true, false).is_some());
         assert!(doubt("tftp://10.0.2.2/", false, false, true).unwrap().ends_with("not its initrd or arguments."));
+        // An https list's files are on https, or pinned.
+        let base = "https://boot.example/p/list";
+        assert_eq!(file_url(base, "e/a.conf", false).unwrap(), "https://boot.example/p/e/a.conf");
+        assert_eq!(file_url(base, "https://other.example/k", false).unwrap(), "https://other.example/k");
+        assert!(file_url(base, "http://boot.example/k", false).unwrap_err().contains("does not pin it"));
+        assert!(file_url(base, "tftp://10.0.2.2/k", false).is_err());
+        assert_eq!(file_url(base, "http://boot.example/k", true).unwrap(), "http://boot.example/k");
+        assert_eq!(file_url("http://10.0.2.2/list", "tftp://10.0.2.2/k", false).unwrap(), "tftp://10.0.2.2/k");
         let state = State { started: true, ..NET_STATE };
         let n = Network(Mutex::new(state));
         let root = |dev: &str| Root { dev: dev.into(), spec: String::new(), name: String::new(), entries: vec![] };
