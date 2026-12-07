@@ -96,6 +96,70 @@ pub fn run(qmp: &str, serial: &str, out: &str, keys: Option<&str>) -> Result {
     Ok(())
 }
 
+/// psboot.logo_log=1 without a menu: once psboot boots the entry, a screen has the firmware's logo, as the first
+/// picture had it, and lines of the log under it. `<out>.png` is the last screen looked at.
+pub fn logo(qmp: &str, serial: &str, out: &str) -> Result {
+    for _ in 0..100 {
+        if Path::new(qmp).exists() {
+            break;
+        }
+        sleep(Duration::from_millis(100));
+    }
+    let mut q = Qmp::connect(qmp)?;
+    let shot = format!("{out}.ppm");
+    let (mut first, mut last) = (None, Err(format!("{out}: no screen after 'psboot: booting'")));
+    let end = Instant::now() + Duration::from_secs(600);
+    // Until the entry's system turns the machine off.
+    while last.is_err() && q.cmd("screendump", json!({"filename": shot})).is_ok() {
+        let log = fs::read(serial).map(|l| crate::said(&String::from_utf8_lossy(&l))).unwrap_or_default();
+        let now = ppm(&shot)?;
+        if log.contains("psboot: booting") {
+            png(&format!("{out}.png"), now.0, now.1, &now.2)?;
+            last = logo_shown(out, &log, first.as_ref(), &now);
+        } else if first.is_none() && now.2.iter().any(|&c| c > 8) {
+            first = Some(now);
+        }
+        if Instant::now() > end || log.contains("Kernel panic") {
+            break;
+        }
+        sleep(Duration::from_millis(200));
+    }
+    let _ = fs::remove_file(&shot);
+    println!("{}", last?);
+    Ok(())
+}
+
+type Shot = (usize, usize, Vec<u8>);
+
+fn logo_shown(out: &str, log: &str, first: Option<&Shot>, (w, h, px): &Shot) -> Result<String> {
+    let said = log.lines().find_map(|l| l.split_once("psboot: the log under the boot logo (")?.1.strip_suffix(')'));
+    let (lw, lh, x, y) = said.and_then(logo_at).ok_or(format!("{out}: psboot did not say where the logo is"))?;
+    if x + lw > *w || y + lh > *h {
+        return Err(format!("{out}: a logo {lw}x{lh} at {x},{y} on a screen {w}x{h}"));
+    }
+    let rows = |px: &[u8]| -> Vec<u8> { (y..y + lh).flat_map(|r| px[(r * w + x) * 3..][..lw * 3].to_vec()).collect() };
+    let lit = |px: &[u8]| px.iter().filter(|&&c| c > 64).count();
+    let ours = rows(px);
+    if lit(&ours) == 0 {
+        return Err(format!("{out}: no logo on the screen ({out}.png)"));
+    }
+    if first.is_some_and(|f| (f.0, f.1) == (*w, *h) && rows(&f.2) != ours) {
+        return Err(format!("{out}: the logo is not as the firmware drew it ({out}.png)"));
+    }
+    let under = lit(&px[(y + lh) * w * 3..]);
+    if under < 200 {
+        return Err(format!("{out}: no log under the logo ({out}.png)"));
+    }
+    Ok(format!("{out}: the logo {lw}x{lh} at {x},{y}, the log under it"))
+}
+
+/// "<width>x<rows> at <x>,<y>", as psboot logs its logo.
+fn logo_at(s: &str) -> Option<(usize, usize, usize, usize)> {
+    let (size, at) = s.split_once(" at ")?;
+    let ((w, h), (x, y)) = (size.split_once('x')?, at.split_once(',')?);
+    Some((w.parse().ok()?, h.parse().ok()?, x.parse().ok()?, y.parse().ok()?))
+}
+
 /// Lower-case letters, digits, space, -, . and =
 fn type_text(q: &mut Qmp, text: &str) -> Result {
     for c in text.chars() {
@@ -158,5 +222,27 @@ mod tests {
     #[test]
     fn classic_selection() {
         assert_eq!(selection(), [0x2f, 0x6f, 0xed]);
+    }
+
+    #[test]
+    fn logo_and_log() {
+        // A logo 2x1 at 1,1 on a screen 40x40, and lines of the log in its lower half.
+        let log = "psboot: the log under the boot logo (2x1 at 1,1)\n";
+        let shot = |logo: u8, lines: bool| -> Shot {
+            let mut px = vec![0u8; 40 * 40 * 3];
+            px[41 * 3..][..6].fill(logo);
+            if lines {
+                px[20 * 40 * 3..].fill(255);
+            }
+            (40, 40, px)
+        };
+        let first = shot(200, false);
+        assert!(logo_shown("t", log, Some(&first), &shot(200, true)).is_ok());
+        assert!(logo_shown("t", log, None, &shot(200, true)).is_ok());
+        assert!(logo_shown("t", log, Some(&first), &first).is_err_and(|e| e.contains("no log under")));
+        assert!(logo_shown("t", log, Some(&first), &shot(100, true)).is_err_and(|e| e.contains("not as the firmware")));
+        assert!(logo_shown("t", log, None, &shot(0, true)).is_err_and(|e| e.contains("no logo")));
+        assert!(logo_shown("t", "", None, &first).is_err_and(|e| e.contains("did not say")));
+        assert!(logo_shown("t", "psboot: the log under the boot logo (9x40 at 1,1)", None, &first).is_err());
     }
 }

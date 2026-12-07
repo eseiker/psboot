@@ -1,4 +1,4 @@
-//! Helpers for tests/qemu.sh: `cpio`, `said`, `serial-keys`, `qemu-shots`.
+//! Helpers for tests/qemu.sh: `cpio`, `said`, `serial-keys`, `qemu-shots`, `qemu-logo`.
 
 mod cpio;
 mod qmp;
@@ -22,8 +22,10 @@ fn main() -> ExitCode {
         ["qemu-shots", qmp, serial, out, ref keys @ ..] if keys.len() < 2 => {
             shots::run(qmp, serial, out, keys.first().copied())
         }
+        ["qemu-logo", qmp, serial, out] => shots::logo(qmp, serial, out),
         _ => Err("usage: psboot-test cpio < list | said <serial log> | qemu-shots <qmp socket> <serial log> <out> \
-                  [<key>,...] | serial-keys <socket> <keys> [<text> <keys>]..."
+                  [<key>,...] | qemu-logo <qmp socket> <serial log> <out> | serial-keys <socket> <keys> \
+                  [<text> <keys>]..."
             .into()),
     };
     match r {

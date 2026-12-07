@@ -643,7 +643,8 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
         ${SMBIOS:+-smbios "$SMBIOS"} "${serial[@]}" -qmp "unix:$W/qmp,server,nowait" -pidfile "$W/pid" -daemonize
     # An entry given on the command line skips the menu.
     if [[ "$args" == *psboot.entry=* ]]; then
-        :
+        # LOGO=1: the screen psboot leaves to the entry's kernel.
+        [ -z "${LOGO:-}" ] || t qemu-logo "$W/qmp" "$W/serial" "$OUT/$name" || ok=$?
     elif [ "$ui" = serial ]; then
         local sk
         IFS='|' read -ra sk <<<"${SERIAL_KEYS:-\x1b[B\r}"
@@ -944,6 +945,10 @@ if [ "$ARCH" = aarch64 ] && group misc && have uboot-board UBOOT_SHIM; then
     KERNEL="$UBOOT_SHIM" INITRD="$W/board.efi" run uboot-board "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
     [ "$(grep -acE "efi: EFI v.* by Das U-Boot" "$OUT/uboot-board.log")" -ge 2 ] ||
         { echo "uboot-board: not booted by psboot under U-Boot's UEFI"; exit 1; }
+fi
+if [ "$ARCH" != aarch64 ] && group uefi && have logo OVMF; then
+    # psboot.logo_log=1: the firmware's logo stays as OVMF drew it, the log under it, for the entry's kernel.
+    LOGO=1 FW=uefi run logo "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.entry=test psboot.logo_log=1"
 fi
 if [ "$ARCH" != aarch64 ] && group misc && have luks CRYPT; then
     # The root in LUKS: the passphrase typed in the menu goes on to the entry's initrd.
