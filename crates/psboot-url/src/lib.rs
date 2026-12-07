@@ -1,4 +1,5 @@
-//! URL references resolved as RFC 3986 has it, for every scheme psboot and its plugins fetch.
+//! What psboot and its plugins that fetch share: URL references resolved as RFC 3986 has it, for every scheme, and
+//! the head of an HTTP response.
 #![no_std]
 extern crate alloc;
 use alloc::format;
@@ -80,9 +81,74 @@ pub fn join(base: &str, rel: &str) -> String {
     s
 }
 
+/// What an HTTP response's status line and headers say of how to read it.
+#[derive(Debug, Default, PartialEq)]
+pub struct Head {
+    pub code: u16,
+    /// Content-Length.
+    pub length: Option<u64>,
+    /// Transfer-Encoding ends in chunked.
+    pub chunked: bool,
+    pub location: Option<String>,
+    /// WWW-Authenticate.
+    pub authenticate: Option<String>,
+}
+
+impl Head {
+    pub fn new(status_line: &str) -> Result<Head, &'static str> {
+        let mut words = status_line.split_whitespace();
+        let http = words.next().is_some_and(|v| v.starts_with("HTTP/"));
+        let code = words.next().filter(|_| http).and_then(|c| c.parse().ok()).ok_or("not HTTP")?;
+        Ok(Head { code, ..Default::default() })
+    }
+
+    /// Takes a header line in.
+    pub fn header(&mut self, line: &str) -> Result<(), &'static str> {
+        let Some((k, v)) = line.split_once(':') else { return Ok(()) };
+        let v = v.trim();
+        match k.to_ascii_lowercase().as_str() {
+            "content-length" => self.length = Some(v.parse().map_err(|_| "a bad Content-Length")?),
+            "transfer-encoding" => {
+                self.chunked = v.rsplit(',').next().is_some_and(|c| c.trim().eq_ignore_ascii_case("chunked"))
+            }
+            "location" => self.location = Some(v.into()),
+            "www-authenticate" => self.authenticate = Some(v.into()),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Where it redirects a GET of `url` to.
+    pub fn redirect(&self, url: &str) -> Option<String> {
+        let to = self.location.as_ref().filter(|_| matches!(self.code, 301 | 302 | 303 | 307 | 308))?;
+        Some(join(url, to))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heads() {
+        let head = |lines: &[&str]| {
+            let mut h = Head::new(lines[0])?;
+            lines[1..].iter().try_for_each(|l| h.header(l)).map(|_| h)
+        };
+        let h = head(&["HTTP/1.1 401 Unauthorized\r\n", "WWW-Authenticate: Bearer realm=\"https://r/t\"\r\n"]).unwrap();
+        assert_eq!((h.code, h.authenticate.as_deref()), (401, Some("Bearer realm=\"https://r/t\"")));
+        let h = head(&["HTTP/1.1 200 OK", "content-length:7", "Transfer-Encoding: gzip, Chunked", "X"]).unwrap();
+        assert_eq!((h.length, h.chunked, h.redirect("http://a/b")), (Some(7), true, None));
+        assert!(!head(&["HTTP/1.1 200 OK", "Transfer-Encoding: chunked, gzip"]).unwrap().chunked);
+        let h = head(&["HTTP/1.0 302 Found", "Location: ../c?d"]).unwrap();
+        assert_eq!(h.redirect("http://a/b/e/f").as_deref(), Some("http://a/b/c?d"));
+        assert_eq!(head(&["HTTP/1.1 304 Not Modified", "Location: /c"]).unwrap().redirect("http://a/b"), None);
+        assert_eq!(head(&["HTTP/1.1 301 Moved"]).unwrap().redirect("http://a/b"), None);
+        assert_eq!(head(&["HTTP/1.1 200 OK", "Content-Length: 1x"]), Err("a bad Content-Length"));
+        for not in ["", "220 smtp ready", "SSH-2.0-x 200", "HTTP/1.1 OK"] {
+            assert_eq!(head(&[not]), Err("not HTTP"), "{not}");
+        }
+    }
 
     #[test]
     fn references() {

@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::net::{Ipv4Addr, SocketAddrV4};
 use core::time::Duration;
 use psboot_plugin::{self as host, GetError, Status};
-use psboot_url::join;
+use psboot_url::Head;
 use rustix::fd::OwnedFd;
 use rustix::fs::{self, Mode, OFlags};
 use rustix::net::{self, AddressFamily, RecvFlags, SendFlags, SocketType, sockopt};
@@ -85,9 +85,7 @@ fn fetch(url: &str, out: &OwnedFd, max: u64, headers: &[String]) -> Result<u64, 
             ask += &format!("{h}\r\n");
         }
         c.send(format!("{ask}\r\n").as_bytes())?;
-        let status = c.line()?;
-        let code: u16 = status.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or("not HTTP")?;
-        let (mut len, mut chunked, mut location, mut auth) = (None, false, None, None);
+        let mut head = Head::new(&c.line()?)?;
         for n in 0.. {
             let l = c.line()?;
             if l.is_empty() {
@@ -96,29 +94,19 @@ fn fetch(url: &str, out: &OwnedFd, max: u64, headers: &[String]) -> Result<u64, 
             if n == HEADERS {
                 return Err("too many headers".into());
             }
-            let Some((k, v)) = l.split_once(':') else { continue };
-            let v = v.trim();
-            match k.trim().to_ascii_lowercase().as_str() {
-                "content-length" => len = Some(v.parse::<u64>().map_err(|_| "a bad Content-Length")?),
-                "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
-                "location" => location = Some(v.to_string()),
-                "www-authenticate" => auth = Some(v.to_string()),
-                _ => {}
-            }
+            head.header(&l)?;
         }
-        if (300..400).contains(&code)
-            && let Some(l) = location
-        {
-            url = join(&url, &l);
+        if let Some(to) = head.redirect(&url) {
+            url = to;
             if !url.starts_with("https://") {
                 return Err(format!("redirected to {url}").into());
             }
             continue;
         }
-        if code != 200 {
-            return Err(GetError::Status(Status { code, authenticate: auth }));
+        if head.code != 200 {
+            return Err(GetError::Status(Status { code: head.code, authenticate: head.authenticate }));
         }
-        return Ok(c.body(out, len, chunked, max)?);
+        return Ok(c.body(out, head.length, head.chunked, max)?);
     }
     Err("too many redirects".into())
 }
@@ -409,11 +397,16 @@ mod tests {
         assert_eq!(parse("https://boot.lan?q#f").unwrap(), ("boot.lan".into(), 443, "/?q".into()));
         assert_eq!(parse("https://h/a?b=c/d#f").unwrap().2, "/a?b=c/d");
         assert!(parse("https://u@h/").is_err() && parse("https:///x").is_err());
-        assert_eq!(join("https://a/b/c.txt", "d"), "https://a/b/d");
-        assert_eq!(join("https://a/b/c.txt", "/d"), "https://a/d");
-        assert_eq!(join("https://a/b", "http://x/"), "http://x/");
-        assert_eq!(join("https://a/b/c", "/login?next=https://a/b/c"), "https://a/login?next=https://a/b/c");
-        assert_eq!(join("https://a/b/c", "//cdn.a/x"), "https://cdn.a/x");
+        let to = |base, location: &str| {
+            let mut h = Head::new("HTTP/1.1 302 Found").unwrap();
+            h.header(&format!("Location: {location}")).unwrap();
+            h.redirect(base).unwrap()
+        };
+        assert_eq!(to("https://a/b/c.txt", "d"), "https://a/b/d");
+        assert_eq!(to("https://a/b/c.txt", "/d"), "https://a/d");
+        assert_eq!(to("https://a/b", "http://x/"), "http://x/");
+        assert_eq!(to("https://a/b/c", "/login?next=https://a/b/c"), "https://a/login?next=https://a/b/c");
+        assert_eq!(to("https://a/b/c", "//cdn.a/x"), "https://cdn.a/x");
     }
 
     /// PSBOOT_TEST_URL=https://127.0.0.1:.../file, its CA in /etc/psboot/certs.

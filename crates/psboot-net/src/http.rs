@@ -1,6 +1,7 @@
 //! HTTP/1.0 GET. Servers should answer it without chunks; some chunk anyway.
 //! A server is not trusted with psboot's memory or time: lines, headers, bodies and the whole answer have bounds.
 
+use psboot_url::Head;
 pub use psboot_url::join;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -42,7 +43,7 @@ fn too_big() -> io::Error {
 fn parse(url: &str) -> io::Result<(String, u16, String)> {
     let (host, port, rest) = crate::split(url, "http", 80)?;
     let rest = rest.split('#').next().unwrap_or_default();
-    Ok((host, port, if rest.is_empty() { "/".into() } else { target(rest)? }))
+    Ok((host, port, if rest.starts_with('/') { target(rest)? } else { format!("/{}", target(rest)?) }))
 }
 
 /// Percent-encodes what a request target may not hold as it is; a control character is an error.
@@ -94,8 +95,7 @@ fn get(url: &str, out: &mut dyn Write, max: u64, wait: Duration, headers: &[Stri
         let mut r = BufReader::new(Timed { stream: s, end });
         let mut l = String::new();
         line(&mut r, &mut l)?;
-        let code: u16 = l.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
-        let (mut location, mut chunked, mut length, mut auth) = (None, false, None, None);
+        let mut head = Head::new(&l).map_err(io::Error::other)?;
         for n in 0.. {
             if line(&mut r, &mut l)? == 0 || l.trim().is_empty() {
                 break;
@@ -103,34 +103,28 @@ fn get(url: &str, out: &mut dyn Write, max: u64, wait: Duration, headers: &[Stri
             if n == HEADERS {
                 return Err(io::Error::other(format!("{url}: too many headers")));
             }
-            let Some((k, v)) = l.split_once(':') else { continue };
-            if k.eq_ignore_ascii_case("location") {
-                location = Some(join(&url, v.trim()));
-            } else if k.eq_ignore_ascii_case("transfer-encoding") {
-                chunked = v.trim().eq_ignore_ascii_case("chunked");
-            } else if k.eq_ignore_ascii_case("content-length") {
-                length = v.trim().parse::<u64>().ok();
-            } else if k.eq_ignore_ascii_case("www-authenticate") {
-                auth = Some(v.trim().to_string());
-            }
+            head.header(&l).map_err(io::Error::other)?;
         }
-        match (code, location) {
-            (200, _) if chunked => return unchunk(&mut r, out, max),
-            (200, _) => {
-                if length.is_some_and(|l| l > max) {
-                    return Err(too_big());
-                }
-                // Without a length, one byte more than `max` shows that there is more.
-                let n = io::copy(&mut r.take(length.unwrap_or(max.saturating_add(1))), out)?;
-                return match length {
-                    Some(l) if n < l => Err(io::ErrorKind::UnexpectedEof.into()),
-                    None if n > max => Err(too_big()),
-                    _ => Ok(n),
-                };
-            }
-            (301 | 302 | 303 | 307 | 308, Some(l)) => url = l,
-            _ => return Err(io::Error::other(Status { code, authenticate: auth })),
+        if let Some(to) = head.redirect(&url) {
+            url = to;
+            continue;
         }
+        if head.code != 200 {
+            return Err(io::Error::other(Status { code: head.code, authenticate: head.authenticate }));
+        }
+        if head.chunked {
+            return unchunk(&mut r, out, max);
+        }
+        if head.length.is_some_and(|l| l > max) {
+            return Err(too_big());
+        }
+        // Without a length, one byte more than `max` shows that there is more.
+        let n = io::copy(&mut r.take(head.length.unwrap_or(max.saturating_add(1))), out)?;
+        return match head.length {
+            Some(l) if n < l => Err(io::ErrorKind::UnexpectedEof.into()),
+            None if n > max => Err(too_big()),
+            _ => Ok(n),
+        };
     }
     Err(io::Error::other(format!("{url}: too many redirects")))
 }
@@ -206,7 +200,8 @@ mod tests {
         assert_eq!(join("http://h", "x"), "http://h/x");
         assert_eq!(join("http://h/p/", "http://o/y"), "http://o/y");
         assert_eq!(parse("http://h/a b?q=é#f").unwrap().2, "/a%20b?q=%C3%A9");
-        assert_eq!(parse("http://h?x").unwrap(), ("h".into(), 80, "?x".into()));
+        assert_eq!(parse("http://h?x").unwrap(), ("h".into(), 80, "/?x".into()));
+        assert_eq!(parse("http://h#f").unwrap().2, "/");
         assert!(parse("http://h/a\r\nX: y").is_err());
         assert!(parse("http://u@h/").is_err());
         assert!(header("Accept: a/b") && !header("Accept: a\r\nX: y") && !header("A b: c") && !header("x"));
@@ -286,6 +281,8 @@ mod tests {
             format!("{ok}Transfer-Encoding: chunked\r\n\r\n2\r\nbo\r\n2\r\ndy\r\n0\r\n\r\n"),
             format!("{ok}X: {}\r\n\r\nbody", "x".repeat(LINE as usize)),
             format!("{ok}{}\r\nbody", "X: y\r\n".repeat(HEADERS + 1)),
+            "220 ready\r\n\r\nbody".into(),
+            format!("{ok}Content-Length: 4x\r\n\r\nbody"),
         ]);
         let get = |max| {
             let mut b = vec![];
@@ -301,6 +298,8 @@ mod tests {
         assert_eq!(get(3).unwrap_err(), "too big", "chunks");
         assert_eq!(get(4).unwrap_err(), "a line too long");
         assert!(get(4).unwrap_err().ends_with("too many headers"));
+        assert_eq!(get(4).unwrap_err(), "not HTTP");
+        assert_eq!(get(4).unwrap_err(), "a bad Content-Length");
         // A server that says nothing.
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", l.local_addr().unwrap());
