@@ -35,7 +35,8 @@ sudo efibootmgr --create --disk /dev/nvme0n1 --part 1 --label psboot \
 its version, only from `EFI/BOOT`.
 
 In the menu `e` edits an entry for one boot and `c` opens a command line (`help`); under Secure Boot there is no
-editor or shell.
+editor or shell. systemd-boot's keys work too (`h` lists them): `d`/`D` keep the entry as the default and `t`/`T` the
+countdown in EFI variables, `T` down to a menu that waits rather than none.
 
 ## Options
 

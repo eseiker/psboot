@@ -595,7 +595,7 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
         # No PS/2 keyboard: the keys go to the USB one. AAVMF's virtio-gpu has no framebuffer for the OS; ramfb has.
         if [ "$ARCH" = aarch64 ]; then gpu=(-device ramfb); else disks+=(-machine i8042=off); fi
         disks+=(-device qemu-xhci -device usb-kbd)
-        keys=right,ret
+        keys=d,right,ret
     elif [ "${FW:-}" = bios-pc ]; then
         bios_pc_disk "$cmdline"
         disks=(-drive "file=$W/biospc.img,format=raw,if=none,id=pc" -device "nvme,drive=pc,serial=psboot")
@@ -971,7 +971,12 @@ if group pc && have "pc, bios-pc, board, board-locked, net, net-menu, pxe, https
     MINIMAL=psboot-$ARCH-minimal
     [ -e "$PSBOOT_OUT/$MINIMAL.initrd" ] || MINIMAL=psboot-$ARCH
     pc_disk
-    ! have pc OVMF || FW=pc run pc "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
+    if have pc OVMF; then
+        FW=pc run pc "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" ""
+        # d on the menu's first entry, as in systemd-boot.
+        told pc "psboot: Preferred boot entry selected: pc-2.conf" ||
+            { echo "pc: d kept no entry"; grep -a "psboot: .*boot entry\|Cannot keep" "$OUT/pc.log"; exit 1; }
+    fi
     if [ "$ARCH" != aarch64 ] && have bios-pc UBOOT_SHIM; then
         # A BIOS PC: the MBR starts the shim, whose U-Boot boots the ESP's psboot.efi, which keeps its UEFI.
         FW=bios-pc run bios-pc "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" "psboot.entry=pc-1"
@@ -982,8 +987,9 @@ if group pc && have "pc, bios-pc, board, board-locked, net, net-menu, pxe, https
             { echo "bios-pc: not the archive's plugins"; grep -aE "psboot: (plugin|its directory|no )" "$OUT/bios-pc.log"; exit 1; }
     fi
     # The serial console's editor and command line: sh, set and save (for the net run), then GRUB's commands boot.
-    # SERIAL_KEYS: keys, then the text to wait for and the keys, and so on.
-    SERIAL_KEYS="e|psboot: editing |\\x03|Command|exit\\n|: discard|\\x1b|Arrows:|"
+    # SERIAL_KEYS: keys, then the text to wait for and the keys, and so on. First systemd-boot's d, with no EFI
+    # variables to keep it in, and its 2 for the second entry; Ctrl-c once the editor is up and reads the keys.
+    SERIAL_KEYS="d|No EFI variables|2e|Ctrl-x: boot|\\x03|Command|exit\\n|: discard|\\x1b|Arrows:|"
     SERIAL_KEYS+="c|Command|echo psboot \$((6 * 7))\\n|psboot 42|sh\\n|dropping|exit\\n|Arrows:|c|Command|"
     SERIAL_KEYS+="set wait=1 psboot-test.config=1\\n|psboot: \$ set|sav\\x09\\n|psboot: \$ save|"
     SERIAL_KEYS+="root LABEL=pcroot\\n|psboot: \$ root|\\x1b[A\\x01\\x0bls\\n|the root, on /mnt|"
@@ -992,6 +998,7 @@ if group pc && have "pc, bios-pc, board, board-locked, net, net-menu, pxe, https
     FW=board run board "PSBOOT-QEMU-FINAL console=$CON psboot-test=typed" "psboot.dir=LABEL=pcroot:psboot"
     unset SERIAL_KEYS
     told board "psboot: dropping to a shell" || { echo "board: no shell"; exit 1; }
+    told board "psboot: editing psboot PC entry 1" || { echo "board: 2 is not the second entry"; exit 1; }
     told board "psboot/config on .*: psboot.wait=1 psboot-test.config=1" ||
         { echo "board: not saved"; grep -a "psboot/config\|psboot: \\$ save" "$OUT/board.log"; exit 1; }
     told board "psboot: plugin psboot-$ARCH-bt.psb" ||
