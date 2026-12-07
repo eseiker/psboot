@@ -10,9 +10,11 @@ offered too: the Linux entries of its `grub.cfg`, else the kernels in its `/boot
 It aims to be compatible with systemd-boot: it boots what systemd-boot would, reads `loader.conf`, takes its keys,
 keeps the Boot Loader Interface for `bootctl` and `systemctl`, loads its drivers (`EFI/systemd/drivers/`), and
 gives a UKI what systemd-stub would. Where it does otherwise without this file saying so, that is a bug. It does
-say so of these: the menu waits 8 s by default; an EFI program that is not Linux (an entry's `efi`,
-`auto-efi-shell`, `auto-efi-default`, `auto-osx`) starts after a restart, which only real UEFI firmware can do;
-`LoaderTime*` is not set; `console-mode`, `beep`, `log-level` and `reboot-for-bitlocker` are read and ignored.
+say so of these: an EFI program that is not Linux (an entry's `efi`, `auto-efi-shell`, `auto-efi-default`,
+`auto-osx`) starts after a restart, which only real UEFI firmware can do; so does Windows, always, as if
+`reboot-for-bitlocker` were `yes`; `console-mode` is set at every boot, not only when the menu shows; `beep` is
+silent under Secure Boot; a key held for a hidden menu shows the menu even when it is an entry's own (`1` to
+`9`, `l`, `w`, `a`, `s`); `LoaderTime*` is not set.
 
 ## Files
 
@@ -60,9 +62,9 @@ themes and `connection.json` only there. Options for the next boot only, from Li
     iflag=fullblock of=/sys/firmware/efi/efivars/PsbootOptionsOneShot-db576f29-6644-409e-b03d-2342b173d529
 ```
 
-The menu waits 8 s (systemd-boot: 0) unless `psboot.menu=`, then `bootctl set-timeout`, then loader.conf's
-`timeout` says otherwise; with a 0 (`menu-hidden`) of the last two, a key held as psboot starts (on a serial
-console, one typed before) still brings it, as in systemd-boot. loader.conf's `preferred`, `default`, `editor`,
+The menu waits as long as `psboot.menu=`, then `bootctl set-timeout`, then loader.conf's `timeout` says. When
+none does, or the last two say 0 (`menu-hidden`), there is no menu, as in systemd-boot, unless a key is held as
+psboot starts (on a serial console, one typed before), no root is found, or an entry did not start. loader.conf's `preferred`, `default`, `editor`,
 `beep` (a PC's speaker; not under Secure Boot), `log-level` (below `info`, psboot's lines are in the kernel's
 log only; `debug` shows what it passed over), `auto-entries`, `auto-firmware`,
 `auto-reboot`, `auto-poweroff` and `reboot-on-error` (without it `no`: back to the menu) are systemd-boot's, and
@@ -77,7 +79,7 @@ it where the firmware's text modes differ in resolution and no graphics driver t
 | `psboot.root=` | the root to boot: `LABEL=`, `UUID=`, `PARTUUID=`, a node, or `net`; not found, nothing boots by itself. Without it: the first root by its partition type, on the disk psboot was started from, then removable and USB disks, then the rest |
 | `psboot.dir=` | its directory, `<file system>[:<directory>]`, else the EFI variables name it; kernel command line only |
 | `psboot.entry=` | the entry to boot, by its file name, not its place in the menu; or `auto-windows` |
-| `psboot.menu=` | seconds the menu waits (8); 0 for no menu |
+| `psboot.menu=` | seconds the menu waits; 0 for no menu, whatever is held |
 | `psboot.wait=` | seconds to wait for the root (30) |
 | `psboot.shell` | a shell on the console; not under Secure Boot |
 | `psboot.theme=` | `themes/<name>/theme.toml` in its directory (`themes/` here has two) |

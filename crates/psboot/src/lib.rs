@@ -82,9 +82,6 @@ pub(crate) fn policy() -> Policy {
 /// psboot-stub's own arguments for psboot's kernel, which no entry gets: nr_cpus=1 on an arm64 spin-table machine.
 const STUB_ARGS: &[&str] = if cfg!(target_arch = "aarch64") { &["nr_cpus"] } else { &[] };
 
-/// The boot menu's countdown when nothing says.
-const MENU_SECS: u64 = 8;
-
 /// An entry asked for: by the id systemd-boot gives it, which may be a glob, or by psboot's.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Want {
@@ -106,7 +103,8 @@ pub struct Opts {
     /// What the menu starts on, the first of them there is: LoaderEntryPreferred, LoaderEntryDefault and
     /// loader.conf's ([`bli`]).
     pub(crate) default: Vec<Want>,
-    /// Seconds the boot menu waits; 0: no menu, [`bli::FOREVER`]: no countdown; none: [`MENU_SECS`].
+    /// Seconds the boot menu waits; 0: no menu, [`bli::FOREVER`]: no countdown; none: nothing says yet, and
+    /// [`bli::apply`] makes it systemd-boot's own, the hidden menu.
     pub(crate) menu: Option<u64>,
     /// The 0 is systemd-boot's timeout, not psboot.menu=: a key held as psboot starts shows the menu.
     pub(crate) hidden: bool,
@@ -117,7 +115,7 @@ pub struct Opts {
 
 impl Opts {
     pub(crate) fn menu_secs(&self) -> u64 {
-        self.menu.unwrap_or(MENU_SECS)
+        self.menu.unwrap_or(0)
     }
 }
 
@@ -666,12 +664,19 @@ fn no_menu(o: &Opts) -> bool {
     o.menu == Some(0) || never_menu(o)
 }
 
-/// systemd-boot's hidden menu: a key held or pressed as psboot starts shows it, and it waits. So does an entry
-/// that did not start ([`failed_boot`]).
-fn held(o: &mut Opts) {
+/// systemd-boot's hidden menu: a key held or pressed as psboot starts shows it, and it waits. So do an entry
+/// that did not start ([`failed_boot`]) and no root to boot (`lost`).
+fn held(o: &mut Opts, lost: bool) {
     let again = Path::new(scratch::AGAIN).exists();
-    if o.hidden && !never_menu(o) && (again || ui::key_held()) {
-        log!("{}: the boot menu", if again { "back from an entry or a shell" } else { "a key is held" });
+    if o.hidden && !never_menu(o) && (again || lost || ui::key_held()) {
+        let why = if again {
+            "back from an entry or a shell"
+        } else if lost {
+            "no root"
+        } else {
+            "a key is held"
+        };
+        log!("{why}: the boot menu");
         o.menu = Some(bli::FOREVER);
     }
 }
@@ -694,7 +699,8 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     if policy().locked {
         log!("locked down (Secure Boot): kexec boots only signed kernels, and there is no shell");
     }
-    let screen = (!no_menu(&o)).then(|| ui::start(|| load_modules("menu")));
+    // A menu psboot.menu= asks for loads its drivers while the root is looked for; the hidden one when it comes.
+    let screen = (o.menu.is_some() && !no_menu(&o)).then(|| ui::start(|| load_modules("menu")));
     each(|p| p.early(&o));
     let dev = match self::plugins().iter().find_map(|p| p.find_root(&o)) {
         Some(d) => Ok(d),
@@ -702,7 +708,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     };
     match &dev {
         Ok(d) => each(|p| p.found(d)),
-        Err(e) if screen.is_none() => fail(e),
+        Err(e) if no_menu(&o) => fail(e),
         Err(e) => {
             log!("{e}: nothing boots by itself");
             menu::no_root(e);
@@ -711,7 +717,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     fs::create_dir_all(MNT).ok();
     let mut roots = scan();
     let mut o = reread(dev.as_deref().ok());
-    held(&mut o);
+    held(&mut o, dev.is_err());
     ui::beeps(bli::beep());
     let screen = if no_menu(&o) { None } else { screen.or_else(|| Some(ui::start(|| load_modules("menu")))) };
     firmware::auto(screen.is_some());

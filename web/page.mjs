@@ -182,6 +182,7 @@ $("form").addEventListener("submit", async (e) => {
       disksFor,
       // A pulled image's disk has no partition type to be found by: the newest is the default.
       cmdline: [
+        "psboot.menu=10",
         $("samples").checked && "psboot.url=http://psboot.web/entries.txt",
         pulled.length && `psboot.root=LABEL=${saved().at(-1).label}`,
       ].filter(Boolean).join(" "),

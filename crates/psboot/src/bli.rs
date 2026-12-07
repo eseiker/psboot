@@ -340,9 +340,10 @@ fn with(o: &mut Opts, a: &Asked, c: &Conf) {
     };
     let wants = [want(&a.preferred, true), want(&c.preferred, true), want(&a.default, false), want(&c.default, false)];
     o.default = wants.into_iter().flatten().collect();
-    let (own, theirs) = (a.menu_once.or(o.menu), a.menu.or(c.menu));
-    o.hidden = own.is_none() && theirs == Some(0);
-    o.menu = own.or(theirs).map(|t| if t == DISABLED { 0 } else { t });
+    // Nothing says: systemd-boot's own 0.
+    let (own, theirs) = (a.menu_once.or(o.menu), a.menu.or(c.menu).unwrap_or(0));
+    o.hidden = own.is_none() && theirs == 0;
+    o.menu = Some(own.unwrap_or(theirs)).map(|t| if t == DISABLED { 0 } else { t });
 }
 
 /// LoaderEntrySysFail after a failure of the firmware: before anything else asked for.
@@ -633,7 +634,7 @@ mod tests {
         assert_eq!(hidden(None, Some(0), "timeout 5"), (Some(0), true));
         assert_eq!(hidden(None, None, "timeout menu-disabled"), (Some(0), false));
         assert_eq!(hidden(Some(0), None, "timeout menu-hidden"), (Some(0), false));
-        assert_eq!(hidden(None, None, ""), (None, false));
+        assert_eq!(hidden(None, None, ""), (Some(0), true));
         let mut x = o(None, None);
         with(&mut x, &asked(None, Some(FOREVER), None, Some(0)), &none);
         assert_eq!((x.menu, x.hidden), (Some(FOREVER), false));

@@ -513,8 +513,8 @@ pc_disk() {
         printf '%s\n' "title psboot PC entry $v" "version $v" "linux /boot/vmlinuz" "initrd /boot/final.img" \
             "options console=$CON psboot-test=pc-$v" > "$P/boot/loader/entries/pc-$v.conf"
     done
-    # psboot.menu= comes before it: only the run without one (board-locked) has systemd-boot's hidden menu.
-    printf '%s\n' "timeout 0" "beep yes" > "$P/boot/loader/loader.conf"
+    # No timeout: the run without psboot.menu= (board-locked) has systemd-boot's hidden menu.
+    printf '%s\n' "beep yes" > "$P/boot/loader/loader.conf"
     truncate -s 200M "$W/pcroot.img"
     mkfs.btrfs -q -L pcroot --rootdir "$W/pc" --subvol root "$W/pcroot.img"
     truncate -s 256M "$W/pc.img"
@@ -1058,7 +1058,7 @@ if group pc && have "pc, bios-pc, board, board-locked, net, net-menu, pxe, https
     told board "psboot: plugin psboot-$ARCH-bt.psb" ||
         { echo "board: no Bluetooth plugin"; grep -a "psboot: plugin" "$OUT/board.log"; exit 1; }
     # Locked down: no shell from the menu or the command line; halt ends it. And systemd-boot's hidden menu
-    # (loader.conf's timeout 0, without psboot.menu=): a key typed as the kernel starts its init brings it, and it
+    # (nothing sets a timeout): a key typed as the kernel starts its init brings it, and it
     # waits; after the entry that did not start it is there again.
     SERIAL_KEYS="|Arrows:|\\r|no shell; the menu again||Arrows:|c|Command|sh\\n|only psboot's commands|uname\\n|psboot: \$ uname|halt\\n"
     MENU="" SERIAL_EARLY=" " FW=board run board-locked "Secure Boot: no shell, only psboot's commands" "lockdown=integrity psboot.dir=LABEL=pcroot:psboot"
