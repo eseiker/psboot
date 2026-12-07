@@ -15,10 +15,10 @@ gives a UKI what systemd-stub would. Where it does otherwise without this file s
 say so of these: an EFI program that is not Linux (an entry's `efi`, `auto-efi-shell`, `auto-efi-default`,
 `auto-osx`) starts after a restart, which only real UEFI firmware can do; so does Windows, always, as if
 `reboot-for-bitlocker` were `yes`; `console-mode` is set at every boot, not only when the menu shows; `beep` is
-silent under Secure Boot; `LoaderTimeExecUSec`, set from Linux when the entry's kernel starts, is there only where
-`systemd-analyze` reads it, without an ACPI FPDT (on real UEFI then in NVRAM): with one, the loader time it shows
-ends when psboot's kernel starts; under uboot-shim the times count from the shim's start; `LoaderTimeMenuUSec`,
-which nothing reads, is not set.
+silent under Secure Boot; `r` and `R` change no resolution, as the menu keeps the mode the kernel got;
+`LoaderTimeExecUSec`, set from Linux when the entry's kernel starts, is there only where `systemd-analyze` reads it,
+without an ACPI FPDT (on real UEFI then in NVRAM): with one, the loader time it shows ends when psboot's kernel
+starts; under uboot-shim the times count from the shim's start; `LoaderTimeMenuUSec`, read by nothing, is not set.
 
 ## Files
 
