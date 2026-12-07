@@ -712,7 +712,7 @@ if [ "$ARCH" != aarch64 ] && group menu; then
         "psboot.root=LABEL=kroot psboot.ui=kms"
     # The power button (ACPI's here; a platform's own driver sends the same key) shuts down from the menu: QEMU quits.
     KEYS=powerdown run power "psboot: power button: shutting down" "psboot.root=LABEL=kroot"
-    # Any entry but the highlighted one; the theme from the ESP, whose tile it looks for.
+    # Any entry but the highlighted one (the ESP psboot came from is listed first); the theme from the ESP, whose tile it looks for.
     POINT=1 run pointer "PSBOOT-QEMU-FINAL.*psboot-test=(own|unsigned|uki-entry|uki-type2)" \
         "psboot.root=LABEL=kroot psboot.theme=classic psboot.dir=LABEL=KESP"
     told pointer "psboot: themes: classic" || { echo "pointer: no theme from the ESP"; exit 1; }

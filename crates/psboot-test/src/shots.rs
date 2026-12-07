@@ -122,14 +122,16 @@ fn ppm(path: &str) -> Result<(usize, usize, Vec<u8>)> {
     Ok((w, h, px.ok_or(format!("{path}: short"))?.to_vec()))
 }
 
-/// Moves to the right of the highlight's box, by its width, and clicks.
+/// Moves beside the highlight's box, by its width, and clicks: to the side the centred row has more of.
 fn click_next(q: &mut Qmp, out: &str, w: usize, h: usize, px: &[u8]) -> Result<bool> {
     let colour = selection();
     let sel: Vec<(usize, usize)> =
         px.chunks_exact(3).enumerate().filter(|(_, p)| *p == colour).map(|(i, _)| (i % w, i / w)).collect();
     let (Some(x0), Some(x1)) = (sel.iter().map(|p| p.0).min(), sel.iter().map(|p| p.0).max()) else { return Ok(false) };
     let (y0, y1) = (sel.iter().map(|p| p.1).min().unwrap(), sel.iter().map(|p| p.1).max().unwrap());
-    let (x, y) = (x1 + (x1 - x0) / 2 + 10, (y0 + y1) / 2);
+    let step = (x1 - x0) / 2 + 10;
+    let x = if (x0 + x1) / 2 < w / 2 { x1 + step } else { x0.saturating_sub(step) };
+    let y = (y0 + y1) / 2;
     let abs = |axis, v: usize, n: usize| json!({"type": "abs", "data": {"axis": axis, "value": v * 0x7fff / (n - 1)}});
     q.cmd("input-send-event", json!({"events": [abs("x", x, w), abs("y", y, h)]}))?;
     sleep(Duration::from_millis(500));
