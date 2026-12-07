@@ -10,7 +10,7 @@ publish.workspace = true
 [features]
 default = ["bootc", "bt", "commands", "handoff", "luks", "lvm", "net", "plugins", "svg", "uefi", "wifi"]
 # bootc's systems: their entries' ids and trees (ostree deployments, composefs images).
-bootc = []
+bootc = ["dep:psboot-bootc-layout"]
 # A Bluetooth game pad in the menu.
 bt = ["dep:psboot-bt", "dep:psboot-json"]
 # Wired networking: entries from an HTTP server (psboot.url=) or by PXE.
@@ -33,6 +33,7 @@ plugins = ["dep:psboot-psb", "dep:psboot-plugin"]
 uefi = ["dep:psboot-efi"]
 
 [dependencies]
+psboot-bootc-layout = { workspace = true, optional = true }
 psboot-bt = { workspace = true, optional = true }
 psboot-dm = { workspace = true, optional = true }
 psboot-efi = { workspace = true, optional = true }
