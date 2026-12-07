@@ -3,6 +3,7 @@
 //! Linux and cannot start one: the firmware does after a restart, through a boot option of psboot's that
 //! BootNext names, and verifies it as its Secure Boot has it.
 use crate::{Picked, Place, Plugin, Power, Root, log, policy, reboot, title, ui};
+use psboot_chain::load;
 use psboot_core::efivar::{self, GLOBAL, NV_BS_RT};
 use psboot_core::{MNT, MNT_C, bls, disk, home, uki};
 use std::fs;
@@ -62,52 +63,23 @@ fn auto(dev: &Path, root: &Path, own: bool, images: &[String]) -> Vec<Auto> {
     v
 }
 
-/// A hard drive device path node for a partition: its PARTUUID is a GPT partition's GUID, or an MBR disk's
-/// signature and the number.
-fn node(partuuid: &str, n: u32, start: u64, size: u64) -> Option<Vec<u8>> {
-    let mut b = vec![4, 1, 42, 0];
-    b.extend(n.to_le_bytes());
-    b.extend(start.to_le_bytes());
-    b.extend(size.to_le_bytes());
-    match partuuid.len() {
-        36 => b.extend(psboot_blk::gpt::guid_bytes(partuuid).into_iter().chain([2, 2])),
-        11 => {
-            b.extend(u32::from_str_radix(partuuid.get(..8)?, 16).ok()?.to_le_bytes());
-            b.extend([0; 12].into_iter().chain([1, 1]));
-        }
-        _ => return None,
-    }
-    Some(b)
-}
-
-/// [`node`] of `dev`, as Linux knows it.
-fn partition(dev: &Path) -> Option<Vec<u8>> {
+/// `dev` as a boot option names it, from what Linux knows of it.
+fn partition(dev: &Path) -> Option<load::Part> {
     let sys = Path::new("/sys/class/block").join(dev.file_name()?);
     let uevent = fs::read_to_string(sys.join("uevent")).ok()?;
     let key = |k: &str| uevent.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('='));
     let num = |f: &str| fs::read_to_string(sys.join(f)).ok()?.trim().parse::<u64>().ok();
     // Linux counts in 512 bytes, the firmware in the disk's blocks.
     let block = num("../queue/logical_block_size").filter(|&b| b >= 512).unwrap_or(512);
-    node(key("PARTUUID")?, key("PARTN")?.parse().ok()?, num("start")? * 512 / block, num("size")? * 512 / block)
+    let at = |n: u64| n * 512 / block;
+    load::Part::new(key("PARTUUID")?, key("PARTN")?.parse().ok()?, at(num("start")?), at(num("size")?))
 }
 
-/// A boot option (EFI_LOAD_OPTION) that starts `file` on the partition of `node`, with `options` as the
-/// image's load options.
-fn option(node: &[u8], file: &str, options: &str) -> Vec<u8> {
-    let name = efivar::utf16([&*format!("\\{}", file.trim_start_matches('/').replace('/', "\\"))]);
-    let mut path = node.to_vec();
-    path.extend([4, 4]);
-    path.extend((name.len() as u16 + 4).to_le_bytes());
-    path.extend(name);
-    path.extend([0x7f, 0xff, 4, 0]);
-    let mut b = 1u32.to_le_bytes().to_vec();
-    b.extend((path.len() as u16).to_le_bytes());
-    b.extend(efivar::utf16([MINE]));
-    b.extend(path);
-    if !options.is_empty() {
-        b.extend(efivar::utf16([options]));
-    }
-    b
+/// psboot's boot option that starts `file` on `part`, with `options` as the image's load options.
+fn option(part: &load::Part, file: &str, options: &str) -> Vec<u8> {
+    let file = format!("\\{}", file.trim_start_matches('/').replace('/', "\\"));
+    let data = if options.is_empty() { vec![] } else { load::utf16(options) };
+    load::option(MINE, part, &file, &data)
 }
 
 /// The firmware's boot options: the number of each Boot####, and its variable.
@@ -137,7 +109,7 @@ pub fn start(title: &str, dev: &Path, root: &Path, file: &str, options: &str) ->
     if !startable() {
         return format!("{title}: an EFI program that is not Linux {NEEDS}");
     }
-    let Some(node) = partition(dev) else { return format!("{title}: the firmware cannot name {}", dev.display()) };
+    let Some(part) = partition(dev) else { return format!("{title}: the firmware cannot name {}", dev.display()) };
     let image = || psboot_core::read_all(psboot_core::open_file(&root.join(file), 0)?, psboot_core::room());
     if policy().locked
         && let Err(e) = image().and_then(|b| psboot_sig::pe::verify(&b))
@@ -151,7 +123,7 @@ pub fn start(title: &str, dev: &Path, root: &Path, file: &str, options: &str) ->
         let value = [&NV_BS_RT.to_le_bytes()[..], data].concat();
         efivar::set(&efivar::path(&efivar::name(name, GLOBAL)), &value).map_err(|e| format!("{title}: {name}: {e}"))
     };
-    let next = set(&format!("Boot{n:04X}"), &option(&node, file, options));
+    let next = set(&format!("Boot{n:04X}"), &option(&part, file, options));
     if let Err(e) = next.and_then(|()| set("BootNext", &n.to_le_bytes())) {
         return e;
     }
@@ -244,25 +216,13 @@ mod tests {
 
     #[test]
     fn a_boot_option() {
-        let gpt = node("6b6f6f74-0000-4000-8000-000000000001", 2, 2048, 4096).unwrap();
-        assert_eq!(gpt.len(), 42);
-        assert_eq!(gpt[..12], [4, 1, 42, 0, 2, 0, 0, 0, 0, 8, 0, 0]);
-        assert_eq!(
-            gpt[16..],
-            [0, 16, 0, 0, 0, 0, 0, 0, 0x74, 0x6f, 0x6f, 0x6b, 0, 0, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 1, 2, 2]
-        );
-        let mbr = node("1a2b3c4d-01", 1, 63, 1000).unwrap();
-        assert_eq!((mbr.len(), &mbr[24..28], &mbr[40..]), (42, &[0x4d, 0x3c, 0x2b, 0x1a][..], &[1, 1][..]));
-        assert_eq!(node("LABEL", 1, 0, 0), None);
-        // Active; its path's length; the description; the partition, the file, the end; the options.
+        let gpt = load::Part::new("6b6f6f74-0000-4000-8000-000000000001", 2, 2048, 4096).unwrap();
+        let mbr = load::Part::new("1a2b3c4d-01", 1, 63, 1000).unwrap();
+        assert_eq!((gpt.gpt, mbr.gpt, &mbr.sig[..4]), (true, false, &[0x4d, 0x3c, 0x2b, 0x1a][..]));
+        // Its path names the file with backslashes from the top; the options follow it.
         let o = option(&gpt, "/tools/a.efi", "-x");
-        let desc = efivar::utf16([MINE]);
-        let file = efivar::utf16(["\\tools\\a.efi"]);
-        assert_eq!(o[..6], [1, 0, 0, 0, (42 + 4 + file.len() + 4) as u8, 0]);
-        assert_eq!(o[6..6 + desc.len()], desc);
-        let path = &o[6 + desc.len()..];
-        assert_eq!((&path[..42], &path[42..46]), (&gpt[..], &[4, 4, file.len() as u8 + 4, 0][..]));
-        assert_eq!(path[46 + file.len()..], [&[0x7f, 0xff, 4, 0][..], &efivar::utf16(["-x"])].concat());
+        assert_eq!(load::parse(&o, &gpt, "\\tools\\a.efi"), Some((MINE.into(), true)));
+        assert!(o.ends_with(&[&[0x7f, 0xff, 4, 0][..], &efivar::utf16(["-x"])].concat()));
         assert!(option(&gpt, "a.efi", "").ends_with(&[0x7f, 0xff, 4, 0]));
     }
 }

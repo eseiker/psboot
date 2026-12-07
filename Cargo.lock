@@ -567,6 +567,7 @@ dependencies = [
  "psboot-bootc-layout",
  "psboot-bootcfg",
  "psboot-bt",
+ "psboot-chain",
  "psboot-core",
  "psboot-dm",
  "psboot-efi",

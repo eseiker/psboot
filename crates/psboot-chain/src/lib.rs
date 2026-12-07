@@ -190,6 +190,9 @@ impl<'a> Cursor<'a> {
 pub use encode::{Content, cd, files, runs};
 
 #[cfg(any(test, feature = "alloc"))]
+pub mod load;
+
+#[cfg(any(test, feature = "alloc"))]
 mod encode {
     use super::*;
     use alloc::vec::Vec;

@@ -41,6 +41,7 @@ psboot-json = { workspace = true, optional = true }
 psboot-net = { workspace = true, optional = true }
 psboot-bootcfg = { workspace = true, optional = true }
 psboot-core.workspace = true
+psboot-chain = { workspace = true, features = ["alloc"] }
 psboot-ui.workspace = true
 psboot-blk.workspace = true
 psboot-plugin = { workspace = true, optional = true }
