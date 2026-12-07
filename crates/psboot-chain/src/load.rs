@@ -96,8 +96,10 @@ pub fn option(desc: &str, part: &Part, file: &str, data: &[u8]) -> Vec<u8> {
     b
 }
 
-/// A load option's description, and whether it starts `file` on `part`.
+/// A load option's description, and whether it starts `file` on `part`: an active one, which BootNext takes, by
+/// the first of its device paths, which the firmware starts.
 pub fn parse(b: &[u8], part: &Part, file: &str) -> Option<(String, bool)> {
+    let active = b.first()? & ACTIVE as u8 != 0;
     let len = u16::from_le_bytes([*b.get(4)?, *b.get(5)?]) as usize;
     let (desc, rest) = text(b.get(6..)?);
     let mut path = rest.get(..len)?;
@@ -106,7 +108,7 @@ pub fn parse(b: &[u8], part: &Part, file: &str) -> Option<(String, bool)> {
         let n = u16::from_le_bytes([l0, l1]) as usize;
         let Some(data) = path.get(4..n.max(4)) else { break };
         match (kind, sub) {
-            (0x7f, 0xff) => break,
+            (0x7f, _) => break,
             (4, 1) => on |= part.is(data),
             (4, 4) => named.push_str(&text(data).0),
             _ => {}
@@ -114,5 +116,5 @@ pub fn parse(b: &[u8], part: &Part, file: &str) -> Option<(String, bool)> {
         path = &path[n.max(4)..];
     }
     let same = |a: &str, b: &str| a.trim_start_matches('\\').eq_ignore_ascii_case(b.trim_start_matches('\\'));
-    Some((desc, on && same(&named.replace('/', "\\"), file)))
+    Some((desc, active && on && same(&named.replace('/', "\\"), file)))
 }

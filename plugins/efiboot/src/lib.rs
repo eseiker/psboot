@@ -118,16 +118,20 @@ impl Vars<'_> {
         b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
     }
 
-    /// The Boot#### that starts `file` on `part`, else a new one, which `desc` names.
-    pub fn boot_for(&self, part: &Part, file: &str, desc: &str) -> Result<u16, String> {
+    /// The Boot#### that starts `file` on `part` and its description, BootOrder's first; else a new one, which
+    /// `desc` names (None).
+    pub fn boot_for(&self, part: &Part, file: &str, desc: &str) -> Result<(u16, Option<String>), String> {
         let boots = self.boots();
-        let starts = |&n: &u16| self.get(&boot(n)).and_then(|b| parse(&b, part, file)).is_some_and(|p| p.1);
-        if let Some(n) = boots.iter().copied().find(starts) {
-            return Ok(n);
+        let there = |&n: &u16| {
+            let (was, starts) = parse(&self.get(&boot(n))?, part, file)?;
+            starts.then_some((n, Some(was)))
+        };
+        if let Some(there) = boots.iter().find_map(there) {
+            return Ok(there);
         }
         let n = (0..=u16::MAX).find(|n| !boots.contains(n)).ok_or("no free Boot####")?;
         self.set(&boot(n), &option(desc, part, file))?;
-        Ok(n)
+        Ok((n, None))
     }
 
     /// Deletes the Boot#### that `desc` names, from BootOrder too.
@@ -314,6 +318,17 @@ mod tests {
         assert_eq!(parse(&option("x", &m, FILE), &other, FILE).map(|p| p.1), Some(true));
         assert_eq!(parse(&option("x", &m, FILE), &Part { n: 3, ..m }, FILE).map(|p| p.1), Some(false));
         assert_eq!(parse(&b[..20], &p, FILE).map(|p| p.1), None);
+        // Inactive: BootNext would not start it.
+        let mut off = b.clone();
+        off[0] = 0;
+        assert_eq!(parse(&off, &p, FILE), Some(("Windows".into(), false)));
+        // Two device paths: the firmware starts the first.
+        let (first, second) = (option("x", &p, "\\a.efi"), option("x", &p, FILE));
+        let mut two = ACTIVE.to_le_bytes().to_vec();
+        two.extend(((first.len() + second.len() - 20) as u16).to_le_bytes());
+        two.extend([&utf16("x")[..], &first[10..], &second[10..]].concat());
+        assert_eq!(parse(&two, &p, "\\a.efi").map(|p| p.1), Some(true));
+        assert_eq!(parse(&two, &p, FILE).map(|p| p.1), Some(false));
     }
 
     /// As Windows makes its own: a whole device path, its file in other case, and data after it.
@@ -360,16 +375,27 @@ mod tests {
         v.set("Boot0000", &option("Linux", &Part { sig: [1; 16], ..p.clone() }, "\\EFI\\fedora\\shimx64.efi")).unwrap();
         v.set("BootOrder", &[0, 0]).unwrap();
         // None for it yet: a new one, after it, and that again.
-        assert_eq!(v.boot_for(&p, FILE, "Windows (psboot)"), Ok(1));
-        assert_eq!(v.boot_for(&p, FILE, "Windows (psboot)"), Ok(1));
+        assert_eq!(v.boot_for(&p, FILE, "Windows (psboot)"), Ok((1, None)));
+        assert_eq!(v.boot_for(&p, FILE, "Windows (psboot)"), Ok((1, Some("Windows (psboot)".into()))));
         assert_eq!(v.boots(), [0, 1]);
         // In BootOrder, put there by firmware: gone from it too.
         v.set("BootOrder", &[1, 0, 0, 0]).unwrap();
         v.remove("Windows (psboot)").unwrap();
         assert_eq!((v.boots(), v.order()), (vec![0], vec![0]));
-        // The firmware's own.
+        // Windows' own, which the firmware does not start (inactive): BootNext would be ignored. Then an active one,
+        // after another loader's in BootOrder: that, and none made.
+        let mut off = option("Windows Boot Manager", &p, FILE);
+        off[0] = 0;
+        v.set("Boot0002", &off).unwrap();
+        assert_eq!(v.boot_for(&p, FILE, "Windows (psboot)"), Ok((1, None)));
+        v.remove("Windows (psboot)").unwrap();
+        assert_eq!(v.boots(), [0, 2]);
         v.set("Boot0003", &option("Windows Boot Manager", &p, FILE)).unwrap();
-        assert_eq!(v.boot_for(&p, FILE, "Windows (psboot)"), Ok(3));
+        v.set("BootOrder", &[0, 0, 3, 0, 2, 0]).unwrap();
+        assert_eq!(v.boot_for(&p, FILE, "Windows (psboot)"), Ok((3, Some("Windows Boot Manager".into()))));
+        // psboot's clean-up leaves what is not its own.
+        v.remove("Windows (psboot)").unwrap();
+        assert_eq!((v.boots(), v.order()), (vec![0, 3, 2], vec![0, 3, 2]));
         // Started by Boot0003: the chain, then that again.
         let c = Chain { part: &p, size: 4096, file: (2048, 100), extents: &[(1 << 20, 4096)] };
         assert!(c.set(&v).is_err());

@@ -1,5 +1,7 @@
-//! A psboot plugin: Windows on a disk or USB drive, started once by the firmware (BootNext) after a restart; also
-//! WIMs, VHD(X)s and installer ISOs the file browser hands it. Real UEFI only.
+//! A psboot plugin: Windows on a disk or USB drive, started once by the firmware (BootNext) after a restart, by the
+//! boot option Windows made for itself where there is one, so that a TPM measures what it does without psboot
+//! (systemd-boot's reboot-for-bitlocker); also WIMs, VHD(X)s and installer ISOs the file browser hands it. Real
+//! UEFI only.
 #![cfg_attr(not(test), no_std)]
 extern crate alloc;
 use alloc::format;
@@ -13,7 +15,8 @@ use psboot_plugin::{self as host, Item, Picked, Place, Root};
 use rustix::fs::Mode;
 
 const BOOTMGR: &str = "EFI/Microsoft/Boot/bootmgfw.efi";
-/// The Boot#### the plugin makes: gone again the next time psboot runs.
+/// The Boot#### the plugin makes where the firmware has none for that Windows: gone again the next time psboot
+/// runs.
 const MINE: &str = "Windows (psboot)";
 /// The file systems Windows starts a VHD from.
 const NTFS: [u64; 2] = [magic::NTFS, magic::NTFS3];
@@ -84,13 +87,15 @@ impl host::Plugin for Windows {
         let Some(f) = (0..found.len()).find(|&n| self::id(n) == id).map(|n| &found[n]) else { return Picked::Nothing };
         let file = format!("\\{}", BOOTMGR.replace('/', "\\"));
         let vars = Vars(VARS);
-        let next = vars.boot_for(&f.part, &file, MINE).and_then(|n| {
+        let next = vars.boot_for(&f.part, &file, MINE).and_then(|(n, own)| {
             vars.set("BootNext", &n.to_le_bytes())?;
-            Ok(n)
+            Ok((n, own))
         });
         let e = match next {
-            Ok(n) => {
-                host::log(&format!("booting Windows on {}: {} next, after a restart", f.dev, efi::boot(n)));
+            Ok((n, own)) => {
+                // What was there says its name: Windows' own most of the time.
+                let own = own.map_or(String::new(), |desc| format!(" ({desc})"));
+                host::log(&format!("booting Windows on {}: {}{own} next, after a restart", f.dev, efi::boot(n)));
                 host::restart()
             }
             Err(e) => e,
