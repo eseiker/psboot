@@ -31,9 +31,7 @@ const GLOBAL_CONFEXT: Target =
 /// loader/extensions.
 pub fn initrd(uki: &Path) -> Vec<(u32, Vec<u8>)> {
     let own = extra_dir(uki);
-    let part =
-        uki.ancestors().find(|a| a.file_name().is_some_and(|n| n.eq_ignore_ascii_case("EFI"))).and_then(Path::parent);
-    let global = |d: &str| part.map(|p| p.join("loader").join(d));
+    let global = |d: &str| partition(uki).map(|p| p.join("loader").join(d));
     let sets: [(Option<PathBuf>, &str, Option<&str>, &Target); 6] = [
         (Some(own.clone()), ".cred", None, &CREDENTIALS),
         (global("credentials"), ".cred", None, &GLOBAL_CREDENTIALS),
@@ -57,6 +55,109 @@ pub fn initrd(uki: &Path) -> Vec<(u32, Vec<u8>)> {
         }
     }
     v
+}
+
+/// A UKI's own sections systemd-stub hands the system as files in /.extra, in its order.
+const EMBEDDED: [(&str, &str); 4] = [
+    (".pcrsig", ".extra/tpm2-pcr-signature.json"),
+    (".pcrpkey", ".extra/tpm2-pcr-public-key.pem"),
+    (".osrel", ".extra/os-release"),
+    (".profile", ".extra/profile"),
+];
+
+/// An archive for each of [`EMBEDDED`] that profile `n` of `uki` has, one after the other. None is measured as
+/// an archive: the signature of the PCRs is no input to them, the rest is in PCR 11 as sections.
+pub fn embedded(uki: &Path, n: u32) -> Vec<u8> {
+    let mut v = vec![];
+    let Ok(mut f) = crate::open_file(uki, 0) else { return v };
+    for (section, name) in EMBEDDED {
+        let b = match crate::uki::section(&mut f, n, section, crate::room().min(u32::MAX.into())) {
+            Ok(Some(b)) => b,
+            Ok(None) => continue,
+            Err(e) => {
+                log!("{}: {section} not passed on: {e}", uki.display());
+                continue;
+            }
+        };
+        let entries = [cpio::Entry::new(".extra", DIR | 0o555, &[]), cpio::Entry::new(name, FILE | 0o444, &b)];
+        match cpio::write(entries) {
+            Ok(a) => v.extend(a),
+            Err(e) => log!("{name}: not passed on: {e}"),
+        }
+    }
+    v
+}
+
+/// What the addons beside a UKI bring, each list in the order systemd-stub loads them.
+#[derive(Default, PartialEq, Debug)]
+pub struct Addons {
+    /// Their command lines, joined: for the end of the UKI's, before the SMBIOS one.
+    pub cmdline: String,
+    /// DeviceTrees: the last is the one installed.
+    pub trees: Vec<Vec<u8>>,
+    /// Microcode: for the front of the initrd, the last first.
+    pub ucode: Vec<Vec<u8>>,
+    /// Initrds: for its end.
+    pub initrds: Vec<Vec<u8>>,
+}
+
+impl Addons {
+    pub fn is_empty(&self) -> bool {
+        *self == Addons::default()
+    }
+}
+
+/// systemd-stub's addons for profile `n` of `uki`: `*.addon.efi` in its partition's loader/addons, then in
+/// `<uki>.extra.d`, by name. Left out: one `trusted` refuses (the firmware loads none Secure Boot does not
+/// trust), a UKI, one for another kernel release (.uname) than the UKI's.
+pub fn addons(uki: &Path, n: u32, trusted: &dyn Fn(&Path, &[u8]) -> bool) -> Addons {
+    let mut a = Addons::default();
+    let uname = crate::open_file(uki, 0).and_then(|mut f| crate::uki::section(&mut f, n, ".uname", 1 << 16));
+    let uname = uname.ok().flatten().map(|u| String::from_utf8_lossy(&u).trim_end_matches('\0').trim().to_string());
+    let mut cmdline = vec![];
+    for dir in partition(uki).map(|p| p.join("loader/addons")).into_iter().chain([extra_dir(uki)]) {
+        for (name, b) in picked(&dir, ".addon.efi", None) {
+            let path = dir.join(&name);
+            if name.starts_with('.') || !name.is_ascii() || !trusted(&path, &b) {
+                continue;
+            }
+            let x = match crate::uki::addon(&b) {
+                Ok(x) => x,
+                Err(e) => {
+                    log!("{}: left out: {e}", path.display());
+                    continue;
+                }
+            };
+            if uname.is_some() && x.uname.is_some() && x.uname != uname {
+                log!("{}: left out: for kernel {}", path.display(), x.uname.unwrap_or_default());
+                continue;
+            }
+            if x.dtbauto && x.dtb.is_none() {
+                log!(
+                    "{}: its .dtbauto is left out: psboot does not choose a DeviceTree by hardware ID",
+                    path.display()
+                );
+            }
+            cmdline.extend(x.cmdline.map(|c| mangle(&c)));
+            a.trees.extend(x.dtb);
+            a.ucode.extend(x.ucode);
+            a.initrds.extend(x.initrd);
+        }
+    }
+    a.cmdline = mangle(&cmdline.join(" "));
+    a
+}
+
+/// A command line as systemd-stub takes one: without white space or control characters at its ends, those
+/// inside it spaces.
+fn mangle(s: &str) -> String {
+    let space = |c: char| c <= ' ' || c == '\x7f';
+    s.trim_matches(space).chars().map(|c| if space(c) { ' ' } else { c }).collect()
+}
+
+/// The partition `uki` is on: what its EFI directory is in.
+fn partition(uki: &Path) -> Option<&Path> {
+    uki.ancestors().find(|a| a.file_name().is_some_and(|n| n.eq_ignore_ascii_case("EFI"))).and_then(Path::parent)
 }
 
 /// `<uki>.extra.d`, of the name without a boot counter (`+3-0`).
@@ -89,7 +190,7 @@ fn picked(dir: &Path, suffix: &str, not: Option<&str>) -> Vec<(String, Vec<u8>)>
 /// The machine's SMBIOS OEM string io.systemd.stub.kernel-cmdline-extra=, for the end of a UKI's command line.
 pub fn smbios_cmdline() -> Option<String> {
     let t = fs::read(DMI).ok()?;
-    oem_string(&t, "io.systemd.stub.kernel-cmdline-extra=").map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    oem_string(&t, "io.systemd.stub.kernel-cmdline-extra=").map(|s| mangle(&s)).filter(|s| !s.is_empty())
 }
 
 /// The SMBIOS structures systemd-boot measures into PCR 1: types 1 (its wake-up type zeroed, which changes with
@@ -204,6 +305,47 @@ mod tests {
         assert!(initrd(&d.join("EFI/Linux/other.efi")).is_empty());
         fs::remove_file(d.join("loader")).unwrap();
         assert!(initrd(&d.join("EFI/Linux/other.efi")).is_empty());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn addons_and_own_sections() {
+        let d = std::env::temp_dir().join(format!("psboot-addons-{}", std::process::id()));
+        let fake = |parts: &[(&str, &[u8])], to: &str| {
+            let (p, to) = (crate::uki::tests::fake(&d, parts), d.join(to));
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::rename(p, to).unwrap();
+        };
+        fs::create_dir_all(&d).unwrap();
+        fake(&[(".linux", b"K"), (".uname", b"6.1\0"), (".pcrsig", b"{}"), (".osrel", b"ID=x\n")], "EFI/Linux/a+3.efi");
+        fake(&[(".cmdline", b"g=2\0"), (".ucode", b"U2")], "loader/addons/b.addon.efi");
+        fake(&[(".cmdline", b" g=1\tx \0"), (".ucode", b"U1"), (".initrd", b"I1")], "loader/addons/A.ADDON.EFI");
+        let own = "EFI/Linux/a.efi.extra.d";
+        fake(&[(".cmdline", b"own=1\0"), (".dtb", b"DT"), (".uname", b"6.1\0")], &format!("{own}/z.addon.efi"));
+        // Left out: for another kernel, refused, a UKI, hidden, not an addon by name, without a section of use.
+        fake(&[(".cmdline", b"other=1\0"), (".uname", b"6.2\0")], &format!("{own}/other.addon.efi"));
+        fake(&[(".cmdline", b"no=1\0")], &format!("{own}/refused.addon.efi"));
+        fake(&[(".linux", b"K"), (".cmdline", b"uki=1\0")], &format!("{own}/uki.addon.efi"));
+        fake(&[(".cmdline", b"hidden=1\0")], &format!("{own}/.hidden.addon.efi"));
+        fake(&[(".cmdline", b"efi=1\0")], &format!("{own}/plain.efi"));
+        fake(&[(".sbat", b"sbat")], &format!("{own}/empty.addon.efi"));
+        let uki = d.join("EFI/Linux/a+3.efi");
+        let a = addons(&uki, 0, &|p, _| !p.ends_with("refused.addon.efi"));
+        let want = Addons {
+            cmdline: "g=1 x g=2 own=1".into(),
+            trees: vec![b"DT".to_vec()],
+            ucode: vec![b"U1".to_vec(), b"U2".to_vec()],
+            initrds: vec![b"I1".to_vec()],
+        };
+        assert_eq!(a, want);
+        assert!(!a.is_empty() && addons(&d.join("EFI/Linux/none.efi"), 0, &|_, _| false).is_empty());
+        let b = embedded(&uki, 0);
+        let e: Vec<_> = cpio::read(&b).unwrap().iter().map(|e| (e.name.to_string(), e.mode, e.data.to_vec())).collect();
+        let dir = (".extra".to_string(), DIR | 0o555, vec![]);
+        let sig = (".extra/tpm2-pcr-signature.json".to_string(), FILE | 0o444, b"{}".to_vec());
+        let rel = (".extra/os-release".to_string(), FILE | 0o444, b"ID=x\n".to_vec());
+        assert_eq!(e, [dir.clone(), sig, dir, rel]);
+        assert!(embedded(&d.join("EFI/Linux/none.efi"), 0).is_empty());
         fs::remove_dir_all(d).unwrap();
     }
 
