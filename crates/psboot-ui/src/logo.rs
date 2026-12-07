@@ -1,5 +1,6 @@
-//! Unless psboot.logo_log=0: the firmware's boot logo (ACPI's BGRT) stays on the screen, the kernel's log and psboot's
-//! under it, until the menu, a dialog, a shell or a failure takes the screen, or the kernel that boots does.
+//! Unless psboot.logo_log=0: the firmware's boot logo (ACPI's BGRT) stays on the screen as its background, scaled
+//! to it, the kernel's log and psboot's over it from the top left, until the menu, a dialog, a shell or a failure
+//! takes the screen, or the kernel that boots does.
 use crate::fb::Fb;
 use crate::gfx::{Area, Canvas, Fonts, scale};
 use crate::turn::Turn;
@@ -18,9 +19,7 @@ const BGRT: &str = "/sys/firmware/acpi/bgrt";
 /// The largest image read: a 4K screen's, 32 bits a pixel.
 const IMAGE_MAX: u64 = 40 << 20;
 /// Lines kept, and the most drawn.
-const KEPT: usize = 48;
-/// The fewest drawn: over the logo's end when less room is under it.
-const FEWEST: usize = 4;
+const KEPT: usize = 64;
 /// Records of the kernel's log read before the screen is drawn again.
 const BURST: usize = 2048;
 const TICK: Duration = Duration::from_millis(100);
@@ -28,6 +27,8 @@ const TICK: Duration = Duration::from_millis(100);
 const SIZE: f32 = 18.0;
 
 const OURS: u32 = 0xffffff;
+/// Under each letter, a pixel down and right: the lines read over the logo.
+const SHADOW: u32 = 0x000000;
 const KERNEL: u32 = 0x9aa0a6;
 const ERROR: u32 = 0xf28b82;
 
@@ -66,8 +67,6 @@ struct Logo {
     px: Vec<u32>,
     /// Where the firmware drew it.
     at: (usize, usize),
-    /// Its rows down to the last that is not black.
-    drawn: usize,
 }
 
 /// An uncompressed BMP of 24 or 32 bits a pixel, which a BGRT's image is: width, height, 0x00RRGGBB from the top.
@@ -95,13 +94,6 @@ fn bmp(b: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
     Some((w, rows, px))
 }
 
-/// The rows of `px`, `w` wide, down to the last with a pixel that is not black: a logo may end in rows that
-/// only centre it.
-fn drawn(px: &[u32], w: usize) -> usize {
-    let dark = |p: &u32| p.to_le_bytes().iter().all(|c| *c <= 8);
-    px.chunks_exact(w).rposition(|row| !row.iter().all(dark)).map_or(0, |y| y + 1)
-}
-
 impl Logo {
     fn read() -> Result<Logo, String> {
         let number = |f: &str| fs::read_to_string(format!("{BGRT}/{f}")).ok()?.trim().parse::<usize>().ok();
@@ -109,18 +101,59 @@ impl Logo {
             psboot_core::read_file(format!("{BGRT}/image"), IMAGE_MAX).map_err(|e| format!("{BGRT}/image: {e}"))?;
         let (w, h, px) = bmp(&image).ok_or("its image is no BMP of 24 or 32 bits a pixel")?;
         let at = (number("xoffset").unwrap_or(0), number("yoffset").unwrap_or(0));
-        Ok(Logo { w, h, drawn: drawn(&px, w), px, at })
+        Ok(Logo { w, h, px, at })
     }
 
-    /// Where it goes on a screen `w` by `h`: where the firmware drew it when that is the middle of this screen's
-    /// width, else (another mode than the firmware's) its middle.
-    fn place(&self, w: usize, h: usize) -> (usize, usize) {
+    /// Where it goes on a screen `w` by `h`, and how much bigger: where the firmware drew it when that is the
+    /// middle of this screen's width; scaled with its place when the firmware's screen was as wide as twice its
+    /// left edge and its width (another mode than the firmware's); else in the middle, made smaller to fit.
+    fn place(&self, w: usize, h: usize) -> (usize, usize, f32) {
         let (x, y) = self.at;
-        if x + self.w <= w && y + self.h <= h && (2 * x + self.w).abs_diff(w) <= w / 50 {
-            return (x, y);
+        let fits = |x: usize, y: usize, f: f32| x + size(self.w, f) <= w && y + size(self.h, f) <= h;
+        let theirs = 2 * x + self.w;
+        if theirs.abs_diff(w) <= w / 50 && fits(x, y, 1.0) {
+            return (x, y, 1.0);
         }
-        (w.saturating_sub(self.w) / 2, h.saturating_sub(self.h) / 2)
+        let f = w as f32 / theirs as f32;
+        let (sx, sy) = ((x as f32 * f) as usize, (y as f32 * f) as usize);
+        if theirs.abs_diff(w) > w / 50 && fits(sx, sy, f) {
+            return (sx, sy, f);
+        }
+        let f = (w as f32 / self.w as f32).min(h as f32 / self.h as f32).min(1.0);
+        ((w - size(self.w, f)) / 2, (h - size(self.h, f)) / 2, f)
     }
+
+    /// Its pixels `f` times as big: each the mean of those it covers.
+    fn scaled(&self, f: f32) -> (usize, usize, Vec<u32>) {
+        if (f - 1.0).abs() < 0.01 {
+            return (self.w, self.h, self.px.clone());
+        }
+        let (w, h) = (size(self.w, f), size(self.h, f));
+        let span = |i: usize, n: usize| {
+            let a = ((i as f32 / f) as usize).min(n - 1);
+            (a, (((i + 1) as f32 / f).ceil() as usize).clamp(a + 1, n))
+        };
+        let mut px = Vec::with_capacity(w * h);
+        for y in 0..h {
+            let (y0, y1) = span(y, self.h);
+            for x in 0..w {
+                let (x0, x1) = span(x, self.w);
+                let (mut sum, n) = ([0u32; 3], ((y1 - y0) * (x1 - x0)) as u32);
+                for p in (y0..y1).flat_map(|sy| &self.px[sy * self.w..][x0..x1]) {
+                    sum[0] += p >> 16 & 0xff;
+                    sum[1] += p >> 8 & 0xff;
+                    sum[2] += p & 0xff;
+                }
+                px.push(((sum[0] / n) << 16) | ((sum[1] / n) << 8) | (sum[2] / n));
+            }
+        }
+        (w, h, px)
+    }
+}
+
+/// `n` pixels `f` times as big, at least one.
+fn size(n: usize, f: f32) -> usize {
+    ((n as f32 * f).round() as usize).max(1)
 }
 
 /// A kernel's record of /dev/kmsg, `<priority>,<sequence>,<time>,<flags>;<text>` and lines of its device: its
@@ -158,19 +191,18 @@ fn screen() -> Option<(u64, String)> {
     Some((fs::metadata("/dev/fb0").ok()?.ino(), fs::read_to_string("/proc/fb").unwrap_or_default()))
 }
 
-/// Where the lines go on a screen `h` high, under a logo whose last row is before `end`: their first row,
-/// how many, and a line's height. Over the logo's end when [`FEWEST`] have no room under it.
-fn rows(h: usize, end: usize) -> (usize, usize, usize) {
+/// Where the lines go on a screen `h` high, from the top as a console's: the first's top row and the left
+/// edge, how many, and a line's height.
+fn rows(h: usize) -> (usize, usize, usize) {
     let step = (SIZE * 1.4 * scale(h as f32)).ceil() as usize;
-    let last = h.saturating_sub(step);
-    let n = (last.saturating_sub(end + step) / step).clamp(FEWEST, KEPT);
-    (last.saturating_sub(n * step), n, step)
+    let top = step / 2;
+    (top, (h.saturating_sub(2 * top) / step).clamp(1, KEPT), step)
 }
 
 struct Shown {
     fb: Fb,
     c: Canvas,
-    /// The picture from `top` down without the lines.
+    /// The picture without the lines.
     under: Vec<u32>,
     top: usize,
     rows: usize,
@@ -181,29 +213,34 @@ impl Shown {
     fn open(tty: &File, logo: &Logo) -> std::io::Result<Shown> {
         let fb = Fb::open(tty)?;
         let mut c = Canvas::new(fb.w, fb.h);
-        let (x, y) = logo.place(c.w, c.h);
-        for (row, to) in logo.px.chunks_exact(logo.w).zip(y..c.h) {
-            let n = logo.w.min(c.w - x);
+        let (x, y, f) = logo.place(c.w, c.h);
+        let (w, h, px) = logo.scaled(f);
+        for (row, to) in px.chunks_exact(w).zip(y..c.h) {
+            let n = w.min(c.w - x);
             c.px[to * c.w + x..][..n].copy_from_slice(&row[..n]);
         }
-        let (top, rows, step) = rows(c.h, y + logo.drawn);
-        Ok(Shown { fb, under: c.px[top * c.w..].to_vec(), c, top, rows, step })
+        log!("the log over the boot logo ({w}x{h} at {x},{y})");
+        let (top, rows, step) = rows(c.h);
+        Ok(Shown { fb, under: c.px.clone(), c, top, rows, step })
     }
 
     fn draw(&mut self, fonts: &mut Fonts, all: bool) {
         let (w, size) = (self.c.w, SIZE * self.c.scale());
-        self.c.px[self.top * w..].copy_from_slice(&self.under);
+        let end = (self.top + self.rows * self.step + self.step).min(self.c.h);
+        self.c.px[..end * w].copy_from_slice(&self.under[..end * w]);
         // Not while they are drawn: a line logged meanwhile waits for nothing.
         let lines: Vec<(u32, String)> = {
             let kept = LINES.lock().unwrap_or_else(|e| e.into_inner());
             kept.iter().skip(kept.len().saturating_sub(self.rows)).cloned().collect()
         };
+        let (left, shadow) = (self.step as f32, self.c.scale().round().max(1.0));
         for (i, (colour, line)) in lines.iter().enumerate() {
-            let line = fonts.fit(false, size, line, w as f32 * 0.8);
+            let line = fonts.fit(false, size, line, w as f32 - 2.0 * left);
             let y = (self.top + i * self.step) as f32 + size;
-            fonts.text(&mut self.c, false, size, w as f32 * 0.1, y, *colour, &line);
+            fonts.text(&mut self.c, false, size, left + shadow, y + shadow, SHADOW, &line);
+            fonts.text(&mut self.c, false, size, left, y, *colour, &line);
         }
-        let a = if all { self.c.all() } else { Area { x: 0, y: self.top, w, h: self.c.h - self.top } };
+        let a = if all { self.c.all() } else { Area { x: 0, y: 0, w, h: end } };
         self.fb.show(&self.c, Turn::default(), a);
     }
 }
@@ -221,7 +258,7 @@ fn run(logo: Logo, tty: File) {
             drop(shown.take());
             shown = now
                 .as_ref()
-                .and_then(|_| Shown::open(&tty, &logo).map_err(|e| log!("no log under the boot logo: {e}")).ok());
+                .and_then(|_| Shown::open(&tty, &logo).map_err(|e| log!("no log over the boot logo: {e}")).ok());
             on = now;
             if let Some(s) = &mut shown {
                 s.draw(&mut fonts, true);
@@ -263,7 +300,7 @@ pub fn start() {
     }));
     unsafe { libc::atexit(text) };
     psboot_core::listen(heard);
-    log!("the log under the boot logo ({}x{} at {},{})", logo.w, logo.drawn, logo.at.0, logo.at.1);
+    log!("the firmware's boot logo: {}x{} at {},{}", logo.w, logo.h, logo.at.0, logo.at.1);
     *DRAWING.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread::spawn(move || run(logo, tty)));
 }
 
@@ -316,7 +353,6 @@ mod tests {
         let rows = [[0u8; 9].as_slice(), &[0; 3], &[3, 2, 1, 6, 5, 4, 9, 8, 7], &[0; 3]].concat();
         let (w, h, px) = bmp(&file(3, 2, 24, &rows)).unwrap();
         assert_eq!((w, h, &px[..]), (3, 2, &[0x010203, 0x040506, 0x070809, 0, 0, 0][..]));
-        assert_eq!(drawn(&px, w), 1);
         let (_, _, px) = bmp(&file(1, -2, 32, &[3, 2, 1, 0xff, 0, 0, 0, 0])).unwrap();
         assert_eq!(px, [0x010203, 0]);
         assert!(bmp(&file(3, 2, 24, &rows[..20])).is_none());
@@ -326,22 +362,32 @@ mod tests {
 
     #[test]
     fn places() {
-        let logo = |at| Logo { w: 200, h: 100, px: vec![], at, drawn: 100 };
-        assert_eq!(logo((860, 300)).place(1920, 1080), (860, 300));
-        // The firmware's mode was smaller, or the logo is not in its middle.
-        assert_eq!(logo((412, 200)).place(1920, 1080), (860, 490));
-        assert_eq!(logo((860, 1000)).place(1920, 1080), (860, 490));
-        assert_eq!(logo((0, 0)).place(100, 50), (0, 0));
+        let logo = |at| Logo { w: 200, h: 100, px: vec![], at };
+        assert_eq!(logo((860, 300)).place(1920, 1080), (860, 300, 1.0));
+        // The firmware's screen was 1024 wide: as big on this one.
+        assert_eq!(logo((412, 200)).place(1920, 1080), (772, 375, 1.875));
+        // Drawn for 4K on a 1080p screen: half as big.
+        assert_eq!(logo((1820, 1000)).place(1920, 1080), (910, 500, 0.5));
+        // Not in the middle of any screen it fits, or too low: in the middle, made smaller to fit.
+        assert_eq!(logo((860, 1000)).place(1920, 1080), (860, 490, 1.0));
+        assert_eq!(logo((0, 0)).place(100, 50), (0, 0, 0.5));
+    }
+
+    #[test]
+    fn scales() {
+        let logo = Logo { w: 2, h: 2, px: vec![0x000000, 0x0000ff, 0x00ff00, 0xff0000], at: (0, 0) };
+        assert_eq!(logo.scaled(0.5), (1, 1, vec![0x3f3f3f]));
+        let (w, h, px) = logo.scaled(2.0);
+        assert_eq!((w, h, px[0], px[3], px[15]), (4, 4, 0, 0x0000ff, 0xff0000));
+        assert_eq!(logo.scaled(1.0).2, logo.px);
     }
 
     #[test]
     fn lines() {
-        // 26 rows a line at 1080: twenty under a logo that ends at 500, the last a line above the screen's end.
-        assert_eq!(rows(1080, 500), (534, 20, 26));
-        // Over the logo when four have no room under it.
-        assert_eq!(rows(1080, 1050), (950, 4, 26));
-        assert_eq!(rows(2160, 0), (69, 40, 51));
-        assert_eq!(rows(40, 0), (1, 38, 1));
+        // 26 rows a line at 1080, from row 13: 40 of them; at 4K 51, 41 of them.
+        assert_eq!(rows(1080), (13, 40, 26));
+        assert_eq!(rows(2160), (25, 41, 51));
+        assert_eq!(rows(40), (0, 40, 1));
     }
 
     #[test]
