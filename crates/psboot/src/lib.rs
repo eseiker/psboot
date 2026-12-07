@@ -244,6 +244,13 @@ pub trait Plugin: Sync {
     /// Makes the block devices it knows of (logical volumes), before each look at the disks.
     fn devices(&self) {}
 
+    /// Where the block device `name` (`sda`, `nvme0n1p2`) comes in the order the disks are looked at, lower
+    /// first, for a machine that knows better than psboot: 0 for the disk its image was started from, 1 for
+    /// removable and USB ones, 2 for the rest.
+    fn disk_rank(&self, _name: &str) -> Option<u8> {
+        None
+    }
+
     /// The LBA of the GPT header on the whole disk `disk`, when its platform keeps one where UEFI puts none: asked
     /// for a disk without a GPT at LBA 1 or its end, and what is there is checked like any GPT.
     fn gpt_at(&self, _disk: &Path) -> Option<u64> {
@@ -513,7 +520,13 @@ pub fn find_root(specs: &[&str], wait: Duration) -> Option<PathBuf> {
         }
         (seen, tried) = (now, Some(Instant::now()));
         each(|p| p.devices());
-        let dev = if specs.is_empty() { disk::by_type() } else { specs.iter().find_map(|s| disk::find(s)) };
+        let dev = if specs.is_empty() {
+            // Its own disk's partitions come first.
+            psboot_core::home::find();
+            disk::by_type()
+        } else {
+            specs.iter().find_map(|s| disk::find(s))
+        };
         if dev.is_some() {
             return dev;
         }
@@ -583,6 +596,10 @@ fn setup(title: &'static str, plugins: Vec<&'static dyn Plugin>) {
     ui::hush();
     self::plugins().iter().filter_map(|p| p.layout()).for_each(bls::add_layout);
     psboot_blk::gpt::elsewhere(|disk| self::plugins().iter().find_map(|p| p.gpt_at(disk)));
+    psboot_blk::root::rank(|name| {
+        let asked = self::plugins().iter().find_map(|p| p.disk_rank(name));
+        asked.or_else(|| psboot_core::home::started_from(name).then_some(0))
+    });
     ui::on_power(|| {
         log!("power button: shutting down");
         fail(power(Power::Off));
