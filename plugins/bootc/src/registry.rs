@@ -5,7 +5,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use psboot_json::Json;
-use psboot_plugin as host;
+use psboot_plugin::{self as host, GetError, Status};
 
 const MANIFESTS: &str = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, \
 application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json";
@@ -105,12 +105,6 @@ pub struct Client {
     token: Option<String>,
 }
 
-/// The challenge of a 401 to `url` in what [`host::get`] said: `HTTP 401: <challenge>`, the URL before it when
-/// psboot fetched it itself.
-fn challenge<'a>(e: &'a str, url: &str) -> Option<&'a str> {
-    e.strip_prefix(url).and_then(|e| e.strip_prefix(": ")).unwrap_or(e).strip_prefix("HTTP 401: ")
-}
-
 /// The value of `k` in a Bearer challenge: `Bearer realm="...",service="...",scope="..."`.
 fn param(c: &str, k: &str) -> Option<String> {
     let (scheme, mut rest) = c.trim_start().split_once(' ')?;
@@ -153,10 +147,10 @@ impl Client {
                 headers.push(format!("Authorization: Bearer {t}"));
             }
             match host::get(&url, to, max, &headers) {
-                Err(e) if self.token.is_none() && challenge(&e, &url).is_some() => {
-                    self.token = Some(self.login(challenge(&e, &url).unwrap_or_default())?);
+                Err(GetError::Status(Status { code: 401, authenticate: Some(c) })) if self.token.is_none() => {
+                    self.token = Some(self.login(&c)?);
                 }
-                r => return r,
+                r => return r.map_err(|e| format!("{url}: {e}")),
             }
         }
     }
@@ -171,7 +165,7 @@ impl Client {
             }
         }
         let to = files::tmp("token");
-        host::get(&url, &to, MAX_TOKEN, &[])?;
+        host::get(&url, &to, MAX_TOKEN, &[]).map_err(|e| format!("{url}: {e}"))?;
         let j = Json::parse(&files::text(&to)?).ok_or("the registry's token is not JSON")?;
         files::remove(&to);
         j.str("token").or(j.str("access_token")).map(String::from).ok_or_else(|| "the registry sent no token".into())
@@ -267,10 +261,5 @@ mod tests {
         assert_eq!((param(c, "scope").unwrap(), param(c, "service").unwrap()), ("plain".into(), "a b&c=d".into()));
         assert_eq!(param(r#"Basic realm="r""#, "realm"), None);
         assert_eq!(encoded("repository:a/b:pull a&b=c"), "repository%3Aa%2Fb%3Apull%20a%26b%3Dc");
-        let url = "http://10.0.2.2:5000/v2/a/manifests/HTTP 401: x";
-        assert_eq!(challenge("HTTP 401: Bearer realm=\"r\"", url), Some("Bearer realm=\"r\""));
-        assert_eq!(challenge(&format!("{url}: HTTP 401: Basic"), url), Some("Basic"));
-        assert_eq!(challenge(&format!("{url}: HTTP 404"), url), None);
-        assert_eq!(challenge("HTTP 404", url), None);
     }
 }

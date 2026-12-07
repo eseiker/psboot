@@ -5,6 +5,8 @@ use crate::{scratch, so};
 use psboot_blk::probe::probe;
 use psboot_blk::root::{Disks, Sysfs};
 use psboot_core::{disk, firmware, home, modules, uki};
+#[cfg(feature = "net")]
+use psboot_net::http;
 use psboot_plugin::{self as abi, Answer, DIR, Disk, FromPlugin, Hook, Host, Item, ToPlugin, VERSION};
 use std::alloc::{Layout, alloc, dealloc};
 use std::cell::RefCell;
@@ -27,6 +29,7 @@ static PLUGINS: Mutex<Vec<Object>> = Mutex::new(vec![]);
 /// The disks are scanned: every .psb's plugins are loaded.
 static SCANNED: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 /// How long a fetch waits for that.
+#[cfg(feature = "net")]
 const SCAN_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// The items shown last, by place: their plugin and id.
 static SHOWN: Mutex<Vec<(Place, usize, String)>> = Mutex::new(vec![]);
@@ -281,15 +284,17 @@ fn call(k: usize, picked: bool, h: Hook) -> Answer {
 
 /// `url` into `to` by the plugin that takes it, `max` bytes at most: its size, None when none does. Waits for the
 /// plugins of .psb files first.
-#[cfg_attr(not(feature = "net"), allow(dead_code))]
-pub fn get(url: &str, to: &Path, max: u64, headers: &[String]) -> Option<Result<u64, String>> {
+#[cfg(feature = "net")]
+pub fn get(url: &str, to: &Path, max: u64, headers: &[String]) -> Option<std::io::Result<u64>> {
+    use std::io::Error;
     drop(SCANNED.1.wait_timeout_while(SCANNED.0.lock().unwrap(), SCAN_WAIT, |scanned| !*scanned));
     let n = PLUGINS.lock().unwrap().len();
     (0..n).find_map(|k| {
         let to = to.display().to_string();
         match call(k, false, Hook::Get { url: url.into(), to, max, headers: headers.to_vec() }) {
             Answer::Size(n) => Some(Ok(n)),
-            Answer::Error(e) => Some(Err(e)),
+            Answer::Error(e) => Some(Err(Error::other(e))),
+            Answer::Status(s) => Some(Err(Error::other(http::Status { code: s.code, authenticate: s.authenticate }))),
             _ => None,
         }
     })
@@ -474,9 +479,12 @@ fn resolve(_: &str) -> ToPlugin {
 
 #[cfg(feature = "net")]
 fn download(url: &str, to: &str, max: u64, headers: &[String]) -> ToPlugin {
-    match crate::network::download(url, Path::new(to), max, headers) {
+    match crate::network::get(url, Path::new(to), max, headers) {
         Ok(n) => ToPlugin::Text(n.to_string()),
-        Err(e) => ToPlugin::Error(e),
+        Err(e) => match http::status(&e) {
+            Some(s) => ToPlugin::Status(abi::Status { code: s.code, authenticate: s.authenticate.clone() }),
+            None => ToPlugin::Error(e.to_string()),
+        },
     }
 }
 
@@ -555,4 +563,32 @@ fn boot(title: String, kernel: &str, initrd: &str, cmdline: &str, root: &str) ->
     let (id, extra, trusted) = (String::new(), vec![], false);
     let stub = crate::stub::Stub::other();
     launch(Boot { dev, spec, id, title, kernel, initrd, options, extra, file: given, trusted, stub })
+}
+
+#[cfg(all(test, feature = "net"))]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    #[test]
+    fn a_refusal_keeps_its_status() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v2/", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let answers = ["401 No\r\nWWW-Authenticate: Bearer realm=\"http://r/token\"\r\n", "404 No\r\n"];
+            for (s, a) in l.incoming().zip(answers) {
+                let mut s = s.unwrap();
+                let mut b = [0u8; 512];
+                let _ = s.read(&mut b);
+                let _ = s.write_all(format!("HTTP/1.0 {a}\r\n").as_bytes());
+            }
+        });
+        let to = std::env::temp_dir().join(format!("psboot-plugins-{}", std::process::id()));
+        let get = || download(&url, to.to_str().unwrap(), 100, &[]);
+        let asks = abi::Status { code: 401, authenticate: Some("Bearer realm=\"http://r/token\"".into()) };
+        assert_eq!(get(), ToPlugin::Status(asks));
+        assert_eq!(get(), ToPlugin::Status(abi::Status { code: 404, authenticate: None }));
+        assert!(matches!(download("http://u@h/", to.to_str().unwrap(), 100, &[]), ToPlugin::Error(_)));
+    }
 }

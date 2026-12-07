@@ -9,7 +9,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::net::{Ipv4Addr, SocketAddrV4};
 use core::time::Duration;
-use psboot_plugin as host;
+use psboot_plugin::{self as host, GetError, Status};
 use psboot_url::join;
 use rustix::fd::OwnedFd;
 use rustix::fs::{self, Mode, OFlags};
@@ -31,7 +31,7 @@ struct Https;
 psboot_plugin::plugin!(Https);
 
 impl host::Plugin for Https {
-    fn get(&self, url: &str, to: &str, max: u64, headers: &[String]) -> Option<Result<u64, String>> {
+    fn get(&self, url: &str, to: &str, max: u64, headers: &[String]) -> Option<Result<u64, GetError>> {
         url.starts_with("https://").then(|| download(url, to, max, headers))
     }
 }
@@ -40,7 +40,7 @@ fn err(e: impl core::fmt::Display) -> String {
     e.to_string()
 }
 
-fn download(url: &str, to: &str, max: u64, headers: &[String]) -> Result<u64, String> {
+fn download(url: &str, to: &str, max: u64, headers: &[String]) -> Result<u64, GetError> {
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC;
     let out = fs::open(to, flags, Mode::from_raw_mode(0o600)).map_err(err)?;
     let r = fetch(url, &out, max, headers);
@@ -71,7 +71,7 @@ fn parse(url: &str) -> Result<(String, u16, String), String> {
 
 /// The body of `url` into `out`, `max` bytes at most, asked with `headers` (only of the same host and port);
 /// follows REDIRECTS redirects, to https only.
-fn fetch(url: &str, out: &OwnedFd, max: u64, headers: &[String]) -> Result<u64, String> {
+fn fetch(url: &str, out: &OwnedFd, max: u64, headers: &[String]) -> Result<u64, GetError> {
     let mut url = url.to_string();
     let (first, first_port, _) = parse(&url)?;
     for _ in 0..=REDIRECTS {
@@ -111,16 +111,14 @@ fn fetch(url: &str, out: &OwnedFd, max: u64, headers: &[String]) -> Result<u64, 
         {
             url = join(&url, &l);
             if !url.starts_with("https://") {
-                return Err(format!("redirected to {url}"));
+                return Err(format!("redirected to {url}").into());
             }
             continue;
         }
-        match (code, auth) {
-            (200, _) => {}
-            (401, Some(a)) => return Err(format!("HTTP 401: {a}")),
-            _ => return Err(format!("HTTP {code}")),
+        if code != 200 {
+            return Err(GetError::Status(Status { code, authenticate: auth }));
         }
-        return c.body(out, len, chunked, max);
+        return Ok(c.body(out, len, chunked, max)?);
     }
     Err("too many redirects".into())
 }

@@ -14,8 +14,8 @@ use psboot_json::{Json, quote};
 /// Where plugins are, under the initramfs' root.
 pub const DIR: &str = "usr/lib/psboot/plugins";
 
-/// Raised when [`Host`] changes.
-pub const VERSION: u32 = 2;
+/// Raised when [`Host`] or what the lines say changes.
+pub const VERSION: u32 = 3;
 
 /// What psboot hands a plugin as it starts it.
 #[repr(C)]
@@ -142,8 +142,8 @@ pub trait Plugin: Sync {
     /// On its own thread, from [`spawn`].
     fn thread(&self, _id: &str) {}
     /// `url` into the file `to` if it takes such URLs (https://): `max` bytes at most, `headers` to its host only.
-    /// The size, or an error such as `HTTP 404` or `HTTP 401: <WWW-Authenticate>`.
-    fn get(&self, _url: &str, _to: &str, _max: u64, _headers: &[String]) -> Option<Result<u64, String>> {
+    /// The size.
+    fn get(&self, _url: &str, _to: &str, _max: u64, _headers: &[String]) -> Option<Result<u64, GetError>> {
         None
     }
     /// An address typed in the Network menu that is no http://, https:// or tftp:// URL (an image's name,
@@ -186,6 +186,49 @@ pub enum Answer {
     Boot(Boot),
     Size(u64),
     Error(String),
+    Status(Status),
+}
+
+/// A server's answer that is no success.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Status {
+    pub code: u16,
+    /// Its WWW-Authenticate header.
+    pub authenticate: Option<String>,
+}
+
+/// Why a download failed; the URL is not in it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GetError {
+    Status(Status),
+    Other(String),
+}
+
+impl core::fmt::Display for GetError {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        match self {
+            GetError::Status(s) => write!(f, "HTTP {}", s.code),
+            GetError::Other(e) => f.write_str(e),
+        }
+    }
+}
+
+impl From<String> for GetError {
+    fn from(e: String) -> GetError {
+        GetError::Other(e)
+    }
+}
+
+impl From<&str> for GetError {
+    fn from(e: &str) -> GetError {
+        GetError::Other(e.into())
+    }
+}
+
+impl From<GetError> for String {
+    fn from(e: GetError) -> String {
+        e.to_string()
+    }
 }
 
 /// A disk psboot found a file system on.
@@ -208,6 +251,8 @@ pub enum ToPlugin {
     Back,
     Ok,
     Error(String),
+    /// A download the server refused.
+    Status(Status),
     Disks(Vec<Disk>),
     /// Where a disk was mounted, a UKI's cmdline.
     Text(String),
@@ -265,7 +310,7 @@ pub enum FromPlugin {
         root: String,
     },
     /// [`Plugin::get`] by psboot or the plugin that takes the URL: http://, tftp://, https:// with that plugin.
-    /// Answered by Text (the size) or Error.
+    /// Answered by Text (the size), Status or Error.
     Get {
         url: String,
         to: String,
@@ -464,7 +509,8 @@ impl Hook {
                 return match p.get(&url, &to, max, &headers) {
                     None => Answer::Done,
                     Some(Ok(n)) => Answer::Size(n),
-                    Some(Err(e)) => Answer::Error(e),
+                    Some(Err(GetError::Status(s))) => Answer::Status(s),
+                    Some(Err(GetError::Other(e))) => Answer::Error(e),
                 };
             }
             Hook::Address(t) => return taken(p.address(&t)),
@@ -495,6 +541,7 @@ impl Answer {
             Answer::Boot(b) => fields(&[("boot", b.json())]),
             Answer::Size(n) => fields(&[("size", n.to_string())]),
             Answer::Error(e) => fields(&[("error", q(e))]),
+            Answer::Status(s) => fields(&[("status", s.json())]),
         }
     }
 
@@ -511,8 +558,23 @@ impl Answer {
             "boot" => Answer::Boot(Boot::from(j.get("boot")?)),
             "size" => Answer::Size(j.num("size")? as u64),
             "error" => Answer::Error(j.str("error")?.into()),
+            "status" => Answer::Status(Status::from(j.get("status")?)?),
             _ => return None,
         })
+    }
+}
+
+impl Status {
+    fn json(&self) -> String {
+        let mut f = vec![("code", self.code.to_string())];
+        if let Some(a) = &self.authenticate {
+            f.push(("authenticate", q(a)));
+        }
+        fields(&f)
+    }
+
+    fn from(v: &Json) -> Option<Status> {
+        Some(Status { code: v.num("code")? as u16, authenticate: v.str("authenticate").map(Into::into) })
     }
 }
 
@@ -530,6 +592,7 @@ impl ToPlugin {
             ToPlugin::Back => fields(&[("back", "true".into())]),
             ToPlugin::Ok => fields(&[("ok", "true".into())]),
             ToPlugin::Error(e) => fields(&[("error", q(e))]),
+            ToPlugin::Status(s) => fields(&[("status", s.json())]),
             ToPlugin::Disks(d) => {
                 let list: Vec<String> = d.iter().map(Disk::json).collect();
                 fields(&[("disks", format!("[{}]", list.join(",")))])
@@ -550,6 +613,7 @@ impl ToPlugin {
             "chose" => ToPlugin::Chose(j.num("chose")? as usize),
             "typed" => ToPlugin::Typed(j.str("typed")?.into()),
             "error" => ToPlugin::Error(j.str("error")?.into()),
+            "status" => ToPlugin::Status(Status::from(j.get("status")?)?),
             "text" => ToPlugin::Text(j.str("text")?.into()),
             "disks" => ToPlugin::Disks(j.list("disks").iter().map(disk).collect()),
             "back" => ToPlugin::Back,
@@ -748,9 +812,13 @@ pub fn mount(dev: &str) -> Result<String, String> {
 }
 
 /// `url` into the file `to`, `max` bytes at most, asked with `headers`; its size. See [`Plugin::get`].
-pub fn get(url: &str, to: &str, max: u64, headers: &[String]) -> Result<u64, String> {
-    let g = FromPlugin::Get { url: url.into(), to: to.into(), max, headers: headers.to_vec() };
-    text(g)?.parse().map_err(|_| "psboot did not say the size".into())
+pub fn get(url: &str, to: &str, max: u64, headers: &[String]) -> Result<u64, GetError> {
+    match call(&FromPlugin::Get { url: url.into(), to: to.into(), max, headers: headers.to_vec() }) {
+        Some(ToPlugin::Text(t)) => t.parse().map_err(|_| "psboot did not say the size".into()),
+        Some(ToPlugin::Status(s)) => Err(GetError::Status(s)),
+        Some(ToPlugin::Error(e)) => Err(e.into()),
+        _ => Err("psboot did not answer".into()),
+    }
 }
 
 /// `host`'s IPv4 address.
@@ -905,6 +973,7 @@ mod tests {
             ToPlugin::Back,
             ToPlugin::Ok,
             ToPlugin::Error("no".into()),
+            ToPlugin::Status(Status { code: 404, authenticate: None }),
             ToPlugin::Disks(vec![Disk {
                 dev: "/dev/vda".into(),
                 label: "a".into(),
@@ -959,6 +1028,7 @@ mod tests {
             Answer::Boot(boot),
             Answer::Size(5 << 30),
             Answer::Error("no".into()),
+            Answer::Status(Status { code: 401, authenticate: Some("Bearer realm=\"https://r/t\"".into()) }),
         ];
         for a in answers {
             assert_eq!(Answer::parse(&a.line()), Some(a));

@@ -71,8 +71,7 @@ fn header(h: &str) -> bool {
 }
 
 /// The body of `url`, `max` bytes at most, written to `out` within `wait`; up to three redirects are followed.
-/// `headers` ("Name: value") go to the first host and port only. An answer other than 200 is the error
-/// `HTTP <code>`, with `: <WWW-Authenticate>` on a 401.
+/// `headers` ("Name: value") go to the first host and port only. An answer other than 200 is the error [`Status`].
 fn get(url: &str, out: &mut dyn Write, max: u64, wait: Duration, headers: &[String]) -> io::Result<u64> {
     if !headers.iter().all(|h| header(h)) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "a header that is not one"));
@@ -130,18 +129,31 @@ fn get(url: &str, out: &mut dyn Write, max: u64, wait: Duration, headers: &[Stri
                 };
             }
             (301 | 302 | 303 | 307 | 308, Some(l)) => url = l,
-            _ => return Err(io::Error::other(status(code, auth))),
+            _ => return Err(io::Error::other(Status { code, authenticate: auth })),
         }
     }
     Err(io::Error::other(format!("{url}: too many redirects")))
 }
 
-/// `HTTP <code>`, and what the server asks for.
-fn status(code: u16, auth: Option<String>) -> String {
-    match auth {
-        Some(a) if code == 401 => format!("HTTP 401: {a}"),
-        _ => format!("HTTP {code}"),
+/// A server's answer that is no success, inside the error of [`file`] and [`text`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Status {
+    pub code: u16,
+    /// Its WWW-Authenticate header.
+    pub authenticate: Option<String>,
+}
+
+impl std::fmt::Display for Status {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "HTTP {}", self.code)
     }
+}
+
+impl std::error::Error for Status {}
+
+/// The status in `e`, when a server's answer is why.
+pub fn status(e: &io::Error) -> Option<&Status> {
+    e.get_ref()?.downcast_ref()
 }
 
 /// A chunked body of `max` bytes at most: hex sizes, each chunk, a zero size.
@@ -257,7 +269,9 @@ mod tests {
         assert_eq!(String::from_utf8(b).unwrap(), format!("Accept: a/b\nHost: {authority}"));
         assert!(get(&url, &mut vec![], 100, Duration::from_secs(5), &["A: b\r\nC: d".into()]).is_err());
         let e = get(&url, &mut vec![], 100, Duration::from_secs(5), &[]).unwrap_err();
-        assert_eq!(e.to_string(), r#"HTTP 401: Bearer realm="https://r/token""#);
+        let s = Status { code: 401, authenticate: Some(r#"Bearer realm="https://r/token""#.into()) };
+        assert_eq!((status(&e), e.to_string().as_str()), (Some(&s), "HTTP 401"));
+        assert_eq!(status(&io::Error::other("HTTP 401")), None);
     }
 
     #[test]

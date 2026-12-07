@@ -363,21 +363,26 @@ pub fn fetch(url: &str, to: &Path) -> Result<u64, String> {
 /// `url` into the file `to`, in memory, `max` bytes at most, asked with `headers`: by HTTP or TFTP, else by a
 /// plugin.
 pub fn download(url: &str, to: &Path, max: u64, headers: &[String]) -> Result<u64, String> {
+    get(url, to, max, headers).map_err(|e| format!("{url}: {e}"))
+}
+
+/// [`download`], a server's refusal an [`http::Status`] in the error.
+pub fn get(url: &str, to: &Path, max: u64, headers: &[String]) -> std::io::Result<u64> {
     let max = max.min(psboot_core::room());
     if url.starts_with(HTTP) {
-        return http::file(url, to, max, headers).map_err(|e| format!("{url}: {e}"));
+        return http::file(url, to, max, headers);
     }
     if url.starts_with(TFTP) {
-        return tftp::file(url, to, max).map_err(|e| format!("{url}: {e}"));
+        return tftp::file(url, to, max);
     }
     if let Some(d) = to.parent() {
-        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(d)?;
     }
     #[cfg(feature = "plugins")]
     if let Some(r) = crate::plugins::get(url, to, max, headers) {
-        return r.map_err(|e| format!("{url}: {e}"));
+        return r;
     }
-    Err(format!("{url}: no plugin takes it"))
+    Err(std::io::Error::other("no plugin takes it"))
 }
 
 /// A list of entries.
