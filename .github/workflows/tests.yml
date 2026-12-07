@@ -268,6 +268,10 @@ jobs:
         with:
           path: work/u-boot
           key: u-boot-aarch64-${{ hashFiles('uefi/build.sh', 'uefi/u-boot.rev', 'uefi/u-boot.patch', 'uefi/psboot_arm64_defconfig') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: work/u-boot-apple
+          key: u-boot-apple-${{ hashFiles('uefi/build.sh', 'uefi/u-boot.rev', 'uefi/u-boot.patch', 'uefi/psboot_apple_defconfig') }}
       # What cargo downloaded and built, from main's last run with these lock files, else its last with this rustc:
       # the crates.io crates are not built again. Only main saves it.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -297,6 +301,7 @@ jobs:
           export WITH=bt,keymap,net,pad,wifi
           cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-musl/release/psboot work/psboot-kernel work/psboot
           sh build/esp.sh work/psboot aarch64 work/uboot-shim
+          KEPT=work/u-boot-apple sh uefi/build.sh work/psboot/uboot-apple.bin apple
           cp work/psboot-kernel/lib/modules/*/config work/psboot/psboot-aarch64.config
           cp "$PSBOOTCTL" work/psboot/psbootctl-aarch64
       - name: psboot boots entries (Fedora's zboot kernel) through its menu, UKIs from an ESP; started by UEFI; PC, board, board through U-Boot
@@ -431,6 +436,7 @@ jobs:
           - \`psboot-<arch>-minimal.efi\`, \`psboot-<arch>-minimal.initrd\` (with the same \`.linux\`): disks, USB, input and file systems only.
           - \`psboot-<arch>-<feature>.psb\`: plugins, next to \`psboot-<arch>.efi\`, one directory below it, or in \`psboot/\` on its file system, which \`psboot.dir=\` names for the \`.linux\` (\`uefi\`, U-Boot's UEFI: x86_64 only).
           - \`psbootctl-<arch>\`: installs and manages psboot from Linux, also in each \`.efi\`: \`sudo sh psboot-<arch>.efi install\`.
+          - \`uboot-apple.bin\`: U-Boot for Apple Silicon Macs, which m1n1 starts and which starts the \`.efi\` on the ESP m1n1 names.
           EOF
           if gh release view nightly > /dev/null 2>&1; then
             gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true > /dev/null

@@ -1,0 +1,4 @@
+#include <configs/apple_m1_defconfig>
+CONFIG_BOOTDELAY=0
+CONFIG_BOOTCOMMAND="if test -n \"${esp}\" && load nvme ${esp} ${kernel_addr_r} EFI/BOOT/BOOTAA64.EFI; then bootefi ${kernel_addr_r}:${filesize}; fi; bootflow scan -b"
+CONFIG_EFI_RT_VOLATILE_STORE=y

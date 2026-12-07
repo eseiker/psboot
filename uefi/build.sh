@@ -1,18 +1,20 @@
 #!/bin/sh
-# Usage: uefi/build.sh <out> [x86_64|aarch64]
+# Usage: uefi/build.sh <out> [x86_64|aarch64|apple]
+#   apple: U-Boot for m1n1 to start (u-boot-nodtb.bin), which starts the ESP's psboot.efi
 #   UBOOT=<U-Boot tree, used as it is>, SHIM=<a machine's crate in place of pc/, with its u-boot.config>
 #   KEPT=<directory: its u-boot.bin is used, else it gets the one built here; one for each u-boot.rev, patch and config>
 set -eu
 out=$(realpath "$1")
-cfg=psboot cross=
-if [ "${2:-x86_64}" = aarch64 ]; then
-    cfg=psboot_arm64
-    [ "$(uname -m)" = aarch64 ] || cross=aarch64-linux-gnu-
-fi
+cfg=psboot cross= bin=u-boot.bin
+case "${2:-x86_64}" in
+aarch64) cfg=psboot_arm64 ;;
+apple) cfg=psboot_apple bin=u-boot-nodtb.bin ;;
+esac
+[ "$cfg" = psboot ] || [ "$(uname -m)" = aarch64 ] || cross=aarch64-linux-gnu-
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-[ -n "${UBOOT:-}" ] || [ ! -f "${KEPT:-}/u-boot.bin" ] || UBOOT=$KEPT
+[ -n "${UBOOT:-}" ] || [ ! -f "${KEPT:-}/$bin" ] || UBOOT=$KEPT
 if [ -z "${UBOOT:-}" ]; then
     UBOOT=$work/u-boot
     git init -q "$UBOOT"
@@ -22,11 +24,11 @@ if [ -z "${UBOOT:-}" ]; then
     cp "$here/${cfg}_defconfig" "$UBOOT/configs/"
     [ ! -f "${SHIM:-}/u-boot.config" ] || cat "$SHIM/u-boot.config" >> "$UBOOT/configs/${cfg}_defconfig"
     make -s -C "$UBOOT" ${cross:+CROSS_COMPILE=$cross} "${cfg}_defconfig"
-    make -s -C "$UBOOT" ${cross:+CROSS_COMPILE=$cross} -j"$(nproc)" u-boot.bin
-    [ -z "${KEPT:-}" ] || { mkdir -p "$KEPT" && cp "$UBOOT/u-boot.bin" "$KEPT/"; }
+    make -s -C "$UBOOT" ${cross:+CROSS_COMPILE=$cross} -j"$(nproc)" "$bin"
+    [ -z "${KEPT:-}" ] || { mkdir -p "$KEPT" && cp "$UBOOT/$bin" "$KEPT/"; }
 fi
-if [ "$cfg" = psboot_arm64 ]; then
-    cp "$UBOOT/u-boot.bin" "$out"
+if [ "$cfg" != psboot ]; then
+    cp "$UBOOT/$bin" "$out"
     exit
 fi
 UBOOT_BIN=$(realpath "$UBOOT/u-boot.bin") cargo build -q --release --locked --target x86_64-unknown-none \

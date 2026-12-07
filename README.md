@@ -35,6 +35,7 @@ The [nightly release](https://github.com/psboot-dev/psboot/releases/tag/nightly)
 | `psboot-<arch>-minimal.efi`, `-minimal.initrd` | disks, USB, input and file systems only |
 | `psboot-<arch>-<name>.psb` | plugins (below) |
 | `psbootctl-<arch>` | installs and manages psboot from Linux (below); each `.efi` has it too |
+| `uboot-apple.bin` | U-Boot for Apple Silicon Macs, for m1n1 to start: it starts the ESP's `.efi` |
 
 ## Install
 
@@ -169,6 +170,8 @@ screen stays US.
 through UEFI: on a BIOS PC (`psboot-build bios <disk> <uboot-shim>`), a board whose firmware boots a kernel (a
 Raspberry Pi: `kernel=uboot-shim-aa64`, `initramfs psboot.efi followkernel`), or with a machine's own crate (`SHIM=`).
 The release's archives have it as `psboot/uboot-shim`.
+`uefi/build.sh <out> apple` builds U-Boot for m1n1 on Apple Silicon: it starts `EFI/BOOT/BOOTAA64.EFI` of the ESP
+m1n1 names (`/chosen/asahi,efi-system-partition`) and keeps `ubootefi.var` there.
 
 In a browser psboot runs in [unkernel](https://github.com/pithings/unkernel) and hands the entry to the page
 (`web/`, on this repository's GitHub Pages) with `psboot.handoff=`.

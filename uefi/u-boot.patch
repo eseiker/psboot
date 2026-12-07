@@ -356,3 +356,63 @@ diff --git a/lib/efi_loader/efi_setup.c b/lib/efi_loader/efi_setup.c
  
  	if (IS_ENABLED(CONFIG_EFI_HAVE_CAPSULE_SUPPORT))
  		os_indications_supported |=
+diff --git a/arch/arm/mach-apple/board.c b/arch/arm/mach-apple/board.c
+--- a/arch/arm/mach-apple/board.c
++++ b/arch/arm/mach-apple/board.c
+@@ -3,11 +3,14 @@
+  * (C) Copyright 2021 Mark Kettenis <kettenis@openbsd.org>
+  */
+ 
++#include <blk.h>
+ #include <dm.h>
+ #include <dm/uclass-internal.h>
+ #include <efi_loader.h>
+ #include <env.h>
+ #include <lmb.h>
++#include <nvme.h>
++#include <part.h>
+ 
+ #include <asm/armv8/mmu.h>
+ #include <asm/global_data.h>
+@@ -854,6 +857,32 @@ u64 get_page_table_size(void)
+ 
+ #define lmb_alloc(size, addr) lmb_alloc_mem(LMB_MEM_ALLOC_ANY, SZ_2M, addr, size, LMB_NONE)
+ 
++/* psboot: the ESP m1n1 names as ${esp} (dev:part), and as the one that keeps ubootefi.var. */
++static void psboot_esp(void)
++{
++	struct disk_partition info;
++	struct blk_desc *desc;
++	const char *uuid;
++	char devpart[16];
++	int dev, p;
++
++	uuid = ofnode_read_chosen_string("asahi,efi-system-partition");
++	if (!uuid || nvme_scan_namespace())
++		return;
++	for (dev = 0; (desc = blk_get_devnum_by_uclass_id(UCLASS_NVME, dev)); dev++) {
++		for (p = 1; p <= MAX_SEARCH_PARTITIONS && !part_get_info(desc, p, &info); p++) {
++			if (strcasecmp(uuid, disk_partition_uuid(&info)))
++				continue;
++			snprintf(devpart, sizeof(devpart), "%x:%x", dev, p);
++			env_set("esp", devpart);
++			efi_system_partition.uclass_id = UCLASS_NVME;
++			efi_system_partition.devnum = dev;
++			efi_system_partition.part = p;
++			return;
++		}
++	}
++}
++
+ int board_late_init(void)
+ {
+ 	u32 status = 0;
+@@ -881,6 +910,8 @@ int board_late_init(void)
+ 	if (status)
+ 		log_warning("late_init: Failed to set run time variables\n");
+ 
++	psboot_esp();
++
+ 	return 0;
+ }
+ 
