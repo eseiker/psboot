@@ -9,6 +9,7 @@ pub mod bios;
 use psboot_blk::gpt;
 use psboot_blk::root::{Disks, Sysfs};
 use psboot_core::cpio::{self, Entry};
+use psboot_core::disk::Kind;
 use psboot_core::efivar::{self, LOADER, NV_BS_RT};
 
 /// The uefi plugin's shim, for kernels that no UEFI (or only U-Boot's) started.
@@ -161,7 +162,7 @@ fn taken() -> Vec<String> {
 /// bootctl and systemctl asked of this boot.
 pub fn restore_from(dev: &Path) {
     const AT: &str = "/tmp/psboot-efivars";
-    if firmware() != Firmware::UBoot || dev.is_dir() || fs::create_dir_all(AT).is_err() {
+    if firmware() != Firmware::UBoot || Kind::of(dev) != Kind::Disk || fs::create_dir_all(AT).is_err() {
         return;
     }
     if psboot_core::disk::peek_at(dev, AT, false).is_ok() {

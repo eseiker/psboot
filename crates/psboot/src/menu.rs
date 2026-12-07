@@ -338,7 +338,8 @@ pub(crate) fn choose(
                         roots.extend(r);
                     }
                     Picked::Rescan => {
-                        let others: Vec<_> = std::mem::take(roots).into_iter().filter(|r| r.dev.is_dir()).collect();
+                        let others: Vec<_> =
+                            std::mem::take(roots).into_iter().filter(|r| r.kind() == disk::Kind::Dir).collect();
                         *roots = crate::scan();
                         roots.extend(others);
                     }

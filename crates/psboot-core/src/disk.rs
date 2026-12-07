@@ -10,6 +10,27 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+/// What a root's `dev` names.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    /// A block device with a file system: mounted, and what counts a boot or keeps a seed is written there.
+    Disk,
+    /// A directory with entries (fetched from a network, a plugin's): bound, never written.
+    Dir,
+    /// Nothing that is there: a root a plugin named and has not brought.
+    Absent,
+}
+
+impl Kind {
+    pub fn of(dev: &Path) -> Kind {
+        match fs::metadata(dev) {
+            Ok(m) if m.is_dir() => Kind::Dir,
+            Ok(_) => Kind::Disk,
+            Err(_) => Kind::Absent,
+        }
+    }
+}
+
 /// A file system with BLS entries on it.
 pub fn bootable(dev: &Path) -> bool {
     fs::create_dir_all(MNT).ok();
@@ -115,7 +136,7 @@ impl FsKind {
     /// How `dev`, of the file system `probed`, is mounted: a directory is bound; a file system that [`probe`]
     /// does not know is not mounted.
     fn of(dev: &Path, probed: Option<&'static str>) -> io::Result<FsKind> {
-        if dev.is_dir() {
+        if Kind::of(dev) == Kind::Dir {
             return Ok(BIND);
         }
         let Some(name) = probed else {
@@ -128,7 +149,7 @@ impl FsKind {
 
     /// `top`: btrfs' top level; else the subvolume with the entries, when its default one has none.
     fn subvolume(self, dev: &Path, top: bool) -> Option<String> {
-        if !self.subvolumes || dev.is_dir() {
+        if !self.subvolumes || Kind::of(dev) == Kind::Dir {
             return None;
         }
         if top { Some("subvolid=5".into()) } else { boot_subvol(dev).map(|s| format!("subvol={s}")) }
@@ -148,7 +169,7 @@ pub(crate) fn peek_as(dev: &Path, at: &CStr, top: bool, kind: Option<&'static st
 
 /// Read-only without replaying a journal or log, else read-only as it is.
 fn peek_raw(dev: &Path, at: &CStr, fs: FsKind, data: Option<&str>) -> io::Result<()> {
-    if dev.is_dir() {
+    if Kind::of(dev) == Kind::Dir {
         return bind_ro(dev, at);
     }
     let Some(keep) = fs.no_replay else { return mount_raw(dev, at, libc::MS_RDONLY, fs, data) };
@@ -162,7 +183,7 @@ fn peek_raw(dev: &Path, at: &CStr, fs: FsKind, data: Option<&str>) -> io::Result
 /// mount(2) of the device `dev`, or a bind mount of the directory.
 fn mount_raw(dev: &Path, at: &CStr, flags: libc::c_ulong, fs: FsKind, data: Option<&str>) -> io::Result<()> {
     let node = c(dev.to_str().ok_or_else(|| io::Error::other("a name that is not text"))?)?;
-    if dev.is_dir() {
+    if Kind::of(dev) == Kind::Dir {
         return sys_mount(Some(&node), at, None, libc::MS_BIND, None);
     }
     let (kind, data) = (c(fs.name)?, data.map(c).transpose()?);
@@ -360,6 +381,12 @@ pub struct Root {
     pub name: String,
     /// In psboot.entry= order.
     pub entries: Vec<Entry>,
+}
+
+impl Root {
+    pub fn kind(&self) -> Kind {
+        Kind::of(&self.dev)
+    }
 }
 
 pub struct Entry {
