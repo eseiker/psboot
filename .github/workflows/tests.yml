@@ -109,8 +109,8 @@ jobs:
           RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release -p psboot -p psboot-live --target x86_64-unknown-linux-gnu
           cargo build --locked --release --manifest-path plugins/Cargo.toml --target x86_64-unknown-linux-gnu
           [ -e work/hostap/hostapd ] || bash build/hostap.sh work/hostap
-          rustup target add x86_64-unknown-none x86_64-unknown-uefi x86_64-unknown-linux-musl
-          cargo build --locked --release -p psbootctl --target x86_64-unknown-linux-musl
+          rustup target add x86_64-unknown-none x86_64-unknown-uefi
+          sh build/psbootctl.sh x86_64
           KEPT=work/u-boot sh uefi/build.sh work/uboot-shim
           cargo build -q --locked --release --manifest-path stub/Cargo.toml --target x86_64-unknown-uefi
           rustup target add x86_64-pc-windows-msvc
@@ -291,8 +291,8 @@ jobs:
           [ -e work/hostap/hostapd ] || bash build/hostap.sh work/hostap
           export PSBOOT_FILES=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_files.so PSBOOT_BOOTC=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_bootc.so PSBOOT_LIVE=target/aarch64-unknown-linux-gnu/release/psboot-live PSBOOT_HTTPS=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_https.so PSBOOT_WINDOWS=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_windows.so PSBOOT_WINPE=winpe/target/aarch64-pc-windows-msvc/release/psboot-winpe.exe WPA_SUPPLICANT=work/hostap/wpa_supplicant STUB=stub/target/aarch64-unknown-uefi/release/psboot-stub.efi \
             PSBOOTCTL=target/aarch64-unknown-linux-musl/release/psbootctl
-          rustup target add aarch64-unknown-uefi aarch64-unknown-linux-musl
-          cargo build --locked --release -p psbootctl --target aarch64-unknown-linux-musl
+          rustup target add aarch64-unknown-uefi
+          sh build/psbootctl.sh aarch64
           cargo build -q --locked --release --manifest-path stub/Cargo.toml --target aarch64-unknown-uefi
           rustup target add aarch64-pc-windows-msvc
           cargo build -q --locked --release --manifest-path winpe/Cargo.toml --target aarch64-pc-windows-msvc
