@@ -41,7 +41,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: The crates, on files, loop devices and dm
         run: |
           sh .github/apt.sh install e2fsprogs fdisk dosfstools cryptsetup-bin lvm2 exfatprogs ntfs-3g xorriso squashfs-tools wimtools
@@ -61,7 +61,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: busybox, what the kernel, hostap and U-Boot build with
         id: tools
         run: |
@@ -72,7 +72,7 @@ jobs:
             echo "libs=$(dpkg-query -W -f '${Package} ${Version}\n' libc6-dev libssl-dev libnl-3-dev libnl-genl-3-dev libzstd-dev zlib1g-dev | sha256sum | cut -c1-12)"
             echo "rustc=$(PATH="$HOME/.cargo/bin:$PATH" rustc -V | cut -d' ' -f2)"
           } >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: kernel
         with:
           path: work/psboot-kernel
@@ -80,17 +80,17 @@ jobs:
       - name: psboot's kernel
         if: steps.kernel.outputs.cache-hit != 'true'
         run: bash build/kernel.sh work/psboot-kernel
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: work/hostap
           key: hostap-x86_64-${{ hashFiles('build/hostap.sh') }}-${{ steps.tools.outputs.libs }}
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: work/u-boot
           key: u-boot-x86_64-${{ hashFiles('uefi/build.sh', 'uefi/u-boot.rev', 'uefi/u-boot.patch', 'uefi/psboot_defconfig') }}
       # What cargo downloaded and built, from main's last run with these lock files, else its last with this rustc:
       # the crates.io crates are not built again. Only main saves it.
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cargo
         with:
           path: |
@@ -127,17 +127,17 @@ jobs:
             winpe/target/x86_64-pc-windows-msvc/release/psboot-winpe.exe stub/target/x86_64-unknown-uefi/release/psboot-stub.efi \
             tests/driver/target/x86_64-unknown-uefi/release/psboot-test-driver.efi \
             work/hostap work/uboot-shim work/psboot
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-x86_64
           path: build.tar
           retention-days: 1
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: psboot-x86_64
           path: work/psboot
           compression-level: 0
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
         with:
           path: |
@@ -160,7 +160,7 @@ jobs:
       matrix:
         group: [menu, uefi, misc, pc, bootc]
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Ubuntu's kernel, QEMU, busybox
         run: |
           sh .github/apt.sh install qemu-system-x86 busybox-static e2fsprogs btrfs-progs zstd kmod xorriso cpio systemd-ukify \
@@ -181,7 +181,7 @@ jobs:
         run: |
           image="$(skopeo inspect --raw "docker://quay.io/fedora/fedora-bootc:$FEDORA")"
           echo "image=$(printf %s "$image" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.group == 'bootc'
         with:
           path: work/bootc.img.zst
@@ -196,7 +196,7 @@ jobs:
             sudo chmod a+r work/bootc.img
             zstd -q -T0 work/bootc.img -o work/bootc.img.zst
           fi
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: build-x86_64
       - name: psboot boots entries through its menu (fb0, KMS), UKIs from an ESP, the bootc install, LUKS and LVM; started by UEFI, with Secure Boot, and BIOS; PC, board; over wired and Wi-Fi networks
@@ -208,7 +208,7 @@ jobs:
             PSBOOT_OUT=work/psboot PSBOOT_FILES=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_files.so PSBOOT_WINDOWS=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_windows.so \
             PSBOOT_WINPE=winpe/target/x86_64-pc-windows-msvc/release/psboot-winpe.exe \
             bash tests/qemu.sh target/x86_64-unknown-linux-gnu/release/psboot work/kernel work/shots
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: psboot-menu-${{ matrix.group }}
@@ -221,7 +221,7 @@ jobs:
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: QEMU, busybox, Rust
         id: tools
         run: |
@@ -238,7 +238,7 @@ jobs:
             echo "rustc=$(PATH="$HOME/.cargo/bin:$PATH" rustc -V | cut -d' ' -f2)"
           } >> "$GITHUB_OUTPUT"
       # The entries' kernel and its modules: fedora-bootc's, pulled once for each image the tag names.
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: fedora
         with:
           path: work/fedora
@@ -250,7 +250,7 @@ jobs:
           sudo podman pull -q "quay.io/fedora/fedora-bootc:$FEDORA"
           sudo cp -r "$(sudo podman image mount "quay.io/fedora/fedora-bootc:$FEDORA")/usr/lib/modules" work/fedora/usr/lib/
           sudo chown -R "$USER" work/fedora
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: kernel
         with:
           path: work/psboot-kernel
@@ -258,17 +258,17 @@ jobs:
       - name: psboot's kernel
         if: steps.kernel.outputs.cache-hit != 'true'
         run: bash build/kernel.sh work/psboot-kernel
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: work/hostap
           key: hostap-aarch64-${{ hashFiles('build/hostap.sh') }}-${{ steps.tools.outputs.libs }}
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: work/u-boot
           key: u-boot-aarch64-${{ hashFiles('uefi/build.sh', 'uefi/u-boot.rev', 'uefi/u-boot.patch', 'uefi/psboot_arm64_defconfig') }}
       # What cargo downloaded and built, from main's last run with these lock files, else its last with this rustc:
       # the crates.io crates are not built again. Only main saves it.
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cargo
         with:
           path: |
@@ -301,17 +301,17 @@ jobs:
           OVMF=/usr/share/AAVMF/AAVMF_CODE.fd PSBOOT_OUT=work/psboot UBOOT_SHIM=work/uboot-shim \
             STUB=stub/target/aarch64-unknown-uefi/release/psboot-stub.efi \
             bash tests/qemu.sh target/aarch64-unknown-linux-gnu/release/psboot work/fedora work/shots
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: psboot-menu-arm
           path: work/shots
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: psboot-aarch64
           path: work/psboot
           compression-level: 0
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
         with:
           path: |
@@ -330,8 +330,8 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - name: psboot hands its entries to the host, which boots them
@@ -349,7 +349,7 @@ jobs:
         run: |
           cp site/samples/alpine-arm64.img "$RUNNER_TEMP/alpine-arm64.img"
           node web/login.mjs target/aarch64-unknown-linux-musl/release/psboot "$RUNNER_TEMP/alpine-arm64.img" 5
-      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         if: github.event_name == 'push'
         with:
           path: site
@@ -368,7 +368,7 @@ jobs:
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - id: deploy
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
   # ghcr.io/<owner>/psboot:latest on main: psboot-<arch>.efi, .linux, .initrd, the minimal ones and the plugins. Not
   # the release's archives: a pull brings every file.
@@ -381,7 +381,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: psboot-*64
           merge-multiple: true
@@ -408,7 +408,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: psboot-*64
           merge-multiple: true
