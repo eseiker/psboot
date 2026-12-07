@@ -186,7 +186,7 @@ const HOT: &[(&str, Hot, &str)] = &[
     ("d", Hot::Preferred, "boot the entry by default unless it failed (again: no longer)"),
     ("D", Hot::Default, "boot the entry by default even if it failed (again: no longer)"),
     ("t+", Hot::Longer, "a longer countdown"),
-    ("T-", Hot::Shorter, "a shorter countdown; after 1 s the menu waits"),
+    ("T-", Hot::Shorter, "a shorter countdown; after 1 s no menu unless a key is held, then one that waits"),
     ("v", Hot::Version, "versions"),
     ("pP", Hot::Status, "status"),
     ("hH?", Hot::Help, "this page (F1 too)"),

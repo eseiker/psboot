@@ -1,7 +1,7 @@
 //! Input for the menu: event devices and the serial console's keys.
 use crate::evdev::{self, *};
 use crate::pointer::{self, Act, Cursor};
-use crate::{CONSOLE, POWER, bind, keymap, line, pad};
+use crate::{CONSOLE, POWER, bind, keymap, line, pad, serial};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -104,6 +104,42 @@ impl Term {
         let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(CONSOLE).ok()?;
         Some(Term { _raw: Raw::on(file.as_raw_fd())?, file, keys: Default::default() })
     }
+}
+
+/// A key that counts as held for a hidden menu: a keyboard's, but not the power button that started the
+/// machine, or a pad's button.
+fn holds(code: u16) -> bool {
+    (code < BTN_MISC && code != KEY_POWER) || BTN_PAD.contains(&code)
+}
+
+/// systemd-boot's look for a key as it starts, which shows a hidden menu: a key or a pad's button that is down,
+/// or one pressed within the 100 ms it waits too; on a serial console, a byte that came.
+pub fn key_held() -> bool {
+    let term = serial().then(Term::open).flatten();
+    let devs = fs::read_dir("/dev/input").into_iter().flatten().flatten().map(|e| e.path());
+    let devs: Vec<File> = devs
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event")))
+        .filter_map(|p| OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).ok())
+        .collect();
+    let down = |f: &File| {
+        let keys = evdev::down(f);
+        (0..=KEY_MAX as u16).any(|c| holds(c) && evdev::has(&keys, c))
+    };
+    if devs.iter().any(down) {
+        return true;
+    }
+    let mut fds: Vec<_> = devs
+        .iter()
+        .chain(term.as_ref().map(|t| &t.file))
+        .map(|f| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 })
+        .collect();
+    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 100) };
+    let mut b = [0u8; evdev::EVENT_SIZE * 32];
+    let pressed = |mut f: &File| {
+        let n = f.read(&mut b).unwrap_or(0);
+        evdev::events(&b[..n]).any(|(t, c, v)| t == EV_KEY && v != 0 && holds(c))
+    };
+    devs.iter().any(pressed) || term.is_some_and(|mut t| t.file.read(&mut [0u8; 64]).is_ok_and(|n| n > 0))
 }
 
 /// Event devices, the serial console's keys for the menu, and the pads' profiles.

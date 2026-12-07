@@ -368,7 +368,8 @@ pub(crate) fn choose(
     // Back from the shell, or no root to boot: no countdown.
     let again = Path::new(scratch::AGAIN).exists();
     fs::write(scratch::AGAIN, "").ok();
-    keys::start(o.menu_secs());
+    // A hidden menu a key brought: its timeout is still systemd-boot's 0, for t and T.
+    keys::start(if o.hidden { 0 } else { o.menu_secs() });
     let secs = (!again && dev.is_some()).then(|| o.menu_secs()).filter(|&s| s != bli::FOREVER);
     let mut resume = Resume { secs, ..Default::default() };
     let mut want = wanted(o);

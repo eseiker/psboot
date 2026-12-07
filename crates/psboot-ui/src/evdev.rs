@@ -43,6 +43,8 @@ pub const KEY_POWER: u16 = 116;
 pub const KEY_BACK: u16 = 158;
 
 /// A mouse's buttons, BTN_LEFT to BTN_TASK.
+/// The first code that is a button, after the keyboards' keys.
+pub const BTN_MISC: u16 = 0x100;
 pub const BTN_MOUSE: std::ops::RangeInclusive<u16> = 0x110..=0x117;
 pub const BTN_LEFT: u16 = 0x110;
 /// A pad's buttons and stick switches, BTN_JOYSTICK to the end of the gamepad block.
@@ -128,6 +130,13 @@ pub fn bits(f: &File, ev: u16) -> Vec<u8> {
     b
 }
 
+/// EVIOCGKEY: the keys that are down, as a bitmap.
+pub fn down(f: &File) -> Vec<u8> {
+    let mut b = vec![0u8; KEY_MAX / 8 + 1];
+    unsafe { libc::ioctl(f.as_raw_fd(), read_ioctl(0x18, b.len()), b.as_mut_ptr()) };
+    b
+}
+
 /// EVIOCGPROP: the device's INPUT_PROP_* as a bitmap.
 pub fn props(f: &File) -> Vec<u8> {
     let mut b = vec![0u8; 4];
@@ -156,6 +165,7 @@ mod tests {
     fn ioctls() {
         // As linux/input.h makes them on x86-64 and arm64.
         assert_eq!(read_ioctl(0x02, 8) as u64, 0x8008_4502);
+        assert_eq!(read_ioctl(0x18, KEY_MAX / 8 + 1) as u64, 0x8060_4518);
         assert_eq!(read_ioctl(0x20 + u64::from(EV_KEY), 96) as u64, 0x8060_4521);
         assert_eq!(read_ioctl(0x40 + u64::from(ABS_Y), 24) as u64, 0x8018_4541);
     }

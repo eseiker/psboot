@@ -193,6 +193,11 @@ pub fn smbios_cmdline() -> Option<String> {
     oem_string(&t, "io.systemd.stub.kernel-cmdline-extra=").map(|s| mangle(&s)).filter(|s| !s.is_empty())
 }
 
+/// The machine's SMBIOS OEM string io.systemd.boot.loglevel=, systemd-boot's log level before loader.conf's.
+pub fn smbios_loglevel() -> Option<String> {
+    oem_string(&fs::read(DMI).ok()?, "io.systemd.boot.loglevel=")
+}
+
 /// The SMBIOS structures systemd-boot measures into PCR 1: types 1 (its wake-up type zeroed, which changes with
 /// how the machine started), 2 and 11, each whole, with its strings.
 pub fn smbios_measured() -> Vec<Vec<u8>> {

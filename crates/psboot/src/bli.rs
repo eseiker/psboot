@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// A timeout of menu-force: the menu waits.
 pub const FOREVER: u64 = u64::MAX;
 
+/// A timeout of menu-disabled, as it is read: no menu, whatever key is held.
+const DISABLED: u64 = u64::MAX - 1;
+
 /// The pseudo-entry for the one booted last.
 const SAVED: &str = "@saved";
 
@@ -46,6 +49,9 @@ struct Conf {
     /// auto-entries, auto-firmware, auto-reboot and auto-poweroff, where it says: psboot shows them all.
     auto: [Option<bool>; 4],
     on_error: OnError,
+    beep: bool,
+    /// `log-level`, as [`psboot_core::level`] numbers it.
+    level: Option<u8>,
     /// As read, which systemd-boot measures.
     text: Option<String>,
 }
@@ -60,6 +66,8 @@ impl Default for Conf {
             enroll: Enroll::default(),
             auto: [None; 4],
             on_error: OnError::No,
+            beep: false,
+            level: None,
             text: None,
         }
     }
@@ -68,6 +76,11 @@ impl Default for Conf {
 /// loader.conf's `editor`, once it is read.
 pub fn editor() -> bool {
     CONF.get().is_none_or(|c| c.editor)
+}
+
+/// loader.conf's `beep`.
+pub fn beep() -> bool {
+    CONF.get().is_some_and(|c| c.beep)
 }
 
 /// loader.conf's `reboot-on-error`: what follows an entry that did not start.
@@ -194,7 +207,7 @@ fn asked() -> &'static Asked {
             // It shows the menu: with no time, the menu waits.
             menu_once: once("LoaderConfigTimeoutOneShot", efivar::LOADER)
                 .and_then(|t| timeout(&t))
-                .map(|t| if t == 0 { FOREVER } else { t }),
+                .map(|t| if t == 0 || t == DISABLED { FOREVER } else { t }),
             preferred: efivar::text("LoaderEntryPreferred"),
             default: efivar::text("LoaderEntryDefault"),
             sysfail: efivar::text("LoaderSysFailReason").and_then(|why| {
@@ -217,6 +230,11 @@ fn asked() -> &'static Asked {
 pub fn read(dev: Option<&Path>) {
     if let Some(d) = dev {
         read_conf(d);
+    }
+    // systemd-boot's level from the machine, then loader.conf's.
+    let machine = || psboot_core::extras::smbios_loglevel().and_then(|l| psboot_core::level(&l));
+    if let Some(l) = CONF.get().and_then(|c| c.level).or_else(machine) {
+        psboot_core::set_level(l);
     }
     asked();
 }
@@ -257,6 +275,8 @@ fn conf(text: &str) -> Conf {
             Some(("default", v)) => c.default = Some(v.into()),
             Some(("timeout", v)) => c.menu = timeout(v),
             Some(("editor", v)) => c.editor = psboot_core::boolean(v).unwrap_or(c.editor),
+            Some(("beep", v)) => c.beep = psboot_core::boolean(v).unwrap_or(c.beep),
+            Some(("log-level", v)) => c.level = psboot_core::level(v).or(c.level),
             Some((k @ ("auto-entries" | "auto-firmware" | "auto-reboot" | "auto-poweroff"), v)) => {
                 let n = ["auto-entries", "auto-firmware", "auto-reboot", "auto-poweroff"].iter().position(|a| *a == k);
                 c.auto[n.unwrap_or_default()] = psboot_core::boolean(v).or(c.auto[n.unwrap_or_default()]);
@@ -292,18 +312,21 @@ fn conf(text: &str) -> Conf {
     c
 }
 
-/// systemd-boot's timeout: seconds, or menu-force (the menu waits), menu-hidden and menu-disabled (none).
+/// systemd-boot's timeout: seconds, or menu-force (the menu waits), menu-hidden (0: none, unless a key is held)
+/// and menu-disabled ([`DISABLED`]).
 fn timeout(t: &str) -> Option<u64> {
     match t {
         "menu-force" => Some(FOREVER),
-        "menu-hidden" | "menu-disabled" => Some(0),
+        "menu-hidden" => Some(0),
+        "menu-disabled" => Some(DISABLED),
         n => n.parse().ok(),
     }
 }
 
 /// `o` with what was asked: the entry once before psboot.entry=; the timeout once before psboot.menu=, and
-/// the variable's and loader.conf's after it; where the menu starts when no entry is named, in systemd-boot's
-/// order: the preferred entry that has tries left, the variable's before loader.conf's, then the default one.
+/// the variable's and loader.conf's after it, a 0 of theirs being systemd-boot's hidden menu (`Opts::hidden`);
+/// where the menu starts when no entry is named, in systemd-boot's order: the preferred entry that has tries
+/// left, the variable's before loader.conf's, then the default one.
 pub fn apply(o: &mut Opts) {
     with(o, asked(), CONF.get_or_init(Conf::default));
 }
@@ -317,7 +340,9 @@ fn with(o: &mut Opts, a: &Asked, c: &Conf) {
     };
     let wants = [want(&a.preferred, true), want(&c.preferred, true), want(&a.default, false), want(&c.default, false)];
     o.default = wants.into_iter().flatten().collect();
-    o.menu = a.menu_once.or(o.menu).or(a.menu).or(c.menu);
+    let (own, theirs) = (a.menu_once.or(o.menu), a.menu.or(c.menu));
+    o.hidden = own.is_none() && theirs == Some(0);
+    o.menu = own.or(theirs).map(|t| if t == DISABLED { 0 } else { t });
 }
 
 /// LoaderEntrySysFail after a failure of the firmware: before anything else asked for.
@@ -595,9 +620,26 @@ mod tests {
         let c = conf("secure-boot-enroll-timeout-sec 5\n");
         assert_eq!((c.enroll.mode, c.enroll.shut_down, c.enroll.wait), (Mode::IfSafe, false, Some(5)));
         assert_eq!(
-            [timeout("menu-force"), timeout("menu-hidden"), timeout("5"), timeout("x")],
-            [Some(FOREVER), Some(0), Some(5), None]
+            [timeout("menu-force"), timeout("menu-hidden"), timeout("menu-disabled"), timeout("5"), timeout("x")],
+            [Some(FOREVER), Some(0), Some(DISABLED), Some(5), None]
         );
+        // systemd-boot's hidden menu is a 0 of the variable's or loader.conf's: not psboot.menu=0, not menu-disabled.
+        let hidden = |menu: Option<u64>, var: Option<u64>, conf: &str| {
+            let mut x = o(None, menu);
+            with(&mut x, &asked(None, None, None, var), &self::conf(conf));
+            (x.menu, x.hidden)
+        };
+        assert_eq!(hidden(None, None, "timeout 0"), (Some(0), true));
+        assert_eq!(hidden(None, Some(0), "timeout 5"), (Some(0), true));
+        assert_eq!(hidden(None, None, "timeout menu-disabled"), (Some(0), false));
+        assert_eq!(hidden(Some(0), None, "timeout menu-hidden"), (Some(0), false));
+        assert_eq!(hidden(None, None, ""), (None, false));
+        let mut x = o(None, None);
+        with(&mut x, &asked(None, Some(FOREVER), None, Some(0)), &none);
+        assert_eq!((x.menu, x.hidden), (Some(FOREVER), false));
+        let c = self::conf("beep yes\nlog-level warning\nlog-level loud\n");
+        assert_eq!((c.beep, c.level), (true, Some(4)));
+        assert_eq!((none.beep, none.level, self::conf("beep x").beep), (false, None, false));
     }
 
     #[test]

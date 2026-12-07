@@ -9,6 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle, sleep};
 use std::time::Duration;
 
+mod beep;
 mod bind;
 mod dialogs;
 mod evdev;
@@ -30,8 +31,10 @@ mod theme;
 mod turn;
 mod typing;
 
+pub use beep::beeps;
 pub use bind::{Hot, keys};
 pub use dialogs::{Busy, busy, confirm, read, show, tell};
+pub use input::key_held;
 pub use logo::{now as logo_log_now, start as logo_log};
 pub use menu::{Choice, Item, Menu, Typed, again, choose};
 pub use typing::{Console, Edited, ask, ask_text, edit, edit_entry};

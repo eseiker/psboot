@@ -4,7 +4,7 @@ use crate::evdev::{EV_KEY, KEY_LEFTSHIFT, KEY_RIGHTSHIFT};
 use crate::input::{Inputs, Key, Term, hot, key, term_hot, term_key};
 use crate::out::{Out, menu_tty};
 use crate::pointer::Act;
-use crate::{quiet, serial};
+use crate::{beep, quiet, serial};
 use psboot_core::icon::Look;
 use std::time::{Duration, Instant};
 
@@ -108,7 +108,7 @@ pub fn choose(menu: Menu) -> Choice {
     inputs.scan();
     out.pad(inputs.pad());
     let (start, mut sel, mut counting) = (Instant::now(), default, secs.is_some());
-    let mut shown = None;
+    let (mut shown, mut beeped) = (None, None);
     // What a typed key said, until the next key.
     let (mut note, mut shift) = (None::<String>, false);
     let choice = loop {
@@ -128,6 +128,11 @@ pub fn choose(menu: Menu) -> Choice {
             let notes: Vec<String> = notes().into_iter().chain(note.clone()).collect();
             out.draw(title, &items, sel, left.map(|l| (l, secs.unwrap_or(0))), &notes, back, &cur);
             shown = Some(now);
+        }
+        // systemd-boot's beeps, as many as the picked entry's place: each second of the countdown, and at a key.
+        if beeped != Some((sel, left)) {
+            beep::beep(sel + 1);
+            beeped = Some((sel, left));
         }
         // A pad that just connected counts as input.
         if inputs.scan() {
@@ -157,6 +162,9 @@ pub fn choose(menu: Menu) -> Choice {
         keys.extend(inputs.term().into_iter().map(|k| (term_key(k), term_hot(k), false)));
         for (k, h, held) in keys {
             counting = false;
+            if !held {
+                beeped = None;
+            }
             // The key that brought the line, held, leaves it.
             if !held && note.take().is_some() {
                 shown = None;
@@ -186,6 +194,7 @@ pub fn choose(menu: Menu) -> Choice {
             break p;
         }
     };
+    beep::stop();
     if matches!(choice, Choice::News(..)) {
         KEPT.with(|k| *k.borrow_mut() = Some(out));
         return choice;

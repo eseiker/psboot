@@ -12,13 +12,14 @@ pub(crate) fn start(secs: u64) {
     SECS.store(secs, Ordering::Relaxed);
 }
 
-/// A second more or less; below 1 s the menu that waits, and 1 s again after it. Never no menu, as systemd-boot
-/// steps to: psboot has no key to hold at its start that would bring one back.
+/// A second more or less, as systemd-boot steps: below 1 s the hidden menu (0: none, unless a key is held as
+/// psboot starts), below that the menu that waits; above the menu that waits the hidden one, then 1 s.
 fn stepped(now: u64, longer: bool) -> u64 {
     match (now, longer) {
-        (bli::FOREVER, true) | (0, _) => 1,
-        (bli::FOREVER | 1, false) => bli::FOREVER,
-        (n, true) => (n + 1).min(bli::FOREVER - 1),
+        (bli::FOREVER, true) => 0,
+        (0, true) => 1,
+        (bli::FOREVER | 0, false) => bli::FOREVER,
+        (n, true) => (n + 1).min(u64::from(u32::MAX) - 2),
         (n, false) => n - 1,
     }
 }
@@ -33,6 +34,7 @@ pub(crate) fn timeout(longer: bool) -> String {
     let first = if crate::opts().menu.is_some() { " (psboot.menu= comes first)" } else { "" };
     match secs {
         bli::FOREVER => format!("Timeout disabled, menu will always be shown{first}."),
+        0 => format!("Menu hidden. Hold down key at bootup to show menu{first}."),
         s => format!("Menu timeout set to {s}s{first}."),
     }
 }
@@ -59,6 +61,7 @@ pub(crate) fn status(entries: &[(&str, &str)]) -> String {
     let yes = |b: bool| if b { "yes" } else { "no" }.to_string();
     let secs = match SECS.load(Ordering::Relaxed) {
         bli::FOREVER => "the menu waits".into(),
+        0 => "menu-hidden".into(),
         s => format!("{s} s"),
     };
     let facts = [
@@ -89,11 +92,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_countdown_steps_as_systemd_boots_but_never_to_no_menu() {
+    fn the_countdown_steps_as_systemd_boots() {
         let down: Vec<u64> = std::iter::successors(Some(3), |&n| Some(stepped(n, false))).take(5).collect();
-        assert_eq!(down, [3, 2, 1, bli::FOREVER, bli::FOREVER]);
-        let up: Vec<u64> = std::iter::successors(Some(bli::FOREVER), |&n| Some(stepped(n, true))).take(3).collect();
-        assert_eq!(up, [bli::FOREVER, 1, 2]);
-        assert_eq!((stepped(0, true), stepped(0, false)), (1, 1));
+        assert_eq!(down, [3, 2, 1, 0, bli::FOREVER]);
+        let up: Vec<u64> = std::iter::successors(Some(bli::FOREVER), |&n| Some(stepped(n, true))).take(4).collect();
+        assert_eq!(up, [bli::FOREVER, 0, 1, 2]);
+        assert_eq!(
+            (stepped(0, true), stepped(0, false), stepped(bli::FOREVER, false)),
+            (1, bli::FOREVER, bli::FOREVER)
+        );
     }
 }

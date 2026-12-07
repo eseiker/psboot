@@ -108,6 +108,8 @@ pub struct Opts {
     pub(crate) default: Vec<Want>,
     /// Seconds the boot menu waits; 0: no menu, [`bli::FOREVER`]: no countdown; none: [`MENU_SECS`].
     pub(crate) menu: Option<u64>,
+    /// The 0 is systemd-boot's timeout, not psboot.menu=: a key held as psboot starts shows the menu.
+    pub(crate) hidden: bool,
     pub wait: Option<u64>,
     pub(crate) shell: bool,
     pub(crate) pass: Vec<String>,
@@ -654,9 +656,24 @@ fn setup(title: &'static str, plugins: Vec<&'static dyn Plugin>) {
     disk::umount(psboot_core::MNT_C);
 }
 
-/// No menu: one is not asked for, an entry or a shell is, or a plugin says so.
+/// No menu, whatever its seconds: an entry or a shell is asked for, or a plugin says so.
+fn never_menu(o: &Opts) -> bool {
+    o.entry.is_some() || o.shell || plugins().iter().any(|p| p.no_menu())
+}
+
+/// No menu: one is not asked for, or [`never_menu`].
 fn no_menu(o: &Opts) -> bool {
-    o.menu == Some(0) || o.entry.is_some() || o.shell || plugins().iter().any(|p| p.no_menu())
+    o.menu == Some(0) || never_menu(o)
+}
+
+/// systemd-boot's hidden menu: a key held or pressed as psboot starts shows it, and it waits. So does an entry
+/// that did not start ([`failed_boot`]).
+fn held(o: &mut Opts) {
+    let again = Path::new(scratch::AGAIN).exists();
+    if o.hidden && !never_menu(o) && (again || ui::key_held()) {
+        log!("{}: the boot menu", if again { "back from an entry or a shell" } else { "a key is held" });
+        o.menu = Some(bli::FOREVER);
+    }
 }
 
 /// The options again, with the config found on the way and what bootctl, systemctl and PsbootOptionsOneShot
@@ -694,6 +711,8 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     fs::create_dir_all(MNT).ok();
     let mut roots = scan();
     let mut o = reread(dev.as_deref().ok());
+    held(&mut o);
+    ui::beeps(bli::beep());
     let screen = if no_menu(&o) { None } else { screen.or_else(|| Some(ui::start(|| load_modules("menu")))) };
     firmware::auto(screen.is_some());
     roots.extend(self::plugins().iter().flat_map(|p| p.roots()));
@@ -864,6 +883,7 @@ pub(crate) fn exec_boot(b: &Boot, kernel: &Path, initrd: &Path, cmdline: &str) -
 /// The entry did not start, for `why`: back to the menu, or the restart loader.conf's reboot-on-error asks
 /// for, after 5 s as systemd-boot's.
 fn failed_boot(why: String) -> ! {
+    fs::write(scratch::AGAIN, "").ok();
     if !bli::restart_on_error() {
         fail(why);
     }

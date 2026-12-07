@@ -25,7 +25,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// Where a root is mounted while it is looked at.
 pub const MNT_C: &CStr = c"/mnt";
@@ -81,6 +81,9 @@ macro_rules! debug {
 }
 
 pub fn say_debug(line: &str) {
+    if shows(LEVEL.load(Ordering::Relaxed), DEBUG) {
+        return say(line);
+    }
     let _ = kmsg(7, line);
 }
 
@@ -110,6 +113,29 @@ fn records(k: &mut impl io::Write, level: u8, line: &str) -> io::Result<()> {
 
 static LOUD: AtomicBool = AtomicBool::new(false);
 
+const INFO: u8 = 6;
+const DEBUG: u8 = 7;
+
+/// loader.conf's log-level, as syslog numbers it.
+static LEVEL: AtomicU8 = AtomicU8::new(INFO);
+
+/// A log level by systemd-boot's name for it: of psboot's lines, [`log!`]'s are `info` and [`debug!`]'s `debug`.
+pub fn level(name: &str) -> Option<u8> {
+    let names = ["emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"];
+    names.iter().position(|n| *n == name).map(|l| l as u8)
+}
+
+/// Whether a line of level `line` shows when `most` is the level set: systemd-boot's rule.
+fn shows(most: u8, line: u8) -> bool {
+    line <= most
+}
+
+/// The most that shows from now on ([`level`]): below `info`, [`log!`]'s lines are in the kernel's log only, as
+/// with psboot.quiet=1, until [`loud`]; with `debug`, [`debug!`]'s go where [`log!`]'s do.
+pub fn set_level(level: u8) {
+    LEVEL.store(level, Ordering::Relaxed);
+}
+
 static HEARD: OnceLock<fn(&str)> = OnceLock::new();
 
 /// Every line of [`log!`] goes to `f` too, as it is given: a screen that shows the log itself.
@@ -123,7 +149,9 @@ pub fn say(line: &str) {
     if let Some(f) = HEARD.get() {
         f(line);
     }
-    if hushed() && kmsg(5, line).is_ok() {
+    let low = !shows(LEVEL.load(Ordering::Relaxed), INFO) && !LOUD.load(Ordering::Relaxed);
+    // Below the console's own level without `quiet`: only in the kernel's log.
+    if (hushed() && kmsg(5, line).is_ok()) || (low && kmsg(7, line).is_ok()) {
         return;
     }
     println!("{}: {line}", name());
@@ -255,6 +283,20 @@ mod tests {
         let mut k = Writes(vec![]);
         records(&mut k, 5, "root: /dev/sda2").unwrap();
         assert_eq!(k.0, [format!("<5>{}: root: /dev/sda2", name()).into_bytes()]);
+    }
+
+    #[test]
+    fn log_levels_as_systemd_boot_names_and_shows_them() {
+        assert_eq!(
+            [level("emerg"), level("warning"), level("info"), level("debug")],
+            [Some(0), Some(4), Some(6), Some(7)]
+        );
+        assert_eq!([level("INFO"), level("trace"), level("")], [None; 3]);
+        // log!'s lines are info, debug!'s debug.
+        assert_eq!(
+            [shows(6, INFO), shows(6, DEBUG), shows(7, DEBUG), shows(5, INFO), shows(0, INFO)],
+            [true, false, true, false, false]
+        );
     }
 
     #[test]
