@@ -7,6 +7,12 @@ systemd-stub do; when a measurement fails, nothing sealed to those PCRs opens. A
 offered too: the Linux entries of its `grub.cfg`, else the kernels in its `/boot` beside their initrds
 (`auto-linux-<kernel file>`, the same kernel again `…@2`).
 
+It aims to be compatible with systemd-boot: it boots what systemd-boot would, reads `loader.conf`, takes its keys,
+keeps the Boot Loader Interface for `bootctl` and `systemctl`, loads its drivers (`EFI/systemd/drivers/`), and
+gives a UKI what systemd-stub would. Where it does otherwise without this file saying so, that is a bug. It does
+say so of these: the menu waits 8 s by default; an EFI program that is not Linux starts after a restart;
+`LoaderTime*` is not set; `console-mode`, `beep`, `log-level` and `reboot-for-bitlocker` are read and ignored.
+
 ## Files
 
 The [nightly release](https://github.com/eseiker/psboot/releases/tag/nightly) and `ghcr.io/eseiker/psboot:latest`
