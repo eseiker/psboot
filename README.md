@@ -85,6 +85,10 @@ systemd-bless-boot does with LoaderBootCountPath. Without EFI variables nothing 
 only with `psboot.count=always`, and not a signed UKI whose own command line takes no argument. An entry out of
 tries is shown "(failed)" and sorted last.
 
+A UKI it boots gets what systemd-stub would give it: its microcode first in the initrd; the credentials, extensions
+and addons (`*.addon.efi`, under Secure Boot only signed ones) beside it and in its partition's `loader/`; the SMBIOS
+command line; and its PCR signature and public key, os-release and profile in `/.extra`.
+
 ## Plugins
 
 `*.psb` files in its directory or one below it (`psboot/plugins/`) bring drivers, firmware, themes, programs or
