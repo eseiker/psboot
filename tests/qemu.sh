@@ -626,7 +626,8 @@ umount /efi
 poweroff -f
 EOF
     printf '%s\n' "file init $d/init 755" "file psboot.efi $PSBOOT_OUT/psboot-$ARCH.efi 644" | t cpio > "$d/ctl.cpio"
-    cat "$PSBOOT_OUT/$MINIMAL.initrd" "$d/ctl.cpio" > "$d/initrd"
+    # The kernel takes a cpio after a compressed one only at a multiple of 4.
+    cp "$PSBOOT_OUT/$MINIMAL.initrd" "$d/initrd" && truncate -s %4 "$d/initrd" && cat "$d/ctl.cpio" >> "$d/initrd"
     vars
     local fw=(-drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF" -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd")
     timeout 300 "${QEMU[@]}" -m 2048 -smp 2 -no-reboot -display none -drive "file=$d/disk.img,format=raw,if=virtio" "${fw[@]}" \
