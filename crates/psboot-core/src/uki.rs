@@ -106,6 +106,12 @@ pub fn info(path: &Path) -> io::Result<Info> {
     info_at(&mut crate::open_file(path, 0)?, 0)
 }
 
+/// Whether `path` is an EFI program that is not Linux: a PE image without a `.linux`.
+pub fn program(path: &Path) -> bool {
+    let s = crate::open_file(path, 0).and_then(|mut f| sections(&mut f));
+    s.is_ok_and(|s| s.iter().all(|x| x.name != ".linux"))
+}
+
 /// [`info`] of profile `n` of a UKI that is read already.
 pub fn info_at(f: &mut (impl Read + Seek), n: u32) -> io::Result<Info> {
     let all = sections(f)?;

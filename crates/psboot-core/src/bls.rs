@@ -42,6 +42,8 @@ pub struct Entry {
     pub overlays: Vec<String>,
     /// Its id, when its file's name is not it: one found without an entry file ([`unlisted`]).
     pub id: Option<String>,
+    /// An EFI program that is not Linux (`efi` that names no UKI, `efi-next-boot`): the firmware starts it.
+    pub program: bool,
 }
 
 /// A file name's boot counter, `+LEFT[-DONE]` before its extension, as systemd-boot reads it: the name
@@ -110,7 +112,7 @@ pub fn top(root: &Path) -> PathBuf {
 }
 
 /// This machine's architecture as UEFI names it, which an entry's `architecture` must be for it to be shown.
-const ARCH: &str = if cfg!(target_arch = "x86_64") {
+pub const ARCH: &str = if cfg!(target_arch = "x86_64") {
     "x64"
 } else if cfg!(target_arch = "x86") {
     "ia32"
@@ -131,8 +133,9 @@ const ARCH: &str = if cfg!(target_arch = "x86_64") {
 /// The keys that say what an entry boots: an entry has one of them, maybe more than once.
 const LOADERS: [&str; 5] = ["linux", "uki", "uki-url", "efi", "efi-next-boot"];
 
-/// Type 1, as systemd-boot reads it (boot_entry_add_type1): `uki` is read as `efi`, the last of a key that is
-/// given twice counts, `initrd`, `options` and `devicetree-overlay` add up. Two of [`LOADERS`] (`linux` and
+/// Type 1, as systemd-boot reads it (boot_entry_add_type1): `uki` is read as `efi`, `efi-next-boot` is an `efi` that
+/// is not Linux whatever it names, the last of a key that is given twice counts, `initrd`, `options` and
+/// `devicetree-overlay` add up. Two of [`LOADERS`] (`linux` and
 /// `uki`, say) make a bad entry. A `uki-url` of ":<name>" is <name> beside the URL psboot came from
 /// (LoaderDeviceURL). None: an entry for another architecture, or one beside a URL when psboot came from none.
 fn parse(text: &str) -> Result<Option<Entry>, String> {
@@ -153,7 +156,10 @@ fn parse(text: &str) -> Result<Option<Entry>, String> {
             "sort-key" => e.sort_key = Some(v),
             "linux" => e.linux = v,
             "initrd" => e.initrd.push(v),
-            "efi" | "uki" => e.efi = Some(v),
+            "efi" | "uki" | "efi-next-boot" => {
+                e.program = k == "efi-next-boot";
+                e.efi = Some(v);
+            }
             "options" => e.options.push(v),
             "profile" => match number(&v) {
                 Some(n) => e.profile = n,
@@ -171,7 +177,6 @@ fn parse(text: &str) -> Result<Option<Entry>, String> {
     }
     match boots {
         None => Err("neither linux nor uki nor efi nor uki-url".into()),
-        Some("efi-next-boot") => Err("efi-next-boot is for the firmware's boot manager".into()),
         Some(_) => Ok(Some(e)),
     }
 }
@@ -404,7 +409,9 @@ impl Root<'_> {
         confs(dir)
             .map(|(p, mut e)| {
                 e.tries = counter(&p.file_name().unwrap_or_default().to_string_lossy()).1;
-                let info = e.efi.as_deref().filter(|_| e.linux.is_empty()).and_then(|f| self.uki_info(f, e.profile));
+                let file = e.efi.as_deref().filter(|_| e.linux.is_empty()).and_then(|f| self.resolve(f));
+                e.program |= file.as_deref().is_some_and(uki::program);
+                let info = file.filter(|_| !e.program).and_then(|f| info_of(&f, e.profile));
                 (p, with_uki(e, info))
             })
             .collect()
@@ -438,11 +445,6 @@ impl Root<'_> {
             }
         }
         v
-    }
-
-    /// The headers of profile `n` of the UKI `efi` names.
-    fn uki_info(self, efi: &str, n: u32) -> Option<uki::Info> {
-        info_of(&self.resolve(efi)?, n)
     }
 
     /// The kernel and initrd to kexec: the entry's, its initrds joined in order, or split out of its UKI, the
@@ -724,7 +726,8 @@ mod tests {
             assert!(parse(two).is_err(), "{two}");
         }
         assert_eq!(parse("linux /k\nefi-next-boot /x.efi\n"), Err("both linux and efi-next-boot".into()));
-        assert!(parse("efi-next-boot /x.efi\n").is_err());
+        let next = parse("efi-next-boot /x.efi\n").unwrap().unwrap();
+        assert_eq!((next.efi.as_deref(), next.program), (Some("/x.efi"), true));
         assert_eq!(parse("uki /a.efi\nuki /b.efi\n").unwrap().unwrap().efi.as_deref(), Some("/b.efi"));
         // Hidden for another architecture whatever came before; bad when the second loader comes first.
         let other = if ARCH == "x64" { "aa64" } else { "x64" };
@@ -858,6 +861,33 @@ mod tests {
         assert_eq!([pick(Some("a")), pick(Some("b.conf")), pick(Some("c"))], [Ok(a), Ok(b), Ok(c)]);
         assert_eq!([pick(None), pick(Some("gone")), pick(Some("2"))], [Ok(c), Ok(c), Ok(c)]);
         assert_eq!(Root(&d).pick(&[], Some("gone")).map(|(p, _)| p), Err("no BLS entries".into()));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn efi_programs_that_are_not_linux() {
+        let d = root(
+            "programs",
+            &[
+                ("loader/entries/shell.conf", "title Shell\nefi /tools/shell.efi\noptions -nostartup\n"),
+                ("loader/entries/uki.conf", "efi /EFI/Linux/test.efi\n"),
+                ("loader/entries/next.conf", "efi-next-boot /EFI/Linux/test.efi\n"),
+                ("loader/entries/gone.conf", "efi /tools/gone.efi\n"),
+                ("loader/entries/text.conf", "efi /tools/text.efi\n"),
+                ("tools/text.efi", "not a PE"),
+                ("EFI/Linux/junk", ""),
+            ],
+        );
+        fs::rename(uki::tests::fake(&d.join("tools"), &[(".text", b"code")]), d.join("tools/shell.efi")).unwrap();
+        uki::tests::fake(&d.join("EFI/Linux"), &[(".osrel", b"NAME=Fedora"), (".linux", b"KERNEL")]);
+        let list = Root(&d).type1(&d.join("loader/entries"));
+        let of = |name: &str| &list.iter().find(|(p, _)| p.ends_with(name)).unwrap().1;
+        // A PE without a .linux, and what efi-next-boot names; a UKI, a file that is no PE and none are not.
+        let programs = ["shell.conf", "next.conf", "uki.conf", "gone.conf", "text.conf"].map(|n| of(n).program);
+        assert_eq!(programs, [true, true, false, false, false]);
+        let shell = of("shell.conf");
+        assert_eq!((shell.title.as_deref(), options(shell)), (Some("Shell"), vec!["-nostartup".to_string()]));
+        assert_eq!((of("uki.conf").title.as_deref(), &of("next.conf").title), (Some("Fedora"), &None));
         fs::remove_dir_all(d).unwrap();
     }
 
