@@ -502,12 +502,19 @@ pub fn builtin() -> Vec<&'static dyn Plugin> {
 
 /// How long psboot.root= is waited for when psboot.wait= does not say.
 const ROOT_WAIT: Duration = Duration::from_secs(30);
+/// How long a root with entries is waited for before one that boots without them is the default: a disk with
+/// entries may come later than one without.
+const UNLISTED_WAIT: Duration = Duration::from_secs(5);
 
-/// The first of `specs` ([`disk::find`]'s names; none: the first root by its partition type) there is, looked for
-/// once a second and as a block device comes, until `wait` is over. The plugins make theirs before each look
-/// ([`Plugin::devices`]), and one may unlock a volume once when none is there ([`Plugin::unlock`]).
+/// The first of `specs` ([`disk::find`]'s names; none: the first root by its partition type, with entries, or
+/// after [`UNLISTED_WAIT`] without) there is, looked for once a second and as a block device comes, until `wait`
+/// is over. The plugins make theirs before each look ([`Plugin::devices`]), and one may unlock a volume once
+/// when none is there ([`Plugin::unlock`]).
 pub fn find_root(specs: &[&str], wait: Duration) -> Option<PathBuf> {
-    let until = Instant::now() + wait;
+    let started = Instant::now();
+    let until = started + wait;
+    // Looked for once more before the wait is over, however short.
+    let unlisted_from = UNLISTED_WAIT.min(wait.saturating_sub(Duration::from_secs(1)));
     let mut asked = false;
     let blocks = || fs::read_dir("/sys/class/block").into_iter().flatten().flatten().map(|e| e.file_name()).collect();
     let (mut seen, mut tried): (Vec<_>, Option<Instant>) = (vec![], None);
@@ -525,7 +532,8 @@ pub fn find_root(specs: &[&str], wait: Duration) -> Option<PathBuf> {
         let dev = if specs.is_empty() {
             // Its own disk's partitions come first.
             psboot_core::home::find();
-            disk::by_type()
+            let unlisted = || (started.elapsed() >= unlisted_from).then(disk::by_type_unlisted)?;
+            disk::by_type().or_else(unlisted)
         } else {
             specs.iter().find_map(|s| disk::find(s))
         };
