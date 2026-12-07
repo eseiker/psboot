@@ -244,6 +244,12 @@ pub trait Plugin: Sync {
     /// Makes the block devices it knows of (logical volumes), before each look at the disks.
     fn devices(&self) {}
 
+    /// The LBA of the GPT header on the whole disk `disk`, when its platform keeps one where UEFI puts none: asked
+    /// for a disk without a GPT at LBA 1 or its end, and what is there is checked like any GPT.
+    fn gpt_at(&self, _disk: &Path) -> Option<u64> {
+        None
+    }
+
     /// No root is found: None when it hides none, else whether it showed more (asked a passphrase, say).
     fn unlock(&self) -> Option<bool> {
         None
@@ -566,6 +572,7 @@ fn setup(title: &'static str, plugins: Vec<&'static dyn Plugin>) {
     let _ = SETUP.set((title, plugins));
     ui::hush();
     self::plugins().iter().filter_map(|p| p.layout()).for_each(bls::add_layout);
+    psboot_blk::gpt::elsewhere(|disk| self::plugins().iter().find_map(|p| p.gpt_at(disk)));
     ui::on_power(|| {
         log!("power button: shutting down");
         fail(power(Power::Off));

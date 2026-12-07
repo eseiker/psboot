@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 /// Discoverable Partitions Specification.
 pub const XBOOTLDR: &str = "bc13c2ff-59e6-4262-a352-b275fd6f7172";
@@ -155,12 +155,12 @@ fn used(entries: &[u8], size: usize) -> Vec<Entry> {
         .collect()
 }
 
-/// A header [`table`] also looks for when LBA 1 has none (0: none).
-static ALSO_AT: AtomicU64 = AtomicU64::new(0);
+/// Asked of a disk without a GPT where UEFI puts one: the LBA of a header its platform keeps elsewhere.
+static ELSEWHERE: OnceLock<fn(&Path) -> Option<u64>> = OnceLock::new();
 
-/// Have [`table`] look for a header at `lba` too, for disks that keep it there.
-pub fn also_at(lba: u64) {
-    ALSO_AT.store(lba, Ordering::Relaxed);
+/// Has [`table`] ask `f` about each such disk; the first `f` given stays.
+pub fn elsewhere(f: fn(&Path) -> Option<u64>) {
+    let _ = ELSEWHERE.set(f);
 }
 
 /// The header at `lba` and its entries' bytes, as UEFI checks them when `checked`: the CRC32s, and that the header
@@ -182,21 +182,21 @@ fn header_at(f: &File, lba: u64, sector: u64, checked: bool) -> Option<(Header, 
     Some((h, e))
 }
 
-/// The used entries of the GPT whose header is at `lba`, checked as in [`header_at`].
-fn read_at(f: &File, lba: u64, sector: u64, checked: bool) -> Option<Vec<Entry>> {
-    header_at(f, lba, sector, checked).map(|(h, e)| used(&e, h.size))
+/// The used entries of the GPT whose header is at `lba`, checked as UEFI checks one ([`header_at`]).
+pub fn read_at(f: &File, lba: u64, sector: u64) -> Option<Vec<Entry>> {
+    header_at(f, lba, sector, true).map(|(h, e)| used(&e, h.size))
 }
 
-/// The used entries of the GPT whose header is at `lba`, CRC32s unchecked: for headers where UEFI puts none.
+/// The used entries of whatever header is at `lba`, nothing checked: to tell what a disk holds, not to trust it.
 pub fn table_at(f: &File, lba: u64, sector: u64) -> Option<Vec<Entry>> {
-    read_at(f, lba, sector, false)
+    header_at(f, lba, sector, false).map(|(h, e)| used(&e, h.size))
 }
 
 /// The used entries of the GPT on `f`: its primary header's, else its backup's at the last LBA, each checked as
 /// UEFI does.
 pub fn read(f: &File, sector: u64) -> Option<Vec<Entry>> {
     let last = (f.metadata().ok()?.len().max(seek_end(f)) / sector).checked_sub(1);
-    read_at(f, 1, sector, true).or_else(|| read_at(f, last?, sector, true))
+    read_at(f, 1, sector).or_else(|| read_at(f, last?, sector))
 }
 
 /// A block device's size: its metadata says 0.
@@ -206,11 +206,15 @@ fn seek_end(f: &File) -> u64 {
     f.seek(std::io::SeekFrom::End(0)).unwrap_or(0)
 }
 
-/// The used entries of a disk's GPT ([`read`]), else of the header [`also_at`] names.
+/// The used entries of a disk's GPT ([`read`]), else of the one [`elsewhere`] knows for this disk.
 pub fn table(disk: &Path, sector: u64) -> Vec<Entry> {
+    table_or(disk, sector, &|d| ELSEWHERE.get().and_then(|f| f(d)))
+}
+
+/// [`table`], `elsewhere` naming the LBA of the disk's other header; that GPT is checked like any.
+pub fn table_or(disk: &Path, sector: u64, elsewhere: &dyn Fn(&Path) -> Option<u64>) -> Vec<Entry> {
     let Ok(f) = File::open(disk) else { return vec![] };
-    let also = ALSO_AT.load(Ordering::Relaxed);
-    read(&f, sector).or_else(|| (also != 0).then(|| table_at(&f, also, sector)).flatten()).unwrap_or_default()
+    read(&f, sector).or_else(|| read_at(&f, elsewhere(disk)?, sector)).unwrap_or_default()
 }
 
 /// The used entries of the GPT at the start of a disk image with 512-byte
@@ -237,8 +241,8 @@ pub fn parse_guid(g: &str) -> Option<[u8; 16]> {
 pub struct Layout {
     /// 512 or 4096.
     pub sector: u64,
-    /// The protective MBR's LBA, the primary header in the next and its entries after that: 0 on a disk, 65536 on
-    /// the PS5's M.2 SSD.
+    /// The protective MBR's LBA, the primary header in the next and its entries after that: 0, unless a platform
+    /// keeps its GPT further in.
     pub start: u64,
     /// The backup header's LBA, its entries before it: the disk's last LBA, usually.
     pub backup: u64,
@@ -483,11 +487,10 @@ mod tests {
         let last = (8 << 20) - 512;
         f.write_all_at(b"X", last + 40).unwrap();
         assert!(names().is_empty());
-        // Whatever is at the LBA also_at names, as it is.
+        // A header copied elsewhere says it is at LBA 1: only the unchecked look takes it.
         f.write_all_at(&start[512..1024], 100 * 512).unwrap();
-        also_at(100);
-        assert_eq!(names(), ["root1", "esp"]);
-        also_at(0);
+        assert_eq!(table_at(&f, 100, 512).map(|t| t.len()), Some(2));
+        assert!(read_at(&f, 100, 512).is_none() && table_or(&img, 512, &|_| Some(100)).is_empty());
         let _ = std::fs::remove_file(&img);
     }
 }
@@ -596,26 +599,32 @@ mod write_tests {
         let _ = std::fs::remove_file(&img);
     }
 
-    /// The PS5's M.2 SSD: its MBR at LBA 65536, 32 entries, the backup before the space PS5 OS keeps at the end.
+    /// A GPT a platform keeps further in: its MBR at LBA 65536, 32 entries, the backup before space kept at the end.
+    /// Found only on the disk its platform names, and only while its CRC32s are right.
     #[test]
     fn written_at_an_offset() {
-        let (img, f) = image("ps5", 64 << 20);
+        let (img, f) = image("offset", 64 << 20);
         let last = (64 << 20) / 512 - 1 - 34224;
         let l = Layout { first_usable: 65546, last_usable: last - 9, ..Layout::new(512, 65536, last, 32, DISK) };
-        let p = [part(1, ROOT_X86_64, 65536 + 2048, 90111, "ps5root-m2"), part(2, ESP, 90112, last - 9, "ps5esp-m2")];
+        let p = [part(1, ROOT_X86_64, 65536 + 2048, 90111, "root"), part(2, ESP, 90112, last - 9, "esp")];
         write(&f, &l, &p).unwrap();
         assert!(read(&f, 512).is_none());
-        assert_eq!(read_at(&f, 65537, 512, true).unwrap(), p);
-        assert_eq!(read_at(&f, last, 512, true).unwrap(), p);
+        assert_eq!(read_at(&f, 65537, 512).unwrap(), p);
+        assert_eq!(read_at(&f, last, 512).unwrap(), p);
         assert_eq!(read_layout(&f, 65537, 512).unwrap(), (l, p.to_vec()));
-        also_at(65537);
-        assert_eq!(table(&img, 512), p);
-        also_at(0);
+        let named = |d: &Path| (d == img).then_some(65537);
+        assert_eq!(table_or(&img, 512, &named), p);
+        assert!(table(&img, 512).is_empty() && table_or(&img, 512, &|_| None).is_empty());
+        assert!(table_or(Path::new("/nonexistent"), 512, &named).is_empty());
         let mut mbr = [0; 512];
         f.read_exact_at(&mut mbr, 65536 * 512).unwrap();
         assert_eq!((mbr[450], le(&mbr, 454, 4), le(&mbr, 458, 4)), (0xee, 65537, last - 65536));
         // Nothing before it.
         assert!(std::fs::read(&img).unwrap()[..65536 * 512].iter().all(|&b| b == 0));
+        // An entry changed under its header: not a GPT anymore, though the unchecked look still lists it.
+        f.write_all_at(b"X", 65538 * 512 + 56).unwrap();
+        assert!(table_or(&img, 512, &named).is_empty());
+        assert_eq!(table_at(&f, 65537, 512).map(|t| t.len()), Some(2));
         let _ = std::fs::remove_file(&img);
     }
 
@@ -629,7 +638,7 @@ mod write_tests {
         (l.backup, l.last_usable) = (16383, 16350);
         write(&f, &l, &parts).unwrap();
         assert_eq!(read_layout(&f, 1, 512).unwrap(), (l, p.to_vec()));
-        assert_eq!(read_at(&f, 16383, 512, true).unwrap(), p);
+        assert_eq!(read_at(&f, 16383, 512).unwrap(), p);
         let mut old = [0xff; 512];
         f.read_exact_at(&mut old, 8191 * 512).unwrap();
         assert_eq!(old, [0; 512]);
@@ -651,7 +660,7 @@ mod write_tests {
         let own = crc32(&h[..92]);
         put(&mut h, 16, own as u64, 4);
         f.write_all_at(&h, 512).unwrap();
-        assert_eq!(read_at(&f, 1, 512, true).map(|p| p.len()), Some(1));
+        assert_eq!(read_at(&f, 1, 512).map(|p| p.len()), Some(1));
         assert!(read_layout(&f, 1, 512).is_none());
         let _ = std::fs::remove_file(&img);
     }
