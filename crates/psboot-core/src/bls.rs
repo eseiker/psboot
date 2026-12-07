@@ -1,6 +1,7 @@
 //! Boot Loader Specification entries of a root: type 1 (loader/entries/*.conf) and type 2 (EFI/Linux/*.efi),
-//! read and ordered as systemd-boot does.
+//! read and ordered as systemd-boot does; and what a root without any boots ([`unlisted`]).
 mod pattern;
+mod unlisted;
 mod version;
 
 use crate::{MNT, log, rooted, uki};
@@ -39,6 +40,8 @@ pub struct Entry {
     /// A DeviceTree for its kernel, and overlays over it.
     pub devicetree: Option<String>,
     pub overlays: Vec<String>,
+    /// Its id, when its file's name is not it: one found without an entry file ([`unlisted`]).
+    pub id: Option<String>,
 }
 
 /// A file name's boot counter, `+LEFT[-DONE]` before its extension, as systemd-boot reads it: the name
@@ -354,7 +357,7 @@ pub fn mounted() -> Root<'static> {
 }
 
 impl Root<'_> {
-    /// Every entry, in boot order.
+    /// Every entry, in boot order; of a file system without any, what it boots without ([`Root::unlisted`]).
     pub fn entries(self) -> Vec<(PathBuf, Entry)> {
         let mut v = self.entries_dir().map(|d| self.type1(&d)).unwrap_or_default();
         let mut seen = vec![];
@@ -362,7 +365,18 @@ impl Root<'_> {
             v.extend(self.type2(&d, &mut seen));
         }
         sort(&mut v);
+        if v.is_empty()
+            && let Some((uuid, subvolume)) = crate::disk::whole(self.0)
+        {
+            return self.unlisted(&uuid, subvolume.as_deref());
+        }
         v
+    }
+
+    /// What it boots without Boot Loader Specification entries, as the file system `uuid` or its btrfs
+    /// `subvolume`: the Linux entries of its GRUB configuration, else the kernels in its /boot.
+    pub fn unlisted(self, uuid: &str, subvolume: Option<&str>) -> Vec<(PathBuf, Entry)> {
+        unlisted::entries(self, uuid, subvolume)
     }
 
     /// Whether it has entries: the first one says so, and no more of them is read.
@@ -468,6 +482,9 @@ impl Root<'_> {
         let args: Vec<&str> = words(e).collect();
         let name = counter(&conf.file_name().unwrap_or_default().to_string_lossy()).0;
         let stem = || {
+            if let Some(id) = &e.id {
+                return id.clone();
+            }
             let dir = if self.namesake(conf) { format!("{}/", UKI_DIRS[1]) } else { String::new() };
             dir + &Path::new(&name).file_stem().unwrap_or_default().to_string_lossy() + &profile(conf, e)
         };
@@ -599,6 +616,9 @@ pub fn tree_of(args: &[String]) -> Option<String> {
 /// The entry's id as systemd-boot gives it, in LoaderEntries: its file's name, lowercase, and a UKI's profile
 /// after the first, as `@<ID=>` or `@<number>`.
 pub fn loader_id(file: &Path, e: &Entry) -> String {
+    if let Some(id) = &e.id {
+        return id.clone();
+    }
     (counter(&file.file_name().unwrap_or_default().to_string_lossy()).0 + &profile(file, e)).to_lowercase()
 }
 

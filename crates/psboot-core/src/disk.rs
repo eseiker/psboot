@@ -57,6 +57,15 @@ pub fn by_type() -> Option<PathBuf> {
     Sysfs.by_type(&bootable)
 }
 
+/// [`by_type`] among the file systems that boot without entries ([`bls::Root::unlisted`]).
+pub fn by_type_unlisted() -> Option<PathBuf> {
+    Sysfs.by_type(&|dev| {
+        let ok = peek(dev).is_ok() && !bls::mounted().entries().is_empty();
+        umount(MNT_C);
+        ok
+    })
+}
+
 /// The root systemd-gpt-auto-generator would mount: the first root
 /// partition of this architecture on the disk `dev` is on. It goes by the
 /// loader's EFI variable naming that disk, which a kexec cannot pass, so
@@ -101,6 +110,25 @@ pub fn fs_root(at: &Path) -> Option<String> {
 /// any other file system.
 pub fn subvolume(at: &Path) -> Option<String> {
     subvolume_in(&fs::read_to_string("/proc/self/mountinfo").ok()?, at)
+}
+
+/// A medium written once, an installer's: no system's root.
+const MEDIA: [&str; 1] = ["iso9660"];
+
+/// The file system mounted on `at`, whole or as a btrfs subvolume: its UUID, and that subvolume ([`subvolume`]).
+/// None for another file system's directory bound there, for one of [`MEDIA`], and for nothing mounted.
+pub fn whole(at: &Path) -> Option<(String, Option<String>)> {
+    let info = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let fs = probe(&device_in(&info, at)?).filter(|f| !MEDIA.contains(&f.kind))?;
+    Some((fs.uuid, subvolume_in(&info, at)))
+}
+
+fn device_in(info: &str, at: &Path) -> Option<PathBuf> {
+    let at = at.to_str()?;
+    let line = info.lines().rfind(|l| l.split(' ').nth(4) == Some(at))?;
+    let mut fs = line.split_once(" - ")?.1.split(' ');
+    let (kind, dev) = (fs.next()?, fs.next()?);
+    (line.split(' ').nth(3) == Some("/") || kind == BTRFS.name).then(|| dev.into())
 }
 
 fn subvolume_in(info: &str, at: &Path) -> Option<String> {
@@ -299,7 +327,8 @@ fn c(s: &str) -> io::Result<CString> {
 const TOP: &CStr = c"/tmp/psboot-top";
 
 /// The btrfs subvolume on `dev` that has the entries when its default one has none: the first below the
-/// top level that does, by name, found once. Its entries may name their files from the top level
+/// top level that does, by name, found once; when none has, and the default one boots nothing without them
+/// either ([`bls::Root::unlisted`]), the first that does. Its entries may name their files from the top level
 /// ([`crate::fslayout`]).
 fn boot_subvol(dev: &Path) -> Option<String> {
     static SEEN: Mutex<Vec<(PathBuf, Option<String>)>> = Mutex::new(Vec::new());
@@ -310,10 +339,15 @@ fn boot_subvol(dev: &Path) -> Option<String> {
     let peek = |data| fs::create_dir_all(at).is_ok() && peek_raw(dev, TOP, BTRFS, data).is_ok();
     let mut found = None;
     if peek(None) {
-        let default = bls::Root(at).found();
+        let (listed, any) = (bls::Root(at).found(), !bls::Root(at).entries().is_empty());
         umount(TOP);
-        if !default && peek(Some("subvolid=5")) {
-            found = subvol_with_entries(at);
+        if !listed && peek(Some("subvolid=5")) {
+            let uuid = probe(dev).map(|f| f.uuid).unwrap_or_default();
+            let unlisted = |r: bls::Root, name: &str| !r.unlisted(&uuid, Some(name)).is_empty();
+            found = subvol_with(at, &|r, _| r.found());
+            if found.is_none() && !any {
+                found = subvol_with(at, &unlisted);
+            }
             umount(TOP);
         }
     }
@@ -324,8 +358,8 @@ fn boot_subvol(dev: &Path) -> Option<String> {
     found
 }
 
-/// The first subvolume right below `top` with entries, by name.
-fn subvol_with_entries(top: &Path) -> Option<String> {
+/// The first subvolume right below `top`, by name, that `boots`.
+fn subvol_with(top: &Path, boots: &dyn Fn(bls::Root, &str) -> bool) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     // A subvolume's own directory is inode 256 (BTRFS_FIRST_FREE_OBJECTID).
     let mut subs: Vec<_> = fs::read_dir(top)
@@ -336,7 +370,7 @@ fn subvol_with_entries(top: &Path) -> Option<String> {
         .filter(|n| !n.contains(','))
         .collect();
     subs.sort();
-    subs.into_iter().find(|n| bls::Root(&top.join(n)).found())
+    subs.into_iter().find(|n| boots(bls::Root(&top.join(n)), n))
 }
 
 /// `file` as a read-only block device, /dev/loopN, that goes once nothing has it open or mounted: to keep until
@@ -441,10 +475,13 @@ pub fn dir_root(dir: &Path, name: &str, look: &icon::Look) -> Option<Root> {
     (!entries.is_empty()).then(|| Root { dev: dir.into(), spec, name: name.into(), entries })
 }
 
-/// Every root with BLS entries; `each` sees every file system, mounted on /mnt.
+/// Every root with entries; `each` sees every file system, mounted on /mnt. A root that only boots without
+/// entries ([`bls::Root::unlisted`]) is left out when another's entries boot it: those are its own.
 pub fn scan(each: &mut dyn FnMut(&Path, &Path)) -> Vec<Root> {
     let parts = Sysfs.partitions();
     let (mut roots, mut looks) = (vec![], Looks::new());
+    // The roots without entries, and the root= of the others' entries, each with its device.
+    let (mut unlisted, mut named): (Vec<PathBuf>, Vec<(PathBuf, Option<String>)>) = (vec![], vec![]);
     crate::home::find();
     for dev in Sysfs.devices() {
         let Some(f) = probe(&dev) else { continue };
@@ -455,6 +492,16 @@ pub fn scan(each: &mut dyn FnMut(&Path, &Path)) -> Vec<Root> {
         crate::config::found(&dev, Path::new(MNT), &crate::home::on(&dev, Path::new(MNT)));
         let list = bls::mounted().entries();
         if !list.is_empty() {
+            if list.iter().all(|(_, e)| e.id.is_some()) {
+                unlisted.push(dev.clone());
+            } else {
+                for (_, e) in &list {
+                    let root = bls::options(e).iter().find_map(|a| a.strip_prefix("root=").map(String::from));
+                    if !named.iter().any(|(d, r)| *d == dev && *r == root) {
+                        named.push((dev.clone(), root));
+                    }
+                }
+            }
             let part = parts.iter().find(|p| p.dev == dev);
             let spec = spec(&dev, part, &f);
             let name = [f.label.as_str(), part.map_or("", |p| p.entry.name.as_str())]
@@ -479,6 +526,13 @@ pub fn scan(each: &mut dyn FnMut(&Path, &Path)) -> Vec<Root> {
         }
         umount(MNT_C);
     }
+    if !unlisted.is_empty() {
+        // An entry without a root= gets its disk's ([`gpt_auto_root`]).
+        let auto = |dev: &Path| gpt_auto_root(dev)?.strip_prefix("root=").map(String::from);
+        let theirs: Vec<PathBuf> =
+            named.into_iter().filter_map(|(dev, root)| node(&root.or_else(|| auto(&dev))?)).collect();
+        roots.retain(|r| !(unlisted.contains(&r.dev) && theirs.contains(&r.dev)));
+    }
     roots
 }
 
@@ -498,6 +552,10 @@ mod tests {
         let other = "40 1 0:33 / /mnt ro - btrfs /dev/vda2 ro\n41 1 8:1 /dir /srv ro - ext4 /dev/sda1 ro\n";
         let none = [("/mnt", other), ("/srv", other), ("/run", info), ("/sys", info)];
         assert!(none.iter().all(|(at, info)| subvolume_in(info, Path::new(at)).is_none()));
+        // The device of a file system mounted whole, or as a btrfs subvolume; not of a bound directory.
+        let dev = |at, info| device_in(info, Path::new(at));
+        assert_eq!([dev("/mnt", info), dev("/mnt", other)], [Some("/dev/vda2".into()), Some("/dev/vda2".into())]);
+        assert_eq!([dev("/srv", other), dev("/run", info)], [None, None]);
     }
 
     #[test]
@@ -555,6 +613,37 @@ mod tests {
         for dir in [&dev, &tree] {
             mount_at(dir, at.to_str().unwrap(), 0).unwrap();
             fs::write(at.join("x"), "").unwrap();
+            umount(&at_c);
+        }
+        sh(&format!("losetup -d {}", dev.display()));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs root and losetup"]
+    fn a_root_without_entries() {
+        let sh = |c: &str| {
+            let o = std::process::Command::new("sh").arg("-c").arg(c).output().unwrap();
+            assert!(o.status.success(), "{c}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let d = std::env::temp_dir().join(format!("psboot-unlisted-root-{}", std::process::id()));
+        let (tree, img, at) = (d.join("tree"), d.join("img"), d.join("at"));
+        fs::create_dir_all(tree.join("boot")).unwrap();
+        fs::create_dir_all(&at).unwrap();
+        fs::write(tree.join("boot/vmlinuz-6.1"), "K").unwrap();
+        fs::write(tree.join("boot/initrd.img-6.1"), "I").unwrap();
+        let uuid = "01234567-89ab-cdef-0123-456789abcdef";
+        sh(&format!("mke2fs -q -F -t ext4 -U {uuid} -d {} {} 8M", tree.display(), img.display()));
+        let dev = PathBuf::from(sh(&format!("losetup -f --show {}", img.display())));
+        let at_c = c(at.to_str().unwrap()).unwrap();
+        // The file system itself boots its kernel as its root; its tree bound somewhere is no root to name.
+        for (from, want) in [(&dev, vec![format!("root=UUID={uuid}"), "ro".to_string()]), (&tree, vec![])] {
+            peek_at(from, at.to_str().unwrap(), false).unwrap();
+            let list = bls::Root(&at).entries();
+            assert!(!bls::Root(&at).found());
+            assert_eq!(list.iter().flat_map(|(_, e)| bls::options(e)).collect::<Vec<_>>(), want);
+            assert!(list.iter().all(|(c, e)| bls::loader_id(c, e) == "auto-linux-vmlinuz-6.1"));
             umount(&at_c);
         }
         sh(&format!("losetup -d {}", dev.display()));

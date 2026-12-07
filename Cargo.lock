@@ -623,6 +623,7 @@ dependencies = [
  "flate2",
  "libc",
  "psboot-blk",
+ "psboot-bootcfg",
  "psboot-chain",
  "ruzstd",
  "sha1",
