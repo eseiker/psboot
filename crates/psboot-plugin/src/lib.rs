@@ -8,7 +8,8 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use psboot_json::{Json, quote};
 
 /// Where plugins are, under the initramfs' root.
@@ -859,6 +860,30 @@ pub fn open(file: &str) -> bool {
     matches!(call(&FromPlugin::Open(file.into())), Some(ToPlugin::Ok))
 }
 
+/// What a plugin keeps between hooks: one caller at a time has it. Not for the time of a call that comes back to it.
+pub struct Lock<T> {
+    held: AtomicBool,
+    value: UnsafeCell<T>,
+}
+
+// SAFETY: `with` gives the value to one caller at a time.
+unsafe impl<T: Send> Sync for Lock<T> {}
+
+impl<T> Lock<T> {
+    pub const fn new(value: T) -> Self {
+        Lock { held: AtomicBool::new(false), value: UnsafeCell::new(value) }
+    }
+
+    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        while self.held.swap(true, Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        let r = f(unsafe { &mut *self.value.get() });
+        self.held.store(false, Ordering::Release);
+        r
+    }
+}
+
 /// A plugin's allocator: psboot's.
 pub struct Alloc;
 
@@ -936,6 +961,16 @@ pub unsafe fn hook(p: &dyn Plugin, line: &[u8], len: *mut usize) -> *mut u8 {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn lock() {
+        extern crate std;
+        static N: Lock<u32> = Lock::new(0);
+        let threads: Vec<_> =
+            (0..4).map(|_| std::thread::spawn(|| (0..10_000).for_each(|_| N.with(|n| *n += 1)))).collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        assert_eq!(N.with(|n| *n), 40_000);
+    }
 
     #[test]
     fn round_trips() {

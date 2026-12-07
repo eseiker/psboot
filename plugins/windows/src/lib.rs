@@ -6,7 +6,6 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 pub mod bcd;
 
 use psboot_efiboot::{self as efi, Part, Source, VARS, Vars, magic};
@@ -19,31 +18,34 @@ const MINE: &str = "Windows (psboot)";
 /// The file systems Windows starts a VHD from.
 const NTFS: [u64; 2] = [magic::NTFS, magic::NTFS3];
 
+#[derive(Clone)]
 struct Found {
     dev: String,
     part: Part,
     usb: bool,
 }
 
-/// What it found, once asked; hooks run on psboot's main thread.
-struct Windows(UnsafeCell<Option<Vec<Found>>>);
+/// What it found, once asked.
+struct Windows(host::Lock<Option<Vec<Found>>>);
 
-unsafe impl Sync for Windows {}
-
-static WINDOWS: Windows = Windows(UnsafeCell::new(None));
+static WINDOWS: Windows = Windows(host::Lock::new(None));
 
 psboot_plugin::plugin!(WINDOWS);
 
 impl Windows {
-    fn found(&self) -> &[Found] {
-        let f = unsafe { &mut *self.0.get() };
-        f.get_or_insert_with(|| if efi::here() { look() } else { Vec::new() })
+    fn found(&self) -> Vec<Found> {
+        if let Some(found) = self.0.with(|f| f.clone()) {
+            return found;
+        }
+        let found = if efi::here() { look() } else { Vec::new() };
+        self.0.with(|f| *f = Some(found.clone()));
+        found
     }
 }
 
 impl host::Plugin for Windows {
     fn scanned(&self, _roots: &[Root]) {
-        unsafe { *self.0.get() = None };
+        self.0.with(|f| *f = None);
         if efi::here()
             && let Err(e) = Vars(VARS).remove(MINE)
         {
@@ -66,13 +68,15 @@ impl host::Plugin for Windows {
     fn open(&self, file: &str) -> Option<Picked> {
         let ext = file.rsplit_once('.')?.1;
         let target = TARGETS.iter().find(|(e, _)| e.eq_ignore_ascii_case(ext))?.1;
-        let e = if efi::here() { start(self.found(), file, target) } else { "needs the PC's own UEFI firmware".into() };
+        let e =
+            if efi::here() { start(&self.found(), file, target) } else { "needs the PC's own UEFI firmware".into() };
         host::tell("Cannot start Windows", &e);
         Some(Picked::Nothing)
     }
 
     fn picked(&self, _place: Place, id: &str) -> Picked {
-        let Some(f) = self.found().iter().find(|f| f.dev == id) else { return Picked::Nothing };
+        let found = self.found();
+        let Some(f) = found.iter().find(|f| f.dev == id) else { return Picked::Nothing };
         let file = format!("\\{}", BOOTMGR.replace('/', "\\"));
         let vars = Vars(VARS);
         let next = vars.boot_for(&f.part, &file, MINE).and_then(|n| {
