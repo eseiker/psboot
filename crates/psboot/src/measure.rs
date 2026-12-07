@@ -83,7 +83,7 @@ fn measure(kernel: &Path, initrd: &Path, cmdline: &str, uki: Option<&Uki>, loade
                 tpm::extend(tpm::KERNEL_CONFIG, &efivar::utf16([u.profile.to_string().as_str()]))?;
             }
             let own = uki::info_at(&mut f, u.profile)?.cmdline;
-            uki::measured(&mut f, u.profile, |name, data| {
+            uki::measured(&mut f, u.profile, psboot_core::chid::Machine::this(), |name, data| {
                 tpm::extend(tpm::KERNEL_BOOT, &[name.as_bytes(), b"\0"].concat())?;
                 tpm::extend_from(tpm::KERNEL_BOOT, data)
             })?;

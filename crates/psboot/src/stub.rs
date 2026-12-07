@@ -64,7 +64,7 @@ impl Stub {
         for s in self.steps {
             match s {
                 Step::Addons => {
-                    u.addons = extras::addons(&u.path, u.profile, &trusted);
+                    u.addons = extras::addons(&u.path, u.profile, psboot_core::chid::Machine::this(), &trusted);
                     options.extend(words(&u.addons.cmdline));
                     if !(cfg!(target_arch = "aarch64") && !crate::policy().locked) && !u.addons.trees.is_empty() {
                         log!(
