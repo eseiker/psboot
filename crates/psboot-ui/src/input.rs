@@ -113,20 +113,23 @@ fn holds(code: u16) -> bool {
 }
 
 /// systemd-boot's look for a key as it starts, which shows a hidden menu: a key or a pad's button that is down,
-/// or one pressed within the 100 ms it waits too; on a serial console, a byte that came.
-pub fn key_held() -> bool {
+/// or one pressed within the 100 ms it waits too; on a serial console, a byte that came. With what the character
+/// the key types does in the menu ([`bind::hot`]), where it types one: an entry's own key boots that entry.
+pub fn held() -> Option<Option<bind::Hot>> {
+    keymap::load();
     let term = serial().then(Term::open).flatten();
     let devs = fs::read_dir("/dev/input").into_iter().flatten().flatten().map(|e| e.path());
     let devs: Vec<File> = devs
         .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event")))
         .filter_map(|p| OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).ok())
         .collect();
+    let of = |codes: Vec<u16>| (!codes.is_empty()).then(|| typed_held(&codes).and_then(bind::hot));
     let down = |f: &File| {
         let keys = evdev::down(f);
-        (0..=KEY_MAX as u16).any(|c| holds(c) && evdev::has(&keys, c))
+        of((0..=KEY_MAX as u16).filter(|&c| holds(c) && evdev::has(&keys, c)).collect())
     };
-    if devs.iter().any(down) {
-        return true;
+    if let Some(h) = devs.iter().find_map(down) {
+        return Some(h);
     }
     let mut fds: Vec<_> = devs
         .iter()
@@ -137,9 +140,30 @@ pub fn key_held() -> bool {
     let mut b = [0u8; evdev::EVENT_SIZE * 32];
     let pressed = |mut f: &File| {
         let n = f.read(&mut b).unwrap_or(0);
-        evdev::events(&b[..n]).any(|(t, c, v)| t == EV_KEY && v != 0 && holds(c))
+        of(evdev::events(&b[..n]).filter(|&(t, c, v)| t == EV_KEY && v != 0 && holds(c)).map(|e| e.1).collect())
     };
-    devs.iter().any(pressed) || term.is_some_and(|mut t| t.file.read(&mut [0u8; 64]).is_ok_and(|n| n > 0))
+    if let Some(h) = devs.iter().find_map(pressed) {
+        return Some(h);
+    }
+    let mut t = term?;
+    let n = t.file.read(&mut b).ok().filter(|&n| n > 0)?;
+    let mut keys = t.keys.feed(&b[..n]);
+    keys.extend(t.keys.flush());
+    Some(match keys.first() {
+        Some(&line::Key::Char(c)) => bind::hot(c),
+        _ => None,
+    })
+}
+
+/// Whether [`held`] finds a key.
+pub fn key_held() -> bool {
+    held().is_some()
+}
+
+/// The character the keys `codes` held type: the first that is no Shift, with Shift if that is held too.
+fn typed_held(codes: &[u16]) -> Option<char> {
+    let shift = |c: &u16| matches!(*c, KEY_LEFTSHIFT | KEY_RIGHTSHIFT);
+    keymap::typed(*codes.iter().find(|c| !shift(c))?, codes.iter().any(shift), false, false)
 }
 
 /// Event devices, the serial console's keys for the menu, and the pads' profiles.
@@ -270,5 +294,15 @@ mod tests {
             (Some(Hot::Entry(1)), None, Some(Hot::Restart))
         );
         assert_eq!((term_hot(line::Key::Char('T')), term_hot(line::Key::Up)), (Some(Hot::Shorter), None));
+    }
+
+    #[test]
+    fn held_keys_type() {
+        // l, Shift and l, Shift alone; 2, Esc, a pad's button.
+        assert_eq!(
+            (typed_held(&[38]), typed_held(&[KEY_RIGHTSHIFT, 38]), typed_held(&[KEY_LEFTSHIFT])),
+            (Some('l'), Some('L'), None)
+        );
+        assert_eq!((typed_held(&[3]), typed_held(&[1]), typed_held(&[0x130])), (Some('2'), None, None));
     }
 }

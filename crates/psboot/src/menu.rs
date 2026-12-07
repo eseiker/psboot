@@ -263,7 +263,7 @@ fn opened(p: &dyn Plugin, m: &Submenu, roots: &[Root], secs: Option<u64>) -> Pic
 
 /// The boot menu, starting on the first of `wants` there is, an entry of root `dev` or an item after the
 /// entries, else on that root's first.
-fn menu(roots: &[Root], dev: Option<&Path>, wants: &[Want], r: Resume) -> Pick {
+fn menu(roots: &[Root], dev: Option<&Path>, wants: &[Want], r: Resume, held: Option<ui::Hot>) -> Pick {
     let menus = submenus();
     let behind = |x: &Root| menus.iter().find(|(p, _)| p.behind(x));
     let own = || roots.iter().filter(|x| behind(x).is_none());
@@ -310,6 +310,14 @@ fn menu(roots: &[Root], dev: Option<&Path>, wants: &[Want], r: Resume) -> Pick {
     let news = || came(&late) || (!advanced && plugins().iter().any(|p| p.submenu().is_some()));
     let kinds = kinds(&shown, entries);
     let hot = |h, sel| typed_key(h, sel, &at, &kinds);
+    // As in systemd-boot, the one an entry's own key held for the hidden menu stands for boots; else the menu shows.
+    if let Some(i) = held.and_then(|h| shortcut(h, default, &at, &kinds[..entries + more.len()])) {
+        match (at.get(i), more.get(i.wrapping_sub(entries))) {
+            (Some(a), _) => return picked(Some(a)),
+            (None, Some(m)) => return Pick::Item(m.plugin, Place::Entries, m.n),
+            _ => {}
+        }
+    }
     match ui::choose(ui::Menu {
         title: title(),
         entries: &shown,
@@ -353,13 +361,15 @@ pub(crate) fn wanted(o: &Opts) -> Vec<Want> {
 }
 
 /// The menu on `screen` until an entry is picked and found again; None when the screen goes. `o` is read
-/// again after each item, for what the command line's `set` changed.
+/// again after each item, for what the command line's `set` changed. `held`: an entry's own key held for the
+/// hidden menu.
 pub(crate) fn choose(
     mut screen: ui::Screen,
     o: &mut Opts,
     roots: &mut Vec<Root>,
     dev: Option<&Path>,
     args: &[String],
+    mut held: Option<ui::Hot>,
 ) -> Option<Chosen> {
     let mut devs: Vec<PathBuf> = dev.into_iter().map(Path::to_path_buf).collect();
     devs.extend(roots.iter().map(|r| r.dev.clone()).filter(|d| Some(d.as_path()) != dev));
@@ -375,7 +385,7 @@ pub(crate) fn choose(
     let mut want = wanted(o);
     while screen.up() {
         roots.extend(plugins().iter().flat_map(|p| p.late()));
-        match menu(roots, dev, &want, std::mem::take(&mut resume)) {
+        match menu(roots, dev, &want, std::mem::take(&mut resume), held.take()) {
             Pick::More(more, r) => {
                 roots.extend(more);
                 resume = r;
@@ -517,6 +527,15 @@ fn kinds(shown: &[ui::Item], entries: usize) -> Vec<char> {
     shown.iter().enumerate().map(|(n, i)| if n < entries { 'l' } else { of(i) }).collect()
 }
 
+/// The item of `kinds` (the entries' and items', not Advanced) an entry's own key held for the hidden menu stands
+/// for, as systemd-boot looks: a number past them the last, a kind's the first from the `default` on.
+fn shortcut(h: ui::Hot, default: usize, at: &[At], kinds: &[char]) -> Option<usize> {
+    match typed_key(h, (default + kinds.len()).saturating_sub(1), at, kinds) {
+        ui::Typed::Go(i) => Some(i),
+        _ => None,
+    }
+}
+
 /// The power icon's item a key stands for, when the menu has it: the firmware's setup, restart, shut down.
 fn power_item(h: ui::Hot) -> Option<Found> {
     let (plugin, n) = match h {
@@ -598,5 +617,16 @@ mod tests {
         };
         assert_eq!(at(&[w("b-2.conf", true), w("gone.conf", false), w("a*", false)]), Some(0));
         assert_eq!(at(&[w("auto-windows", false)]), None);
+    }
+
+    #[test]
+    fn an_entrys_own_key_held() {
+        use ui::Hot::{Entry, Next};
+        let kinds = ['l', 'l', 'w', ' '];
+        let key = |h, default| shortcut(h, default, &[], &kinds);
+        // The default itself when it is of the kind, else the next; a number past them the last.
+        assert_eq!((key(Next('l'), 1), key(Next('l'), 2), key(Next('w'), 0)), (Some(1), Some(0), Some(2)));
+        assert_eq!((key(Entry(1), 0), key(Entry(8), 0), key(Next('s'), 0)), (Some(1), Some(3), None));
+        assert_eq!(shortcut(Entry(0), 0, &[], &[]), Some(0));
     }
 }
