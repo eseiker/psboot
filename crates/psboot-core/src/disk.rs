@@ -409,8 +409,14 @@ pub fn loop_device(file: &Path) -> io::Result<(PathBuf, fs::File)> {
     Ok((dev, l))
 }
 
+/// Unmounts what is on `at`. A program another thread starts has a copy of psboot's open files until it runs
+/// (modprobe, as devices come), and with them the mount: still busy then, it is detached, to go once they close.
+/// Left there, it would refuse the next mount of the same file system on `at` (EBUSY).
 pub fn umount(at: &CStr) {
-    unsafe { libc::umount(at.as_ptr()) };
+    if unsafe { libc::umount(at.as_ptr()) } != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EBUSY) {
+        crate::debug!("{}: busy; detached", at.to_string_lossy());
+        unsafe { libc::umount2(at.as_ptr(), libc::MNT_DETACH) };
+    }
 }
 
 pub fn remount_rw_at(at: &CStr) -> bool {
@@ -623,6 +629,15 @@ mod tests {
             fs::write(at.join("x"), "").unwrap();
             umount(&at_c);
         }
+        // A file still open there, as in a program a thread is starting: the file system goes from `at` all the
+        // same, and comes there again.
+        peek_at(&dev, at.to_str().unwrap(), false).unwrap();
+        let open = fs::File::open(at.join("loader/entries/a.conf")).unwrap();
+        umount(&at_c);
+        peek_at(&dev, at.to_str().unwrap(), false).unwrap();
+        umount(&at_c);
+        drop(open);
+        assert!(fs_root(&at).is_none(), "nothing left on it");
         sh(&format!("losetup -d {}", dev.display()));
         fs::remove_dir_all(d).unwrap();
     }
