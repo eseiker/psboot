@@ -29,8 +29,9 @@ mod theme;
 mod turn;
 mod typing;
 
-pub use dialogs::{Busy, busy, confirm, show, tell};
-pub use menu::{Choice, Item, Menu, again, choose};
+pub use bind::{Hot, keys};
+pub use dialogs::{Busy, busy, confirm, read, show, tell};
+pub use menu::{Choice, Item, Menu, Typed, again, choose};
 pub use typing::{Console, Edited, ask, ask_text, edit, edit_entry};
 
 /// The colours of icons that are no entry's.

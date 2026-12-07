@@ -23,6 +23,7 @@ pub const KEY_RIGHTSHIFT: u16 = 54;
 pub const KEY_LEFTALT: u16 = 56;
 pub const KEY_SPACE: u16 = 57;
 pub const KEY_CAPSLOCK: u16 = 58;
+pub const KEY_F1: u16 = 59;
 pub const KEY_F2: u16 = 60;
 pub const KEY_F10: u16 = 68;
 pub const KEY_102ND: u16 = 86;

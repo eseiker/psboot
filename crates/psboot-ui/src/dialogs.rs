@@ -84,13 +84,29 @@ pub fn confirm(title: &str, label: &str, note: &str) -> bool {
 /// Text to read on the screen, from its end, scrolled with the arrows or d-pad and a page at a time, until
 /// Enter, Esc or a pad's button; on the console, only printed.
 pub fn show(title: &str, head: &str, text: &str) {
+    page(title, head, text, false)
+}
+
+/// [`show`] from the text's start; the serial console's menu waits for a key before it draws over it.
+pub fn read(title: &str, head: &str, text: &str) {
+    page(title, head, text, true)
+}
+
+fn page(title: &str, head: &str, text: &str, top: bool) {
+    let mut no_cursor = Cursor::new(0, 0);
     let Some(mut out) = OnScreen::open() else {
         println!("{}", safe(&text.replace('\t', "    ")));
+        if let Some(term) = (top && serial()).then(Term::open).flatten() {
+            println!("\n  Any key: back");
+            let mut inputs = Inputs::new(Some(term));
+            while inputs.term().is_empty() {
+                inputs.events(Duration::from_millis(200), &mut no_cursor);
+            }
+        }
         return;
     };
     let mut inputs = Inputs::new(None);
-    let mut no_cursor = Cursor::new(0, 0);
-    let (mut first, mut dirty, mut per) = (usize::MAX, true, 1);
+    let (mut first, mut dirty, mut per) = (if top { 0 } else { usize::MAX }, true, 1);
     'read: loop {
         if dirty {
             (first, per) = out.page(title, head, text, first);

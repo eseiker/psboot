@@ -1,5 +1,7 @@
 //! The boot menu.
-use crate::input::{Inputs, Key, Term, key, term_key};
+use crate::bind::Hot;
+use crate::evdev::{EV_KEY, KEY_LEFTSHIFT, KEY_RIGHTSHIFT};
+use crate::input::{Inputs, Key, Term, hot, key, term_hot, term_key};
 use crate::out::{Out, menu_tty};
 use crate::pointer::Act;
 use crate::{quiet, serial};
@@ -36,6 +38,19 @@ pub enum Choice {
     Edit(usize),
     /// [`Menu::news`] said so: what was picked then, and the seconds left of the countdown.
     News(usize, Option<u64>),
+    /// [`Menu::hot`] ended the menu, with that picked.
+    Hot(Hot, usize),
+}
+
+/// What a typed key did ([`Menu::hot`]).
+pub enum Typed {
+    Nothing,
+    /// A line to show until the next key.
+    Note(String),
+    /// The entry to pick.
+    Go(usize),
+    /// The menu ends with [`Choice::Hot`].
+    End,
 }
 
 /// What [`choose`] shows.
@@ -54,6 +69,8 @@ pub struct Menu<'a> {
     pub back: bool,
     /// Asked each second: true ends the menu with [`Choice::News`], for one with other entries.
     pub news: &'a dyn Fn() -> bool,
+    /// What a typed key does on what is picked, while the menu is up.
+    pub hot: &'a dyn Fn(Hot, usize) -> Typed,
 }
 
 impl Default for Menu<'_> {
@@ -67,6 +84,7 @@ impl Default for Menu<'_> {
             notes: &Vec::new,
             back: false,
             news: &|| false,
+            hot: &|_, _| Typed::Nothing,
         }
     }
 }
@@ -78,7 +96,7 @@ thread_local! {
 
 /// Shows the entries until one is picked, or the menu's seconds go by without input.
 pub fn choose(menu: Menu) -> Choice {
-    let Menu { title, entries, tools, default, secs, notes, back, news } = menu;
+    let Menu { title, entries, tools, default, secs, notes, back, news, hot: typed } = menu;
     let n = entries.len();
     let mut items = entries.to_vec();
     let pick = |i: usize| if i < n { Choice::Boot(i) } else { Choice::Tool(i - n) };
@@ -91,6 +109,8 @@ pub fn choose(menu: Menu) -> Choice {
     out.pad(inputs.pad());
     let (start, mut sel, mut counting) = (Instant::now(), default, secs.is_some());
     let mut shown = None;
+    // What a typed key said, until the next key.
+    let (mut note, mut shift) = (None::<String>, false);
     let choice = loop {
         let left = counting.then(|| secs.unwrap_or(0).saturating_sub(start.elapsed().as_secs()));
         if left == Some(0) {
@@ -105,7 +125,8 @@ pub fn choose(menu: Menu) -> Choice {
             items.truncate(n);
             items.extend(tools().into_iter().map(|t| Item { tool: true, ..t }));
             sel = sel.min(items.len().saturating_sub(1));
-            out.draw(title, &items, sel, left.map(|l| (l, secs.unwrap_or(0))), &notes(), back, &cur);
+            let notes: Vec<String> = notes().into_iter().chain(note.clone()).collect();
+            out.draw(title, &items, sel, left.map(|l| (l, secs.unwrap_or(0))), &notes, back, &cur);
             shown = Some(now);
         }
         // A pad that just connected counts as input.
@@ -126,9 +147,20 @@ pub fn choose(menu: Menu) -> Choice {
                 _ => out.point(&cur),
             }
         }
-        let typed = inputs.term().into_iter().map(term_key);
-        for k in events.into_iter().filter_map(|(t, c, v)| key(t, c, v)).chain(typed) {
+        let mut keys = vec![];
+        for (t, c, v) in events {
+            if t == EV_KEY && matches!(c, KEY_LEFTSHIFT | KEY_RIGHTSHIFT) {
+                shift = v != 0;
+            }
+            keys.extend(key(t, c, v).map(|k| (k, hot(t, c, v, shift), v == 2)));
+        }
+        keys.extend(inputs.term().into_iter().map(|k| (term_key(k), term_hot(k), false)));
+        for (k, h, held) in keys {
             counting = false;
+            // The key that brought the line, held, leaves it.
+            if !held && note.take().is_some() {
+                shown = None;
+            }
             match k {
                 Key::Up => sel = out.step(sel, items.len(), false),
                 Key::Down => sel = out.step(sel, items.len(), true),
@@ -141,7 +173,13 @@ pub fn choose(menu: Menu) -> Choice {
                 Key::Back if back => picked = Some(Choice::Back),
                 Key::Back => {}
                 Key::Edit if sel < n && items[sel].edit => picked = Some(Choice::Edit(sel)),
-                Key::Edit | Key::Other => {}
+                Key::Other => match h.map_or(Typed::Nothing, |h| typed(h, sel)) {
+                    Typed::Nothing => {}
+                    Typed::Note(n) => (note, shown) = (Some(n), None),
+                    Typed::Go(i) => sel = i.min(items.len().saturating_sub(1)),
+                    Typed::End => picked = h.map(|h| Choice::Hot(h, sel)),
+                },
+                Key::Edit => {}
             }
         }
         if let Some(p) = picked {

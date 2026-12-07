@@ -45,6 +45,23 @@ pub(crate) fn term_key(k: line::Key) -> Key {
     bind::MENU.term(k).unwrap_or(Key::Other)
 }
 
+/// What a key the menu's binds leave does there ([`bind::hot`]): by the character it types, once when pressed, F1
+/// as `h`.
+pub(crate) fn hot(kind: u16, code: u16, value: i32, shift: bool) -> Option<bind::Hot> {
+    if (kind, value) != (EV_KEY, 1) {
+        return None;
+    }
+    bind::hot(if code == KEY_F1 { 'h' } else { keymap::typed(code, shift, false, false)? })
+}
+
+/// The same of a key typed on a terminal.
+pub(crate) fn term_hot(k: line::Key) -> Option<bind::Hot> {
+    match k {
+        line::Key::Char(c) => bind::hot(c),
+        _ => None,
+    }
+}
+
 /// A terminal read a key at a time, without echo, until dropped.
 pub(crate) struct Raw {
     fd: libc::c_int,
@@ -202,5 +219,20 @@ mod tests {
             [Key::Down, Key::Up, Key::Right, Key::Boot, Key::Shell, Key::Edit, Key::Other, Key::Up, Key::First]
         );
         assert_eq!(d.flush().into_iter().map(term_key).collect::<Vec<_>>(), [Key::Back]);
+        // Typed keys: with Shift another, once for a press, F1 for help; the menu's binds come first.
+        use bind::Hot;
+        assert_eq!(
+            (key(1, 32, 1), hot(1, 32, 1, false), hot(1, 32, 1, true)),
+            (Some(Key::Other), Some(Hot::Preferred), Some(Hot::Default))
+        );
+        assert_eq!(
+            (hot(1, 32, 2, false), hot(1, 32, 0, false), hot(1, KEY_F1, 1, false)),
+            (None, None, Some(Hot::Help))
+        );
+        assert_eq!(
+            (hot(1, 3, 1, false), hot(1, 48, 1, false), hot(1, 48, 1, true)),
+            (Some(Hot::Entry(1)), None, Some(Hot::Restart))
+        );
+        assert_eq!((term_hot(line::Key::Char('T')), term_hot(line::Key::Up)), (Some(Hot::Shorter), None));
     }
 }

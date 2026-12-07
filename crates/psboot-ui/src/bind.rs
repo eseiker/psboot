@@ -149,6 +149,8 @@ pub(crate) const MENU: Screen<Key> = Screen {
         Bind { typed: Some('c'), ..bind(&[WEST], Key::Shell) },
         Bind { typed: Some('e'), ..bind(&[NORTH], Key::Edit) },
         bind(&[KEY_ESC, KEY_BACK, EAST], Key::Back),
+        Bind { typed: Some('k'), ..bind(&[], Key::Up) },
+        Bind { typed: Some('j'), ..bind(&[], Key::Down) },
     ]],
     hints: &[
         hint(&[Key::Up, Key::Down, Key::Left, Key::Right], "← →", "choose"),
@@ -159,6 +161,63 @@ pub(crate) const MENU: Screen<Key> = Screen {
         hint(&[Key::Shell], "C", "commands").unless(BACK),
     ],
 };
+
+/// What a character typed in the boot menu does, as in systemd-boot's menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hot {
+    Preferred,
+    Default,
+    Longer,
+    Shorter,
+    Version,
+    Status,
+    Help,
+    Firmware,
+    Off,
+    Restart,
+    /// The entry of that place, from 0.
+    Entry(usize),
+    /// The next entry of a kind: `l` Linux, `w` Windows, `a` macOS, `s` an EFI shell.
+    Next(char),
+}
+
+/// The characters, what they do, and what the help says of it.
+const HOT: &[(&str, Hot, &str)] = &[
+    ("d", Hot::Preferred, "boot the entry by default unless it failed (again: no longer)"),
+    ("D", Hot::Default, "boot the entry by default even if it failed (again: no longer)"),
+    ("t+", Hot::Longer, "a longer countdown"),
+    ("T-", Hot::Shorter, "a shorter countdown; after 1 s the menu waits"),
+    ("v", Hot::Version, "versions"),
+    ("pP", Hot::Status, "status"),
+    ("hH?", Hot::Help, "this page (F1 too)"),
+    ("fF", Hot::Firmware, "restart into the firmware's setup"),
+    ("O", Hot::Off, "shut down"),
+    ("B", Hot::Restart, "restart"),
+];
+
+/// What `c` does when no bind of [`MENU`] has it.
+pub(crate) fn hot(c: char) -> Option<Hot> {
+    match c {
+        '1'..='9' => Some(Hot::Entry(c as usize - '1' as usize)),
+        'l' | 'w' | 'a' | 's' => Some(Hot::Next(c)),
+        _ => HOT.iter().find(|h| h.0.contains(c)).map(|h| h.1),
+    }
+}
+
+/// The boot menu's keys, a line each, for its help.
+pub fn keys() -> String {
+    let fixed = [
+        ("↑ ↓ ← → k j", "choose (Home, End: the first, the last)"),
+        ("Enter", "boot the entry"),
+        ("e", "edit the entry for this boot"),
+        ("c", "the command line"),
+        ("1 … 9", "the entry of that place"),
+        ("l w a s", "the next Linux, Windows, macOS, EFI shell"),
+    ];
+    let hot = HOT.iter().map(|(keys, _, what)| (keys.chars().map(String::from).collect::<Vec<_>>().join(" "), *what));
+    let all = fixed.iter().map(|(k, w)| (k.to_string(), *w)).chain(hot);
+    all.map(|(k, w)| format!("{k:<12} {w}\n")).collect()
+}
 
 /// A message's and a question's answers: Boot is yes, Back no.
 const ANSWER: &[Bind<Key>] = &[
@@ -408,5 +467,24 @@ mod tests {
         );
         assert_eq!((CONFIRM.term(T::Enter), CONFIRM.term(T::Char('c'))), (Some(Key::Boot), None));
         assert_eq!((MENU.on(Key::Boot), MENU.on(Key::Other)), (&[KEY_ENTER, KEY_KPENTER, SOUTH][..], &[][..]));
+    }
+
+    #[test]
+    fn typed_keys_are_systemd_boots() {
+        assert_eq!(
+            ['d', 'D', 't', '+', 'T', '-'].map(hot),
+            [Hot::Preferred, Hot::Default, Hot::Longer, Hot::Longer, Hot::Shorter, Hot::Shorter].map(Some)
+        );
+        assert_eq!(
+            ['h', '?', 'p', 'v', 'f', 'B', 'O'].map(hot),
+            [Hot::Help, Hot::Help, Hot::Status, Hot::Version, Hot::Firmware, Hot::Restart, Hot::Off].map(Some)
+        );
+        // Restart and shut down only in capitals; e and c are the menu's own, and there is nothing to quit to.
+        assert_eq!(['b', 'o', 'e', 'c', 'q', 'Q', '0'].map(hot), [None; 7]);
+        assert_eq!(['1', '9', 'w'].map(hot), [Hot::Entry(0), Hot::Entry(8), Hot::Next('w')].map(Some));
+        // No character is a bind's and a typed key's.
+        assert!(MENU.all().filter_map(|b| b.typed).all(|c| hot(c).is_none()));
+        assert_eq!([T::Char('k'), T::Char('j')].map(|k| MENU.term(k)), [Some(Key::Up), Some(Key::Down)]);
+        assert!(keys().contains("\nO            shut down\n") && keys().lines().count() == 16);
     }
 }
