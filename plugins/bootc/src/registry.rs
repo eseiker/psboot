@@ -158,6 +158,9 @@ impl Client {
     /// A token for an anonymous pull, from where the challenge `c` says.
     fn login(&self, c: &str) -> Result<String, String> {
         let realm = param(c, "realm").ok_or_else(|| format!("the registry asks for {c}"))?;
+        if self.r.base.starts_with("https://") && !realm.starts_with("https://") {
+            return Err(format!("the registry's token server {realm} is not https:// as it is"));
+        }
         let mut url = realm.clone();
         for k in ["service", "scope"] {
             if let Some(v) = param(c, k) {
