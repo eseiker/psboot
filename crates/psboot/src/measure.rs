@@ -6,8 +6,9 @@
 //! - PCR 5: loader.conf, when psboot is the boot loader.
 //! - PCR 9: the command line and the initrd, as the kernel's EFI stub, which kexec does not run.
 //! - PCR 11: a UKI's sections, as systemd-stub; a kernel and initrd of a Type #1 entry as .linux and .initrd.
-//! - PCR 12: a UKI's profile when not 0, the command line unless it is the UKI's own, the credentials and
-//!   configuration extensions beside it.
+//! - PCR 12: a UKI's profile when not 0; the command line, unless it is the UKI's own with only its addons' and
+//!   the SMBIOS one after it; each of those two; the addons' DeviceTrees; the credentials and configuration
+//!   extensions beside it; the addons' microcode and initrds.
 //! - PCR 13: the system extensions beside it.
 //!
 //! Not in the firmware's event log: Linux cannot add to it. When a measurement fails, each of these PCRs gets the
@@ -16,11 +17,14 @@ use psboot_core::{efivar, extras, log, tpm, uki};
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// The UKI booted, and the archives made of what is beside it, with their PCRs.
+/// The UKI booted, and what systemd-stub would have added to it: the archives made of what is beside it, with
+/// their PCRs, its addons, the SMBIOS command line.
 pub struct Uki {
     pub path: PathBuf,
     pub profile: u32,
     pub sets: Vec<(u32, Vec<u8>)>,
+    pub addons: extras::Addons,
+    pub smbios: Option<String>,
 }
 
 /// psboot is the boot loader: not one that started psboot-stub, which measured what it is.
@@ -83,11 +87,22 @@ fn measure(kernel: &Path, initrd: &Path, cmdline: &str, uki: Option<&Uki>, loade
                 tpm::extend(tpm::KERNEL_BOOT, &[name.as_bytes(), b"\0"].concat())?;
                 tpm::extend_from(tpm::KERNEL_BOOT, data)
             })?;
-            if !cmdline.split_whitespace().eq(own.split_whitespace()) {
+            let added = [Some(&u.addons.cmdline), u.smbios.as_ref()].into_iter().flatten().filter(|a| !a.is_empty());
+            let stub = [&own].into_iter().chain(added.clone()).flat_map(|a| a.split_whitespace());
+            if !cmdline.split_whitespace().eq(stub) {
                 tpm::extend(tpm::KERNEL_CONFIG, &options)?;
+            }
+            for a in added {
+                tpm::extend(tpm::KERNEL_CONFIG, &efivar::utf16([a.as_str()]))?;
+            }
+            for tree in &u.addons.trees {
+                tpm::extend(tpm::KERNEL_CONFIG, tree)?;
             }
             for (pcr, set) in &u.sets {
                 tpm::extend(*pcr, set)?;
+            }
+            for a in u.addons.ucode.iter().rev().chain(&u.addons.initrds) {
+                tpm::extend(tpm::KERNEL_CONFIG, a)?;
             }
         }
         None => {
