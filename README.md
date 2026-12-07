@@ -34,17 +34,22 @@ The [nightly release](https://github.com/psboot-dev/psboot/releases/tag/nightly)
 | `psboot-<arch>.linux`, `.initrd` | for what starts a kernel itself (SYSLINUX, U-Boot's extlinux.conf) |
 | `psboot-<arch>-minimal.efi`, `-minimal.initrd` | disks, USB, input and file systems only |
 | `psboot-<arch>-<name>.psb` | plugins (below) |
+| `psbootctl-<arch>` | installs and manages psboot from Linux (below); each `.efi` has it too |
 
 ## Install
 
 To try it, unpack `psboot-x86_64.zip` onto a FAT USB drive, or copy `psboot-x86_64.efi` there as
-`EFI/BOOT/BOOTX64.EFI` (arm64: `BOOTAA64.EFI`). Next to another boot loader:
+`EFI/BOOT/BOOTX64.EFI` (arm64: `BOOTAA64.EFI`). Next to another boot loader, from Linux, the `.efi` installs itself:
 
 ```sh
-sudo install -D psboot-x86_64.efi /boot/efi/EFI/psboot/psboot.efi
-sudo efibootmgr --create --disk /dev/nvme0n1 --part 1 --label psboot \
-    --loader '\EFI\psboot\psboot.efi' --unicode 'psboot.menu=5'
+sudo sh psboot-x86_64.efi install
 ```
+
+As a shell script it puts `psbootctl` in `/usr/local/bin` (a user's: `~/.local/bin`; `PSBOOTCTL_DIR=` elsewhere; it
+takes `gzip`) and runs it, which puts psboot on the ESP as `EFI/psboot/psboot.efi`, first in the firmware's boot
+order; without EFI variables or under U-Boot as `EFI/BOOT/BOOTX64.EFI`. Then `psbootctl` shows what is there and
+what booted, and `psbootctl --help` the rest: `update`, `remove`, `config`, `once`, and `bootctl`'s `set-default`,
+`set-oneshot` and `set-timeout` for systems without it. `psbootctl-<arch>` in the release is the same program.
 
 `bootctl status` shows it under "Boot Loaders Listed in EFI Variables"; under "Available Boot Loaders on ESP", with
 its version, only from `EFI/BOOT`.
@@ -56,7 +61,7 @@ countdown in EFI variables.
 ## Options
 
 Options are read from its kernel command line, then `config` in its directory (the command line's `set`, `unset`
-and `save` write it), then the EFI variable `PsbootOptionsOneShot`, removed once read (without EFI variables
+and `save` write it, and `psbootctl config`), then the EFI variable `PsbootOptionsOneShot`, removed once read (without EFI variables
 there is none); later ones win. Other words are kernel arguments for every entry it boots, by design: its own
 command line's too (a loader's `cmdline.txt`, say), and under Secure Boot only those; a signed UKI with a command
 line of its own takes none then, as with systemd-stub. Its directory is the one
@@ -64,8 +69,7 @@ line of its own takes none then, as with systemd-stub. Its directory is the one
 themes and `connection.json` only there. Options for the next boot only, from Linux:
 
 ```sh
-{ printf '\7\0\0\0'; printf '%s\0' 'psboot.entry=fedora.conf quiet' | iconv -t UTF-16LE; } | sudo dd bs=4k \
-    iflag=fullblock of=/sys/firmware/efi/efivars/PsbootOptionsOneShot-db576f29-6644-409e-b03d-2342b173d529
+sudo psbootctl once psboot.entry=fedora.conf quiet
 ```
 
 The menu waits as long as `psboot.menu=`, then `bootctl set-timeout`, then loader.conf's `timeout` says. When

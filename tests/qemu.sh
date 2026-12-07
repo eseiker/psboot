@@ -11,7 +11,8 @@
 #   SYSLINUX=<dir with mbr/mbr.bin>       SeaBIOS starts it through SYSLINUX from an MBR disk
 #   CRYPT=1                               a root on LVM in LUKS2 (made with sudo), the passphrase typed in the menu
 #   BOOTC_DISK=<disk image>               tests/bootc-install.sh's composefs disk, booted to its root
-#   PSBOOT_OUT=<psboot-build's out>       its files on a PC (OVMF), a board (no UEFI), network and bootc runs
+#   PSBOOT_OUT=<psboot-build's out>       its files on a PC (OVMF), a board (no UEFI), network and bootc runs; with
+#                                         psbootctl-<arch>, psboot installed from Linux by the UKI as a script
 #   HOSTAP=<build/hostap.sh's out>        network boot over Wi-Fi (mac80211_hwsim, hostapd, WPA3)
 #   UBOOT_SHIM=<uefi/build.sh's out>      through U-Boot's UEFI; with PSBOOT_OUT, a BIOS PC's disk
 #   PSBOOT_FILES=<libpsboot_files.so>     the Advanced menu's file browser and ISO images
@@ -603,6 +604,45 @@ bios_pc_disk() { # <kernel arguments>
     b bios "$W/biospc.img" "$UBOOT_SHIM" "$1"
 }
 
+# psbootctl as the UKI's shell script puts it in place: here, then in Linux under UEFI (psboot's kernel and minimal
+# initramfs, another /init), where it installs psboot on an ESP with a boot entry, which the firmware then boots.
+psbootctl_runs() {
+    local d="$W/ctl" n=0
+    rm -rf "$d" && mkdir -p "$d"
+    PSBOOTCTL_DIR="$d/bin" sh "$PSBOOT_OUT/psboot-$ARCH.efi" --help > /dev/null
+    cmp "$d/bin/psbootctl" "$PSBOOT_OUT/psbootctl-$ARCH" || { echo "psbootctl: not the UKI's"; exit 1; }
+    truncate -s 64M "$d/disk.img" && truncate -s 32M "$d/esp.img"
+    printf 'label: gpt\nstart=2048, size=65536, type=uefi\n' | sfdisk -q "$d/disk.img"
+    mkfs.vfat "$d/esp.img" > /dev/null && mmd -i "$d/esp.img" ::/EFI
+    dd if="$d/esp.img" of="$d/disk.img" bs=512 seek=2048 conv=notrunc status=none
+    cat > "$d/init" <<'EOF'
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+mount -t proc proc /proc && mount -t sysfs sys /sys && mount -t devtmpfs dev /dev
+for m in virtio_pci virtio_blk vfat nls_cp437 nls_iso8859_1 efivarfs; do modprobe $m 2> /dev/null; done
+mount -t efivarfs efivarfs /sys/firmware/efi/efivars
+mkdir /efi && mount -t vfat /dev/vda1 /efi && sh /psboot.efi install && /usr/local/bin/psbootctl status && echo PSBOOTCTL-INSTALLED
+umount /efi
+poweroff -f
+EOF
+    printf '%s\n' "file init $d/init 755" "file psboot.efi $PSBOOT_OUT/psboot-$ARCH.efi 644" | t cpio > "$d/ctl.cpio"
+    cat "$PSBOOT_OUT/$MINIMAL.initrd" "$d/ctl.cpio" > "$d/initrd"
+    vars
+    local fw=(-drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF" -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd")
+    timeout 300 "${QEMU[@]}" -m 2048 -smp 2 -no-reboot -display none -drive "file=$d/disk.img,format=raw,if=virtio" "${fw[@]}" \
+        -kernel "$PSBOOT_OUT/psboot-$ARCH.linux" -initrd "$d/initrd" -append "console=$CON" -serial "file:$OUT/psbootctl.log"
+    grep -aq PSBOOTCTL-INSTALLED "$OUT/psbootctl.log" || { echo "psbootctl: not installed"; tail -30 "$OUT/psbootctl.log"; exit 1; }
+    grep -aE "^(Boot[0-9A-F]{4}|  /efi)" "$OUT/psbootctl.log" | tr -d '\r'
+    "${QEMU[@]}" -m 2048 -smp 2 -display none -drive "file=$d/disk.img,format=raw,if=virtio" "${fw[@]}" \
+        -serial "file:$OUT/psbootctl-boot.log" -pidfile "$d/pid" -daemonize
+    until grep -aq 'starting Boot[0-9A-F]* "psboot" from HD(1,GPT,' "$OUT/psbootctl-boot.log"; do
+        [ $((n += 1)) -lt 60 ] || { kill "$(cat "$d/pid")"; echo "psbootctl: the firmware did not start it"; grep -a BdsDxe "$OUT/psbootctl-boot.log"; exit 1; }
+        sleep 1
+    done
+    kill "$(cat "$d/pid")"
+    echo "psbootctl: $(grep -ao 'starting Boot[0-9A-F]* "psboot" from [^ ]*' "$OUT/psbootctl-boot.log" | head -1)"
+}
+
 run() { # <name> <what the serial log must show at the end> <extra kernel arguments>; FW=uefi|bios: from a disk, FW=pc|board: PSBOOT_OUT; WIN=<disk>: that one only, EXTRA=<disk>: that one too; both restart; MENU=: no psboot.menu=6
     local name="$1" want="$2" args="$3" ok=0 ui=fb n=0 boot keys="${KEYS:-}" gpu=(-device "$GPU") serial=(-serial "file:$W/serial")
     # printk.time=1: psboot's kernel has no timestamps, and said() knows the kernel's lines by theirs.
@@ -1032,7 +1072,7 @@ if [ "$ARCH" != aarch64 ] && group uefi && have "sb-own, sb-unsigned, sb-uki, sb
     done
     SB=setup FW=uefi run sb-enroll "psboot: Secure Boot keys of auto enrolled; restarting" "psboot.root=LABEL=KESP psboot.entry=test.efi"
 fi
-if group pc && have "pc, bios-pc, board, board-locked, net, net-menu, pxe, https, bootc" PSBOOT_OUT; then
+if group pc && have "pc, psbootctl, bios-pc, board, board-locked, net, net-menu, pxe, https, bootc" PSBOOT_OUT; then
     MINIMAL=psboot-$ARCH-minimal
     [ -e "$PSBOOT_OUT/$MINIMAL.initrd" ] || MINIMAL=psboot-$ARCH
     pc_disk
@@ -1041,6 +1081,9 @@ if group pc && have "pc, bios-pc, board, board-locked, net, net-menu, pxe, https
         # d on the menu's first entry, as in systemd-boot.
         told pc "psboot: Preferred boot entry selected: pc-2.conf" ||
             { echo "pc: d kept no entry"; grep -a "psboot: .*boot entry\|Cannot keep" "$OUT/pc.log"; exit 1; }
+        if [ -e "$PSBOOT_OUT/psbootctl-$ARCH" ] || skipped psbootctl "no psbootctl-$ARCH in PSBOOT_OUT"; then
+            psbootctl_runs
+        fi
     fi
     if [ "$ARCH" != aarch64 ] && have bios-pc UBOOT_SHIM; then
         # A BIOS PC: the MBR starts the shim, whose U-Boot boots the ESP's psboot.efi, which keeps its UEFI.
