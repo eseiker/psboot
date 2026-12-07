@@ -77,6 +77,9 @@ pub(crate) fn policy() -> Policy {
     Policy::new(kexec::locked_down(), bli::editor())
 }
 
+/// psboot-stub's own arguments for psboot's kernel, which no entry gets: nr_cpus=1 on an arm64 spin-table machine.
+const STUB_ARGS: &[&str] = if cfg!(target_arch = "aarch64") { &["nr_cpus"] } else { &[] };
+
 /// The boot menu's countdown when nothing says.
 const MENU_SECS: u64 = 8;
 
@@ -121,9 +124,8 @@ pub(crate) fn opts() -> Opts {
             // "--" would hand the rest to systemd.
             (None, None) if ["--", "rw", "ro", "rootwait"].contains(&k) => {}
             (None, Some(_))
-                // nr_cpus is psboot-stub's, for psboot's own kernel on a spin-table machine.
-                if ["root", "rootflags", "rootfstype", "init", "rdinit", "initrd", "BOOT_IMAGE", "nr_cpus"]
-                    .contains(&k)
+                if ["root", "rootflags", "rootfstype", "init", "rdinit", "initrd", "BOOT_IMAGE"].contains(&k)
+                    || STUB_ARGS.contains(&k)
                     || plugins().iter().any(|p| p.not_passed().contains(&k)) => {}
             (None, _) if n >= unsigned => o.pass.push(arg.into()),
             (None, _) => {}
