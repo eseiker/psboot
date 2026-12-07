@@ -1,6 +1,6 @@
 //! The Linux entries of a GRUB configuration: menuentry (in submenus too) with linux and initrd, set, probe
-//! --fs-uuid, variables and GRUB's quoting. Everything else is skipped, the commands inside if and the like
-//! included.
+//! --fs-uuid, search --fs-uuid, variables and GRUB's quoting. Everything else is skipped, the commands inside if
+//! and the like included.
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -12,6 +12,8 @@ pub struct Entry {
     pub kernel: String,
     pub initrd: Vec<String>,
     pub options: String,
+    /// The file system its files are on, when a `search --fs-uuid` in it sets GRUB's root to one: its UUID.
+    pub device: Option<String>,
 }
 
 /// Its words as GRUB splits them: quotes, `\`, `$name` and `${name}` (a value is not split again); a `#`
@@ -87,6 +89,21 @@ fn path(p: &str) -> String {
     }
 }
 
+/// The UUID a `search --fs-uuid` sets GRUB's root to; `--set` alone names root.
+fn searched(w: &[String]) -> Option<String> {
+    if !w.iter().any(|a| a == "--fs-uuid" || a == "-u") {
+        return None;
+    }
+    let set = w.iter().position(|a| a == "--set" || a.starts_with("--set="))?;
+    let var = match w[set].strip_prefix("--set=") {
+        Some(v) => v,
+        // `--set <variable> <UUID>`, else `--set <UUID>`.
+        None => w.get(set + 1).filter(|v| !v.starts_with('-') && set + 2 < w.len()).map_or("root", String::as_str),
+    };
+    let uuid = w[1..].iter().rfind(|a| !a.starts_with('-'))?;
+    (var == "root").then(|| uuid.clone())
+}
+
 /// The entries in order; `vars` are set beforehand (iso_path), `uuid` is what `probe --fs-uuid` finds.
 pub fn entries(cfg: &str, vars: &[(&str, &str)], uuid: &str) -> Vec<Entry> {
     let mut vars: BTreeMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
@@ -131,13 +148,18 @@ pub fn entries(cfg: &str, vars: &[(&str, &str)], uuid: &str) -> Vec<Entry> {
                     vars.insert(k.into(), uuid.into());
                 }
             }
-            "linux" | "linuxefi" => {
+            "search" => {
+                if let (Some(e), Some(d)) = (&mut entry, searched(&w)) {
+                    e.device = Some(d);
+                }
+            }
+            "linux" | "linuxefi" | "linux16" => {
                 if let (Some(e), Some(k)) = (&mut entry, w.get(1)) {
                     e.kernel = path(k);
                     e.options = w[2..].join(" ");
                 }
             }
-            "initrd" | "initrdefi" => {
+            "initrd" | "initrdefi" | "initrd16" => {
                 if let Some(e) = &mut entry {
                     e.initrd = w[1..].iter().map(|i| path(i)).collect();
                 }
@@ -192,5 +214,61 @@ submenu 'More' {
         assert_eq!(e[0].initrd, ["/arch/boot/x86_64/initramfs-linux.img"]);
         assert_eq!(e[1].options, "iso-scan/filename=/isos/arch.iso --- quiet");
         assert_eq!(e[1].initrd, ["/casper/initrd", "/casper/extra"]);
+        assert_eq!((&e[0].device, &e[1].device), (&None, &None));
+    }
+
+    #[test]
+    fn grub_mkconfig() {
+        // Debian's and Ubuntu's, cut down: the header's search is not an entry's.
+        let cfg =
+            "if loadfont unicode ; then\n  set gfxmode=auto\nelse\n  search --no-floppy --fs-uuid --set=root 0000\nfi
+if [ \"${recordfail}\" != 1 ]; then\n  set vt_handoff=vt.handoff=7\nfi
+menuentry 'Debian GNU/Linux' --class debian $menuentry_id_option 'gnulinux-simple-aaaa' {
+\tload_video
+\tif [ x$grub_platform = xxen ]; then insmod xzio; insmod lzopio; fi
+\tif [ x$feature_platform_search_hint = xy ]; then
+\t  search --no-floppy --fs-uuid --set=root --hint-bios=hd0,gpt2 --hint-efi=hd0,gpt2  aaaa
+\telse
+\t  search --no-floppy --fs-uuid --set=root aaaa
+\tfi
+\techo\t'Loading Linux 6.1.0-18-amd64 ...'
+\tlinux\t/boot/vmlinuz-6.1.0-18-amd64 root=UUID=aaaa ro  quiet $vt_handoff
+\tinitrd\t/boot/initrd.img-6.1.0-18-amd64
+}
+submenu 'Advanced options for Debian GNU/Linux' $menuentry_id_option 'gnulinux-advanced-aaaa' {
+\tmenuentry 'Debian GNU/Linux, with Linux 6.1.0-18-amd64 (recovery mode)' --class debian {
+\t\tsearch --no-floppy --fs-uuid --set root aaaa
+\t\tlinux16\t/boot/vmlinuz-6.1.0-18-amd64 root=UUID=aaaa ro single
+\t\tinitrd16\t/boot/initrd.img-6.1.0-18-amd64
+\t}
+}
+menuentry 'Ubuntu 24.04 (on /dev/sda5)' --class ubuntu {
+\tsearch --no-floppy --fs-uuid --set bbbb
+\tlinux /boot/vmlinuz-6.8.0-31-generic root=UUID=bbbb ro
+\tinitrd /boot/initrd.img-6.8.0-31-generic
+}
+menuentry 'Windows' {\n\tsearch --fs-uuid --set=root cccc\n\tchainloader /EFI/Microsoft/Boot/bootmgfw.efi\n}
+";
+        let e = entries(cfg, &[], "aaaa");
+        let got: Vec<_> = e.iter().map(|e| (e.title.as_str(), e.options.as_str(), e.device.as_deref())).collect();
+        assert_eq!(
+            got,
+            [
+                ("Debian GNU/Linux", "root=UUID=aaaa ro quiet vt.handoff=7", Some("aaaa")),
+                (
+                    "Debian GNU/Linux, with Linux 6.1.0-18-amd64 (recovery mode)",
+                    "root=UUID=aaaa ro single",
+                    Some("aaaa")
+                ),
+                ("Ubuntu 24.04 (on /dev/sda5)", "root=UUID=bbbb ro", Some("bbbb")),
+            ]
+        );
+        assert_eq!(
+            (e[1].kernel.as_str(), &e[1].initrd[..]),
+            ("/boot/vmlinuz-6.1.0-18-amd64", &["/boot/initrd.img-6.1.0-18-amd64".to_string()][..])
+        );
+        // A search for another variable, or for a file, names no file system of the entry.
+        let other = "menuentry a {\n search --fs-uuid --set=dev dddd\n search --file --set=root /x\n linux /k\n}\n";
+        assert_eq!(entries(other, &[], "")[0].device, None);
     }
 }
