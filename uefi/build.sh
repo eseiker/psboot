@@ -1,6 +1,7 @@
 #!/bin/sh
 # Usage: uefi/build.sh <out> [x86_64|aarch64]
 #   UBOOT=<U-Boot tree, used as it is>, SHIM=<a machine's crate in place of pc/, with its u-boot.config>
+#   KEPT=<directory: its u-boot.bin is used, else it gets the one built here; one for each u-boot.rev, patch and config>
 set -eu
 out=$(realpath "$1")
 cfg=psboot cross=
@@ -11,6 +12,7 @@ fi
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+[ -n "${UBOOT:-}" ] || [ ! -f "${KEPT:-}/u-boot.bin" ] || UBOOT=$KEPT
 if [ -z "${UBOOT:-}" ]; then
     UBOOT=$work/u-boot
     git init -q "$UBOOT"
@@ -21,6 +23,7 @@ if [ -z "${UBOOT:-}" ]; then
     [ ! -f "${SHIM:-}/u-boot.config" ] || cat "$SHIM/u-boot.config" >> "$UBOOT/configs/${cfg}_defconfig"
     make -s -C "$UBOOT" ${cross:+CROSS_COMPILE=$cross} "${cfg}_defconfig"
     make -s -C "$UBOOT" ${cross:+CROSS_COMPILE=$cross} -j"$(nproc)" u-boot.bin
+    [ -z "${KEPT:-}" ] || { mkdir -p "$KEPT" && cp "$UBOOT/u-boot.bin" "$KEPT/"; }
 fi
 if [ "$cfg" = psboot_arm64 ]; then
     cp "$UBOOT/u-boot.bin" "$out"
