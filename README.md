@@ -113,7 +113,8 @@ code (`crates/psboot-plugin`); under Secure Boot firmware, keymaps, programs and
 - `files`: a file browser that boots a kernel, UKI, BLS entry file or ISO image
 - `bootc`: a bootc container image from its registry, run in memory, its files labelled from its own SELinux policy
   (permissive by default; enforcing when picked)
-- `windows`: Windows, WIMs, VHDs and installer ISOs, started by the firmware after a restart (real UEFI only)
+- `windows`: Windows, WIMs, VHDs and installer ISOs, started by the firmware after a restart (real UEFI only);
+  Windows by the boot option it made for itself where there is one (systemd-boot's `reboot-for-bitlocker`)
 - `uefi` (x86_64): U-Boot's UEFI for the entry when psboot was started without UEFI
 
 Network boot, what is trusted: an entry whose files come from an `https://` server that `psboot.url=`, an address

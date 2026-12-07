@@ -415,15 +415,26 @@ vars_in() {
 
 vars() {
     cp "$(vars_in)" "$W/vars.fd"
+    # BOOT_VARS=<virt-fw-vars' JSON>: with those.
+    [ -z "${BOOT_VARS:-}" ] || virt-fw-vars -i "$(vars_in)" -o "$W/vars.fd" --set-json "$BOOT_VARS" > /dev/null 2>&1
 }
 
-# Windows as the windows plugin finds it: an ESP with EFI/Microsoft/Boot/bootmgfw.efi, here a UKI of the test's.
+# Windows as the windows plugin finds it: an ESP with EFI/Microsoft/Boot/bootmgfw.efi, here a UKI of the test's, and
+# win.json, the boot option Windows makes for it in the firmware's variables (outside BootOrder, where OVMF leaves it be).
 win_disk() {
-    local esp="$W/win.img@@1M"
+    local esp="$W/win.img@@1M" guid=a1a1a1a1-b2b2-c3c3-d4d4-e5e5e5e5e5e5 file path
+    utf16() { printf '%s\0' "$1" | iconv -t UTF-16LE | od -An -v -tx1 | tr -d ' \n'; }
     test_uki "$W/bootmgfw.efi" windows
     fat_disk "$W/win.img" 64 WIN
     mmd -i "$esp" ::/EFI ::/EFI/Microsoft ::/EFI/Microsoft/Boot
     mcopy -i "$esp" "$W/bootmgfw.efi" ::/EFI/Microsoft/Boot/bootmgfw.efi
+    sfdisk -q --part-uuid "$W/win.img" 1 $guid
+    # A hard drive node (partition 1 at 2048, of 64 MiB, by its GUID), the file's, the end.
+    file="$(utf16 '\EFI\Microsoft\Boot\bootmgfw.efi')"
+    path="04012a000100000000080000000000000000020000000000${guid//-/}0202"
+    path+="0404$(printf '%02x00' $((${#file} / 2 + 4)))${file}7fff0400"
+    printf '{"version":2,"variables":[{"name":"Boot0077","guid":"8be4df61-93ca-11d2-aa0d-00e098032b8c","attr":7,"data":"%s"}]}\n' \
+        "01000000$(printf '%02x00' $((${#path} / 2)))$(utf16 'Windows Boot Manager')$path" > "$W/win.json"
 }
 
 # An EFI image psboot cannot boot itself in isos/ on FAT: its EFI/BOOT loader, and El Torito's that is not to start.
@@ -832,12 +843,12 @@ if [ "$ARCH" != aarch64 ] && group uefi && have "uefi, uefi-kms, efi, windows, w
     WIN="$W/efi.img" KEYS=ret FW=uefi run efi "PSBOOT-QEMU-FINAL initrd=.final\.img console=$CON psboot-test=efi" "psboot.root=LABEL=EFIPROG"
     told efi -E "psboot: booting EFI program on /dev/vd[a-z]1: Boot[0-9A-F]{4} next" ||
         { echo "efi: not by BootNext"; grep -a "psboot: \(booting\|EFI\|Cannot\)" "$OUT/efi.log"; exit 1; }
-    # Windows, the menu's first with no entries: BootNext to a Boot#### the plugin makes, then a restart.
+    # Windows, the menu's first with no entries: BootNext to the Boot#### Windows made for itself, then a restart.
     if have windows PSBOOT_WINDOWS; then
         win_disk
-        WIN="$W/win.img" KEYS=ret FW=uefi run windows "PSBOOT-QEMU-FINAL console=$CON psboot-test=windows" "psboot.root=LABEL=WIN"
-        told windows -E "psboot: booting Windows on /dev/vd[a-z]1: Boot[0-9A-F]{4} next" ||
-            { echo "windows: not by BootNext"; grep -a "psboot: \(windows\|booting\)" "$OUT/windows.log"; exit 1; }
+        BOOT_VARS="$W/win.json" WIN="$W/win.img" KEYS=ret FW=uefi run windows "PSBOOT-QEMU-FINAL console=$CON psboot-test=windows" "psboot.root=LABEL=WIN"
+        told windows "psboot: booting Windows on /dev/vd[a-z]1: Boot0077 (Windows Boot Manager) next" ||
+            { echo "windows: not by its own boot option"; grep -a "psboot: \(windows\|booting\)" "$OUT/windows.log"; exit 1; }
         # A WIM in the file browser: after a restart psboot-stub serves boot manager, BCD, boot.sdi and WIM on FAT.
         if have wim PSBOOT_FILES STUB; then
             head -c 3170304 /dev/zero > "$W/boot.sdi"
