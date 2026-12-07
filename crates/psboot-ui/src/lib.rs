@@ -100,7 +100,7 @@ static QUIET: AtomicBool = AtomicBool::new(false);
 
 static POWER: OnceLock<fn()> = OnceLock::new();
 
-/// What the power button (KEY_POWER: ACPI's, the PS5's) does wherever the menu reads keys.
+/// What the power button (KEY_POWER: ACPI's or a platform driver's) does wherever the menu reads keys.
 pub fn on_power(f: fn()) {
     let _ = POWER.set(f);
 }
