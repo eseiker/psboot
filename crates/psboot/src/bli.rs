@@ -1,6 +1,6 @@
 //! systemd's Boot Loader Interface: the EFI variables bootctl and systemctl set for the next boot, and loader.conf,
-//! as systemd-boot takes them; under U-Boot, also the entries there are and the one booted. And psboot's own
-//! PsbootOptionsOneShot.
+//! as systemd-boot takes them; where psboot stands in for the firmware, also the entries there are and the one
+//! booted. And psboot's own PsbootOptionsOneShot.
 use crate::{Opts, log, scratch};
 use psboot_core::bls::{self, Entry};
 use psboot_core::{disk, efivar};
@@ -245,15 +245,15 @@ fn saving() -> bool {
     asked().default.as_deref().or(c.default.as_deref()) == Some(SAVED)
 }
 
-/// The entry booted: LoaderEntryLastBooted when the default is `@saved`; and under U-Boot the entries of its
-/// root and that one.
+/// The entry booted: LoaderEntryLastBooted when the default is `@saved`; and, standing in for the firmware
+/// ([`crate::Plugin::uefi_stand_in`]), the entries of its root and that one.
 pub fn report(list: &[(PathBuf, Entry)], booted: &(PathBuf, Entry)) {
     let id = bls::loader_id(&booted.0, &booted.1);
     let mut vars = vec![];
     if saving() && efivar::there() {
         vars.push(("LoaderEntryLastBooted", efivar::utf16([id.as_str()])));
     }
-    if efivar::uboot() {
+    if crate::uefi_stand_in() {
         let names: Vec<String> = list.iter().map(|(p, e)| bls::loader_id(p, e)).collect();
         vars.push(("LoaderEntries", efivar::utf16(names.iter().map(String::as_str))));
         vars.push(("LoaderEntrySelected", efivar::utf16([id.as_str()])));

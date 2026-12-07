@@ -255,6 +255,12 @@ pub trait Plugin: Sync {
         None
     }
 
+    /// Whether the machine's UEFI is one psboot runs behind and stands in for (U-Boot's, started by a shim): its
+    /// setup is psboot's menu, psboot reports the entries as its boot manager would, and it enrolls no keys.
+    fn uefi_stand_in(&self) -> bool {
+        false
+    }
+
     /// The root found to boot, before psboot reads what bootctl and systemctl asked of this boot ([`bli`]).
     fn found(&self, _dev: &Path) {}
 
@@ -391,6 +397,10 @@ pub(crate) fn title() -> &'static str {
 
 pub(crate) fn plugins() -> &'static [&'static dyn Plugin] {
     SETUP.get().map_or(&[], |s| &s.1)
+}
+
+pub(crate) fn uefi_stand_in() -> bool {
+    plugins().iter().any(|p| p.uefi_stand_in())
 }
 
 fn each(mut f: impl FnMut(&'static dyn Plugin)) {

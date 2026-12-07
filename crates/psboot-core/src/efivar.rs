@@ -15,10 +15,8 @@ pub const PSBOOT: &str = psboot_chain::GUID;
 /// Words for psboot's next boot only, as its command line takes them: text as the Boot Loader Interface's,
 /// removed when read.
 pub const OPTIONS_ONE_SHOT: &str = "PsbootOptionsOneShot";
-/// Non-volatile, for boot and runtime services: all U-Boot's runtime sets.
+/// Non-volatile, for boot and runtime services.
 pub const NV_BS_RT: u32 = 7;
-/// U-Boot's variable holding all the others.
-const VAR_TO_FILE: &str = "VarToFile-b2ac5fc9-92b7-4acd-aeac-11e818c3130c";
 
 pub fn path(name: &str) -> PathBuf {
     Path::new(crate::text(crate::EFIVARS)).join(name)
@@ -41,11 +39,6 @@ pub fn there() -> bool {
     }
     crate::efivarfs();
     true
-}
-
-/// Whether U-Boot's UEFI runs the machine, which keeps its variables in memory only.
-pub fn uboot() -> bool {
-    there() && path(VAR_TO_FILE).exists()
 }
 
 /// Whether the firmware enforces Secure Boot: it is on, and not in setup mode.
