@@ -152,7 +152,8 @@ bin WPA_SUPPLICANT usr/sbin/wpa_supplicant   # a program: the variable naming th
 
 ## Test
 
-`tests/qemu.sh` boots psboot in QEMU and `web/test.mjs` in unkernel; CI runs both on every pull request.
+`tests/qemu.sh` boots psboot in QEMU and `web/test.mjs` in unkernel; CI runs the first on every pull request and the
+second on those that change `web/`, `crates/` or CI itself.
 
 ## License
 
