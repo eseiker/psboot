@@ -18,7 +18,7 @@ silent under Secure Boot; a key held for a hidden menu shows the menu even when 
 
 ## Files
 
-The [nightly release](https://github.com/eseiker/psboot/releases/tag/nightly) and `ghcr.io/eseiker/psboot:latest`
+The [nightly release](https://github.com/psboot-dev/psboot/releases/tag/nightly) and `ghcr.io/psboot-dev/psboot:latest`
 (`podman artifact pull`) hold, for x86_64 and arm64, unsigned:
 
 | File | |
