@@ -554,7 +554,7 @@ mod tests {
 
     #[test]
     fn no_secure_boot_state_from_a_disk() {
-        let global = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+        let global = efivar::GLOBAL;
         let mut b = vec![];
         for (name, guid) in [
             ("PK", global),
