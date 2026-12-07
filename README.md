@@ -1,9 +1,9 @@
 # psboot
 
-psboot is a bootloader: a Linux kernel and a small initramfs that find the BLS entries and unified kernel images
-on every disk (LUKS and LVM included, all read-only), show a menu, and kexec the one picked. Under Secure Boot it
-boots only signed kernels, and with a TPM it measures what it boots as systemd-boot and systemd-stub do; when a
-measurement fails, nothing sealed to those PCRs opens.
+PSBoot is a Pluggable Substrate Bootloader: a Linux kernel and a small initramfs that find the BLS entries and
+unified kernel images on every disk (LUKS and LVM included, all read-only), show a menu, and kexec the one picked.
+Under Secure Boot it boots only signed kernels, and with a TPM it measures what it boots as systemd-boot and
+systemd-stub do; when a measurement fails, nothing sealed to those PCRs opens.
 
 ## Files
 
