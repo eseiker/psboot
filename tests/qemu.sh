@@ -386,6 +386,8 @@ uefi_disk() { # <kernel arguments>
         mmd -i "$esp" ::/loader ::/loader/addons
         mcopy -i "$esp" "$W/a.addon.efi" "$W/b.addon.efi" ::/loader/addons/
     fi
+    # EFI_SHELL=1: a file by the EFI shell's name at the top, which is all systemd-boot asks of one.
+    [ -z "${EFI_SHELL:-}" ] || mcopy -i "$esp" "$W/test.psb" "::/shell$EFI.efi"
     # A drop-in driver, which the stub starts as the boot loader.
     if [ -n "${DRIVER:-}" ]; then
         mmd -i "$esp" ::/EFI/systemd ::/EFI/systemd/drivers
@@ -794,9 +796,9 @@ if [ "$ARCH" != aarch64 ] && group misc && have "wifi, wifi-menu" HOSTAP; then
         run wifi-menu "PSBOOT-QEMU-FINAL.*psboot-test=wifi-[12]" "psboot.root=LABEL=kroot psboot-test.wifi=menu"
     said wifi-menu | grep -aE "psboot: (Wi-Fi|network|Passphrase)"
 fi
-if [ "$ARCH" != aarch64 ] && group uefi && have "uefi, uefi-kms, windows, wim, chain, setup" OVMF; then
+if [ "$ARCH" != aarch64 ] && group uefi && have "uefi, uefi-kms, efi, windows, wim, chain, setup" OVMF; then
     # fb0 and KMS both find virtio-gpu's output unlit after it took over from the firmware's.
-    FW=uefi run uefi "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
+    EFI_SHELL=1 FW=uefi run uefi "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
     addons uefi "psboot-test.addon=signed psboot-test.addon=unsigned"
     # As systemd-boot: the drop-in driver started, the TPM's banks (none here) reported, the first profile.
     if have "uefi: psboot-stub's addons, variables and plugin" STUB; then
@@ -804,9 +806,11 @@ if [ "$ARCH" != aarch64 ] && group uefi && have "uefi, uefi-kms, windows, wim, c
             [ "$v" = PsbootTestDriver=started ] && ! have "uefi: the drop-in driver" DRIVER && continue
             told uefi "PSBOOT-QEMU-VAR $v" || { echo "uefi: no $v"; grep -a "PSBOOT-QEMU-VAR" "$OUT/uefi.log"; exit 1; }
         done
-        # As the boot loader: the entry booted and what there is, its own items by systemd-boot's ids last.
+        # As the boot loader: the entry booted and what there is, its own items by systemd-boot's ids last: the EFI
+        # shell on its ESP, and not the default loader, which is psboot.
         told uefi "PSBOOT-QEMU-VAR LoaderEntrySelected=test.conf" &&
-            told uefi -E "PSBOOT-QEMU-VAR LoaderEntries=test\.conf.*auto-rebootauto-poweroff" ||
+            told uefi -E "PSBOOT-QEMU-VAR LoaderEntries=test\.conf.*auto-efi-shell.*auto-rebootauto-poweroff" &&
+            ! told uefi -E "PSBOOT-QEMU-VAR LoaderEntries=.*auto-efi-default" ||
             { echo "uefi: no entries or entry booted in the variables"; grep -a "PSBOOT-QEMU-VAR\|cannot set" "$OUT/uefi.log"; exit 1; }
     fi
     # Its own is where the firmware started it from: not the ESP's psboot/, another disk's here.
@@ -817,6 +821,17 @@ if [ "$ARCH" != aarch64 ] && group uefi && have "uefi, uefi-kms, windows, wim, c
     TABLE=dos FW=uefi run uefi-kms "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.ui=kms"
     [ -z "${STUB:-}" ] || told uefi-kms "psboot: plugin boot.psb" ||
         { echo "uefi-kms: not the plugin next to psboot.efi"; grep -aE "psboot: (plugin|its directory|no )" "$OUT/uefi-kms.log"; exit 1; }
+    # A Type #1 entry's `efi` that is no UKI, here the kernel as the EFI program it is: BootNext to a Boot#### psboot
+    # makes, the entry's options its load options, then a restart.
+    fat_disk "$W/efi.img" 64 EFIPROG
+    printf '%s\n' "title EFI program" "efi /kernel.efi" "options initrd=\\final.img console=$CON psboot-test=efi" > "$W/program.conf"
+    mmd -i "$W/efi.img@@1M" ::/loader ::/loader/entries
+    mcopy -i "$W/efi.img@@1M" "$W/program.conf" ::/loader/entries/program.conf
+    mcopy -i "$W/efi.img@@1M" "$PE" ::/kernel.efi
+    mcopy -i "$W/efi.img@@1M" "$W/final.img" ::/final.img
+    WIN="$W/efi.img" KEYS=ret FW=uefi run efi "PSBOOT-QEMU-FINAL initrd=.final\.img console=$CON psboot-test=efi" "psboot.root=LABEL=EFIPROG"
+    told efi -E "psboot: booting EFI program on /dev/vd[a-z]1: Boot[0-9A-F]{4} next" ||
+        { echo "efi: not by BootNext"; grep -a "psboot: \(booting\|EFI\|Cannot\)" "$OUT/efi.log"; exit 1; }
     # Windows, the menu's first with no entries: BootNext to a Boot#### the plugin makes, then a restart.
     if have windows PSBOOT_WINDOWS; then
         win_disk

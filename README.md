@@ -10,7 +10,8 @@ offered too: the Linux entries of its `grub.cfg`, else the kernels in its `/boot
 It aims to be compatible with systemd-boot: it boots what systemd-boot would, reads `loader.conf`, takes its keys,
 keeps the Boot Loader Interface for `bootctl` and `systemctl`, loads its drivers (`EFI/systemd/drivers/`), and
 gives a UKI what systemd-stub would. Where it does otherwise without this file saying so, that is a bug. It does
-say so of these: the menu waits 8 s by default; an EFI program that is not Linux starts after a restart;
+say so of these: the menu waits 8 s by default; an EFI program that is not Linux (an entry's `efi`,
+`auto-efi-shell`, `auto-efi-default`, `auto-osx`) starts after a restart, which only real UEFI firmware can do;
 `LoaderTime*` is not set; `console-mode`, `beep`, `log-level` and `reboot-for-bitlocker` are read and ignored.
 
 ## Files
