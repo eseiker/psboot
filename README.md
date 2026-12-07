@@ -12,6 +12,7 @@ The [nightly release](https://github.com/eseiker/psboot/releases/tag/nightly) an
 
 | File | |
 |---|---|
+| `psboot-<arch>.zip` | what an ESP needs, to unpack at its top (the release only): the `.efi` as `EFI/BOOT/BOOT<X64\|AA64>.EFI`, the plugins that are not in it in `psboot/plugins/`, `psboot/uboot-shim` |
 | `psboot-<arch>.efi` | a unified kernel image, for UEFI |
 | `psboot-<arch>.linux`, `.initrd` | for what starts a kernel itself (SYSLINUX, U-Boot's extlinux.conf) |
 | `psboot-<arch>-minimal.efi`, `-minimal.initrd` | disks, USB, input and file systems only |
@@ -19,8 +20,8 @@ The [nightly release](https://github.com/eseiker/psboot/releases/tag/nightly) an
 
 ## Install
 
-To try it, copy `psboot-x86_64.efi` to `EFI/BOOT/BOOTX64.EFI` (arm64: `BOOTAA64.EFI`) on a FAT USB drive. Next to
-another boot loader:
+To try it, unpack `psboot-x86_64.zip` onto a FAT USB drive, or copy `psboot-x86_64.efi` there as
+`EFI/BOOT/BOOTX64.EFI` (arm64: `BOOTAA64.EFI`). Next to another boot loader:
 
 ```sh
 sudo install -D psboot-x86_64.efi /boot/efi/EFI/psboot/psboot.efi
@@ -122,6 +123,7 @@ screen stays US.
 `uefi/build.sh` builds `uboot-shim`, U-Boot behind a Linux kernel's header, which starts its initrd `psboot.efi`
 through UEFI: on a BIOS PC (`psboot-build bios <disk> <uboot-shim>`), a board whose firmware boots a kernel (a
 Raspberry Pi: `kernel=uboot-shim-aa64`, `initramfs psboot.efi followkernel`), or with a machine's own crate (`SHIM=`).
+The release's archives have it as `psboot/uboot-shim`.
 
 In a browser psboot runs in [unkernel](https://github.com/pithings/unkernel) and hands the entry to the page
 (`web/`, on this repository's GitHub Pages) with `psboot.handoff=`.
