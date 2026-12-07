@@ -612,12 +612,24 @@ fn firmware_names(ko: &[u8]) -> Vec<String> {
 
 const INIT: &str = r#"#!/bin/busybox sh
 /bin/busybox --install -s /bin
-export PATH=/bin
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 mount -t securityfs securityfs /sys/kernel/security 2>/dev/null
+[ -e /etc/mtab ] || { mkdir -p /etc && ln -s /proc/mounts /etc/mtab; }
 exec </dev/console >/dev/console 2>&1
+# A shell on the console's own terminal, which /dev/console cannot be; by hand for a busybox without cttyhack.
+shell() {
+    if [ -e /bin/cttyhack ]; then
+        setsid cttyhack sh
+    else
+        tty=/dev/$(sed 's/.* //' /sys/class/tty/console/active 2>/dev/null)
+        [ "$tty" != /dev/tty0 ] || tty=/dev/tty1
+        [ -c "$tty" ] || tty=/dev/console
+        setsid -c sh <>"$tty" >&0 2>&1
+    fi
+}
 # Leaving the shell goes back to the menu. Locked down (Secure Boot) there is no shell; a kernel without
 # securityfs is locked down by its command line.
 locked() {
@@ -634,7 +646,7 @@ while :; do
         sleep 5
     else
         echo "psboot: dropping to a shell; exit goes back to the menu"
-        setsid cttyhack sh
+        shell
     fi
     # What psboot started, which its plugins stop.
     for h in /usr/lib/psboot/exit/*; do [ -f "$h" ] && sh "$h"; done
@@ -705,6 +717,14 @@ mod tests {
             assert!(unpack(&p).is_err(), "{ext}");
         }
         assert!(unpack(&dir.join("m.ko.bz2")).is_err());
+    }
+
+    #[test]
+    fn init_is_a_script() {
+        let mut sh = Command::new("sh").arg("-n").stdin(Stdio::piped()).spawn().unwrap();
+        sh.stdin.take().unwrap().write_all(INIT.as_bytes()).unwrap();
+        assert!(sh.wait().unwrap().success());
+        assert!(INIT.contains("cttyhack sh") && INIT.contains("setsid -c sh"));
     }
 
     #[test]
