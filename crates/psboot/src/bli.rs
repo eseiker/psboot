@@ -164,8 +164,7 @@ pub fn one_shot_args() -> &'static [String] {
 /// loader.conf on `dev`, read once: on an ESP or XBOOTLDR, or in a root's /boot.
 fn read_conf(dev: &Path) {
     CONF.get_or_init(|| {
-        if dev.is_dir()
-            || !dev.exists()
+        if disk::Kind::of(dev) != disk::Kind::Disk
             || std::fs::create_dir_all(scratch::LOADER).is_err()
             || disk::peek_at(dev, scratch::LOADER, false).is_err()
         {
@@ -328,7 +327,7 @@ pub fn forget_counted() {
 /// entries) is no disk: nothing there is written.
 pub fn before_boot(dev: &Path, file: &Path, arg_ok: bool) -> Option<Counted> {
     let root = Path::new(psboot_core::MNT);
-    if dev.is_dir() || !dev.exists() {
+    if disk::Kind::of(dev) != disk::Kind::Disk {
         return None;
     }
     let name = file.file_name().unwrap_or_default().to_string_lossy();

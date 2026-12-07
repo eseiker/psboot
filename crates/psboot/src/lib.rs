@@ -598,7 +598,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     roots.extend(self::plugins().iter().flat_map(|p| p.roots()));
     // A plugin's root that it then did not bring.
     if let Ok(dev) = &dev
-        && (dev.is_dir() || !dev.exists())
+        && disk::Kind::of(dev) != disk::Kind::Disk
         && !roots.iter().any(|r| &r.dev == dev)
     {
         fail(format!("no entries from {}", o.root.as_deref().unwrap_or("the root")));
@@ -630,7 +630,7 @@ fn boot_entry(o: &Opts, roots: &[Root], args: &[String], c: menu::Chosen) -> ! {
     let dev = c.dev;
     bli::report(&c.list, &c.list[c.at]);
     // Locked down, a UKI is verified whole below; a Type #1 entry's initrd and arguments are not.
-    let from_disk = !dev.is_dir() && dev.exists() && e.uki_url.is_none();
+    let from_disk = disk::Kind::of(&dev) == disk::Kind::Disk && e.uki_url.is_none();
     let trusted = c.edited.is_none() && from_disk && (!policy().locked || bls::mounted().uki_file(e).is_some());
     let e = &uki_url(e.clone()).unwrap_or_else(|e| fail(e));
     let (kernel, initrd, options, extra, stub) = match c.edited {
