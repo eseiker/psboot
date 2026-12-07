@@ -152,6 +152,7 @@ if grep -q psboot-test.wifi /proc/cmdline; then
     httpd -p 10.9.0.1:80 -h /srv
     : > /etc/psboot/features/wifi
 fi
+for f in /psboot-test-more-*; do [ -e "$f" ] && echo "PSBOOT-QEMU-MORE ${f##*-}"; done
 exec /bin/psboot
 INIT
 
@@ -830,12 +831,12 @@ if [ "$ARCH" != aarch64 ] && group misc && have bios SYSLINUX; then
 fi
 if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
     # Without UEFI, with the uefi plugin: U-Boot gives the entry UEFI, its initrd the unit that keeps the variables.
-    printf '%s\n' "dir /usr 755" "dir /usr/lib 755" "dir /usr/lib/psboot 755" \
-        "file /usr/lib/psboot/uboot-shim $UBOOT_SHIM 644" \
-        "file /usr/lib/psboot/efivars $HERE/../crates/psboot-build/sets/uefi/files/usr/lib/psboot/efivars 644" | t cpio > "$W/uefi.cpio"
+    UEFI_FILES=("dir /usr 755" "dir /usr/lib 755" "dir /usr/lib/psboot 755" "file /usr/lib/psboot/uboot-shim $UBOOT_SHIM 644"
+        "file /usr/lib/psboot/efivars $HERE/../crates/psboot-build/sets/uefi/files/usr/lib/psboot/efivars 644")
+    printf '%s\n' "${UEFI_FILES[@]}" | t cpio > "$W/uefi.cpio"
     cat "$W/psboot.img" "$W/uefi.cpio" > "$W/psboot-uefi.img"
 fi
-if [ "$ARCH" != aarch64 ] && group misc && have "uboot, wrap, wrap-uki" UBOOT_SHIM; then
+if [ "$ARCH" != aarch64 ] && group misc && have "uboot, wrap, wrap-uki, wrap-more" UBOOT_SHIM; then
     INITRD="$W/psboot-uefi.img" run uboot "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
     told uboot -E "PSBOOT-QEMU-EFIVARS ExecStart=/bin/sh /usr/lib/psboot/efivars setup boot/psboot UUID=[0-9a-f-]{36}" &&
         ! told uboot "PSBOOT-QEMU-FINAL.* init=" || { echo "uboot: no efivars unit in the initrd"; exit 1; }
@@ -860,6 +861,18 @@ if [ "$ARCH" != aarch64 ] && group misc && have "uboot, wrap, wrap-uki" UBOOT_SH
     PROFILE="${STUB:+@1 }" wrap wrap-uki "$W/wrap-uki.rd"
     [ -z "${STUB:-}" ] || told wrap-uki "PSBOOT-QEMU-VAR StubProfile=1" && ! grep -aq "Command line: @1" "$OUT/wrap-uki.log" ||
         { echo "wrap-uki: not its second profile"; grep -a "PSBOOT-QEMU-VAR\|Command line:" "$OUT/wrap-uki.log"; exit 1; }
+    if have wrap-more STUB; then
+        # An archive, the UKI, then a compressed archive with zeros to a multiple of 4: the shim moves the first
+        # behind the rest, and the UKI's kernel unpacks both after its own initrd.
+        ukify build --efi-arch $EFI --stub "$STUB" --linux "$PE" --initrd "$W/psboot.img" --output "$W/more.efi" > /dev/null
+        echo "file /psboot-test-more-cpio $W/init 644" | t cpio > "$W/more.cpio"
+        printf '%s\n' "${UEFI_FILES[@]}" "file /psboot-test-more-zstd $W/init 644" | t cpio | zstd -q > "$W/more.zst"
+        truncate -s $((($(stat -c %s "$W/more.zst") + 3) / 4 * 4)) "$W/more.zst"
+        cat "$W/more.cpio" "$W/more.efi" "$W/more.zst" > "$W/wrap-more.rd"
+        wrap wrap-more "$W/wrap-more.rd"
+        told wrap-more "PSBOOT-QEMU-MORE cpio" && told wrap-more "PSBOOT-QEMU-MORE zstd" ||
+            { echo "wrap-more: not both archives around the UKI"; grep -a "PSBOOT-QEMU-MORE\|Initramfs\|junk" "$OUT/wrap-more.log"; exit 1; }
+    fi
 fi
 if [ "$ARCH" != aarch64 ] && group uefi && have tpm OVMF STUB; then
     # A TPM: psboot measures the UKI it boots as systemd-stub does, so PCR 11 is what systemd-measure predicts.
