@@ -390,11 +390,10 @@ const EXEC_TIME: &str = "LoaderTimeExecUSec";
 
 /// LoaderTimeExecUSec, as systemd-boot sets it when it starts the kernel: when psboot-stub started psboot's
 /// (StubTimeExecUSec) and that kernel's time since, as LoaderTimeInitUSec counts. Only after psboot-stub set that,
-/// and on real UEFI only without an ACPI FPDT, which systemd reads instead: from Linux the variable is
-/// non-volatile, a write to NVRAM, and psboot-stub removes it at the next boot.
+/// and only where psboot stands in for the firmware: on real UEFI the variable from Linux would be a write to
+/// NVRAM at every boot, and where there is an ACPI FPDT systemd reads that instead.
 pub fn exec_time() {
-    let real = !crate::uefi_stand_in();
-    if !efivar::there() || real && Path::new("/sys/firmware/acpi/tables/FPDT").exists() {
+    if !crate::uefi_stand_in() || !efivar::there() {
         return;
     }
     let num = |var: &str| efivar::text_of(var)?.parse().ok();
