@@ -3,7 +3,9 @@
 PSBoot is a Pluggable Substrate Bootloader: a Linux kernel and a small initramfs that find the BLS entries and
 unified kernel images on every disk (LUKS and LVM included, all read-only), show a menu, and kexec the one picked.
 Under Secure Boot it boots only signed kernels, and with a TPM it measures what it boots as systemd-boot and
-systemd-stub do; when a measurement fails, nothing sealed to those PCRs opens.
+systemd-stub do; when a measurement fails, nothing sealed to those PCRs opens. A file system without either is
+offered too: the Linux entries of its `grub.cfg`, else the kernels in its `/boot` beside their initrds
+(`auto-linux-<kernel file>`, the same kernel again `…@2`).
 
 ## Files
 
