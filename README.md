@@ -97,10 +97,16 @@ code (`crates/psboot-plugin`); under Secure Boot firmware, keymaps, programs and
 - `windows`: Windows, WIMs, VHDs and installer ISOs, started by the firmware after a restart (real UEFI only)
 - `uefi` (x86_64): U-Boot's UEFI for the entry when psboot was started without UEFI
 
-Network entries are trusted when they come from an `https://` server named by `psboot.url=` or typed in the menu,
-through `psboot.handoff=`, or as a UKI under Secure Boot. Others get a warning badge and boot after a confirmation.
-A list's line `sha256 <file> <hex>` pins a file its entries name (kernel, initrd, UKI, or an entry file): psboot
-refuses a download that differs. Pins come with the list, so they leave its entries' trust as it is.
+Network boot, what is trusted: an entry whose files come from an `https://` server that `psboot.url=`, an address
+typed in the menu, or the `uki-url` of an entry on a disk or in such a list names (the `https` plugin checks the
+server; a redirect stays on https), one through `psboot.handoff=`, and under Secure Boot a signed UKI from anywhere.
+Every other one (http, TFTP, PXE, a server only DHCP named) gets a warning badge and boots after a confirmation,
+or unasked when the configuration picks it: `psboot.root=net` with the countdown, or `psboot.entry=`. A list's
+line `sha256 <file> <hex>` pins a file its entries name (kernel, initrd, UKI, or an entry file): psboot refuses a
+download that differs. Pins come with the list, so they leave its entries' trust as it is; a file an https list
+names that is not on https must be pinned. Under Secure Boot `psboot.url=` counts only on the kernel's own command
+line, every kernel must be signed and a plugin hands psboot nothing to boot (a container image); an entry's initrd
+and arguments are not checked, on the network as on a disk.
 
 Pairings and Wi-Fi networks come only from `/psboot/connection.json` in its initramfs (put there by a loader) or
 `connection.json` in its directory; Wi-Fi PSKs and Bluetooth link keys in that file are plain text on the ESP:
