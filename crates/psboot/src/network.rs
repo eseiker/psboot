@@ -441,6 +441,20 @@ fn doubt(base: &str, named: bool, uki: bool, locked: bool) -> Option<String> {
     Some(why)
 }
 
+/// [`doubt`] of an entry: `source` is where its root's files come from and whether the user named that (none: a
+/// disk), `url` its uki-url. A uki-url is where what boots comes from, named by an entry that is the user's own
+/// when its source is one to trust.
+fn entry_doubt(source: Option<(String, bool)>, url: Option<&str>, uki: bool, locked: bool) -> Option<String> {
+    match (source, url) {
+        (source, Some(url)) => {
+            let named = source.is_none_or(|(base, named)| doubt(&base, named, false, false).is_none());
+            doubt(url, named, true, locked)
+        }
+        (Some((base, named)), None) => doubt(&base, named, uki, locked),
+        (None, None) => None,
+    }
+}
+
 /// A host boots the entry itself (psboot.handoff=, a browser's page): the network is its own.
 fn host_boots() -> bool {
     #[cfg(feature = "handoff")]
@@ -516,12 +530,14 @@ impl Plugin for Network {
     }
 
     fn untrusted(&self, root: &Root, n: usize) -> Option<String> {
-        if !self.behind(root) || host_boots() {
+        let url = root.entries.get(n).and_then(|e| e.uki_url.as_deref());
+        let behind = self.behind(root);
+        if host_boots() || (!behind && url.is_none()) {
             return None;
         }
-        let uki = crate::bls::Root(&root.dev).entries().get(n).is_some_and(|(_, e)| e.linux.is_empty());
-        let (base, named) = self.source(&root.dev).map_or(("the network".into(), false), |s| (s.base, s.named));
-        doubt(&base, named, uki, crate::policy().locked)
+        let uki = behind && crate::bls::Root(&root.dev).entries().get(n).is_some_and(|(_, e)| e.linux.is_empty());
+        let source = || self.source(&root.dev).map_or(("the network".into(), false), |s| (s.base, s.named));
+        entry_doubt(behind.then(source), url, uki, crate::policy().locked)
     }
 
     fn fetch(&self, root: &Path, files: &[String]) -> Result<(), String> {
@@ -610,6 +626,18 @@ mod tests {
         assert!(doubt("http://10.0.2.2:8088/list", true, false, false).unwrap().contains("from http://10.0.2.2:8088:"));
         assert!(doubt("tftp://10.0.2.2/", false, true, false).is_some());
         assert!(doubt("tftp://10.0.2.2/", false, false, true).unwrap().ends_with("not its initrd or arguments."));
+        // A uki-url decides for its entry: a disk's or a trusted list's names it as psboot.url= names a list.
+        let list = |base: &str, named| Some((base.to_string(), named));
+        assert_eq!(entry_doubt(None, None, false, false), None);
+        assert_eq!(entry_doubt(None, Some("https://boot.example/a.efi"), true, false), None);
+        let http = entry_doubt(None, Some("http://10.0.2.2/a.efi"), true, false);
+        assert!(http.unwrap().contains("from http://10.0.2.2:"));
+        assert_eq!(entry_doubt(None, Some("http://10.0.2.2/a.efi"), true, true), None);
+        let https = list("https://boot.example/list", true);
+        assert!(entry_doubt(https.clone(), Some("tftp://10.0.2.2/a.efi"), true, false).is_some());
+        assert_eq!(entry_doubt(https, Some("https://other.example/a.efi"), true, false), None);
+        let dhcp = entry_doubt(list("tftp://10.0.2.2/", false), Some("https://boot.example/a.efi"), true, false);
+        assert!(dhcp.unwrap().contains("https://boot.example is"));
         // An https list's files are on https, or pinned.
         let base = "https://boot.example/p/list";
         assert_eq!(file_url(base, "e/a.conf", false).unwrap(), "https://boot.example/p/e/a.conf");
