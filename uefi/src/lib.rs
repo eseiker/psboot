@@ -9,9 +9,9 @@
 use core::arch::{asm, global_asm, x86_64::__cpuid};
 use core::ptr;
 
-/// The block U-Boot keeps using: page tables, GDT, saved e820, stack.
-const RESV: u64 = 0x80_0000;
-const RESV_SIZE: u64 = 0x10_0000;
+/// The block U-Boot keeps using and the OS never gets: page tables, GDT, saved e820, the platform's own, stack.
+pub const RESV: u64 = 0x80_0000;
+pub const RESV_SIZE: u64 = 0x10_0000;
 /// PML5, PML4, 2 PDPTs, 66 PDs.
 const PT_SIZE: u64 = 0x46000;
 /// The GDT's descriptor, then the GDT at +0x10.
@@ -26,8 +26,13 @@ const ONESHOT: u64 = CMDBUF + 0x1000;
 const NOUART: u64 = ONESHOT + 0x1000;
 /// The platform's environment text, up to a page.
 const ENV: u64 = NOUART + 0x1000;
-/// Free in RESV, for the platform's hook.
-const FREE: u64 = RESV + 0xc0000;
+/// Free in RESV, for the platform's hook: its code ([`hook`]), up to [`SCRATCH`].
+pub const FREE: u64 = RESV + 0xc0000;
+/// The platform's own in RESV, after its hook: what it keeps for the OS to read, such as a log.
+pub const SCRATCH: u64 = FREE + 0x1_0000;
+pub const SCRATCH_SIZE: u64 = 0x1_0000;
+/// What is left above for the stack head.s sets, which U-Boot starts on.
+const STACK: u64 = RESV + RESV_SIZE - (SCRATCH + SCRATCH_SIZE);
 /// U-Boot's TEXT_BASE, right after RESV.
 const UBOOT: u64 = 0x90_0000;
 /// The coreboot table.
@@ -37,7 +42,7 @@ const COM1_LSR: u16 = 0x3fd;
 const IA32_PAT: u32 = 0x277;
 
 /// struct boot_params (arch/x86/include/uapi/asm/bootparam.h).
-mod bp {
+pub mod bp {
     pub const ACPI_RSDP_ADDR: u64 = 0x070;
     pub const EXT_RAMDISK_IMAGE: u64 = 0x0c0;
     pub const EXT_RAMDISK_SIZE: u64 = 0x0c4;
@@ -48,16 +53,22 @@ mod bp {
     pub const RAMDISK_IMAGE: u64 = 0x218;
     pub const RAMDISK_SIZE: u64 = 0x21c;
     pub const CMD_LINE_PTR: u64 = 0x228;
+    pub const HARDWARE_SUBARCH: u64 = 0x23c;
     pub const E820_TABLE: u64 = 0x2d0;
+    /// One of E820_TABLE's, at most E820_MAX: address, size, and at +16 its type.
+    pub const E820_ENTRY: u64 = 20;
+    pub const E820_MAX: u64 = 128;
+    pub const E820_RAM: u32 = 1;
 }
 
 /// struct screen_info (include/uapi/linux/screen_info.h), at the start of boot_params.
-mod si {
+pub mod si {
     pub const ORIG_VIDEO_IS_VGA: u64 = 0x0f;
     pub const LFB_WIDTH: u64 = 0x12;
     pub const LFB_HEIGHT: u64 = 0x14;
     pub const LFB_DEPTH: u64 = 0x16;
     pub const LFB_BASE: u64 = 0x18;
+    pub const LFB_SIZE: u64 = 0x1c;
     pub const LFB_LINELENGTH: u64 = 0x24;
     pub const RED_SIZE: u64 = 0x26;
     pub const RED_POS: u64 = 0x27;
@@ -115,6 +126,7 @@ pub mod bda {
 // Each of the 16-byte slots above on its own (HOOK and ENV share one, 8 bytes each).
 const _: () = {
     assert!(MAPSAVE == 0x84_7000, "psboot-stub reads the magic there");
+    assert!(ENV + 0x1000 <= FREE && STACK >= 0x2_0000 && size_of::<E820>() as u64 == bp::E820_ENTRY);
     let s = [bda::ONESHOT, bda::CMDLINE, bda::HOOK, bda::ENV_LEN, bda::EFI, bda::MORE, bda::ESP, bda::PLATFORM];
     let mut i = 0;
     while i < s.len() {
@@ -211,7 +223,7 @@ struct E820 {
 struct Saved {
     magic: [u8; 8],
     n: u32,
-    map: [E820; 128],
+    map: [E820; bp::E820_MAX as usize],
 }
 
 /// The coreboot table being written.
@@ -435,13 +447,13 @@ pub unsafe fn main(bp: u64, platform: unsafe fn(u64) -> Platform) -> u64 {
     // U-Boot's own map ("EL64" = booted via EFI), so reuse the first one seen.
     let sv = MAPSAVE as *mut Saved;
     if rd::<[u8; 4]>(bp + bp::EFI_LOADER_SIGNATURE) != *b"EL64" || (*sv).magic != *b"SHIMMAP1" {
-        let n = (rd::<u8>(bp + bp::E820_ENTRIES) as usize).min(128);
+        let n = (rd::<u8>(bp + bp::E820_ENTRIES) as usize).min(bp::E820_MAX as usize);
         ptr::write_bytes(sv, 0, 1);
         ptr::copy((bp + bp::E820_TABLE) as *const E820, (*sv).map.as_mut_ptr(), n);
         (*sv).n = n as u32;
         (*sv).magic = *b"SHIMMAP1";
     }
-    let map = &(&(*sv).map)[..((*sv).n as usize).min(128)];
+    let map = &(&(*sv).map)[..((*sv).n as usize).min(bp::E820_MAX as usize)];
 
     let rdsz = rd::<u32>(bp + bp::RAMDISK_SIZE) as u64 | (rd::<u32>(bp + bp::EXT_RAMDISK_SIZE) as u64) << 32;
     let rda = match rdsz {

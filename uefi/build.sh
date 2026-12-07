@@ -41,6 +41,8 @@ if [ "$start" != "$stop" ] && objdump -d --start-address="$start" --stop-address
     echo "shim.elf: the hook reaches outside itself" >&2
     exit 1
 fi
+# hook() copies it to FREE, where SCRATCH follows 64 KiB on (src/lib.rs).
+[ $((stop - start)) -le $((0x10000)) ] || { echo "shim.elf: the hook is over 64 KiB" >&2; exit 1; }
 objcopy -O binary shim.elf shim.bin
 gcc -c "$here/setup.S" -o setup.o
 ld -Ttext=0 -static setup.o -o setup.elf
