@@ -1,11 +1,12 @@
 //! psboot's UKI stub, systemd-stub compatible: starts .linux with its .initrd and any initrd a loader registered
 //! before it, the arguments given (else .cmdline), addons, .ucode and DeviceTrees; with `chain`, PsbootChain's image.
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
 
 mod addon;
 #[cfg(feature = "chain")]
 mod chain;
+mod console;
 mod devpath;
 mod drivers;
 mod dt;
@@ -34,7 +35,6 @@ use efi::pages;
 use pe::{Pe, loaded, section};
 use uefi_raw::protocol::loaded_image::LoadedImageProtocol;
 use uefi_raw::table::boot::BootServices;
-use uefi_raw::table::runtime::ResetType;
 use uefi_raw::table::system::SystemTable;
 use uefi_raw::{Guid, Handle, Status, guid};
 
@@ -82,6 +82,7 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
     let sb = efi::secure_boot(table);
     if role == Role::Loader {
         unsafe { drivers::load(bs, image, li, sb) };
+        unsafe { console::set(table, bs, li) };
     }
     let addons = unsafe { addon::load(bs, image, li, sb) };
     let all = || once(this).chain(addons.iter().map(Pe::whole));
@@ -305,6 +306,7 @@ static SDMAGIC: [u8; MAGIC.len()] = *MAGIC.as_bytes().first_chunk().unwrap();
 static mut SYSTEM: *const SystemTable = null();
 
 /// Says so on the console, and restarts after a while.
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     if let Some(st) = unsafe { SYSTEM.as_ref() } {
@@ -318,7 +320,7 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
                 let _ = (bs.stall)(10_000_000);
             }
             if let Some(rt) = st.runtime_services.as_ref() {
-                (rt.reset_system)(ResetType::COLD, Status::ABORTED, 0, null());
+                (rt.reset_system)(uefi_raw::table::runtime::ResetType::COLD, Status::ABORTED, 0, null());
             }
         }
     }

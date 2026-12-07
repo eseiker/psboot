@@ -386,6 +386,11 @@ uefi_disk() { # <kernel arguments>
         mmd -i "$esp" ::/loader ::/loader/addons
         mcopy -i "$esp" "$W/a.addon.efi" "$W/b.addon.efi" ::/loader/addons/
     fi
+    # CONSOLE_MODE: loader.conf's console-mode, which the stub sets before the kernel starts.
+    if [ -n "${STUB:-}" ] && [ -n "${CONSOLE_MODE:-}" ]; then
+        echo "console-mode $CONSOLE_MODE" > "$W/loader.conf"
+        mcopy -i "$esp" "$W/loader.conf" ::/loader/loader.conf
+    fi
     # EFI_SHELL=1: a file by the EFI shell's name at the top, which is all systemd-boot asks of one.
     [ -z "${EFI_SHELL:-}" ] || mcopy -i "$esp" "$W/test.psb" "::/shell$EFI.efi"
     # A drop-in driver, which the stub starts as the boot loader.
@@ -828,8 +833,9 @@ if [ "$ARCH" != aarch64 ] && group uefi && have "uefi, uefi-kms, efi, windows, w
     told uefi "psboot: plugin boot.psb" && ! told uefi -E "psboot: (plugin test\.psb|themes: classic)" ||
         { echo "uefi: not the plugin next to psboot.efi"; grep -aE "psboot: (plugin|themes|its directory|no )" "$OUT/uefi.log"; exit 1; }
     other uefi
-    # On an MBR disk only psboot's stub names the partition.
-    TABLE=dos FW=uefi run uefi-kms "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.ui=kms"
+    # On an MBR disk only psboot's stub names the partition. With loader.conf's console-mode (80x50, or the mode after
+    # it where there is none): OVMF's are all one resolution, so the run shows no more than that the boot goes on.
+    CONSOLE_MODE=1 TABLE=dos FW=uefi run uefi-kms "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.ui=kms"
     [ -z "${STUB:-}" ] || told uefi-kms "psboot: plugin boot.psb" ||
         { echo "uefi-kms: not the plugin next to psboot.efi"; grep -aE "psboot: (plugin|its directory|no )" "$OUT/uefi-kms.log"; exit 1; }
     # A Type #1 entry's `efi` that is no UKI, here the kernel as the EFI program it is: BootNext to a Boot#### psboot

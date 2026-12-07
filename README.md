@@ -65,7 +65,9 @@ The menu waits 8 s (systemd-boot: 0) unless `psboot.menu=`, then `bootctl set-ti
 `auto-reboot`, `auto-poweroff` and `reboot-on-error` (without it `no`: back to the menu) are systemd-boot's, and
 Windows, the firmware's setup, Restart and Shut down have its ids (`auto-windows`,
 `auto-reboot-to-firmware-setup`, `auto-reboot`, `auto-poweroff`) for `bootctl` and `systemctl reboot
---boot-loader-entry=`; the last three only for one boot.
+--boot-loader-entry=`; the last three only for one boot. `console-mode` (and `LoaderConfigConsoleMode` before it)
+is set by psboot's stub, when the firmware started it, before the kernel takes the screen over: the menu shows
+it where the firmware's text modes differ in resolution and no graphics driver takes the screen.
 
 | Option | |
 |---|---|

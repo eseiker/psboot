@@ -17,7 +17,7 @@ use uefi_raw::table::runtime::{RuntimeServices, VariableAttributes};
 use uefi_raw::table::system::SystemTable;
 use uefi_raw::{Guid, Status, guid};
 
-const LOADER: Guid = guid!("4a67b082-0a4c-41cf-b6c7-440b29bb8c4f");
+pub const LOADER: Guid = guid!("4a67b082-0a4c-41cf-b6c7-440b29bb8c4f");
 const HII_DATABASE: Guid = guid!("ef9fc172-a1b2-4693-b327-6d32fc416042");
 /// EFI_HII_KEYBOARD_LAYOUT's LayoutLength and LayoutDescriptorStringOffset, and its fixed part's size.
 const LAYOUT_LENGTH: usize = 0;

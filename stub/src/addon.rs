@@ -166,15 +166,8 @@ pub unsafe fn loaded_of(bs: &BootServices, h: Handle) -> Option<&'static [u8]> {
     }
 }
 
-/// The file at `p`, loaded as an image.
-pub unsafe fn one(
-    bs: &BootServices,
-    image: Handle,
-    dev: Handle,
-    root: *mut FileProtocolV1,
-    p: &Path,
-    sb: bool,
-) -> Option<Handle> {
+/// The file at `p`, whole, in [`pages`].
+pub unsafe fn read(bs: &BootServices, root: *mut FileProtocolV1, p: &Path) -> Option<&'static [u8]> {
     unsafe {
         let mut f = null_mut();
         if ((*root).open)(root, &mut f, p.get().as_ptr(), FileMode::READ, FileAttribute::empty()) != Status::SUCCESS {
@@ -200,7 +193,21 @@ pub unsafe fn one(
             Some(core::slice::from_raw_parts(buf, got))
         })();
         let _ = ((*f).close)(f);
-        let data = data?;
+        data
+    }
+}
+
+/// The file at `p`, loaded as an image.
+pub unsafe fn one(
+    bs: &BootServices,
+    image: Handle,
+    dev: Handle,
+    root: *mut FileProtocolV1,
+    p: &Path,
+    sb: bool,
+) -> Option<Handle> {
+    unsafe {
+        let data = read(bs, root, p)?;
         // Its device path: the device's, then the file's.
         let device = efi::device_path(bs, dev).unwrap_or_default();
         let path = devpath::with_file(bs, device, p.chars().iter().copied()).ok()?;
