@@ -553,8 +553,16 @@ bios_pc_disk() { # <kernel arguments>
     rm -f "$W/pcesp.img" "$W/biospc.img"
     truncate -s 64M "$W/pcesp.img"
     mkfs.vfat -n PCESP "$W/pcesp.img" > /dev/null
-    mmd -i "$W/pcesp.img" ::/EFI ::/EFI/BOOT
-    mcopy -i "$W/pcesp.img" "$PSBOOT_OUT/psboot-$ARCH.efi" "::/EFI/BOOT/$BOOTEFI"
+    if [ -e "$PSBOOT_OUT/psboot-$ARCH.zip" ] || skipped "bios-pc: from the release's archive" "no psboot-$ARCH.zip in PSBOOT_OUT"; then
+        # As the release says: the archive (build/esp.sh) unpacked at the ESP's top.
+        rm -rf "$W/zip"
+        unzip -q "$PSBOOT_OUT/psboot-$ARCH.zip" -d "$W/zip"
+        cmp "$W/zip/EFI/BOOT/$BOOTEFI" "$PSBOOT_OUT/psboot-$ARCH.efi"
+        mcopy -s -i "$W/pcesp.img" "$W/zip"/* ::/
+    else
+        mmd -i "$W/pcesp.img" ::/EFI ::/EFI/BOOT
+        mcopy -i "$W/pcesp.img" "$PSBOOT_OUT/psboot-$ARCH.efi" "::/EFI/BOOT/$BOOTEFI"
+    fi
     truncate -s 336M "$W/biospc.img"
     printf 'label: gpt\nstart=2048, size=4096, type=%s\nstart=6144, size=131072, type=uefi\nstart=137216, size=409600, type=%s\n' \
         $BIOS_BOOT_TYPE "$ROOT_TYPE" | sfdisk -q "$W/biospc.img"
@@ -939,6 +947,9 @@ if group pc && have "pc, bios-pc, board, board-locked, net, net-menu, pxe, https
         FW=bios-pc run bios-pc "PSBOOT-QEMU-FINAL.*psboot-test=pc-1" "psboot.entry=pc-1"
         grep -aq "Booting /\\\\EFI\\\\BOOT\\\\$BOOTEFI" "$OUT/bios-pc.log" &&
             [ "$(grep -acE "efi: EFI v.* by Das U-Boot" "$OUT/bios-pc.log")" -ge 2 ] || { echo "bios-pc: not booted through U-Boot from the ESP"; exit 1; }
+        # The archive's plugins are its own: in psboot/plugins of the partition it was started from.
+        [ ! -e "$W/zip" ] || told bios-pc "psboot: plugin psboot-$ARCH-files.psb" ||
+            { echo "bios-pc: not the archive's plugins"; grep -aE "psboot: (plugin|its directory|no )" "$OUT/bios-pc.log"; exit 1; }
     fi
     # The serial console's editor and command line: sh, set and save (for the net run), then GRUB's commands boot.
     # SERIAL_KEYS: keys, then the text to wait for and the keys, and so on.

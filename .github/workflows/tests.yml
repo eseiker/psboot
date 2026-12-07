@@ -65,7 +65,7 @@ jobs:
       - name: busybox, what the kernel, hostap and U-Boot build with
         id: tools
         run: |
-          sh .github/apt.sh install busybox-static zstd kmod libnl-3-dev libnl-genl-3-dev \
+          sh .github/apt.sh install busybox-static zstd zip kmod libnl-3-dev libnl-genl-3-dev \
             libssl-dev libzstd-dev zlib1g-dev pkg-config bison flex bc libelf-dev libgnutls28-dev uuid-dev
           # For the caches' keys: what hostap links into its static binaries, and the rustc cargo's builds are of.
           {
@@ -117,7 +117,10 @@ jobs:
           export PSBOOT_FILES=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_files.so PSBOOT_BOOTC=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_bootc.so PSBOOT_LIVE=target/x86_64-unknown-linux-gnu/release/psboot-live PSBOOT_HTTPS=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_https.so PSBOOT_WINDOWS=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_windows.so PSBOOT_WINPE=winpe/target/x86_64-pc-windows-msvc/release/psboot-winpe.exe WPA_SUPPLICANT=work/hostap/wpa_supplicant UBOOT_SHIM=work/uboot-shim STUB=stub/target/x86_64-unknown-uefi/release/psboot-stub.efi
           # Minimal (the base, and every feature as a plugin), then the default (bt, net, pad and wifi in it).
           NAME=psboot-x86_64-minimal cargo run -q --locked -p psboot-build -- target/x86_64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
-          WITH=bt,keymap,net,pad,wifi cargo run -q --locked -p psboot-build -- target/x86_64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
+          export WITH=bt,keymap,net,pad,wifi
+          cargo run -q --locked -p psboot-build -- target/x86_64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
+          # The default with the plugins that are not in it and the shim, as they go on an ESP.
+          sh build/esp.sh work/psboot x86_64 work/uboot-shim
           cp work/psboot-kernel/lib/modules/*/config work/psboot/psboot-x86_64.config
           # A tar keeps the files' modes.
           tar -cf build.tar target/x86_64-unknown-linux-gnu/release/psboot plugins/target/x86_64-unknown-linux-gnu/release/*.so \
@@ -162,7 +165,7 @@ jobs:
         run: |
           sh .github/apt.sh install qemu-system-x86 busybox-static e2fsprogs btrfs-progs zstd kmod xorriso cpio systemd-ukify \
             systemd-boot-efi dosfstools mtools ovmf syslinux syslinux-common cryptsetup-bin lvm2 sbsigntool python3-virt-firmware \
-            shim-signed wimtools swtpm efitools
+            shim-signed wimtools swtpm efitools unzip
           image="$(apt-cache depends linux-image-generic | awk '/Depends: linux-image-[0-9]/ {print $2}')"
           mkdir -p work/debs work/kernel && cd work/debs
           sh ../../.github/apt.sh download "$image" "${image/image/modules}"
@@ -223,7 +226,7 @@ jobs:
         id: tools
         run: |
           sh .github/apt.sh install qemu-system-arm qemu-efi-aarch64 busybox-static e2fsprogs xorriso \
-            btrfs-progs zstd kmod cpio systemd-ukify systemd-boot-efi dosfstools mtools fdisk podman skopeo libnl-3-dev libnl-genl-3-dev \
+            btrfs-progs zstd zip kmod cpio systemd-ukify systemd-boot-efi dosfstools mtools fdisk podman skopeo libnl-3-dev libnl-genl-3-dev \
             libssl-dev libzstd-dev zlib1g-dev pkg-config build-essential bison flex bc libelf-dev libgnutls28-dev uuid-dev
           sh .github/rust.sh
           if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm && echo KVM=1 >> "$GITHUB_ENV"; fi
@@ -289,7 +292,9 @@ jobs:
           cargo build -q --locked --release --manifest-path winpe/Cargo.toml --target aarch64-pc-windows-msvc
           KEPT=work/u-boot sh uefi/build.sh work/uboot-shim aarch64
           NAME=psboot-aarch64-minimal cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
-          WITH=bt,keymap,net,pad,wifi cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
+          export WITH=bt,keymap,net,pad,wifi
+          cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
+          sh build/esp.sh work/psboot aarch64 work/uboot-shim
           cp work/psboot-kernel/lib/modules/*/config work/psboot/psboot-aarch64.config
       - name: psboot boots entries (Fedora's zboot kernel) through its menu, UKIs from an ESP; started by UEFI; PC, board, board through U-Boot
         run: |
@@ -365,7 +370,8 @@ jobs:
       - id: deploy
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
 
-  # ghcr.io/<owner>/psboot:latest on main: psboot-<arch>.efi, .linux, .initrd, the minimal ones and the plugins.
+  # ghcr.io/<owner>/psboot:latest on main: psboot-<arch>.efi, .linux, .initrd, the minimal ones and the plugins. Not
+  # the release's archives: a pull brings every file.
   push:
     needs: [crates, qemu, qemu-arm]
     if: github.event_name == 'push'
@@ -386,6 +392,7 @@ jobs:
         run: |
           echo "$TOKEN" | sudo podman login ghcr.io -u "$ACTOR" --password-stdin
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/psboot:latest"
+          rm -f psboot/*.zip
           ls -l psboot
           sudo podman artifact add "$image" psboot/*
           sudo podman artifact push "$image"
@@ -414,6 +421,8 @@ jobs:
           kver="$(sed -n 's/^# Linux\/x86_64 \(.*\) Kernel Configuration$/\1/p' psboot/psboot-x86_64.config)"
           cat > notes.md <<EOF
           psboot from main at ${GITHUB_SHA::7}, on its own kernel: Linux $kver, kernel.org's source unmodified, with \`psboot-<arch>.config\`; replaced on each push to main.
+
+          \`psboot-<arch>.zip\` is all an ESP needs: unpack it at the top of a FAT partition. It holds \`psboot-<arch>.efi\` as \`EFI/BOOT/BOOT<X64|AA64>.EFI\`, the plugins that are not in it in \`psboot/plugins/\`, and for machines without UEFI \`psboot/uboot-shim\`. The same files one by one:
 
           - \`psboot-<arch>.efi\` (UKI), \`psboot-<arch>.linux\` + \`psboot-<arch>.initrd\`: Bluetooth, game pads, wired network and Wi-Fi in it.
           - \`psboot-<arch>-minimal.efi\`, \`psboot-<arch>-minimal.initrd\` (with the same \`.linux\`): disks, USB, input and file systems only.
