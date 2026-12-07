@@ -4,6 +4,7 @@ dir drivers/clk
 dir drivers/gpio
 dir drivers/i2c
 dir drivers/mfd
+dir drivers/nvmem
 dir drivers/phy
 dir drivers/pinctrl
 dir drivers/power
@@ -11,8 +12,13 @@ dir drivers/regulator
 dir drivers/reset
 dir drivers/soc
 dir drivers/spi
+dir drivers/spmi
 dir drivers/usb/chipidea
 dir drivers/usb/dwc2
 dir drivers/usb/dwc3
 dir drivers/usb/musb
 dir drivers/usb/phy
+dir drivers/usb/typec
+# Apple Silicon: restart through its watchdog, the clock through its SMC.
+module apple_wdt
+module rtc-macsmc
