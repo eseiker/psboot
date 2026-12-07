@@ -1069,12 +1069,12 @@ if group pc && have "pc, bios-pc, board, board-locked, net, net-menu, pxe, https
     told board "psboot: plugin psboot-$ARCH-bt.psb" ||
         { echo "board: no Bluetooth plugin"; grep -a "psboot: plugin" "$OUT/board.log"; exit 1; }
     # Locked down: no shell from the menu or the command line; halt ends it. And systemd-boot's hidden menu
-    # (nothing sets a timeout): a key typed as the kernel starts its init brings it, and it
-    # waits; after the entry that did not start it is there again.
+    # (nothing sets a timeout): a key typed as the kernel starts its init brings it, here w, Windows' own, as there
+    # is no Windows; it waits; after the entry that did not start it is there again.
     SERIAL_KEYS="|Arrows:|\\r|no shell; the menu again||Arrows:|c|Command|sh\\n|only psboot's commands|uname\\n|psboot: \$ uname|halt\\n"
-    MENU="" SERIAL_EARLY=" " FW=board run board-locked "Secure Boot: no shell, only psboot's commands" "lockdown=integrity psboot.dir=LABEL=pcroot:psboot"
+    MENU="" SERIAL_EARLY="w" FW=board run board-locked "Secure Boot: no shell, only psboot's commands" "lockdown=integrity psboot.dir=LABEL=pcroot:psboot"
     unset SERIAL_KEYS
-    told board-locked "psboot: a key is held: the boot menu" ||
+    told board-locked "psboot: an entry's own key is held: that entry, else the boot menu" ||
         { echo "board-locked: no hidden menu for a key"; grep -a "psboot: " "$OUT/board-locked.log" | head -20; exit 1; }
     told board-locked "psboot: Secure Boot: no shell; the menu again" &&
         ! told board-locked "psboot: dropping to a shell" || { echo "board-locked: a shell"; exit 1; }

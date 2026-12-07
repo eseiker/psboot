@@ -664,21 +664,26 @@ fn no_menu(o: &Opts) -> bool {
     o.menu == Some(0) || never_menu(o)
 }
 
-/// systemd-boot's hidden menu: a key held or pressed as psboot starts shows it, and it waits. So do an entry
-/// that did not start ([`failed_boot`]) and no root to boot (`lost`).
-fn held(o: &mut Opts, lost: bool) {
+/// systemd-boot's hidden menu: a key held or pressed as psboot starts shows it, and it waits; an entry's own key
+/// (`1` to `9`, `l`, `w`, `a`, `s`) boots that entry instead, which the menu finds (this returns the key), and
+/// shows it where there is none. So do an entry that did not start ([`failed_boot`]) and no root to boot (`lost`).
+fn held(o: &mut Opts, lost: bool) -> Option<ui::Hot> {
     let again = Path::new(scratch::AGAIN).exists();
-    if o.hidden && !never_menu(o) && (again || lost || ui::key_held()) {
-        let why = if again {
-            "back from an entry or a shell"
-        } else if lost {
-            "no root"
-        } else {
-            "a key is held"
-        };
-        log!("{why}: the boot menu");
-        o.menu = Some(bli::FOREVER);
+    if !o.hidden || never_menu(o) {
+        return None;
     }
+    let key = if again || lost { None } else { ui::held() };
+    let entry = key.flatten().filter(|h| matches!(h, ui::Hot::Entry(_) | ui::Hot::Next(_)));
+    let why = match (again, lost, key) {
+        (true, ..) => "back from an entry or a shell: the boot menu",
+        (_, true, _) => "no root: the boot menu",
+        (.., Some(_)) if entry.is_some() => "an entry's own key is held: that entry, else the boot menu",
+        (.., Some(_)) => "a key is held: the boot menu",
+        (.., None) => return None,
+    };
+    log!("{why}");
+    o.menu = Some(bli::FOREVER);
+    entry
 }
 
 /// The options again, with the config found on the way and what bootctl, systemctl and PsbootOptionsOneShot
@@ -717,7 +722,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     fs::create_dir_all(MNT).ok();
     let mut roots = scan();
     let mut o = reread(dev.as_deref().ok());
-    held(&mut o, dev.is_err());
+    let key = held(&mut o, dev.is_err());
     ui::beeps(bli::beep());
     let screen = if no_menu(&o) { None } else { screen.or_else(|| Some(ui::start(|| load_modules("menu")))) };
     firmware::auto(screen.is_some());
@@ -733,7 +738,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
     if let (None, Ok(dev)) = (&screen, &dev) {
         menu::pick_item(&roots, dev, &menu::wanted(&o));
     }
-    let chosen = screen.and_then(|s| menu::choose(s, &mut o, &mut roots, dev.as_deref().ok(), &args));
+    let chosen = screen.and_then(|s| menu::choose(s, &mut o, &mut roots, dev.as_deref().ok(), &args, key));
     psboot_core::firmware::release();
     let chosen = match (chosen, dev) {
         (Some(c), _) => c,
