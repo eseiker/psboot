@@ -253,7 +253,7 @@ const SH: &[u8] = b"MZqFpD='\n";
 /// bytes, which is after the section table. U-Boot copies only as much of the headers as there is with the PE
 /// header at 0x40, so that cannot move far.
 fn boot(at: usize, len: usize) -> String {
-    format!("'\neval \"$(tail -c+{:<5} \"$0\"|head -c{len:<4})\";exit 1\n", at + 1)
+    format!("'\neval \"$(head -c{:<5} \"$0\"|tail -c{len:<4})\";exit 1\n", at + len)
 }
 
 /// The script that puts psbootctl (gzipped, at `at`, `len` bytes) in place and runs it.
