@@ -169,8 +169,8 @@ In a browser psboot runs in [unkernel](https://github.com/pithings/unkernel) and
 
 ```sh
 bash build/kernel.sh work/kernel
-RUSTFLAGS="-C target-feature=+crt-static" cargo build --release -p psboot --target x86_64-unknown-linux-gnu
-cargo run -p psboot-build -- target/x86_64-unknown-linux-gnu/release/psboot work/kernel out
+sh build/rust.sh x86_64
+cargo run -p psboot-build -- target/x86_64-unknown-linux-musl/release/psboot work/kernel out
 ```
 
 `psboot-build` without arguments prints its usage. What the initramfs and each plugin hold is a set in
