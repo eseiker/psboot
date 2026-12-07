@@ -7,6 +7,7 @@ use crate::devpath::Node;
 use crate::efi::{self, le16, le32};
 use crate::security::SHIM_LOCK;
 use crate::text::{Path, Text};
+use crate::time::Clock;
 use crate::{devpath, tpm};
 use core::ffi::c_void;
 use core::ptr::null_mut;
@@ -131,6 +132,28 @@ unsafe fn set_in<T>(rt: &RuntimeServices, vendor: &Guid, name: &[u16], value: &[
     }
 }
 
+/// Removes `name` (with its NUL), whatever its attributes, when it is there.
+unsafe fn unset(rt: &RuntimeServices, name: &[u16]) {
+    unsafe {
+        let (mut n, mut attr) = (0, VariableAttributes::empty());
+        if (rt.get_variable)(name.as_ptr(), &LOADER, &mut attr, &mut n, null_mut()) == Status::BUFFER_TOO_SMALL {
+            let _ = (rt.set_variable)(name.as_ptr(), &LOADER, VariableAttributes::empty(), 0, null_mut());
+        }
+    }
+}
+
+/// What LoaderTimeInitUSec was counted by, as the boot loader.
+static mut CLOCK: Option<Clock> = None;
+
+/// When psboot's kernel starts, as LoaderTimeInitUSec counts, under psboot's vendor GUID: psboot adds its own
+/// time to it for LoaderTimeExecUSec.
+pub unsafe fn starting(st: &SystemTable) {
+    if let Some(c) = unsafe { CLOCK } {
+        let at = *Text::new().num(c.usec(None), 1);
+        unsafe { set_in(&*st.runtime_services, &efi::PSBOOT, &b"StubTimeExecUSec\0".map(u16::from), at.get(), true) };
+    }
+}
+
 /// systemd's efivars.h. The loader's are psboot's, for LoaderFeatures when this stub is the boot loader; of the
 /// stub's, credentials, extensions and the SMBIOS command line are psboot's (crates/psboot-core/src/extras.rs).
 mod feature {
@@ -230,8 +253,14 @@ fn firmware_update_failed(st: &SystemTable) -> bool {
     system.is_some_and(|e| le32(e, ESRT_STATUS) != Some(0))
 }
 
-/// Sets them; whether this stub is the boot loader.
-pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtocol, profile: usize) -> Role {
+/// Sets them; whether this stub is the boot loader. `start`: the counter at its start.
+pub unsafe fn export(
+    st: &SystemTable,
+    bs: &BootServices,
+    li: &LoadedImageProtocol,
+    profile: usize,
+    start: u64,
+) -> Role {
     unsafe {
         let rt = &*st.runtime_services;
         // bootc's composefs backend reads which boot loader it has here: psboot boots
@@ -240,6 +269,13 @@ pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtoc
             set(rt, &b"LoaderInfo\0".map(u16::from), &b"psboot (systemd-boot compatible)\0".map(u16::from), false);
         if loader {
             set(rt, &b"LoaderFeatures\0".map(u16::from), &[LOADER_FEATURES], true);
+            // systemd-boot's, at its start. LoaderTimeExecUSec is psboot's (crates/psboot/src/bli.rs): one there now
+            // is an earlier boot's, which psboot left in NVRAM or U-Boot's file.
+            if let Some(c) = Clock::new(bs, start) {
+                set(rt, &b"LoaderTimeInitUSec\0".map(u16::from), Text::new().num(c.usec(Some(start)), 1).get(), true);
+                CLOCK = Some(c);
+            }
+            unset(rt, &b"LoaderTimeExecUSec\0".map(u16::from));
             // shim keeps its protocol for the addons when this image starts the kernel.
             if efi::locate::<c_void>(bs, &SHIM_LOCK).is_some() {
                 let attr = VariableAttributes::BOOTSERVICE_ACCESS | VariableAttributes::RUNTIME_ACCESS;

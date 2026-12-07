@@ -162,7 +162,13 @@ fn firmware() -> Firmware {
 /// What psboot sets itself, or took already, of the Boot Loader Interface and its own, as efivarfs names them:
 /// [`restore`] at the boot does not put these back from the file, so the next save has no one-shot one.
 fn taken() -> Vec<String> {
-    let loader = ["LoaderEntryOneShot", "LoaderConfigTimeoutOneShot", "LoaderEntries", "LoaderEntrySelected"];
+    let loader = [
+        "LoaderEntryOneShot",
+        "LoaderConfigTimeoutOneShot",
+        "LoaderEntries",
+        "LoaderEntrySelected",
+        "LoaderTimeExecUSec",
+    ];
     let own = efivar::name(efivar::OPTIONS_ONE_SHOT, efivar::PSBOOT);
     loader.into_iter().map(efivar::loader).chain([own]).chain(KEPT.lock().unwrap().iter().cloned()).collect()
 }

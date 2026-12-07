@@ -871,7 +871,14 @@ pub(crate) fn launch(mut b: Boot) -> ! {
 /// Kexecs `b` as these files, which a plugin may have made of its own.
 pub(crate) fn exec_boot(b: &Boot, kernel: &Path, initrd: &Path, cmdline: &str) -> ! {
     let measured = || b.stub.loaded(kernel, initrd, cmdline);
-    let err = kexec::exec(kernel, initrd, cmdline, b.stub.tree.as_deref(), &measured, &stop).unwrap_err();
+    // Not through a shim, whose U-Boot starts the entry's kernel only later.
+    let before = || {
+        stop();
+        if kernel == b.kernel {
+            bli::exec_time();
+        }
+    };
+    let err = kexec::exec(kernel, initrd, cmdline, b.stub.tree.as_deref(), &measured, &before).unwrap_err();
     let unsigned = matches!(
         err.raw_os_error(),
         Some(libc::EPERM | libc::EKEYREJECTED | libc::ENOKEY | libc::EBADMSG | libc::ENODATA)

@@ -386,6 +386,37 @@ pub fn report(list: &[(PathBuf, Entry)], items: &[String], booted: &(PathBuf, En
     }
 }
 
+const EXEC_TIME: &str = "LoaderTimeExecUSec";
+
+/// LoaderTimeExecUSec, as systemd-boot sets it when it starts the kernel: when psboot-stub started psboot's
+/// (StubTimeExecUSec) and that kernel's time since, as LoaderTimeInitUSec counts. Only after psboot-stub set that,
+/// and on real UEFI only without an ACPI FPDT, which systemd reads instead: from Linux the variable is
+/// non-volatile, a write to NVRAM, and psboot-stub removes it at the next boot.
+pub fn exec_time() {
+    let real = !crate::uefi_stand_in();
+    if !efivar::there() || real && Path::new("/sys/firmware/acpi/tables/FPDT").exists() {
+        return;
+    }
+    let num = |var: &str| efivar::text_of(var)?.parse().ok();
+    let (Some(init), Some(stub)) =
+        (num(&efivar::loader("LoaderTimeInitUSec")), num(&efivar::name("StubTimeExecUSec", efivar::PSBOOT)))
+    else {
+        return;
+    };
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+    let Some(at) = exec_usec(init, stub, t.tv_sec as u64 * 1_000_000 + t.tv_nsec as u64 / 1000) else { return };
+    if let Err(e) = efivar::set_loader(EXEC_TIME, &efivar::utf16([at.to_string().as_str()])) {
+        log!("cannot set {EXEC_TIME}: {e}");
+    }
+}
+
+/// The stub's `stub` and this kernel's `now`, unless systemd would refuse that: before `init`, or over an hour after.
+fn exec_usec(init: u64, stub: u64, now: u64) -> Option<u64> {
+    let at = stub.checked_add(now)?;
+    (at > 0 && at >= init && at - init <= 3_600_000_000).then_some(at)
+}
+
 /// The entry whose boot was counted: its file under its new name, and the kernel argument naming it.
 pub struct Counted {
     pub file: PathBuf,
@@ -557,6 +588,15 @@ pub(crate) fn keep_timeout(secs: u64) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_time() {
+        assert_eq!(exec_usec(1_000, 400_000, 2_000_000), Some(2_400_000));
+        // systemd refuses 0, before LoaderTimeInitUSec, and more than an hour after it.
+        assert_eq!((exec_usec(0, 0, 0), exec_usec(5, 1, 1)), (None, None));
+        assert_eq!((exec_usec(0, 3_600_000_000, 0), exec_usec(0, 3_600_000_000, 1)), (Some(3_600_000_000), None));
+        assert_eq!(exec_usec(0, u64::MAX, 1), None);
+    }
 
     #[test]
     fn what_was_asked_and_the_options() {
