@@ -276,10 +276,17 @@ pub const CTL: &str = ".psbctl";
 /// How such a UKI starts: a shell sees an assignment whose quote takes in the DOS header.
 const SH: &[u8] = b"MZqFpD='\n";
 
-/// What follows the DOS header of such a UKI: the quote closed, and the script, for psbootctl at `at`, `len` bytes.
+/// What follows the DOS header of such a UKI: the quote closed, and a line that runs the script at `at`, `len`
+/// bytes, which is after the section table. U-Boot copies only as much of the headers as there is with the PE
+/// header at 0x40, so that cannot move far.
+fn boot(at: usize, len: usize) -> String {
+    format!("'\neval \"$(tail -c+{:<5} \"$0\"|head -c{len:<4})\";exit 1\n", at + 1)
+}
+
+/// The script that puts psbootctl (gzipped, at `at`, `len` bytes) in place and runs it.
 fn script(at: usize, len: usize) -> String {
     format!(
-        "'\nd=${{PSBOOTCTL_DIR:-/usr/local/bin}};[ \"$(id -u)\" = 0 ]||d=${{PSBOOTCTL_DIR:-$HOME/.local/bin}};t=$d/.psbootctl.$$\n\
+        "d=${{PSBOOTCTL_DIR:-/usr/local/bin}};[ \"$(id -u)\" = 0 ]||d=${{PSBOOTCTL_DIR:-$HOME/.local/bin}};t=$d/.psbootctl.$$\n\
          mkdir -p \"$d\"&&tail -c+{:<10} \"$0\"|head -c{len:<10}|gzip -dc>\"$t\"&&chmod 755 \"$t\"&&\
          mv -f \"$t\" \"$d/psbootctl\"&&PSBOOT_EFI=$0 exec \"$d/psbootctl\" \"$@\"\n\
          rm -f \"$t\";echo \"psboot: psbootctl was not put in $d\" >&2;exit 1\n",
@@ -287,8 +294,9 @@ fn script(at: usize, len: usize) -> String {
     )
 }
 
-/// `stub` with its PE header after room for [`script`], and room in its headers for `more` sections.
-fn rehead(stub: &[u8], more: usize) -> io::Result<Vec<u8>> {
+/// `stub` with its PE header after room for [`boot`], room in its headers for `more` sections and then for
+/// [`script`], and where that goes.
+fn rehead(stub: &[u8], more: usize) -> io::Result<(Vec<u8>, usize)> {
     let field = |i: usize| stub.get(i..i + 4).map(|_| u32_at(stub, i) as usize).ok_or_else(|| bad("short stub"));
     let pe = field(0x3c)?;
     if stub.get(pe..pe + 24).is_none_or(|h| &h[..4] != b"PE\0\0") {
@@ -297,12 +305,14 @@ fn rehead(stub: &[u8], more: usize) -> io::Result<Vec<u8>> {
     let (count, opt, optsz) = (u16_at(stub, pe + 6) as usize, pe + 24, u16_at(stub, pe + 20) as usize);
     let end = opt + optsz + count * 40;
     let (falign, headers) = (field(opt + 36)?, field(opt + 60)?);
-    let to = (0x40 + script(0, 0).len()).next_multiple_of(8);
-    let size = (to + end - pe + more * 40).next_multiple_of(falign.max(1)).max(headers);
+    let to = (0x40 + boot(0, 0).len()).next_multiple_of(8);
+    let sh = to + end - pe + more * 40;
+    let size = (sh + script(0, 0).len()).next_multiple_of(falign.max(1)).max(headers);
     let first =
         (0..count).map(|i| field(end - (count - i) * 40 + 12)).try_fold(usize::MAX, |m, v| v.map(|v| m.min(v)))?;
-    // The uboot-shim looks for the end of a PE file in its first page.
-    if end > headers || size > first || size > 0x1000 || stub.len() < headers {
+    // U-Boot copies the DOS header, NT headers and section table from where they are with the PE header at 0x40;
+    // the uboot-shim looks for the end of a PE file in its first page.
+    if to + 24 > 0x40 + 264 || end > headers || size > first || size > 0x1000 || stub.len() < headers {
         return Err(bad("no room for psbootctl's script in the stub's headers"));
     }
     let shift = (size - headers) as u32;
@@ -337,14 +347,14 @@ fn rehead(stub: &[u8], more: usize) -> io::Result<Vec<u8>> {
             moved(e + 24, &mut out);
         }
     }
-    Ok(out)
+    Ok((out, sh))
 }
 
 /// A UKI: `stub` (a PE32+ EFI application, unsigned) with `parts` as sections after its own, as ukify lays them out;
 /// with [`CTL`] a shell script too.
 pub fn build(stub: &[u8], parts: &[(&str, &[u8])]) -> io::Result<Vec<u8>> {
     let ctl = parts.iter().any(|(n, _)| *n == CTL);
-    let moved = if ctl { rehead(stub, parts.len())? } else { vec![] };
+    let (moved, sh) = if ctl { rehead(stub, parts.len())? } else { (vec![], 0) };
     let stub = if ctl { &moved[..] } else { stub };
     let field = |i: usize| stub.get(i..i + 4).map(|_| u32_at(stub, i) as usize).ok_or_else(|| bad("short stub"));
     let pe = field(0x3c)?;
@@ -393,7 +403,9 @@ pub fn build(stub: &[u8], parts: &[(&str, &[u8])]) -> io::Result<Vec<u8>> {
     out[opt + 64..opt + 68].fill(0);
     if let Some((at, len)) = ctl_at {
         let s = script(at, len);
-        out[0x40..0x40 + s.len()].copy_from_slice(s.as_bytes());
+        out[sh..sh + s.len()].copy_from_slice(s.as_bytes());
+        let b = boot(sh, s.len());
+        out[0x40..0x40 + b.len()].copy_from_slice(b.as_bytes());
     }
     Ok(out)
 }
@@ -489,6 +501,8 @@ pub(crate) mod tests {
         let uki = build(&test_stub(), &parts).unwrap();
         assert!(uki.starts_with(SH) && uki[0x40] == b'\'');
         assert!(!uki[SH.len()..0x40].iter().any(|&b| b == b'\'' || b == b'\n'));
+        // U-Boot reads the section table from its copy of 0x40 + 264 + optional header + table bytes.
+        assert!(u32_at(&uki, 0x3c) as usize + 24 <= 0x40 + 264);
         let dir = std::env::temp_dir().join(format!("psboot-uki-ctl-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let efi = dir.join("u.efi");
