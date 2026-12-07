@@ -77,6 +77,7 @@ Windows, the firmware's setup, Restart and Shut down have its ids (`auto-windows
 | `psboot.uefi=0` | boot without U-Boot's UEFI |
 | `psboot.uefi.entry=` | the entry for this boot, as `psboot.entry=`, on `uboot-shim`'s command line: it sets LoaderEntryOneShot |
 | `psboot.quiet=1` | its messages and drivers' only in the kernel's log, so a boot logo stays until the menu; on the console again for a shell or a failure; kernel command line only |
+| `psboot.logo_log=1` | the firmware's boot logo stays, the kernel's log and psboot's drawn under it, until the menu, a shell or a failure has the screen; kernel command line only |
 | `psboot.count=always` | count boots (`+3`, systemd-boot's boot counting) without EFI variables too |
 
 An entry whose boot psboot counts gets `psboot.counted=<file system UUID>:<path>`: the entry file as renamed, its

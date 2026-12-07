@@ -400,7 +400,7 @@ pub(crate) const OWN: [&str; 10] =
 
 /// The ones psboot/config comes too late for: only the kernel's command line sets them.
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
-pub(crate) const KERNEL_ONLY: [&str; 2] = ["dir", "quiet"];
+pub(crate) const KERNEL_ONLY: [&str; 3] = ["dir", "quiet", "logo_log"];
 
 /// Every `psboot.<key>` option psboot/config takes: [`OWN`], then `plugins`'.
 #[cfg_attr(not(feature = "commands"), allow(dead_code))]
@@ -439,9 +439,10 @@ pub(crate) fn load_modules(group: &str) -> Vec<String> {
     plugins().iter().flat_map(|p| p.load_modules(group)).collect()
 }
 
-/// Stops every plugin, before a kexec.
+/// Stops every plugin, before a kexec, and has the log under a boot logo drawn to its end.
 pub fn stop() {
     each(|p| p.stop());
+    ui::logo_log_now();
 }
 
 /// Restart and Shut down behind the power icon.
@@ -637,6 +638,7 @@ fn picked_on(dev: &Path, wants: &[Want]) -> (Vec<(PathBuf, bls::Entry)>, usize) 
 fn setup(title: &'static str, plugins: Vec<&'static dyn Plugin>) {
     let _ = SETUP.set((title, plugins));
     ui::hush();
+    ui::logo_log();
     self::plugins().iter().filter_map(|p| p.layout()).for_each(bls::add_layout);
     psboot_blk::gpt::elsewhere(|disk| self::plugins().iter().find_map(|p| p.gpt_at(disk)));
     psboot_blk::root::rank(|name| {

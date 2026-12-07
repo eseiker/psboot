@@ -19,6 +19,7 @@ mod input;
 pub mod keymap;
 mod kms;
 mod line;
+mod logo;
 mod look;
 mod menu;
 mod osk;
@@ -31,6 +32,7 @@ mod typing;
 
 pub use bind::{Hot, keys};
 pub use dialogs::{Busy, busy, confirm, read, show, tell};
+pub use logo::{now as logo_log_now, start as logo_log};
 pub use menu::{Choice, Item, Menu, Typed, again, choose};
 pub use typing::{Console, Edited, ask, ask_text, edit, edit_entry};
 
@@ -115,9 +117,10 @@ pub fn hush() {
 }
 
 /// Kernel lines off the console while the menu has it; back on for a shell or what went wrong, and then
-/// psboot's own lines too ([`psboot_core::loud`]).
+/// psboot's own lines too ([`psboot_core::loud`]), on a screen that is the console's again ([`logo_log`]).
 pub fn quiet(on: bool) {
     if !on {
+        logo::stop();
         psboot_core::loud();
     }
     if QUIET.swap(on, Ordering::Relaxed) != on {

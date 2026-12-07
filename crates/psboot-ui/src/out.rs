@@ -159,6 +159,7 @@ pub(crate) struct Out {
 
 impl Out {
     pub(crate) fn open(tty: File) -> Out {
+        crate::logo::stop();
         let ui = option("ui");
         let order: &[&str] = match ui.as_deref() {
             Some("text") => &[],
@@ -199,6 +200,7 @@ impl Out {
     }
 
     pub(crate) fn text(mut tty: File) -> Out {
+        crate::logo::stop();
         let _ = tty.write_all(b"\x1b[2J");
         Out { tty, pic: None, pad: None }
     }

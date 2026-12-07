@@ -69,6 +69,11 @@ fn ioctl<T>(f: &File, req: libc::Ioctl, arg: &mut T) -> io::Result<()> {
     Ok(())
 }
 
+/// The console draws again on the terminal `tty`, whatever had its screen.
+pub fn text(tty: i32) {
+    unsafe { libc::ioctl(tty, KDSETMODE, 0) };
+}
+
 /// Whether a KMS output is lit; true without KMS (efifb, simpledrm alone
 /// have no connectors).
 fn lit() -> bool {
