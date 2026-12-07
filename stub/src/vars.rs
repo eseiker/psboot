@@ -153,6 +153,7 @@ mod feature {
     pub const LOADER_TYPE1_UKI: u64 = 1 << 16;
     pub const LOADER_TYPE1_UKI_URL: u64 = 1 << 17;
     pub const LOADER_TPM2_ACTIVE_PCR_BANKS: u64 = 1 << 18;
+    pub const LOADER_ENTRY_PREFERRED: u64 = 1 << 19;
     pub const LOADER_KEYBOARD_LAYOUT: u64 = 1 << 20;
     pub const LOADER_SMBIOS_MEASURED: u64 = 1 << 21;
 
@@ -193,6 +194,7 @@ const LOADER_FEATURES: u64 = LOADER_CONFIG_TIMEOUT
     | LOADER_TYPE1_UKI
     | LOADER_TYPE1_UKI_URL
     | LOADER_TPM2_ACTIVE_PCR_BANKS
+    | LOADER_ENTRY_PREFERRED
     | LOADER_KEYBOARD_LAYOUT
     | LOADER_SMBIOS_MEASURED;
 
@@ -209,6 +211,24 @@ const STUB_FEATURES: u64 = STUB_REPORT_BOOT_PARTITION
     | STUB_REPORT_STUB_PARTITION
     | STUB_REPORT_URL
     | STUB_SMBIOS_MEASURED;
+
+const ESRT: Guid = guid!("b122a263-3661-4f68-9929-78f8b0d62180");
+/// EFI_SYSTEM_RESOURCE_TABLE's header, an entry, and in it FwType (1: the system's firmware) and
+/// LastAttemptStatus (0: it went well).
+const ESRT_HEADER: usize = 16;
+const ESRT_ENTRY: usize = 40;
+const ESRT_TYPE: usize = 16;
+const ESRT_STATUS: usize = 36;
+
+/// Whether the last update of the system's firmware failed, as systemd-boot reads it from the ESRT.
+fn firmware_update_failed(st: &SystemTable) -> bool {
+    let t = unsafe { core::slice::from_raw_parts(st.configuration_table, st.number_of_configuration_table_entries) };
+    let Some(p) = t.iter().find(|t| t.vendor_guid == ESRT).map(|t| t.vendor_table as *const u8) else { return false };
+    let count = le32(unsafe { core::slice::from_raw_parts(p, ESRT_HEADER) }, 0).unwrap_or(0) as usize;
+    let entries = unsafe { core::slice::from_raw_parts(p.add(ESRT_HEADER), count.min(64) * ESRT_ENTRY) };
+    let system = entries.chunks_exact(ESRT_ENTRY).find(|e| le32(e, ESRT_TYPE) == Some(1));
+    system.is_some_and(|e| le32(e, ESRT_STATUS) != Some(0))
+}
 
 /// Sets them; whether this stub is the boot loader.
 pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtocol, profile: usize) -> Role {
@@ -229,6 +249,10 @@ pub unsafe fn export(st: &SystemTable, bs: &BootServices, li: &LoadedImageProtoc
             // psboot measures what it boots (crates/psboot/src/measure.rs), when these can no longer be set.
             if tpm::find(bs).is_some() {
                 measured(st, true, true, true);
+            }
+            // systemd-boot's text, as it spells it: psboot then starts on LoaderEntrySysFail.
+            if firmware_update_failed(st) {
+                set(rt, &b"LoaderSysFailReason\0".map(u16::from), &b"firmware-updare-failure\0".map(u16::from), true);
             }
         }
         let banks = *Text::new().ascii(b"0x").hex(tpm::active_banks(bs) as u64, 8);
