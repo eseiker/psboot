@@ -43,7 +43,7 @@ its version, only from `EFI/BOOT`.
 
 In the menu `e` edits an entry for one boot and `c` opens a command line (`help`); under Secure Boot there is no
 editor or shell. systemd-boot's keys work too (`h` lists them): `d`/`D` keep the entry as the default and `t`/`T` the
-countdown in EFI variables, `T` down to a menu that waits rather than none.
+countdown in EFI variables.
 
 ## Options
 
@@ -61,7 +61,10 @@ themes and `connection.json` only there. Options for the next boot only, from Li
 ```
 
 The menu waits 8 s (systemd-boot: 0) unless `psboot.menu=`, then `bootctl set-timeout`, then loader.conf's
-`timeout` says otherwise. loader.conf's `preferred`, `default`, `editor`, `auto-entries`, `auto-firmware`,
+`timeout` says otherwise; with a 0 (`menu-hidden`) of the last two, a key held as psboot starts (on a serial
+console, one typed before) still brings it, as in systemd-boot. loader.conf's `preferred`, `default`, `editor`,
+`beep` (a PC's speaker; not under Secure Boot), `log-level` (below `info`, psboot's lines are in the kernel's
+log only; `debug` shows what it passed over), `auto-entries`, `auto-firmware`,
 `auto-reboot`, `auto-poweroff` and `reboot-on-error` (without it `no`: back to the menu) are systemd-boot's, and
 Windows, the firmware's setup, Restart and Shut down have its ids (`auto-windows`,
 `auto-reboot-to-firmware-setup`, `auto-reboot`, `auto-poweroff`) for `bootctl` and `systemctl reboot

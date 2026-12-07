@@ -101,10 +101,13 @@ fn unescape(s: &str) -> Vec<u8> {
 
 /// Types keys on a QEMU serial console once psboot's menu shows there, then reads it until QEMU is gone, or
 /// for four minutes without a step.
+/// `keys` at the menu's countdown (none: no countdown is waited for), then each of `more`'s at its text. With
+/// SERIAL_EARLY, those keys first, as the kernel starts its init: before psboot looks for a held one.
 fn serial_keys(socket: &str, keys: &str, more: &[&str]) -> Result {
     let mut s = connect(socket)?;
     s.set_read_timeout(Some(Duration::from_secs(1))).map_err(|e| e.to_string())?;
-    let mut steps = vec![("Booting the highlighted entry", keys)];
+    let mut steps = if keys.is_empty() { vec![] } else { vec![("Booting the highlighted entry", keys)] };
+    let mut early = std::env::var("SERIAL_EARLY").ok();
     steps.extend(more.chunks(2).map(|p| (p[0], p[1])));
     let (mut seen, mut sent, mut buf) = (Vec::new(), 0, [0; 4096]);
     let mut last = Instant::now();
@@ -119,6 +122,11 @@ fn serial_keys(socket: &str, keys: &str, more: &[&str]) -> Result {
         };
         seen.extend_from_slice(&buf[..n]);
         seen.drain(..seen.len().saturating_sub(8192));
+        if early.is_some() && String::from_utf8_lossy(&seen).contains(" as init process") {
+            let keys = early.take().unwrap_or_default();
+            s.write_all(&unescape(&keys)).map_err(|e| e.to_string())?;
+            println!("serial: the kernel starts its init: {keys}");
+        }
         if let Some((text, keys)) = steps.get(sent).filter(|(t, _)| said(&String::from_utf8_lossy(&seen)).contains(t)) {
             sleep(Duration::from_secs(1));
             s.write_all(&unescape(keys)).map_err(|e| e.to_string())?;

@@ -513,6 +513,8 @@ pc_disk() {
         printf '%s\n' "title psboot PC entry $v" "version $v" "linux /boot/vmlinuz" "initrd /boot/final.img" \
             "options console=$CON psboot-test=pc-$v" > "$P/boot/loader/entries/pc-$v.conf"
     done
+    # psboot.menu= comes before it: only the run without one (board-locked) has systemd-boot's hidden menu.
+    printf '%s\n' "timeout 0" "beep yes" > "$P/boot/loader/loader.conf"
     truncate -s 200M "$W/pcroot.img"
     mkfs.btrfs -q -L pcroot --rootdir "$W/pc" --subvol root "$W/pcroot.img"
     truncate -s 256M "$W/pc.img"
@@ -601,10 +603,10 @@ bios_pc_disk() { # <kernel arguments>
     b bios "$W/biospc.img" "$UBOOT_SHIM" "$1"
 }
 
-run() { # <name> <what the serial log must show at the end> <extra kernel arguments>; FW=uefi|bios: from a disk, FW=pc|board: PSBOOT_OUT; WIN=<disk>: that one only, EXTRA=<disk>: that one too; both restart
+run() { # <name> <what the serial log must show at the end> <extra kernel arguments>; FW=uefi|bios: from a disk, FW=pc|board: PSBOOT_OUT; WIN=<disk>: that one only, EXTRA=<disk>: that one too; both restart; MENU=: no psboot.menu=6
     local name="$1" want="$2" args="$3" ok=0 ui=fb n=0 boot keys="${KEYS:-}" gpu=(-device "$GPU") serial=(-serial "file:$W/serial")
     # printk.time=1: psboot's kernel has no timestamps, and said() knows the kernel's lines by theirs.
-    local cmdline="${PROFILE:-}console=$CON panic=-1 printk.time=1 psboot.menu=6 $args"
+    local cmdline="${PROFILE:-}console=$CON panic=-1 printk.time=1 ${MENU-psboot.menu=6} $args"
     local disks=(-drive "file=$W/root.img,format=raw,if=virtio" -drive "file=$W/esp.img,format=raw,if=virtio"
         ${BOOTC_DISK:+-drive "file=$BOOTC_DISK,format=raw,if=virtio,snapshot=${SNAPSHOT:-on}"}
         ${CRYPT:+-drive "file=$W/crypt.img,format=raw,if=virtio,snapshot=on"}
@@ -1055,10 +1057,14 @@ if group pc && have "pc, bios-pc, board, board-locked, net, net-menu, pxe, https
         { echo "board: not saved"; grep -a "psboot/config\|psboot: \\$ save" "$OUT/board.log"; exit 1; }
     told board "psboot: plugin psboot-$ARCH-bt.psb" ||
         { echo "board: no Bluetooth plugin"; grep -a "psboot: plugin" "$OUT/board.log"; exit 1; }
-    # Locked down: no shell from the menu or the command line; halt ends it.
-    SERIAL_KEYS="\\r|no shell; the menu again||Arrows:|c|Command|sh\\n|only psboot's commands|uname\\n|psboot: \$ uname|halt\\n"
-    FW=board run board-locked "Secure Boot: no shell, only psboot's commands" "lockdown=integrity psboot.dir=LABEL=pcroot:psboot"
+    # Locked down: no shell from the menu or the command line; halt ends it. And systemd-boot's hidden menu
+    # (loader.conf's timeout 0, without psboot.menu=): a key typed as the kernel starts its init brings it, and it
+    # waits; after the entry that did not start it is there again.
+    SERIAL_KEYS="|Arrows:|\\r|no shell; the menu again||Arrows:|c|Command|sh\\n|only psboot's commands|uname\\n|psboot: \$ uname|halt\\n"
+    MENU="" SERIAL_EARLY=" " FW=board run board-locked "Secure Boot: no shell, only psboot's commands" "lockdown=integrity psboot.dir=LABEL=pcroot:psboot"
     unset SERIAL_KEYS
+    told board-locked "psboot: a key is held: the boot menu" ||
+        { echo "board-locked: no hidden menu for a key"; grep -a "psboot: " "$OUT/board-locked.log" | head -20; exit 1; }
     told board-locked "psboot: Secure Boot: no shell; the menu again" &&
         ! told board-locked "psboot: dropping to a shell" || { echo "board-locked: a shell"; exit 1; }
     # Network boot: the wired drivers from the plugin on the disk, entries, kernel and initrd over HTTP.
