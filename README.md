@@ -101,7 +101,7 @@ it where the firmware's text modes differ in resolution and no graphics driver t
 | `psboot.uefi=0` | boot without U-Boot's UEFI |
 | `psboot.uefi.entry=` | the entry for this boot, as `psboot.entry=`, on `uboot-shim`'s command line: it sets LoaderEntryOneShot |
 | `psboot.quiet=1` | its messages and drivers' only in the kernel's log, so a boot logo stays until the menu; on the console again for a shell or a failure; kernel command line only |
-| `psboot.logo_log=0` | no log under the firmware's boot logo (by default it stays, the kernel's log and psboot's drawn under it, until the menu, a shell or a failure has the screen); kernel command line only |
+| `psboot.logo_log=0` | no log over the firmware's boot logo (by default the logo stays as the background, scaled to the screen, the kernel's log and psboot's drawn over it from the top left, until the menu, a shell or a failure has the screen); kernel command line only |
 | `psboot.count=always` | count boots (`+3`, systemd-boot's boot counting) without EFI variables too |
 
 An entry whose boot psboot counts gets `psboot.counted=<file system UUID>:<path>`: the entry file as renamed, its

@@ -444,7 +444,7 @@ pub(crate) fn load_modules(group: &str) -> Vec<String> {
     plugins().iter().flat_map(|p| p.load_modules(group)).collect()
 }
 
-/// Stops every plugin, before a kexec, and has the log under a boot logo drawn to its end.
+/// Stops every plugin, before a kexec, and has the log over a boot logo drawn to its end.
 pub fn stop() {
     each(|p| p.stop());
     ui::logo_log_now();

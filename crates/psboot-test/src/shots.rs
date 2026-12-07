@@ -97,7 +97,8 @@ pub fn run(qmp: &str, serial: &str, out: &str, keys: Option<&str>) -> Result {
 }
 
 /// No menu, and psboot.logo_log not 0: once psboot boots the entry, a screen has the firmware's logo, as the first
-/// picture had it, and lines of the log under it. `<out>.png` is the last screen looked at.
+/// picture had it for the most part, and lines of the log over it from the top left. `<out>.png` is the last
+/// screen looked at.
 pub fn logo(qmp: &str, serial: &str, out: &str) -> Result {
     for _ in 0..100 {
         if Path::new(qmp).exists() {
@@ -132,7 +133,8 @@ pub fn logo(qmp: &str, serial: &str, out: &str) -> Result {
 type Shot = (usize, usize, Vec<u8>);
 
 fn logo_shown(out: &str, log: &str, first: Option<&Shot>, (w, h, px): &Shot) -> Result<String> {
-    let said = log.lines().find_map(|l| l.split_once("psboot: the log under the boot logo (")?.1.strip_suffix(')'));
+    let said =
+        log.lines().rev().find_map(|l| l.split_once("psboot: the log over the boot logo (")?.1.strip_suffix(')'));
     let (lw, lh, x, y) = said.and_then(logo_at).ok_or(format!("{out}: psboot did not say where the logo is"))?;
     if x + lw > *w || y + lh > *h {
         return Err(format!("{out}: a logo {lw}x{lh} at {x},{y} on a screen {w}x{h}"));
@@ -143,14 +145,19 @@ fn logo_shown(out: &str, log: &str, first: Option<&Shot>, (w, h, px): &Shot) -> 
     if lit(&ours) == 0 {
         return Err(format!("{out}: no logo on the screen ({out}.png)"));
     }
-    if first.is_some_and(|f| (f.0, f.1) == (*w, *h) && rows(&f.2) != ours) {
-        return Err(format!("{out}: the logo is not as the firmware drew it ({out}.png)"));
+    // Lines of the log go over it: most of it as the firmware drew it, when the screen is the firmware's.
+    if let Some(f) = first.filter(|f| (f.0, f.1) == (*w, *h)) {
+        let same = rows(&f.2).chunks(3).zip(ours.chunks(3)).filter(|(a, b)| a == b).count();
+        if same * 2 < lw * lh {
+            return Err(format!("{out}: the logo is not as the firmware drew it ({out}.png)"));
+        }
     }
-    let under = lit(&px[(y + lh) * w * 3..]);
-    if under < 200 {
-        return Err(format!("{out}: no log under the logo ({out}.png)"));
+    // The log from the top left: left of the logo.
+    let left = lit(&(0..*h).flat_map(|r| px[r * w * 3..][..x * 3].to_vec()).collect::<Vec<u8>>());
+    if left < 200 {
+        return Err(format!("{out}: no log over the logo ({out}.png)"));
     }
-    Ok(format!("{out}: the logo {lw}x{lh} at {x},{y}, the log under it"))
+    Ok(format!("{out}: the logo {lw}x{lh} at {x},{y}, the log over it"))
 }
 
 /// "<width>x<rows> at <x>,<y>", as psboot logs its logo.
@@ -226,23 +233,23 @@ mod tests {
 
     #[test]
     fn logo_and_log() {
-        // A logo 2x1 at 1,1 on a screen 40x40, and lines of the log in its lower half.
-        let log = "psboot: the log under the boot logo (2x1 at 1,1)\n";
+        // A logo 2x1 at 10,1 on a screen 40x40, and lines of the log left of it.
+        let log = "psboot: the log over the boot logo (2x1 at 10,1)\n";
         let shot = |logo: u8, lines: bool| -> Shot {
             let mut px = vec![0u8; 40 * 40 * 3];
-            px[41 * 3..][..6].fill(logo);
-            if lines {
-                px[20 * 40 * 3..].fill(255);
+            px[(40 + 10) * 3..][..6].fill(logo);
+            for r in (20..40).filter(|_| lines) {
+                px[r * 40 * 3..][..10 * 3].fill(255);
             }
             (40, 40, px)
         };
         let first = shot(200, false);
         assert!(logo_shown("t", log, Some(&first), &shot(200, true)).is_ok());
         assert!(logo_shown("t", log, None, &shot(200, true)).is_ok());
-        assert!(logo_shown("t", log, Some(&first), &first).is_err_and(|e| e.contains("no log under")));
+        assert!(logo_shown("t", log, Some(&first), &first).is_err_and(|e| e.contains("no log over")));
         assert!(logo_shown("t", log, Some(&first), &shot(100, true)).is_err_and(|e| e.contains("not as the firmware")));
         assert!(logo_shown("t", log, None, &shot(0, true)).is_err_and(|e| e.contains("no logo")));
         assert!(logo_shown("t", "", None, &first).is_err_and(|e| e.contains("did not say")));
-        assert!(logo_shown("t", "psboot: the log under the boot logo (9x40 at 1,1)", None, &first).is_err());
+        assert!(logo_shown("t", "psboot: the log over the boot logo (9x40 at 1,1)", None, &first).is_err());
     }
 }
