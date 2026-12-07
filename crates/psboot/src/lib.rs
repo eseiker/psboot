@@ -140,8 +140,8 @@ pub(crate) fn opts() -> Opts {
             (None, None) if ["--", "rw", "ro", "rootwait"].contains(&k) => {}
             (None, Some(_))
                 if ["root", "rootflags", "rootfstype", "init", "rdinit", "initrd", "BOOT_IMAGE"].contains(&k)
-                    || STUB_ARGS.contains(&k)
-                    || plugins().iter().any(|p| p.not_passed().contains(&k)) => {}
+                    || STUB_ARGS.contains(&k) => {}
+            (None, _) if plugins().iter().any(|p| p.not_passed().contains(&k)) => {}
             (None, _) if n >= unsigned => o.pass.push(arg.into()),
             (None, _) => {}
         }
@@ -224,7 +224,7 @@ pub trait Plugin: Sync {
         &[]
     }
 
-    /// Kernel arguments on psboot's own command line that are no entry's to get.
+    /// Kernel arguments on psboot's own command line that are no entry's to get, by key, with a value or not.
     fn not_passed(&self) -> &'static [&'static str] {
         &[]
     }
