@@ -18,6 +18,9 @@ const PT_SIZE: u64 = 0x46000;
 const GDT_DESC: u64 = RESV + PT_SIZE;
 /// Saved: by its magic here psboot-stub knows this shim.
 const MAPSAVE: u64 = GDT_DESC + 0x1000;
+/// In MAPSAVE's page, after the map: "SHIMTSC1" and the TSC when the shim started, from which psboot-stub counts
+/// LoaderTimeInitUSec. [`main`] sets it; a platform that started earlier may put its own start there.
+pub const STARTED: u64 = MAPSAVE + 0xff0;
 /// "bootargs=" and the loader's command line.
 const CMDBUF: u64 = MAPSAVE + 0x1000;
 /// psboot.uefi.entry= as UTF-16.
@@ -126,6 +129,7 @@ pub mod bda {
 // Each of the 16-byte slots above on its own (HOOK and ENV share one, 8 bytes each).
 const _: () = {
     assert!(MAPSAVE == 0x84_7000, "psboot-stub reads the magic there");
+    assert!(MAPSAVE + size_of::<Saved>() as u64 <= STARTED, "psboot-stub reads STARTED");
     assert!(ENV + 0x1000 <= FREE && STACK >= 0x2_0000 && size_of::<E820>() as u64 == bp::E820_ENTRY);
     let s = [bda::ONESHOT, bda::CMDLINE, bda::HOOK, bda::ENV_LEN, bda::EFI, bda::MORE, bda::ESP, bda::PLATFORM];
     let mut i = 0;
@@ -440,6 +444,8 @@ unsafe fn esp_end(a: u64) -> u64 {
 
 /// shim!'s: boot_params and the platform function; returns the CR3 value for U-Boot.
 pub unsafe fn main(bp: u64, platform: unsafe fn(u64) -> Platform) -> u64 {
+    wr(STARTED, *b"SHIMTSC1");
+    wr(STARTED + 8, core::arch::x86_64::_rdtsc());
     cmdline(bp);
     ptr::copy(UBOOT_BIN.as_ptr(), UBOOT as *mut u8, UBOOT_BIN.len());
 
