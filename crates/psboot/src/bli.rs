@@ -484,6 +484,50 @@ fn count(dev: &Path, root: &Path, file: &Path, how: Tell) -> Option<Counted> {
     Some(Counted { file: to, arg })
 }
 
+/// What the menu's keys say when there is no variable to keep their setting in.
+const NO_VARS: &str = "No EFI variables to keep it in.";
+
+/// Removes a Boot Loader Interface variable, if it is there.
+fn forget(name: &str) -> std::io::Result<()> {
+    let path = efivar::path(&efivar::loader(name));
+    if path.exists() { efivar::unset(&path) } else { Ok(()) }
+}
+
+/// Under U-Boot, what the menu set stays as set when the root's saved variables are put back at the boot.
+fn keep(_name: &str) {
+    #[cfg(feature = "uefi")]
+    psboot_efi::keep(_name);
+}
+
+/// The menu's d (`preferred`) and D: entry `id` in LoaderEntryPreferred or LoaderEntryDefault and the other
+/// removed, as systemd-boot keeps them; both removed when one names it already. Returns what to say.
+pub(crate) fn prefer(id: &str, preferred: bool) -> String {
+    const VARS: [&str; 2] = ["LoaderEntryPreferred", "LoaderEntryDefault"];
+    if !efivar::there() {
+        return NO_VARS.into();
+    }
+    let (var, other) = if preferred { (VARS[0], VARS[1]) } else { (VARS[1], VARS[0]) };
+    let set = VARS.iter().find_map(|v| efivar::text(v)).as_deref() != Some(id);
+    VARS.iter().for_each(|v| keep(v));
+    let kept = if set { efivar::set_loader(var, &efivar::utf16([id])) } else { forget(var) };
+    match kept.and_then(|()| forget(other)) {
+        Ok(()) if set => format!("{} boot entry selected: {id}", if preferred { "Preferred" } else { "Default" }),
+        Ok(()) => format!("{} boot entry cleared.", if preferred { "Preferred" } else { "Default" }),
+        Err(e) => format!("Cannot keep it in {var}: {e}"),
+    }
+}
+
+/// The menu's t and T: its seconds in LoaderConfigTimeout, as systemd-boot keeps them. Returns why not.
+pub(crate) fn keep_timeout(secs: u64) -> Result<(), String> {
+    if !efivar::there() {
+        return Err(NO_VARS.into());
+    }
+    keep("LoaderConfigTimeout");
+    let text = if secs == FOREVER { "menu-force".into() } else { secs.to_string() };
+    efivar::set_loader("LoaderConfigTimeout", &efivar::utf16([text.as_str()]))
+        .map_err(|e| format!("Cannot keep it in LoaderConfigTimeout: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,7 +1,7 @@
 //! The boot menu: the roots' entries, the plugins' items, Advanced and the plugins' own menus, and an entry's
 //! editor.
 use crate::{
-    Files, Opts, Picked, Place, Plugin, Root, Submenu, Want, bli, bls, disk, each, log, plugins, policy, scratch,
+    Files, Opts, Picked, Place, Plugin, Root, Submenu, Want, bli, bls, disk, each, keys, log, plugins, policy, scratch,
     title, typed, ui,
 };
 use psboot_core::MNT;
@@ -224,6 +224,8 @@ fn opened(p: &dyn Plugin, m: &Submenu, roots: &[Root], secs: Option<u64>) -> Pic
     log!("{}: {} entries", m.item.title, at.len());
     let late = RefCell::new(vec![]);
     let news = || came(&late);
+    let kinds = kinds(&shown, at.len());
+    let hot = |h, sel| typed_key(h, sel, &at, &kinds);
     match ui::choose(ui::Menu {
         title: &m.item.title,
         entries: &shown,
@@ -231,8 +233,10 @@ fn opened(p: &dyn Plugin, m: &Submenu, roots: &[Root], secs: Option<u64>) -> Pic
         notes: &notes,
         back: true,
         news: &news,
+        hot: &hot,
         ..Default::default()
     }) {
+        ui::Choice::Hot(h, i) => ended(h, Resume { picked: Some(i), secs: None, menu: Some(m.id) }, &at),
         ui::Choice::News(_, left) => {
             Pick::More(late.into_inner(), Resume { picked: None, secs: left, menu: Some(m.id) })
         }
@@ -295,6 +299,8 @@ fn menu(roots: &[Root], dev: Option<&Path>, wants: &[Want], r: Resume) -> Pick {
     let late = RefCell::new(vec![]);
     // A plugin's own menu that brings Advanced changes the menu too; one under Advanced already does not.
     let news = || came(&late) || (!advanced && plugins().iter().any(|p| p.submenu().is_some()));
+    let kinds = kinds(&shown, entries);
+    let hot = |h, sel| typed_key(h, sel, &at, &kinds);
     match ui::choose(ui::Menu {
         title: title(),
         entries: &shown,
@@ -304,7 +310,9 @@ fn menu(roots: &[Root], dev: Option<&Path>, wants: &[Want], r: Resume) -> Pick {
         notes: &notes,
         back: false,
         news: &news,
+        hot: &hot,
     }) {
+        ui::Choice::Hot(h, i) => ended(h, Resume { picked: Some(i), secs: None, menu: None }, &at),
         ui::Choice::News(i, left) => {
             Pick::More(late.into_inner(), Resume { picked: (i < entries).then_some(i), secs: left, menu: None })
         }
@@ -351,6 +359,7 @@ pub(crate) fn choose(
     // Back from the shell, or no root to boot: no countdown.
     let again = Path::new(scratch::AGAIN).exists();
     fs::write(scratch::AGAIN, "").ok();
+    keys::start(o.menu_secs());
     let secs = (!again && dev.is_some()).then(|| o.menu_secs()).filter(|&s| s != bli::FOREVER);
     let mut resume = Resume { secs, ..Default::default() };
     let mut want = wanted(o);
@@ -486,6 +495,69 @@ fn edit(o: &Opts, args: &[String], a: &At) -> Option<Files> {
     files
 }
 
+/// What `l`, `w`, `a` and `s` look for in a menu's items, the first `entries` of them its roots': those are
+/// Linux; a plugin's item is what its icon says.
+fn kinds(shown: &[ui::Item], entries: usize) -> Vec<char> {
+    let of = |i: &ui::Item| match i.look.ids.first().map(String::as_str) {
+        Some("windows") => 'w',
+        Some("macos") => 'a',
+        Some("efi-shell") => 's',
+        _ => ' ',
+    };
+    shown.iter().enumerate().map(|(n, i)| if n < entries { 'l' } else { of(i) }).collect()
+}
+
+/// The power icon's item a key stands for, when the menu has it: the firmware's setup, restart, shut down.
+fn power_item(h: ui::Hot) -> Option<Found> {
+    let (plugin, n) = match h {
+        ui::Hot::Firmware => ("firmware", 0),
+        ui::Hot::Restart => ("power", 0),
+        _ => ("power", 1),
+    };
+    items(Place::Power).into_iter().find(|f| f.plugin.name() == plugin && f.n == n)
+}
+
+/// A typed key on item `sel` of a menu that is up, its entries at `at` and every item's kind in `kinds`.
+fn typed_key(h: ui::Hot, sel: usize, at: &[At], kinds: &[char]) -> ui::Typed {
+    use ui::{Hot, Typed};
+    let say = |s: String| {
+        log!("{s}");
+        Typed::Note(s)
+    };
+    match h {
+        Hot::Preferred | Hot::Default => {
+            at.get(sel).map_or(Typed::Nothing, |a| say(bli::prefer(&a.name, h == Hot::Preferred)))
+        }
+        Hot::Longer | Hot::Shorter => say(keys::timeout(h == Hot::Longer)),
+        Hot::Version => Typed::Note(keys::version()),
+        Hot::Entry(n) => Typed::Go(n.min(kinds.len().saturating_sub(1))),
+        Hot::Next(c) => {
+            let n = kinds.len();
+            (1..=n).map(|i| (sel + i) % n).find(|&i| kinds[i] == c).map_or(Typed::Nothing, Typed::Go)
+        }
+        Hot::Status | Hot::Help => Typed::End,
+        Hot::Firmware | Hot::Restart | Hot::Off if power_item(h).is_some() => Typed::End,
+        Hot::Firmware => Typed::Note("The firmware has no setup to restart into.".into()),
+        Hot::Restart | Hot::Off => Typed::Nothing,
+    }
+}
+
+/// A typed key that ended the menu: its page, then the menu as it was (`r`); or the power icon's item, the
+/// firmware's setup after a question as in systemd-boot.
+fn ended(h: ui::Hot, r: Resume, at: &[At]) -> Pick {
+    match (h, power_item(h)) {
+        (ui::Hot::Help, _) => ui::read(title(), "Keys", &ui::keys()),
+        (ui::Hot::Status, _) => {
+            let entries: Vec<(&str, &str)> = at.iter().map(|a| (a.name.as_str(), a.title.as_str())).collect();
+            ui::read(title(), "Status", &keys::status(&entries));
+        }
+        (ui::Hot::Firmware, Some(f)) if !ui::confirm(title(), "Restart into the firmware's setup?", "") => drop(f),
+        (_, Some(f)) => return Pick::Item(f.plugin, Place::Power, f.n),
+        (_, None) => {}
+    }
+    Pick::More(vec![], r)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,6 +569,7 @@ mod tests {
             name: name.into(),
             title: name.into(),
             look: Default::default(),
+            uki_url: None,
             bad,
         };
         let entries = [e("a.conf", false), e("b-2.conf", true), e("b-1.conf", false)];

@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub mod bios;
 
@@ -163,7 +164,14 @@ fn firmware() -> Firmware {
 fn taken() -> Vec<String> {
     let loader = ["LoaderEntryOneShot", "LoaderConfigTimeoutOneShot", "LoaderEntries", "LoaderEntrySelected"];
     let own = efivar::name(efivar::OPTIONS_ONE_SHOT, efivar::PSBOOT);
-    loader.into_iter().map(efivar::loader).chain([own]).collect()
+    loader.into_iter().map(efivar::loader).chain([own]).chain(KEPT.lock().unwrap().iter().cloned()).collect()
+}
+
+static KEPT: Mutex<Vec<String>> = Mutex::new(vec![]);
+
+/// A Boot Loader Interface variable the menu set or removed at this boot: [`taken`] too.
+pub fn keep(name: &str) {
+    KEPT.lock().unwrap().push(efivar::loader(name));
 }
 
 /// [`restore`] from the root on `dev` as soon as psboot found it, under U-Boot: before psboot reads what

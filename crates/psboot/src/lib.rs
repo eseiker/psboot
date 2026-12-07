@@ -10,6 +10,7 @@ mod connection;
 mod firmware;
 #[cfg(feature = "handoff")]
 mod handoff;
+mod keys;
 mod measure;
 mod menu;
 #[cfg(feature = "net")]
