@@ -1,4 +1,4 @@
-//! psboot.logo_log=1: the firmware's boot logo (ACPI's BGRT) stays on the screen, the kernel's log and psboot's
+//! Unless psboot.logo_log=0: the firmware's boot logo (ACPI's BGRT) stays on the screen, the kernel's log and psboot's
 //! under it, until the menu, a dialog, a shell or a failure takes the screen, or the kernel that boots does.
 use crate::fb::Fb;
 use crate::gfx::{Area, Canvas, Fonts, scale};
@@ -236,15 +236,18 @@ fn run(logo: Logo, tty: File) {
     }
 }
 
-/// Starts it, with psboot.logo_log=1 on the kernel's command line and a logo from the firmware.
+/// Starts it, with a logo from the firmware, unless psboot.logo_log=0 is on the kernel's command line.
 pub fn start() {
-    if psboot_core::kernel_option("logo_log").as_deref().and_then(psboot_core::boolean) != Some(true) {
+    let asked = psboot_core::kernel_option("logo_log").as_deref().map(psboot_core::boolean);
+    if asked == Some(Some(false)) {
         return;
     }
     let logo = match Logo::read() {
         Ok(l) => l,
         Err(e) => {
-            log!("psboot.logo_log: no boot logo from the firmware: {e}");
+            if asked.is_some() {
+                log!("psboot.logo_log: no boot logo from the firmware: {e}");
+            }
             return;
         }
     };
