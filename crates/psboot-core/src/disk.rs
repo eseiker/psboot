@@ -97,6 +97,20 @@ pub fn fs_root(at: &Path) -> Option<String> {
     fs_root_in(&fs::read_to_string("/proc/self/mountinfo").ok()?, at)
 }
 
+/// The btrfs subvolume mounted on `at`, as its path from the top level; none for the top level itself, and for
+/// any other file system.
+pub fn subvolume(at: &Path) -> Option<String> {
+    subvolume_in(&fs::read_to_string("/proc/self/mountinfo").ok()?, at)
+}
+
+fn subvolume_in(info: &str, at: &Path) -> Option<String> {
+    let at = at.to_str()?;
+    let line = info.lines().rfind(|l| l.split(' ').nth(4) == Some(at))?;
+    let btrfs = line.split_once(" - ").is_some_and(|(_, fs)| fs.split(' ').next() == Some(BTRFS.name));
+    let root = line.split(' ').nth(3).filter(|r| btrfs && *r != "/" && !r.contains('\\'))?;
+    Some(root.to_string())
+}
+
 fn fs_root_in(info: &str, at: &Path) -> Option<String> {
     let at = at.to_str()?;
     let root = info.lines().filter_map(|l| l.split(' ').nth(3).zip(l.split(' ').nth(4))).rfind(|(_, m)| *m == at)?.0;
@@ -120,14 +134,14 @@ struct FsKind {
 }
 
 /// The file systems [`probe`] names that are mounted with more than their name.
+const BTRFS: FsKind = FsKind { name: "btrfs", no_replay: Some("rescue=nologreplay"), subvolumes: true };
+
 const FS_KINDS: [(&str, FsKind); 4] = [
     ("ext4", FsKind { name: "ext4", no_replay: Some("noload"), subvolumes: false }),
     ("xfs", FsKind { name: "xfs", no_replay: Some("norecovery"), subvolumes: false }),
-    ("btrfs", FsKind { name: "btrfs", no_replay: Some("rescue=nologreplay"), subvolumes: true }),
+    (BTRFS.name, BTRFS),
     ("ntfs", FsKind { name: "ntfs3", no_replay: None, subvolumes: false }),
 ];
-
-const BTRFS: FsKind = FS_KINDS[2].1;
 
 /// What a directory is bound as: its kind does not count.
 const BIND: FsKind = FsKind { name: "", no_replay: None, subvolumes: false };
@@ -285,8 +299,8 @@ fn c(s: &str) -> io::Result<CString> {
 const TOP: &CStr = c"/tmp/psboot-top";
 
 /// The btrfs subvolume on `dev` that has the entries when its default one has none: the first below the
-/// top level that does (Fedora's root, Ubuntu's @), found once. Its entries' paths are then as
-/// [`crate::fslayout::BtrfsSubvolume`] has them.
+/// top level that does, by name, found once. Its entries may name their files from the top level
+/// ([`crate::fslayout`]).
 fn boot_subvol(dev: &Path) -> Option<String> {
     static SEEN: Mutex<Vec<(PathBuf, Option<String>)>> = Mutex::new(Vec::new());
     if let Some((_, s)) = SEEN.lock().unwrap().iter().find(|(d, _)| d == dev) {
@@ -475,6 +489,11 @@ mod tests {
         assert_eq!(fs_root_in(info, Path::new("/sys")).as_deref(), Some("/"));
         assert_eq!(fs_root_in(info, Path::new("/run")), None);
         assert_eq!(fs_root_in("41 1 0:33 /a\\040b /mnt ro - btrfs x ro\n", Path::new("/mnt")), None);
+        assert_eq!(subvolume_in(info, Path::new("/mnt")).as_deref(), Some("/@"));
+        // The top level, another file system's directory (a bind mount), nothing mounted.
+        let other = "40 1 0:33 / /mnt ro - btrfs /dev/vda2 ro\n41 1 8:1 /dir /srv ro - ext4 /dev/sda1 ro\n";
+        let none = [("/mnt", other), ("/srv", other), ("/run", info), ("/sys", info)];
+        assert!(none.iter().all(|(at, info)| subvolume_in(info, Path::new(at)).is_none()));
     }
 
     #[test]
