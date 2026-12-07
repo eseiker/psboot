@@ -3,8 +3,6 @@
 mod bli;
 #[cfg(feature = "bt")]
 mod bluetooth;
-#[cfg(feature = "bootc")]
-mod bootc;
 #[cfg(feature = "commands")]
 mod commands;
 #[cfg(any(feature = "bt", feature = "wifi"))]
@@ -336,6 +334,28 @@ pub trait Plugin: Sync {
     }
 }
 
+/// A plugin that is only how its systems lay out their roots, from a crate that knows them.
+pub struct Systems {
+    pub name: &'static str,
+    /// [`Plugin::not_passed`].
+    pub not_passed: &'static [&'static str],
+    pub layout: &'static dyn bls::Layout,
+}
+
+impl Plugin for Systems {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn not_passed(&self) -> &'static [&'static str] {
+        self.not_passed
+    }
+
+    fn layout(&self) -> Option<&'static dyn bls::Layout> {
+        Some(self.layout)
+    }
+}
+
 static SETUP: OnceLock<(&'static str, Vec<&'static dyn Plugin>)> = OnceLock::new();
 
 /// psboot's own `psboot.<key>` options and the menu's.
@@ -449,7 +469,7 @@ pub fn builtin() -> Vec<&'static dyn Plugin> {
         #[cfg(feature = "uefi")]
         &uefi::Uefi,
         #[cfg(feature = "bootc")]
-        &bootc::Bootc,
+        &Systems { name: "bootc", not_passed: psboot_bootc_layout::NOT_PASSED, layout: &psboot_bootc_layout::Bootc },
         &firmware::Firmware,
         &PowerMenu,
     ]

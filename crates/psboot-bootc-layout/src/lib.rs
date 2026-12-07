@@ -1,11 +1,13 @@
 //! bootc's systems. ostree: an entry's tree is the deployment its ostree= links to, whose name stays after
 //! updates. composefs: composefs= names the image, which is the id; the tree is the image itself.
-use crate::Plugin;
-use crate::bls::Layout;
+use psboot_core::bls::Layout;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub struct Bootc;
+
+/// Kernel arguments of a system that booted this way that are no other entry's to get.
+pub const NOT_PASSED: &[&str] = &["ostree"];
 
 fn arg<'a>(args: &[&'a str], key: &str) -> Option<&'a str> {
     args.iter().find_map(|a| a.strip_prefix(key))
@@ -27,20 +29,6 @@ impl Layout for Bootc {
     fn trees(&self, top: &Path) -> Vec<PathBuf> {
         let dirs = |p: PathBuf| fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
         dirs(top.join("ostree/deploy")).into_iter().flat_map(|os| dirs(os.join("deploy"))).collect()
-    }
-}
-
-impl Plugin for Bootc {
-    fn name(&self) -> &'static str {
-        "bootc"
-    }
-
-    fn not_passed(&self) -> &'static [&'static str] {
-        &["ostree"]
-    }
-
-    fn layout(&self) -> Option<&'static dyn Layout> {
-        Some(&Bootc)
     }
 }
 
