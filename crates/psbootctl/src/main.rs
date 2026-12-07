@@ -5,7 +5,7 @@ mod bootvar;
 use psboot_core::{config, efivar, uki};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -137,21 +137,22 @@ fn put(p: &Path, data: &[u8]) -> Result {
 
 /// psbootctl from `efi`, in place of this one when that differs.
 fn refresh_self(efi: &[u8]) {
-    let Ok(Some(gz)) = uki::section(&mut Cursor::new(efi), 0, uki::CTL, 64 << 20) else { return };
-    let mut new = vec![];
-    let (Ok(me), Ok(_)) = (std::env::current_exe(), flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut new)) else {
-        return;
-    };
-    if fs::read(&me).is_ok_and(|b| b == new) {
-        return;
-    }
     use std::os::unix::fs::PermissionsExt;
-    let tmp = me.with_file_name(".psbootctl.new");
-    let r = fs::write(&tmp, &new)
-        .and_then(|()| fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)))
-        .and_then(|()| fs::rename(&tmp, &me));
+    let Ok(Some(gz)) = uki::section(&mut Cursor::new(efi), 0, uki::CTL, 64 << 20) else { return };
+    let Ok(me) = std::env::current_exe() else { return };
+    let (z, tmp) = (me.with_file_name(".psbootctl.gz"), me.with_file_name(".psbootctl.new"));
+    let r = fs::write(&z, &gz).and_then(|()| gunzip(&z, &tmp));
+    let _ = fs::remove_file(&z);
+    let r = r.and_then(|()| {
+        if fs::read(&tmp)? == fs::read(&me).unwrap_or_default() {
+            return fs::remove_file(&tmp).map(|()| false);
+        }
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+        fs::rename(&tmp, &me).map(|()| true)
+    });
     match r {
-        Ok(()) => println!("{}: updated", me.display()),
+        Ok(false) => {}
+        Ok(true) => println!("{}: updated", me.display()),
         Err(e) => {
             let _ = fs::remove_file(&tmp);
             eprintln!("psbootctl: {} not updated: {e}", me.display());
@@ -353,4 +354,27 @@ fn status(o: &Opts) -> Result {
         }
     }
     Ok(())
+}
+
+/// `gz` unpacked into `to` by the system's gzip, as the shell script in psboot.efi does it (std::process costs 15 KB).
+fn gunzip(gz: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let o = fs::File::create(to)?;
+    let z = std::ffi::CString::new(gz.as_os_str().as_bytes())?;
+    let argv = [c"gzip".as_ptr(), c"-dc".as_ptr(), z.as_ptr(), std::ptr::null()];
+    let mut st = 0;
+    // SAFETY: the child calls only dup2, execvp and _exit.
+    let ok = unsafe {
+        match libc::fork() {
+            0 => {
+                libc::dup2(o.as_raw_fd(), 1);
+                libc::execvp(argv[0], argv.as_ptr());
+                libc::_exit(127)
+            }
+            -1 => false,
+            pid => libc::waitpid(pid, &mut st, 0) == pid && libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0,
+        }
+    };
+    if ok { Ok(()) } else { Err(std::io::Error::other("gzip -dc failed")) }
 }

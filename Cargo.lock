@@ -741,7 +741,6 @@ version = "0.1.0"
 name = "psbootctl"
 version = "0.1.0"
 dependencies = [
- "flate2",
  "libc",
  "psboot-blk",
  "psboot-core",
