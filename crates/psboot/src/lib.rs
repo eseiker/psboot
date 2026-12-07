@@ -127,8 +127,10 @@ pub(crate) fn opts() -> Opts {
         false => all.split_whitespace().count() - psboot_core::kernel_cmdline().split_whitespace().count(),
         true => 0,
     };
+    let mut dashes = false;
     for (n, arg) in all.split_whitespace().enumerate() {
         let (k, v) = psboot_core::config::key_value(arg);
+        dashes |= arg == "--";
         match (own(k), v) {
             (Some("root"), Some(v)) => o.root = Some(v.into()),
             (Some("entry"), Some(v)) => o.entry = Some(v.into()),
@@ -141,7 +143,8 @@ pub(crate) fn opts() -> Opts {
             (None, Some(_))
                 if ["root", "rootflags", "rootfstype", "init", "rdinit", "initrd", "BOOT_IMAGE"].contains(&k)
                     || STUB_ARGS.contains(&k) => {}
-            (None, _) if plugins().iter().any(|p| p.not_passed().contains(&k)) => {}
+            // After "--" the system's, whatever a plugin says.
+            (None, _) if !dashes && plugins().iter().any(|p| p.not_passed().contains(&k)) => {}
             (None, _) if n >= unsigned => o.pass.push(arg.into()),
             (None, _) => {}
         }
@@ -224,7 +227,8 @@ pub trait Plugin: Sync {
         &[]
     }
 
-    /// Kernel arguments on psboot's own command line that are no entry's to get, by key, with a value or not.
+    /// Kernel arguments on psboot's own command line that are no entry's to get, by key, with a value or not;
+    /// after `--` they are.
     fn not_passed(&self) -> &'static [&'static str] {
         &[]
     }
