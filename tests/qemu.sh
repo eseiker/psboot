@@ -174,7 +174,7 @@ for f in os-release tpm2-pcr-signature.json; do [ -e "/.extra/$f" ] && echo "PSB
 if [ -d /sys/firmware/efi ] || /bin/busybox mount -t sysfs sys /sys && [ -d /sys/firmware/efi ]; then
     /bin/busybox mount -t efivarfs efivarfs /sys/firmware/efi/efivars
     for v in StubProfile LoaderTpm2ActivePcrBanks LoaderKeyboardLayout PsbootTestDriver StubPcrKernelImage LoaderPcrSMBIOS \
-        LoaderEntrySelected LoaderEntries; do
+        LoaderEntrySelected LoaderEntries LoaderTimeInitUSec LoaderTimeExecUSec; do
         f=/sys/firmware/efi/efivars/$v-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
         [ -e "$f" ] && echo "PSBOOT-QEMU-VAR $v=$(/bin/busybox tail -c +5 "$f" | /bin/busybox tr -d '\0')"
     done
@@ -915,6 +915,15 @@ if [ "$ARCH" != aarch64 ] && group misc; then
     WRITTEN="$W/deb.img" run unlisted "PSBOOT-QEMU-FINAL.* root=UUID=$U ro .*psboot-test=unlisted-2 single" \
         "psboot.root=LABEL=kdeb psboot.entry=auto-linux-vmlinuz-$K@2"
 fi
+# The boot's times as systemd-analyze reads them where there is no ACPI FPDT: psboot-stub's start, then the entry's
+# kernel's, which psboot sets.
+loader_times() { # <name>
+    local x y
+    x=$(said "$1" | sed -n "s/.*PSBOOT-QEMU-VAR LoaderTimeInitUSec=\([0-9]*\).*/\1/p")
+    y=$(said "$1" | sed -n "s/.*PSBOOT-QEMU-VAR LoaderTimeExecUSec=\([0-9]*\).*/\1/p")
+    [ -n "$x" ] && [ -n "$y" ] && [ "$y" -gt "$x" ] ||
+        { echo "$1: no LoaderTimeInitUSec and later LoaderTimeExecUSec"; grep -a "LoaderTime" "$OUT/$1.log"; exit 1; }
+}
 if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
     # Without UEFI, with the uefi plugin: U-Boot gives the entry UEFI, its initrd the unit that keeps the variables.
     UEFI_FILES=("dir /usr 755" "dir /usr/lib 755" "dir /usr/lib/psboot 755" "file /usr/lib/psboot/uboot-shim $UBOOT_SHIM 644"
@@ -947,6 +956,7 @@ if [ "$ARCH" != aarch64 ] && group misc && have "uboot, wrap, wrap-uki, wrap-mor
     PROFILE="${STUB:+@1 }" wrap wrap-uki "$W/wrap-uki.rd"
     [ -z "${STUB:-}" ] || told wrap-uki "PSBOOT-QEMU-VAR StubProfile=1" && ! grep -aq "Command line: @1" "$OUT/wrap-uki.log" ||
         { echo "wrap-uki: not its second profile"; grep -a "PSBOOT-QEMU-VAR\|Command line:" "$OUT/wrap-uki.log"; exit 1; }
+    [ -z "${STUB:-}" ] || loader_times wrap-uki
     if have wrap-more STUB; then
         # An archive, the UKI, then a compressed archive with zeros to a multiple of 4: the shim moves the first
         # behind the rest, and the UKI's kernel unpacks both after its own initrd.
@@ -979,6 +989,7 @@ if [ "$ARCH" = aarch64 ] && group misc && have uboot-board UBOOT_SHIM; then
     KERNEL="$UBOOT_SHIM" INITRD="$W/board.efi" run uboot-board "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
     [ "$(grep -acE "efi: EFI v.* by Das U-Boot" "$OUT/uboot-board.log")" -ge 2 ] ||
         { echo "uboot-board: not booted by psboot under U-Boot's UEFI"; exit 1; }
+    [ -z "${STUB:-}" ] || loader_times uboot-board
 fi
 if [ "$ARCH" != aarch64 ] && group uefi && have logo OVMF; then
     # psboot.logo_log=1: the firmware's logo stays as OVMF drew it, the log under it, for the entry's kernel.

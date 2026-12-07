@@ -18,6 +18,7 @@ mod measure;
 mod pe;
 mod security;
 mod text;
+mod time;
 mod tpm;
 #[cfg(all(feature = "uboot", target_arch = "x86_64"))]
 mod uboot;
@@ -40,13 +41,14 @@ use uefi_raw::{Guid, Handle, Status, guid};
 
 #[unsafe(export_name = "efi_main")]
 unsafe extern "efiapi" fn main(image: Handle, st: *const SystemTable) -> Status {
+    let start = time::ticks();
     unsafe { SYSTEM = st };
     #[cfg(all(feature = "uboot", target_arch = "x86_64"))]
     unsafe {
         uboot::find(&*st)
     };
     step(1);
-    let s = unsafe { run(image, st) }.unwrap_or_else(|s| s);
+    let s = unsafe { run(image, st, start) }.unwrap_or_else(|s| s);
     step(6);
     s
 }
@@ -66,7 +68,7 @@ pub enum Role {
     Stub,
 }
 
-unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
+unsafe fn run(image: Handle, st: *const SystemTable, start: u64) -> Result<Status, Status> {
     let (table, bs) = unsafe { (&*st, &*(*st).boot_services) };
     #[cfg(feature = "chain")]
     if let Some(s) = unsafe { chain::take(table, bs, image) } {
@@ -77,7 +79,7 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
     let (profile, given) = chosen(unsafe { load_options(bs, image, li) });
     let this = Pe::profile(unsafe { loaded(li) }, profile).ok_or(Status::NOT_FOUND)?;
     let linux = this.section(b".linux").ok_or(Status::LOAD_ERROR)?;
-    let role = unsafe { vars::export(table, bs, li, profile) };
+    let role = unsafe { vars::export(table, bs, li, profile, start) };
     // Under Secure Boot only what was verified: this image's sections, the drivers' and the addons'.
     let sb = efi::secure_boot(table);
     if role == Role::Loader {
@@ -106,6 +108,7 @@ unsafe fn run(image: Handle, st: *const SystemTable) -> Result<Status, Status> {
         unsafe { vars::measured(table, image, params, false) };
     }
     step(5);
+    unsafe { vars::starting(table) };
     unsafe { start_kernel(st, kernel, kli, linux, handover, &tree) }
 }
 
