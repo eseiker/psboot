@@ -27,6 +27,14 @@ jobs:
     with:
       paths: "*"
 
+  # What the unkernel job builds and runs: a pull request that changes none of it skips that job.
+  web:
+    uses: ./.github/workflows/changes.yml
+    permissions:
+      pull-requests: read
+    with:
+      paths: "web/*|crates/*|Cargo.toml|Cargo.lock|.github/*"
+
   crates:
     needs: changes
     if: needs.changes.outputs.run == 'true'
@@ -312,8 +320,8 @@ jobs:
 
   # psboot in a browser's kernel: unkernel (Linux compiled to WebAssembly) under Node.
   unkernel:
-    needs: changes
-    if: needs.changes.outputs.run == 'true'
+    needs: web
+    if: needs.web.outputs.run == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 25
     steps:
@@ -441,7 +449,7 @@ jobs:
   # The required check: green when every test passed or was skipped (a PR of only .md files).
   tests-ok:
     if: always()
-    needs: [changes, crates, build, qemu, qemu-arm, unkernel, bootctl-no-efi]
+    needs: [changes, web, crates, build, qemu, qemu-arm, unkernel, bootctl-no-efi]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
