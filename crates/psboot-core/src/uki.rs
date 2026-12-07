@@ -242,8 +242,83 @@ pub fn split_at(f: &mut (impl Read + Seek), dir: &Path, n: u32) -> io::Result<(P
     Ok((kernel, initrd))
 }
 
-/// A UKI: `stub` (a PE32+ EFI application, unsigned) with `parts` as sections after its own, as ukify lays them out.
+/// The section that holds psbootctl, gzipped. A UKI [`build`] makes with it is a shell script too, which puts
+/// psbootctl in /usr/local/bin (as root, else ~/.local/bin, or PSBOOTCTL_DIR) and runs it.
+pub const CTL: &str = ".psbctl";
+
+/// How such a UKI starts: a shell sees an assignment whose quote takes in the DOS header.
+const SH: &[u8] = b"MZqFpD='\n";
+
+/// What follows the DOS header of such a UKI: the quote closed, and the script, for psbootctl at `at`, `len` bytes.
+fn script(at: usize, len: usize) -> String {
+    format!(
+        "'\nd=${{PSBOOTCTL_DIR:-/usr/local/bin}};[ \"$(id -u)\" = 0 ]||d=${{PSBOOTCTL_DIR:-$HOME/.local/bin}};t=$d/.psbootctl.$$\n\
+         mkdir -p \"$d\"&&tail -c+{:<10} \"$0\"|head -c{len:<10}|gzip -dc>\"$t\"&&chmod 755 \"$t\"&&\
+         mv -f \"$t\" \"$d/psbootctl\"&&PSBOOT_EFI=$0 exec \"$d/psbootctl\" \"$@\"\n\
+         rm -f \"$t\";echo \"psboot: psbootctl was not put in $d\" >&2;exit 1\n",
+        at + 1
+    )
+}
+
+/// `stub` with its PE header after room for [`script`], and room in its headers for `more` sections.
+fn rehead(stub: &[u8], more: usize) -> io::Result<Vec<u8>> {
+    let field = |i: usize| stub.get(i..i + 4).map(|_| u32_at(stub, i) as usize).ok_or_else(|| bad("short stub"));
+    let pe = field(0x3c)?;
+    if stub.get(pe..pe + 24).is_none_or(|h| &h[..4] != b"PE\0\0") {
+        return Err(bad("stub is not a PE32+ file"));
+    }
+    let (count, opt, optsz) = (u16_at(stub, pe + 6) as usize, pe + 24, u16_at(stub, pe + 20) as usize);
+    let end = opt + optsz + count * 40;
+    let (falign, headers) = (field(opt + 36)?, field(opt + 60)?);
+    let to = (0x40 + script(0, 0).len()).next_multiple_of(8);
+    let size = (to + end - pe + more * 40).next_multiple_of(falign.max(1)).max(headers);
+    let first =
+        (0..count).map(|i| field(end - (count - i) * 40 + 12)).try_fold(usize::MAX, |m, v| v.map(|v| m.min(v)))?;
+    // The uboot-shim looks for the end of a PE file in its first page.
+    if end > headers || size > first || size > 0x1000 || stub.len() < headers {
+        return Err(bad("no room for psbootctl's script in the stub's headers"));
+    }
+    let shift = (size - headers) as u32;
+    let mut out = vec![0; size];
+    out[..SH.len()].copy_from_slice(SH);
+    out[0x3c..0x40].copy_from_slice(&(to as u32).to_le_bytes());
+    out[to..to + end - pe].copy_from_slice(&stub[pe..end]);
+    let (opt, table) = (to + 24, to + end - pe - count * 40);
+    out[opt + 60..opt + 64].copy_from_slice(&(size as u32).to_le_bytes());
+    let moved = |at: usize, out: &mut Vec<u8>| {
+        let v = u32_at(out, at);
+        if v != 0 {
+            out[at..at + 4].copy_from_slice(&(v + shift).to_le_bytes());
+        }
+    };
+    for s in (0..count).map(|i| table + i * 40) {
+        moved(s + 20, &mut out);
+    }
+    out.extend_from_slice(&stub[headers..]);
+    // The debug directory's entries name their data by file offset too.
+    let (rva, len) = match optsz >= 168 {
+        true => (u32_at(&out, opt + 160) as usize, u32_at(&out, opt + 164) as usize),
+        false => (0, 0),
+    };
+    let sect = (0..count).map(|i| table + i * 40).find(|&s| {
+        let va = u32_at(&out, s + 12) as usize;
+        rva >= va && rva + len <= va + u32_at(&out, s + 16) as usize
+    });
+    if let Some(s) = sect.filter(|_| len > 0) {
+        let at = rva - u32_at(&out, s + 12) as usize + u32_at(&out, s + 20) as usize;
+        for e in (at..(at + len).min(out.len().saturating_sub(27))).step_by(28) {
+            moved(e + 24, &mut out);
+        }
+    }
+    Ok(out)
+}
+
+/// A UKI: `stub` (a PE32+ EFI application, unsigned) with `parts` as sections after its own, as ukify lays them out;
+/// with [`CTL`] a shell script too.
 pub fn build(stub: &[u8], parts: &[(&str, &[u8])]) -> io::Result<Vec<u8>> {
+    let ctl = parts.iter().any(|(n, _)| *n == CTL);
+    let moved = if ctl { rehead(stub, parts.len())? } else { vec![] };
+    let stub = if ctl { &moved[..] } else { stub };
     let field = |i: usize| stub.get(i..i + 4).map(|_| u32_at(stub, i) as usize).ok_or_else(|| bad("short stub"));
     let pe = field(0x3c)?;
     if stub.get(pe..pe + 4) != Some(b"PE\0\0") || stub.get(pe + 24..pe + 26) != Some(&[0x0b, 2]) {
@@ -266,6 +341,7 @@ pub fn build(stub: &[u8], parts: &[(&str, &[u8])]) -> io::Result<Vec<u8>> {
         raw = raw.max(field(s + 20)? + field(s + 16)?);
     }
     let mut out = stub.get(..raw.max(headers)).ok_or_else(|| bad("stub shorter than its headers say"))?.to_vec();
+    let mut ctl_at = None;
     for (i, (name, data)) in parts.iter().enumerate() {
         let s = table + (count + i) * 40;
         va = va.next_multiple_of(salign);
@@ -279,12 +355,19 @@ pub fn build(stub: &[u8], parts: &[(&str, &[u8])]) -> io::Result<Vec<u8>> {
         out.resize(at, 0);
         out.extend_from_slice(data);
         out.resize(at + size, 0);
+        if *name == CTL {
+            ctl_at = Some((at, data.len()));
+        }
         va += data.len();
     }
     out[pe + 6..pe + 8].copy_from_slice(&sections.to_le_bytes());
     let image = u32::try_from(va.next_multiple_of(salign)).map_err(|_| bad("too big"))?;
     out[opt + 56..opt + 60].copy_from_slice(&image.to_le_bytes());
     out[opt + 64..opt + 68].fill(0);
+    if let Some((at, len)) = ctl_at {
+        let s = script(at, len);
+        out[0x40..0x40 + s.len()].copy_from_slice(s.as_bytes());
+    }
     Ok(out)
 }
 
@@ -323,9 +406,8 @@ pub(crate) mod tests {
         p
     }
 
-    #[test]
-    fn build_on_a_stub() {
-        // A PE32+ with one section and headers with room for three more.
+    /// A PE32+ with one section and headers with room for three more.
+    fn test_stub() -> Vec<u8> {
         let mut stub = vec![0u8; 0x400];
         stub[..2].copy_from_slice(b"MZ");
         stub[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
@@ -342,6 +424,12 @@ pub(crate) mod tests {
             stub[s + o..s + o + 4].copy_from_slice(&v.to_le_bytes());
         }
         stub.resize(0x600, 0xcc);
+        stub
+    }
+
+    #[test]
+    fn build_on_a_stub() {
+        let stub = test_stub();
         let parts: [(&str, &[u8]); 3] = [(".cmdline", b"quiet\0"), (".initrd", b"CPIO"), (".linux", b"KERNEL")];
         let uki = build(&stub, &parts).unwrap();
         assert_eq!((&uki[0x400..0x600], u16_at(&uki, 0x46)), (&stub[0x400..0x600], 4));
@@ -361,6 +449,34 @@ pub(crate) mod tests {
         odd = stub.clone();
         odd[0x54] = 0x40;
         assert!(build(&odd, &parts).is_err(), "an optional header without a security directory");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_shell_script_with_psbootctl() {
+        use flate2::{Compression, write::GzEncoder};
+        let mut gz = GzEncoder::new(vec![], Compression::best());
+        gz.write_all(b"#!/bin/sh\necho \"$PSBOOT_EFI:$*\"\n").unwrap();
+        let gz = gz.finish().unwrap();
+        let parts: [(&str, &[u8]); 3] = [(".initrd", b"CPIO"), (CTL, &gz), (".linux", b"KERNEL")];
+        let uki = build(&test_stub(), &parts).unwrap();
+        assert!(uki.starts_with(SH) && uki[0x40] == b'\'');
+        assert!(!uki[SH.len()..0x40].iter().any(|&b| b == b'\'' || b == b'\n'));
+        let dir = std::env::temp_dir().join(format!("psboot-uki-ctl-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let efi = dir.join("u.efi");
+        fs::write(&efi, &uki).unwrap();
+        let (k, r) = split(&efi, &dir.join("out")).unwrap();
+        assert_eq!((fs::read(k).unwrap(), fs::read(r).unwrap()), (b"KERNEL".to_vec(), b"CPIO".to_vec()));
+        assert_eq!(section(&mut File::open(&efi).unwrap(), 0, CTL, 1 << 20).unwrap(), Some(gz));
+        let o = std::process::Command::new("sh")
+            .arg(&efi)
+            .args(["a", "b c"])
+            .env("PSBOOTCTL_DIR", dir.join("bin"))
+            .output();
+        let o = o.unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), format!("{}:a b c\n", efi.display()), "{o:?}");
+        assert!(dir.join("bin/psbootctl").is_file());
         fs::remove_dir_all(dir).unwrap();
     }
 

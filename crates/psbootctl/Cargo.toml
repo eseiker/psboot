@@ -1,0 +1,14 @@
+[package]
+name = "psbootctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+libc.workspace = true
+psboot-blk.workspace = true
+psboot-core.workspace = true
+sha2 = "0.11"

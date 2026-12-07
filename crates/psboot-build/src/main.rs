@@ -146,6 +146,7 @@ INITRD_ONLY=1           no kernel or UKI; a tree without (usr/)lib/modules gives
 PLUGINS=<set>,...       the only plugins to make, default every set not in WITH
 SETS=<dir>              more sets, or ones in place of the built-in ones
 STUB=<psboot-stub.efi>  the UKI's stub in place of systemd-stub
+PSBOOTCTL=<psbootctl>  in the UKI on STUB, which a shell then runs
 UKIFY_ARGS=<args>       more ukify arguments; with --secureboot-private-key the plugins are signed too
 A set's programs (each given, or the set makes no plugin):",
     );
@@ -535,6 +536,17 @@ fn uki(efi: &str, kver: &str, pe: &Path, initrd: &Path, cmdline: &str, ukify_arg
             parts.push((".cmdline", cmdline.as_bytes()));
         }
         parts.extend([(".initrd", &initrd[..]), (".linux", &linux[..])]);
+        let ctl = match env("PSBOOTCTL") {
+            c if c.is_empty() => vec![],
+            c => {
+                let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::best());
+                gz.write_all(&read(Path::new(&c))?).map_err(|e| e.to_string())?;
+                gz.finish().map_err(|e| e.to_string())?
+            }
+        };
+        if !ctl.is_empty() {
+            parts.push((psboot_core::uki::CTL, &ctl));
+        }
         let b = psboot_core::uki::build(&read(Path::new(&stub))?, &parts).map_err(|e| format!("{stub}: {e}"))?;
         return fs::write(to, b).map_err(|e| format!("{}: {e}", to.display()));
     }

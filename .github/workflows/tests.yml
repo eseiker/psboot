@@ -109,13 +109,15 @@ jobs:
           RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release -p psboot -p psboot-live --target x86_64-unknown-linux-gnu
           cargo build --locked --release --manifest-path plugins/Cargo.toml --target x86_64-unknown-linux-gnu
           [ -e work/hostap/hostapd ] || bash build/hostap.sh work/hostap
-          rustup target add x86_64-unknown-none x86_64-unknown-uefi
+          rustup target add x86_64-unknown-none x86_64-unknown-uefi x86_64-unknown-linux-musl
+          cargo build --locked --release -p psbootctl --target x86_64-unknown-linux-musl
           KEPT=work/u-boot sh uefi/build.sh work/uboot-shim
           cargo build -q --locked --release --manifest-path stub/Cargo.toml --target x86_64-unknown-uefi
           rustup target add x86_64-pc-windows-msvc
           cargo build -q --locked --release --manifest-path winpe/Cargo.toml --target x86_64-pc-windows-msvc
           cargo build -q --locked --release --manifest-path tests/driver/Cargo.toml --target x86_64-unknown-uefi
-          export PSBOOT_FILES=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_files.so PSBOOT_BOOTC=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_bootc.so PSBOOT_LIVE=target/x86_64-unknown-linux-gnu/release/psboot-live PSBOOT_HTTPS=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_https.so PSBOOT_WINDOWS=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_windows.so PSBOOT_WINPE=winpe/target/x86_64-pc-windows-msvc/release/psboot-winpe.exe WPA_SUPPLICANT=work/hostap/wpa_supplicant UBOOT_SHIM=work/uboot-shim STUB=stub/target/x86_64-unknown-uefi/release/psboot-stub.efi
+          export PSBOOT_FILES=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_files.so PSBOOT_BOOTC=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_bootc.so PSBOOT_LIVE=target/x86_64-unknown-linux-gnu/release/psboot-live PSBOOT_HTTPS=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_https.so PSBOOT_WINDOWS=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_windows.so PSBOOT_WINPE=winpe/target/x86_64-pc-windows-msvc/release/psboot-winpe.exe WPA_SUPPLICANT=work/hostap/wpa_supplicant UBOOT_SHIM=work/uboot-shim STUB=stub/target/x86_64-unknown-uefi/release/psboot-stub.efi \
+            PSBOOTCTL=target/x86_64-unknown-linux-musl/release/psbootctl
           # Minimal (the base, and every feature as a plugin), then the default (bt, net, pad and wifi in it).
           NAME=psboot-x86_64-minimal cargo run -q --locked -p psboot-build -- target/x86_64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
           export WITH=bt,keymap,net,pad,wifi
@@ -123,6 +125,7 @@ jobs:
           # The default with the plugins that are not in it and the shim, as they go on an ESP.
           sh build/esp.sh work/psboot x86_64 work/uboot-shim
           cp work/psboot-kernel/lib/modules/*/config work/psboot/psboot-x86_64.config
+          cp "$PSBOOTCTL" work/psboot/psbootctl-x86_64
           # A tar keeps the files' modes.
           tar -cf build.tar target/x86_64-unknown-linux-gnu/release/psboot plugins/target/x86_64-unknown-linux-gnu/release/*.so \
             winpe/target/x86_64-pc-windows-msvc/release/psboot-winpe.exe stub/target/x86_64-unknown-uefi/release/psboot-stub.efi \
@@ -286,8 +289,10 @@ jobs:
           RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release -p psboot -p psboot-live --target aarch64-unknown-linux-gnu
           cargo build --locked --release --manifest-path plugins/Cargo.toml --target aarch64-unknown-linux-gnu
           [ -e work/hostap/hostapd ] || bash build/hostap.sh work/hostap
-          export PSBOOT_FILES=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_files.so PSBOOT_BOOTC=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_bootc.so PSBOOT_LIVE=target/aarch64-unknown-linux-gnu/release/psboot-live PSBOOT_HTTPS=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_https.so PSBOOT_WINDOWS=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_windows.so PSBOOT_WINPE=winpe/target/aarch64-pc-windows-msvc/release/psboot-winpe.exe WPA_SUPPLICANT=work/hostap/wpa_supplicant STUB=stub/target/aarch64-unknown-uefi/release/psboot-stub.efi
-          rustup target add aarch64-unknown-uefi
+          export PSBOOT_FILES=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_files.so PSBOOT_BOOTC=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_bootc.so PSBOOT_LIVE=target/aarch64-unknown-linux-gnu/release/psboot-live PSBOOT_HTTPS=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_https.so PSBOOT_WINDOWS=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_windows.so PSBOOT_WINPE=winpe/target/aarch64-pc-windows-msvc/release/psboot-winpe.exe WPA_SUPPLICANT=work/hostap/wpa_supplicant STUB=stub/target/aarch64-unknown-uefi/release/psboot-stub.efi \
+            PSBOOTCTL=target/aarch64-unknown-linux-musl/release/psbootctl
+          rustup target add aarch64-unknown-uefi aarch64-unknown-linux-musl
+          cargo build --locked --release -p psbootctl --target aarch64-unknown-linux-musl
           cargo build -q --locked --release --manifest-path stub/Cargo.toml --target aarch64-unknown-uefi
           rustup target add aarch64-pc-windows-msvc
           cargo build -q --locked --release --manifest-path winpe/Cargo.toml --target aarch64-pc-windows-msvc
@@ -297,6 +302,7 @@ jobs:
           cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
           sh build/esp.sh work/psboot aarch64 work/uboot-shim
           cp work/psboot-kernel/lib/modules/*/config work/psboot/psboot-aarch64.config
+          cp "$PSBOOTCTL" work/psboot/psbootctl-aarch64
       - name: psboot boots entries (Fedora's zboot kernel) through its menu, UKIs from an ESP; started by UEFI; PC, board, board through U-Boot
         run: |
           OVMF=/usr/share/AAVMF/AAVMF_CODE.fd PSBOOT_OUT=work/psboot UBOOT_SHIM=work/uboot-shim \
@@ -428,6 +434,7 @@ jobs:
           - \`psboot-<arch>.efi\` (UKI), \`psboot-<arch>.linux\` + \`psboot-<arch>.initrd\`: Bluetooth, game pads, wired network and Wi-Fi in it.
           - \`psboot-<arch>-minimal.efi\`, \`psboot-<arch>-minimal.initrd\` (with the same \`.linux\`): disks, USB, input and file systems only.
           - \`psboot-<arch>-<feature>.psb\`: plugins, next to \`psboot-<arch>.efi\`, one directory below it, or in \`psboot/\` on its file system, which \`psboot.dir=\` names for the \`.linux\` (\`uefi\`, U-Boot's UEFI: x86_64 only).
+          - \`psbootctl-<arch>\`: installs and manages psboot from Linux, also in each \`.efi\`: \`sudo sh psboot-<arch>.efi install\`.
           EOF
           if gh release view nightly > /dev/null 2>&1; then
             gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true > /dev/null

@@ -80,7 +80,7 @@ pub fn words() -> Vec<String> {
 }
 
 /// In place of a word with the same key, else at the end.
-fn put(ws: &mut Vec<String>, w: &str) {
+pub fn put(ws: &mut Vec<String>, w: &str) {
     match ws.iter_mut().find(|x| key(x) == key(w)) {
         Some(x) => *x = w.into(),
         None => ws.push(w.into()),
@@ -125,7 +125,7 @@ pub fn save() -> io::Result<(PathBuf, PathBuf)> {
 }
 
 /// `path` with `data` in it, all or nothing: a new file renamed over it. Not through a link.
-fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
+pub fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let dir = path.parent().filter(|d| fs::symlink_metadata(d).is_ok_and(|m| m.is_dir()));
     let dir = dir.ok_or_else(|| io::Error::other(format!("{} is not in a directory", path.display())))?;
