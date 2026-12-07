@@ -16,11 +16,11 @@ say so of these: an EFI program that is not Linux (an entry's `efi`, `auto-efi-s
 `auto-osx`) starts after a restart, which only real UEFI firmware can do; so does Windows, always, as if
 `reboot-for-bitlocker` were `yes`; `console-mode` is set at every boot, not only when the menu shows; `beep` is
 silent under Secure Boot; `r` and `R` change no resolution, as the menu keeps the mode the kernel got;
-`LoaderTimeExecUSec`, set from Linux when the entry's kernel starts, is there only where `systemd-analyze` reads it,
-without an ACPI FPDT (on real UEFI then in NVRAM): with one, the loader time it shows ends when psboot's kernel
-starts; under uboot-shim the times count from the shim's start; `LoaderTimeMenuUSec`, read by nothing, is not set;
-a UKI's `.dtbauto` is chosen by the DeviceTree psboot's kernel has, a panel in its hardware IDs is the one Linux
-finds connected, not the firmware's EDID, and psboot's own UKI's by the DeviceTree alone.
+`LoaderTimeExecUSec`, set from Linux when the entry's kernel starts, is there only under uboot-shim, where the times
+count from the shim's start: on real UEFI it would be a write to NVRAM at every boot, and the loader time
+`systemd-analyze` shows there, from an ACPI FPDT, ends when psboot's kernel starts; `LoaderTimeMenuUSec`, read by
+nothing, is not set; a UKI's `.dtbauto` is chosen by the DeviceTree psboot's kernel has, a panel in its hardware
+IDs is the one Linux finds connected, not the firmware's EDID, and psboot's own UKI's by the DeviceTree alone.
 
 ## Files
 

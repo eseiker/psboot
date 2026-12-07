@@ -270,7 +270,7 @@ pub unsafe fn export(
         if loader {
             set(rt, &b"LoaderFeatures\0".map(u16::from), &[LOADER_FEATURES], true);
             // systemd-boot's, at its start. LoaderTimeExecUSec is psboot's (crates/psboot/src/bli.rs): one there now
-            // is an earlier boot's, which psboot left in NVRAM or U-Boot's file.
+            // is an earlier boot's, from U-Boot's file.
             if let Some(c) = Clock::new(bs, start) {
                 set(rt, &b"LoaderTimeInitUSec\0".map(u16::from), Text::new().num(c.usec(Some(start)), 1).get(), true);
                 CLOCK = Some(c);
