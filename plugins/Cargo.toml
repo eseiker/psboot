@@ -8,7 +8,7 @@ members = ["bootc", "efiboot", "files", "https", "windows"]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/eseiker/psboot"
+repository = "https://github.com/psboot-dev/psboot"
 publish = false
 
 [workspace.dependencies]
