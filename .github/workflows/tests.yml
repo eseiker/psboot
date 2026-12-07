@@ -55,9 +55,15 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: busybox, what the kernel, hostap and U-Boot build with
+        id: tools
         run: |
           sh .github/apt.sh install busybox-static zstd kmod libnl-3-dev libnl-genl-3-dev \
             libssl-dev libzstd-dev zlib1g-dev pkg-config bison flex bc libelf-dev libgnutls28-dev uuid-dev
+          # For the caches' keys: what hostap links into its static binaries, and the rustc cargo's builds are of.
+          {
+            echo "libs=$(dpkg-query -W -f '${Package} ${Version}\n' libc6-dev libssl-dev libnl-3-dev libnl-genl-3-dev libzstd-dev zlib1g-dev | sha256sum | cut -c1-12)"
+            echo "rustc=$(PATH="$HOME/.cargo/bin:$PATH" rustc -V | cut -d' ' -f2)"
+          } >> "$GITHUB_OUTPUT"
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: kernel
         with:
@@ -66,13 +72,36 @@ jobs:
       - name: psboot's kernel
         if: steps.kernel.outputs.cache-hit != 'true'
         run: bash build/kernel.sh work/psboot-kernel
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: work/hostap
+          key: hostap-x86_64-${{ hashFiles('build/hostap.sh') }}-${{ steps.tools.outputs.libs }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: work/u-boot
+          key: u-boot-x86_64-${{ hashFiles('uefi/build.sh', 'uefi/u-boot.rev', 'uefi/u-boot.patch', 'uefi/psboot_defconfig') }}
+      # What cargo downloaded and built, from main's last run with these lock files, else its last with this rustc:
+      # the crates.io crates are not built again. Only main saves it.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: cargo
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            plugins/target
+            stub/target
+            winpe/target
+            tests/driver/target
+          key: cargo-x86_64-${{ steps.tools.outputs.rustc }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-x86_64-${{ steps.tools.outputs.rustc }}-
       - name: psboot for PCs and boards, on its kernel
         run: |
           RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release -p psboot -p psboot-live --target x86_64-unknown-linux-gnu
           cargo build --locked --release --manifest-path plugins/Cargo.toml --target x86_64-unknown-linux-gnu
-          bash build/hostap.sh work/hostap
+          [ -e work/hostap/hostapd ] || bash build/hostap.sh work/hostap
           rustup target add x86_64-unknown-none x86_64-unknown-uefi
-          sh uefi/build.sh work/uboot-shim
+          KEPT=work/u-boot sh uefi/build.sh work/uboot-shim
           cargo build -q --locked --release --manifest-path stub/Cargo.toml --target x86_64-unknown-uefi
           rustup target add x86_64-pc-windows-msvc
           cargo build -q --locked --release --manifest-path winpe/Cargo.toml --target x86_64-pc-windows-msvc
@@ -97,6 +126,18 @@ jobs:
           name: psboot-x86_64
           path: work/psboot
           compression-level: 0
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            plugins/target
+            stub/target
+            winpe/target
+            tests/driver/target
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
 
   # tests/qemu.sh's groups of runs side by side.
   qemu:
@@ -153,17 +194,34 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - name: QEMU, busybox, Rust, fedora-bootc's kernel
+      - name: QEMU, busybox, Rust
+        id: tools
         run: |
           sh .github/apt.sh install qemu-system-arm qemu-efi-aarch64 busybox-static e2fsprogs xorriso \
-            btrfs-progs zstd kmod cpio systemd-ukify systemd-boot-efi dosfstools mtools fdisk podman libnl-3-dev libnl-genl-3-dev \
+            btrfs-progs zstd kmod cpio systemd-ukify systemd-boot-efi dosfstools mtools fdisk podman skopeo libnl-3-dev libnl-genl-3-dev \
             libssl-dev libzstd-dev zlib1g-dev pkg-config build-essential bison flex bc libelf-dev libgnutls28-dev uuid-dev
           sh .github/rust.sh
+          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm && echo KVM=1 >> "$GITHUB_ENV"; fi
+          fedora="$(skopeo inspect --raw "docker://quay.io/fedora/fedora-bootc:$FEDORA")"
+          echo "fedora=$(printf %s "$fedora" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          # For the caches' keys: what hostap links into its static binaries, and the rustc cargo's builds are of.
+          {
+            echo "libs=$(dpkg-query -W -f '${Package} ${Version}\n' libc6-dev libssl-dev libnl-3-dev libnl-genl-3-dev libzstd-dev zlib1g-dev | sha256sum | cut -c1-12)"
+            echo "rustc=$(PATH="$HOME/.cargo/bin:$PATH" rustc -V | cut -d' ' -f2)"
+          } >> "$GITHUB_OUTPUT"
+      # The entries' kernel and its modules: fedora-bootc's, pulled once for each image the tag names.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: fedora
+        with:
+          path: work/fedora
+          key: fedora-modules-aarch64-${{ steps.tools.outputs.fedora }}
+      - name: fedora-bootc's kernel
+        if: steps.fedora.outputs.cache-hit != 'true'
+        run: |
           mkdir -p work/fedora/usr/lib
           sudo podman pull -q "quay.io/fedora/fedora-bootc:$FEDORA"
           sudo cp -r "$(sudo podman image mount "quay.io/fedora/fedora-bootc:$FEDORA")/usr/lib/modules" work/fedora/usr/lib/
           sudo chown -R "$USER" work/fedora
-          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm && echo KVM=1 >> "$GITHUB_ENV"; fi
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: kernel
         with:
@@ -172,17 +230,39 @@ jobs:
       - name: psboot's kernel
         if: steps.kernel.outputs.cache-hit != 'true'
         run: bash build/kernel.sh work/psboot-kernel
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: work/hostap
+          key: hostap-aarch64-${{ hashFiles('build/hostap.sh') }}-${{ steps.tools.outputs.libs }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: work/u-boot
+          key: u-boot-aarch64-${{ hashFiles('uefi/build.sh', 'uefi/u-boot.rev', 'uefi/u-boot.patch', 'uefi/psboot_arm64_defconfig') }}
+      # What cargo downloaded and built, from main's last run with these lock files, else its last with this rustc:
+      # the crates.io crates are not built again. Only main saves it.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: cargo
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            plugins/target
+            stub/target
+            winpe/target
+          key: cargo-aarch64-${{ steps.tools.outputs.rustc }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-aarch64-${{ steps.tools.outputs.rustc }}-
       - name: psboot for PCs and boards, on its kernel
         run: |
           RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release -p psboot -p psboot-live --target aarch64-unknown-linux-gnu
           cargo build --locked --release --manifest-path plugins/Cargo.toml --target aarch64-unknown-linux-gnu
-          bash build/hostap.sh work/hostap
+          [ -e work/hostap/hostapd ] || bash build/hostap.sh work/hostap
           export PSBOOT_FILES=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_files.so PSBOOT_BOOTC=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_bootc.so PSBOOT_LIVE=target/aarch64-unknown-linux-gnu/release/psboot-live PSBOOT_HTTPS=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_https.so PSBOOT_WINDOWS=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_windows.so PSBOOT_WINPE=winpe/target/aarch64-pc-windows-msvc/release/psboot-winpe.exe WPA_SUPPLICANT=work/hostap/wpa_supplicant STUB=stub/target/aarch64-unknown-uefi/release/psboot-stub.efi
           rustup target add aarch64-unknown-uefi
           cargo build -q --locked --release --manifest-path stub/Cargo.toml --target aarch64-unknown-uefi
           rustup target add aarch64-pc-windows-msvc
           cargo build -q --locked --release --manifest-path winpe/Cargo.toml --target aarch64-pc-windows-msvc
-          sh uefi/build.sh work/uboot-shim aarch64
+          KEPT=work/u-boot sh uefi/build.sh work/uboot-shim aarch64
           NAME=psboot-aarch64-minimal cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
           WITH=bt,keymap,net,pad,wifi cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-gnu/release/psboot work/psboot-kernel work/psboot
           cp work/psboot-kernel/lib/modules/*/config work/psboot/psboot-aarch64.config
@@ -201,6 +281,17 @@ jobs:
           name: psboot-aarch64
           path: work/psboot
           compression-level: 0
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            plugins/target
+            stub/target
+            winpe/target
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
 
   # psboot in a browser's kernel: unkernel (Linux compiled to WebAssembly) under Node.
   unkernel:
