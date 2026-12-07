@@ -1,5 +1,6 @@
-//! The firmware's own, as systemd-boot offers them: its setup behind the power icon (under U-Boot, psboot's menu),
-//! and Secure Boot keys from loader/keys/ enrolled while it is in setup mode (loader.conf's secure-boot-enroll).
+//! The firmware's own, as systemd-boot offers them: its setup behind the power icon (psboot's menu where psboot
+//! stands in for it, [`Plugin::uefi_stand_in`]), and Secure Boot keys from loader/keys/ enrolled while it is in
+//! setup mode (loader.conf's secure-boot-enroll).
 use crate::bli::{self, Mode};
 use crate::{Picked, Place, Plugin, Power, fail, log, reboot, title, ui};
 use psboot_core::efivar::{self, GLOBAL, SECURITY_DB};
@@ -22,9 +23,9 @@ fn number(name: &str) -> u64 {
     global(name).map_or(0, |v| v.iter().take(8).rev().fold(0, |n, &b| n << 8 | b as u64))
 }
 
-/// Whether it can boot into its setup: not U-Boot's, which is psboot.
+/// Whether it can boot into its setup: not one psboot stands in for, whose setup is psboot.
 fn setup_ui() -> bool {
-    efivar::there() && number("OsIndicationsSupported") & BOOT_TO_FW_UI != 0 && !efivar::uboot()
+    efivar::there() && number("OsIndicationsSupported") & BOOT_TO_FW_UI != 0 && !crate::uefi_stand_in()
 }
 
 fn set_indications(value: u64) -> std::io::Result<()> {
@@ -35,11 +36,11 @@ fn set_indications(value: u64) -> std::io::Result<()> {
     efivar::set(&path, &[&efivar::NV_BS_RT.to_le_bytes()[..], &value.to_le_bytes()].concat())
 }
 
-/// The keys to offer: in setup mode (or audit mode), not under U-Boot.
+/// The keys to offer: in setup mode (or audit mode), not to a firmware psboot stands in for.
 fn offered() -> &'static [bli::Keys] {
     let e = bli::enroll();
     let open = efivar::there() && (number("SetupMode") == 1 || number("AuditMode") == 1);
-    if e.mode == Mode::Off || e.keys.is_empty() || !open || efivar::uboot() { &[] } else { &e.keys }
+    if e.mode == Mode::Off || e.keys.is_empty() || !open || crate::uefi_stand_in() { &[] } else { &e.keys }
 }
 
 /// Writes `k`'s variables, db first and PK last, which ends setup mode; then restarts or shuts down as
@@ -90,11 +91,11 @@ impl Plugin for Firmware {
         "firmware"
     }
 
-    /// Under U-Boot, once its variables are back: the setup asked for is psboot's menu, shown until a pick
-    /// (LoaderConfigTimeoutOneShot of 0).
+    /// Standing in for the firmware, once its variables are back: the setup asked for is psboot's menu, shown
+    /// until a pick (LoaderConfigTimeoutOneShot of 0).
     fn found(&self, _dev: &std::path::Path) {
         let asked = number("OsIndications");
-        if !efivar::uboot() || asked & BOOT_TO_FW_UI == 0 {
+        if !crate::uefi_stand_in() || asked & BOOT_TO_FW_UI == 0 {
             return;
         }
         log!("the firmware's setup asked for: the menu waits");

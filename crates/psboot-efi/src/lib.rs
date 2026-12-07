@@ -142,8 +142,16 @@ enum Firmware {
     UBoot,
 }
 
+/// U-Boot's variable holding all the others.
+const VAR_TO_FILE: &str = "VarToFile-b2ac5fc9-92b7-4acd-aeac-11e818c3130c";
+
+/// Whether U-Boot's UEFI runs the machine, which keeps its variables in memory only.
+pub fn uboot() -> bool {
+    efivar::there() && efivar::path(VAR_TO_FILE).exists()
+}
+
 fn firmware() -> Firmware {
-    match (efivar::there(), efivar::uboot()) {
+    match (efivar::there(), uboot()) {
         (false, _) => Firmware::None,
         (true, false) => Firmware::Real,
         (true, true) => Firmware::UBoot,
