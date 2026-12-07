@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The SMBIOS table, as the kernel gives it.
-const DMI: &str = "/sys/firmware/dmi/tables/DMI";
+pub(crate) const DMI: &str = "/sys/firmware/dmi/tables/DMI";
 
 /// Where they go, and with which modes: systemd's cpio targets.
 struct Target {
@@ -217,7 +217,7 @@ fn measured_structures(t: &[u8]) -> Vec<Vec<u8>> {
 }
 
 /// The structures of an SMBIOS table: each one's formatted part and its strings.
-fn structures(mut t: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+pub(crate) fn structures(mut t: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     std::iter::from_fn(move || {
         let (kind, len) = (*t.first()?, *t.get(1)? as usize);
         if kind == 127 || len < 4 || len > t.len() {
