@@ -837,6 +837,31 @@ fi
 if [ "$ARCH" != aarch64 ] && group misc && have bios SYSLINUX; then
     FW=bios run bios "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot"
 fi
+# A root without BLS entries, as Debian has it with GRUB: its grub.cfg's entries, by the ids psboot gives them.
+# The first is the submenu's again, and another system's entry (os-prober's) is not this root's: recovery is @2.
+if [ "$ARCH" != aarch64 ] && group misc; then
+    D="$W/deb" U=5e0f7a1c-22d3-4a35-9c42-0d6a8f3b71e9 K=6.1.0-18-amd64
+    mkdir -p "$D/boot/grub" "$D/etc"
+    echo 'PRETTY_NAME="psboot test GNU/Linux"' > "$D/etc/os-release"
+    cp "$VMLINUZ" "$D/boot/vmlinuz-$K"
+    cp "$W/final.img" "$D/boot/initrd.img-$K"
+    deb_entry() { # <title> <file system> <kernel arguments>
+        printf "menuentry '%s' --class debian {\n\tsearch --no-floppy --fs-uuid --set=root %s\n" "$1" "$2"
+        printf '\tlinux\t/boot/vmlinuz-%s root=UUID=%s ro %s\n\tinitrd\t/boot/initrd.img-%s\n}\n' "$K" "$2" "$3" "$K"
+    }
+    {
+        deb_entry "Debian GNU/Linux" "$U" "console=$CON psboot-test=unlisted-1"
+        echo "submenu 'Advanced options for Debian GNU/Linux' {"
+        deb_entry "Debian GNU/Linux, with Linux $K" "$U" "console=$CON psboot-test=unlisted-1"
+        deb_entry "Another system (on /dev/vdz1)" 00000000-0000-4000-8000-000000000000 "console=$CON psboot-test=other"
+        deb_entry "Debian GNU/Linux, with Linux $K (recovery mode)" "$U" "console=$CON psboot-test=unlisted-2 single"
+        echo "}"
+    } > "$D/boot/grub/grub.cfg"
+    truncate -s 64M "$W/deb.img"
+    mkfs.ext4 -q -L kdeb -U "$U" -d "$D" "$W/deb.img"
+    WRITTEN="$W/deb.img" run unlisted "PSBOOT-QEMU-FINAL.* root=UUID=$U ro .*psboot-test=unlisted-2 single" \
+        "psboot.root=LABEL=kdeb psboot.entry=auto-linux-vmlinuz-$K@2"
+fi
 if [ -n "${UBOOT_SHIM:-}" ] && [ "$ARCH" != aarch64 ]; then
     # Without UEFI, with the uefi plugin: U-Boot gives the entry UEFI, its initrd the unit that keeps the variables.
     UEFI_FILES=("dir /usr 755" "dir /usr/lib 755" "dir /usr/lib/psboot 755" "file /usr/lib/psboot/uboot-shim $UBOOT_SHIM 644"
