@@ -269,6 +269,10 @@ pub fn split_at(f: &mut (impl Read + Seek), dir: &Path, n: u32) -> io::Result<(P
     Ok((kernel, initrd))
 }
 
+/// The section with a psboot.efi's version, text such as `0.1.0+nightly.20261208005747-g1ce357a`: `psbootctl update`
+/// puts in only a newer one. Without it, the version is psboot-stub's.
+pub const VERSION: &str = ".psbver";
+
 /// The section that holds psbootctl, gzipped. A UKI [`build`] makes with it is a shell script too, which puts
 /// psbootctl in /usr/local/bin (as root, else ~/.local/bin, or PSBOOTCTL_DIR) and runs it.
 pub const CTL: &str = ".psbctl";
