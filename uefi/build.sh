@@ -37,7 +37,8 @@ cd "$work"
 ld -T "$here/shim.ld" -static -z noexecstack --no-warn-rwx-segments --gc-sections -u _start \
     target/x86_64-unknown-none/release/*.a -o shim.elf
 # Linked at 0 and loaded anywhere: only the GOT (head.s fixes it) may hold addresses.
-bad=$(readelf -SW shim.elf | awk '$8 ~ /A/ && $2 !~ /^\.(text|rodata|got|bss)$/ {print $2}')
+# Drop the "[ N]" column first: it is two awk fields below 10.
+bad=$(readelf -SW shim.elf | sed -n 's/^ *\[ *[0-9]*\] //p' | awk '$7 ~ /A/ && $1 !~ /^\.(text|rodata|got|bss)$/ {print $1}')
 [ -z "$bad" ] || { echo "shim.elf: unexpected $bad" >&2; exit 1; }
 # The hook runs copied elsewhere (hook()): no calls (a memset through the GOT) or %rip addressing.
 sym() { nm shim.elf | awk -v s="$1" '$3 == s {print "0x" $1}'; }
