@@ -43,7 +43,7 @@ export async function manifest(proxy, ref) {
   const base = `${proxy.replace(/\/$/, "")}/${r.registry}/v2/${r.repo}`;
   const get = async (what) => {
     const res = await fetch(`${base}/manifests/${what}`, { headers: { accept: ACCEPT } });
-    if (!res.ok) throw new Error(`${ref}: the registry answered ${res.status}`);
+    if (!res.ok) throw new Error(`${ref}: the registry answered ${res.status}: ${(await res.text()).slice(0, 300)}`);
     const data = await res.arrayBuffer();
     // A tag's manifest is the registry's word; a digest's is checked.
     if (what.includes(":")) await verify(what, data);
