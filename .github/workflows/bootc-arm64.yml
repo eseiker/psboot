@@ -13,6 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         image: [quay.io/fedora/fedora-bootc:45, quay.io/centos-bootc/centos-bootc:stream10]
+        backend: [ostree, composefs]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     steps:
@@ -33,4 +34,5 @@ jobs:
       - name: bootc install, then psboot boots it to a login prompt
         env:
           IMAGE: ${{ matrix.image }}
-        run: sudo env "PATH=$PATH" bash web/bootc.sh "$IMAGE" ostree target/aarch64-unknown-linux-musl/release/psboot 20
+          BACKEND: ${{ matrix.backend }}
+        run: sudo env "PATH=$PATH" bash web/bootc.sh "$IMAGE" "$BACKEND" target/aarch64-unknown-linux-musl/release/psboot 20
