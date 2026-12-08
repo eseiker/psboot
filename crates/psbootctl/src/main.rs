@@ -23,7 +23,9 @@ fn usage() -> &'static str {
        psbootctl install [<psboot.efi>]  as EFI/psboot/psboot.efi, first in the firmware's BootOrder; as
                                          EFI/BOOT/BOOT<ARCH>.EFI without EFI variables, under U-Boot, or with
                                          --removable (over another boot loader than systemd-boot: --force)
-       psbootctl update [<psboot.efi>]   psboot where it is on the ESP, and psbootctl, when they differ
+       psbootctl update [<psboot.efi>]   psboot where it is on the ESP when <psboot.efi> is newer (as bootctl
+                                         update: never older), with psboot/uboot-shim from beside it, and
+                                         psbootctl; --graceful: no error without an ESP or psboot on it
        psbootctl remove                  EFI/psboot and its boot entries; psboot/ and EFI/BOOT stay
        psbootctl config [set <word>... | unset <key>...]
                                          psboot's config on the ESP: kernel command line words, psboot.* options
@@ -32,6 +34,7 @@ fn usage() -> &'static str {
                                          as bootctl's, for systems without it; \"\" removes
   --esp <dir>        the ESP, else /efi, /boot/efi or /boot, the first that is FAT with EFI/ on it
   --no-variables     no boot entry
+  --graceful         (update) nothing to do without an ESP or psboot on it
   --plugins <dir>    its *.psb in psboot/plugins too
 <psboot.efi> is the file psbootctl came from when it is left out (sh psboot.efi <command>)."
 }
@@ -42,6 +45,7 @@ struct Opts {
     removable: bool,
     force: bool,
     no_variables: bool,
+    graceful: bool,
     plugins: Option<PathBuf>,
 }
 
@@ -56,6 +60,7 @@ fn main() -> ExitCode {
             "--removable" => o.removable = true,
             "--force" => o.force = true,
             "--no-variables" => o.no_variables = true,
+            "--graceful" => o.graceful = true,
             "-h" | "--help" => {
                 println!("{}", usage());
                 return ExitCode::SUCCESS;
@@ -203,23 +208,90 @@ fn copies(esp: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// U-Boot's shim, where psboot starts from it (psboot.efi beside it on the PS5, BIOS PCs, kernel-only boards).
+const SHIM: &str = "psboot/uboot-shim";
+
 fn update(o: &Opts, given: Option<&str>) -> Result {
     let (src, data) = source(given)?;
-    let esp = esp(o)?;
+    let esp = match esp(o) {
+        Err(e) if o.graceful => {
+            println!("{e}: nothing to update");
+            return Ok(());
+        }
+        r => r?,
+    };
     let there = copies(&esp);
     if there.is_empty() {
+        if o.graceful {
+            println!("psboot is not on {}: nothing to update", esp.display());
+            return Ok(());
+        }
         return Err(format!("psboot is not on {}: psbootctl install", esp.display()));
     }
+    let new = version(&data);
+    let mut older = false;
     for p in there {
-        if fs::read(&p).is_ok_and(|b| b == data) {
+        let have = read(&p)?;
+        let had = version(&have);
+        if have == data {
             println!("{}: the same", p.display());
-        } else {
+        } else if newer(&new, &had) {
             put(&p, &data)?;
-            println!("{}: psboot from {}", p.display(), src.display());
+            println!("{}: psboot {new} from {} (was {had})", p.display(), src.display());
+        } else {
+            older = true;
+            println!("{}: {had} there, not older than {new}: left", p.display());
+        }
+    }
+    let shim = src.with_file_name("uboot-shim");
+    let to = esp.join(SHIM);
+    if !older && shim.is_file() && to.is_file() {
+        let b = read(&shim)?;
+        if read(&to)? != b {
+            put(&to, &b)?;
+            println!("{}: from {}", to.display(), shim.display());
         }
     }
     refresh_self(&data);
     Ok(())
+}
+
+/// A psboot.efi's version: its [`uki::VERSION`] section, else its stub's LoaderInfo.
+fn version(b: &[u8]) -> String {
+    if let Ok(Some(v)) = uki::section(&mut Cursor::new(b), 0, uki::VERSION, 4096) {
+        return String::from_utf8_lossy(&v).trim().to_string();
+    }
+    let m = b"#### LoaderInfo: psboot-stub ";
+    let at = b.windows(m.len()).position(|w| w == m).map(|i| i + m.len());
+    let rest = at.map(|i| &b[i..b.len().min(i + 64)]).unwrap_or_default();
+    String::from_utf8_lossy(rest).split(' ').next().unwrap_or_default().to_string()
+}
+
+/// Whether version a is newer than b, as systemd's strverscmp_improved orders them: runs of digits by value, the
+/// rest by byte; nothing at all is the oldest.
+fn newer(a: &str, b: &str) -> bool {
+    use std::cmp::Ordering;
+    let runs = |s: &str| -> Vec<String> {
+        let mut v: Vec<String> = vec![];
+        for c in s.chars() {
+            match v.last_mut() {
+                Some(l) if l.chars().next().is_some_and(|f| f.is_ascii_digit()) == c.is_ascii_digit() => l.push(c),
+                _ => v.push(c.to_string()),
+            }
+        }
+        v
+    };
+    let (a, b) = (runs(a), runs(b));
+    for (x, y) in a.iter().zip(&b) {
+        let o = match (x.parse::<u128>(), y.parse::<u128>()) {
+            (Ok(x), Ok(y)) => x.cmp(&y),
+            _ => x.cmp(y),
+        };
+        if o != Ordering::Equal {
+            return o == Ordering::Greater;
+        }
+    }
+    a.len() > b.len()
 }
 
 fn remove(o: &Opts) -> Result {
@@ -377,4 +449,19 @@ fn gunzip(gz: &Path, to: &Path) -> std::io::Result<()> {
         }
     };
     if ok { Ok(()) } else { Err(std::io::Error::other("gzip -dc failed")) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions() {
+        assert!(newer("0.1.0+nightly.20261209000000-gabc", "0.1.0+nightly.20261208235959-gfff"));
+        assert!(!newer("0.1.0+nightly.20261208000000-gabc", "0.1.0+nightly.20261208000000-gabc"));
+        assert!(!newer("0.1.0", "0.1.0+nightly.20261208000000-gabc"));
+        assert!(newer("0.10.0", "0.9.3"));
+        assert!(newer("0.1.0", ""));
+        assert!(!newer("", "0.1.0"));
+    }
 }
