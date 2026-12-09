@@ -20,7 +20,9 @@ silent under Secure Boot; `r` and `R` change no resolution, as the menu keeps th
 count from the shim's start: on real UEFI it would be a write to NVRAM at every boot, and the loader time
 `systemd-analyze` shows there, from an ACPI FPDT, ends when psboot's kernel starts; `LoaderTimeMenuUSec`, read by
 nothing, is not set; a UKI's `.dtbauto` is chosen by the DeviceTree psboot's kernel has, a panel in its hardware
-IDs is the one Linux finds connected, not the firmware's EDID, and psboot's own UKI's by the DeviceTree alone.
+IDs is the one Linux finds connected, not the firmware's EDID, and psboot's own UKI's by the DeviceTree alone. An
+entry's `$name`s, which GRUB fills in and systemd-boot keeps as they are (Fedora's `$tuned_initrd`), are filled in
+from the `grub2/grubenv` of its file system when it has one, as GRUB does.
 
 ## Files
 

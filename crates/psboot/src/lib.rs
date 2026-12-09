@@ -627,6 +627,7 @@ fn picked_on(dev: &Path, wants: &[Want]) -> (Vec<(PathBuf, bls::Entry)>, usize) 
         let named = |(p, e): &(PathBuf, bls::Entry)| {
             bls::named(&bls::mounted().entry_id(p, e), &bls::loader_id(p, e), &w.name)
                 && !(w.good && e.tries.is_some_and(|t| t.0 == 0))
+                && !e.missing
         };
         list.iter().position(named)
     };
