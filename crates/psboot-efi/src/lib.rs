@@ -42,14 +42,16 @@ pub fn wrap(
     let dir = root.join(&rel);
     let fw = firmware();
     let own = dir.join("uboot-shim");
-    let shim = if own.is_file() {
-        own
-    } else if fw == Firmware::None && Path::new(BUILTIN).is_file() {
-        BUILTIN.into()
-    } else if fw == Firmware::UBoot {
+    // Under U-Boot already, a uboot-shim beside the entries is the one that started psboot (the release's
+    // psboot/uboot-shim at an ESP's top): another round through it gives nothing.
+    let shim = if fw == Firmware::UBoot {
         restore(&dir.join("ubootefi.var"), &taken());
         set_loader_part(dev);
         PathBuf::new()
+    } else if own.is_file() {
+        own
+    } else if fw == Firmware::None && Path::new(BUILTIN).is_file() {
+        BUILTIN.into()
     } else {
         return Ok(None);
     };
