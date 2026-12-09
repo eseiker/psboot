@@ -44,6 +44,9 @@ pub struct Entry {
     pub id: Option<String>,
     /// An EFI program that is not Linux (`efi` that names no UKI, `efi-next-boot`): the firmware starts it.
     pub program: bool,
+    /// Its kernel or EFI program is not on its root: systemd-boot leaves such an entry out; psboot sorts it last
+    /// and leaves it out of a disk's menu ([`crate::disk`]).
+    pub missing: bool,
 }
 
 /// A file name's boot counter, `+LEFT[-DONE]` before its extension, as systemd-boot reads it: the name
@@ -246,6 +249,36 @@ fn with_uki(mut e: Entry, info: Option<uki::Info>) -> Entry {
     e
 }
 
+/// GRUB's `$name` and `${name}` in an entry, as GRUB's blscfg reads it (Fedora's `$tuned_initrd` and
+/// `$tuned_params`): from `env`, empty when it has none; an `initrd` line with one is a list.
+fn grub_vars(e: &mut Entry, env: &[(String, String)]) {
+    e.linux = expand(&e.linux, env).trim().to_string();
+    let initrd = std::mem::take(&mut e.initrd).into_iter().flat_map(|i| match i.contains('$') {
+        true => expand(&i, env).split_whitespace().map(String::from).collect(),
+        false => vec![i],
+    });
+    e.initrd = initrd.collect();
+    e.options = e.options.iter().map(|o| expand(o, env)).collect();
+}
+
+fn expand(s: &str, env: &[(String, String)]) -> String {
+    let (mut out, mut rest) = (String::new(), s);
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let (name, tail) = match after.strip_prefix('{').and_then(|a| a.split_once('}')) {
+            Some(split) => split,
+            None => after.split_at(after.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(after.len())),
+        };
+        match name {
+            "" => out.push('$'),
+            n => out.push_str(env.iter().find(|(k, _)| k == n).map_or("", |(_, v)| v)),
+        }
+        rest = tail;
+    }
+    out + rest
+}
+
 /// The type 1 files of `dir` that are entries, as they are written.
 fn confs(dir: &Path) -> impl Iterator<Item = (PathBuf, Entry)> {
     files(dir, "conf").into_iter().filter_map(|p| {
@@ -284,6 +317,7 @@ fn files(dir: &Path, ext: &str) -> Vec<PathBuf> {
 
 /// What systemd-boot orders an entry by (boot_entry_compare), worked out once.
 struct Rank<'a> {
+    missing: bool,
     dead: bool,
     sort_key: Option<&'a str>,
     machine_id: Option<&'a str>,
@@ -299,6 +333,7 @@ struct Rank<'a> {
 impl<'a> Rank<'a> {
     fn of(file: &Path, e: &'a Entry) -> Self {
         Rank {
+            missing: e.missing,
             dead: e.tries.is_some_and(|(left, _)| left == 0),
             sort_key: e.sort_key.as_deref(),
             machine_id: e.machine_id.as_deref(),
@@ -310,7 +345,7 @@ impl<'a> Rank<'a> {
         }
     }
 
-    /// Entries without tries left last; those with a sort-key first, by it, machine-id, newest version and
+    /// Entries whose kernel is not there last, then those without tries left; those with a sort-key first, by it, machine-id, newest version and
     /// profile; then by id, newest first; a UKI's profiles in order; then the most tries left, the fewest done.
     fn cmp(&self, o: &Self) -> Ordering {
         let keyed = || match (self.sort_key, o.sort_key) {
@@ -325,8 +360,9 @@ impl<'a> Rank<'a> {
             (Some((la, da)), Some((lb, db))) => lb.cmp(&la).then(da.cmp(&db)),
             _ => Ordering::Equal,
         };
-        self.dead
-            .cmp(&o.dead)
+        self.missing
+            .cmp(&o.missing)
+            .then(self.dead.cmp(&o.dead))
             .then(self.sort_key.is_none().cmp(&o.sort_key.is_none()))
             .then_with(keyed)
             .then_with(|| vercmp(&o.id, &self.id))
@@ -405,16 +441,36 @@ impl Root<'_> {
         self.real(listed.strip_prefix(self.0).ok()?).filter(|f| f.is_file())
     }
 
+    /// GRUB's variables in its entries come from the root's [`Root::grubenv`].
     fn type1(self, dir: &Path) -> Vec<(PathBuf, Entry)> {
+        let env = std::cell::OnceCell::new();
         confs(dir)
             .map(|(p, mut e)| {
+                if [&e.linux].into_iter().chain(&e.initrd).chain(&e.options).any(|v| v.contains('$'))
+                    && let Some(env) = env.get_or_init(|| self.grubenv())
+                {
+                    grub_vars(&mut e, env);
+                }
                 e.tries = counter(&p.file_name().unwrap_or_default().to_string_lossy()).1;
                 let file = e.efi.as_deref().filter(|_| e.linux.is_empty()).and_then(|f| self.resolve(f));
+                e.missing = match (&e.efi, e.linux.is_empty()) {
+                    (_, false) => self.resolve(&e.linux).is_none(),
+                    (efi, true) => efi.is_some() && file.is_none(),
+                };
                 e.program |= file.as_deref().is_some_and(uki::program);
                 let info = file.filter(|_| !e.program).and_then(|f| info_of(&f, e.profile));
                 (p, with_uki(e, info))
             })
             .collect()
+    }
+
+    /// GRUB's environment block on the root (grub2-editenv's), its variables; None without one.
+    fn grubenv(self) -> Option<Vec<(String, String)>> {
+        const AT: [&str; 4] = ["boot/grub2/grubenv", "grub2/grubenv", "boot/grub/grubenv", "grub/grubenv"];
+        let f = AT.iter().filter_map(|p| self.real(p)).find(|f| f.is_file())?;
+        let text = crate::read_text(&f, 64 << 10).ok()?;
+        let vars = text.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('='));
+        Some(vars.map(|(k, v)| (k.to_string(), v.to_string())).collect())
     }
 
     /// UKIs found on their own, as systemd-boot finds them: an entry for each profile whose conditions hold and
@@ -832,9 +888,11 @@ mod tests {
         let list = Root(&d).entries();
         let names: Vec<_> = list.iter().map(|(p, _)| p.strip_prefix(&d).unwrap().to_str().unwrap()).collect();
         let dir = "boot/loader/entries";
-        assert_eq!(names, [format!("{dir}/c.conf"), format!("{dir}/b.conf"), format!("{dir}/a.conf")]);
+        // c's kernel is not there: systemd-boot leaves it out, psboot puts it last.
+        assert_eq!(names, [format!("{dir}/b.conf"), format!("{dir}/a.conf"), format!("{dir}/c.conf")]);
         assert!(Root(&d).found());
-        let [(c, ec), (b, eb), (a, ea)] = &list[..] else { panic!("{list:?}") };
+        let [(b, eb), (a, ea), (c, ec)] = &list[..] else { panic!("{list:?}") };
+        assert_eq!([ea.missing, eb.missing, ec.missing], [false, false, true]);
         assert_eq!((title(a, ea), title(b, eb)), ("A".to_string(), b.display().to_string()));
         // Without a Layout (a plugin's), by file name.
         let ids = [Root(&d).entry_id(a, ea), Root(&d).entry_id(b, eb), Root(&d).entry_id(c, ec)];
@@ -859,8 +917,36 @@ mod tests {
         // An id, its file's name; the first for none, or for one that is not there: a number is no place in the list.
         let pick = |want| Root(&d).pick(&list, want).map(|(p, _)| p);
         assert_eq!([pick(Some("a")), pick(Some("b.conf")), pick(Some("c"))], [Ok(a), Ok(b), Ok(c)]);
-        assert_eq!([pick(None), pick(Some("gone")), pick(Some("2"))], [Ok(c), Ok(c), Ok(c)]);
+        assert_eq!([pick(None), pick(Some("gone")), pick(Some("2"))], [Ok(b), Ok(b), Ok(b)]);
         assert_eq!(Root(&d).pick(&[], Some("gone")).map(|(p, _)| p), Err("no BLS entries".into()));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn grub_variables() {
+        let env = "# GRUB Environment Block\nsaved_entry=f\ntuned_params=mitigations=off\ntuned_initrd=/t.img\n####";
+        let d = root(
+            "grubenv",
+            &[
+                ("boot/grub2/grubenv", env),
+                (
+                    "boot/loader/entries/f.conf",
+                    "linux /k\ninitrd /i.img $tuned_initrd\noptions ro $tuned_params ${none}x\n",
+                ),
+                ("boot/k", "K"),
+            ],
+        );
+        let [(_, e)] = &Root(&d).entries()[..] else { panic!() };
+        assert_eq!(e.initrd, ["/i.img", "/t.img"]);
+        assert_eq!(options(e), ["ro", "mitigations=off", "x"]);
+        // Without a grubenv, as systemd-boot: the line as it is.
+        fs::remove_file(d.join("boot/grub2/grubenv")).unwrap();
+        let [(_, e)] = &Root(&d).entries()[..] else { panic!() };
+        assert_eq!(e.initrd, ["/i.img $tuned_initrd"]);
+        assert_eq!(
+            (expand("$", &[]), expand("a$b-c ${d}e", &[("d".into(), "D".into())])),
+            ("$".into(), "a-c De".into())
+        );
         fs::remove_dir_all(d).unwrap();
     }
 
@@ -973,8 +1059,8 @@ mod tests {
         assert_eq!(
             got,
             [
-                ("out.conf".to_string(), Err(format!("kernel of {} not found", conf.display()))),
-                ("abs.conf".into(), Ok(d.join("boot/vmlinuz-1")))
+                ("abs.conf".to_string(), Ok(d.join("boot/vmlinuz-1"))),
+                ("out.conf".into(), Err(format!("kernel of {} not found", conf.display())))
             ],
             "no UKI by a link out"
         );
