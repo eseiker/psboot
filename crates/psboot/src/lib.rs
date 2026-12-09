@@ -623,11 +623,12 @@ fn picked_on(dev: &Path, wants: &[Want]) -> (Vec<(PathBuf, bls::Entry)>, usize) 
     if list.is_empty() {
         fail(format!("no BLS entries on {}", dev.display()));
     }
+    let local = disk::Kind::of(dev) == disk::Kind::Disk;
     let at = |w: &Want| {
         let named = |(p, e): &(PathBuf, bls::Entry)| {
             bls::named(&bls::mounted().entry_id(p, e), &bls::loader_id(p, e), &w.name)
                 && !(w.good && e.tries.is_some_and(|t| t.0 == 0))
-                && !e.missing
+                && !(local && e.missing)
         };
         list.iter().position(named)
     };
