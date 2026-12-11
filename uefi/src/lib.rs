@@ -228,6 +228,7 @@ struct Saved {
     magic: [u8; 8],
     n: u32,
     map: [E820; bp::E820_MAX as usize],
+    rsdp: u64,
 }
 
 /// The coreboot table being written.
@@ -451,13 +452,18 @@ pub unsafe fn main(bp: u64, platform: unsafe fn(u64) -> Platform) -> u64 {
 
     // The map to hand on. A warm reboot through an EFI-booted kernel brings
     // U-Boot's own map ("EL64" = booted via EFI), so reuse the first one seen.
+    // Its RSDP too: U-Boot's may lie in the platform's ACPI block, which the
+    // first map calls RAM, so the next kernel would find it overwritten.
     let sv = MAPSAVE as *mut Saved;
     if rd::<[u8; 4]>(bp + bp::EFI_LOADER_SIGNATURE) != *b"EL64" || (*sv).magic != *b"SHIMMAP1" {
         let n = (rd::<u8>(bp + bp::E820_ENTRIES) as usize).min(bp::E820_MAX as usize);
         ptr::write_bytes(sv, 0, 1);
         ptr::copy((bp + bp::E820_TABLE) as *const E820, (*sv).map.as_mut_ptr(), n);
         (*sv).n = n as u32;
+        (*sv).rsdp = rd::<u64>(bp + bp::ACPI_RSDP_ADDR);
         (*sv).magic = *b"SHIMMAP1";
+    } else if (*sv).rsdp != 0 {
+        wr(bp + bp::ACPI_RSDP_ADDR, (*sv).rsdp);
     }
     let map = &(&(*sv).map)[..((*sv).n as usize).min(bp::E820_MAX as usize)];
 
