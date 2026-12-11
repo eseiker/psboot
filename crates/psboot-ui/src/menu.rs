@@ -5,10 +5,11 @@ use crate::input::{Inputs, Key, Term, hot, key, term_hot, term_key};
 use crate::out::{Out, menu_tty};
 use crate::pointer::Act;
 use crate::{beep, quiet, serial};
+use psboot_core::debug;
 use psboot_core::icon::Look;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Item {
     pub title: String,
     pub root: String,
@@ -109,6 +110,8 @@ pub fn choose(menu: Menu) -> Choice {
     out.pad(inputs.pad());
     let (start, mut sel, mut counting) = (Instant::now(), default, secs.is_some());
     let (mut shown, mut beeped) = (None, None);
+    // What the picture has: drawn again only when that changes, a big screen taking a while.
+    let mut drawn = None;
     // What a typed key said, until the next key.
     let (mut note, mut shift) = (None::<String>, false);
     let choice = loop {
@@ -128,7 +131,13 @@ pub fn choose(menu: Menu) -> Choice {
             items.extend(tools().into_iter().map(|t| Item { tool: true, ..t }));
             sel = sel.min(items.len().saturating_sub(1));
             let notes: Vec<String> = notes().into_iter().chain(note.clone()).collect();
-            out.draw(title, &items, sel, left.zip(part), &notes, back, &cur);
+            let has = Some((sel, left, items.clone(), notes.clone()));
+            if shown.is_none() || drawn != has {
+                let t = Instant::now();
+                out.draw(title, &items, sel, left.zip(part), &notes, back, &cur);
+                debug!("menu drawn in {} ms", t.elapsed().as_millis());
+                drawn = has;
+            }
             shown = Some(now);
         }
         // Between the seconds the ring alone, so that it turns evenly.
@@ -153,7 +162,13 @@ pub fn choose(menu: Menu) -> Choice {
             match out.hit(&cur) {
                 Some(i) if acts.iter().any(|a| matches!(a, Act::Click)) => picked = Some(pick(i)),
                 Some(i) if i != sel => sel = i,
-                _ => out.point(&cur),
+                _ => {
+                    let t = Instant::now();
+                    out.point(&cur);
+                    if t.elapsed() > Duration::from_millis(8) {
+                        debug!("cursor drawn in {} ms", t.elapsed().as_millis());
+                    }
+                }
             }
         }
         let mut keys = vec![];
