@@ -8,6 +8,7 @@ pub const EV_REL: u16 = 0x02;
 pub const EV_ABS: u16 = 0x03;
 
 pub const SYN_REPORT: u16 = 0;
+pub const SYN_DROPPED: u16 = 3;
 
 pub const KEY_ESC: u16 = 1;
 pub const KEY_1: u16 = 2;
