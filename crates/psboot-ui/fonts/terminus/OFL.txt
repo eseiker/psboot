@@ -1,5 +1,5 @@
 Copyright (c) 2010-2019 Dimitar Toshkov Zhekov, with Reserved Font Name "Terminus Font".
-ter-u18b.bin and ter-u32b.bin here are Terminus Font 4.48 Bold 10x18 and 16x32 (ter-u18b, ter-u32b), the
+ter-u18b.bin here is Terminus Font 4.48 Bold 10x18 (ter-u18b), the
 glyphs from space to tilde, each row two bytes, most significant bit leftmost, rows from the top.
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
