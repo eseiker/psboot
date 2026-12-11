@@ -18,15 +18,16 @@ use std::time::Duration;
 const BGRT: &str = "/sys/firmware/acpi/bgrt";
 /// The largest image read: a 4K screen's, 32 bits a pixel.
 const IMAGE_MAX: u64 = 40 << 20;
-/// Lines kept, and the most drawn.
-const KEPT: usize = 64;
+/// Lines kept, and the most drawn: a 4K screen's rows.
+const KEPT: usize = 120;
 /// Records of the kernel's log read before the screen is drawn again.
 const BURST: usize = 2048;
 const TICK: Duration = Duration::from_millis(100);
-/// The kernel's TER10x18 and TER16x32 (psboot's kernels have no other font): Terminus Font Bold, ' ' to '~', a
-/// row two bytes from the left, rows from the top.
-const TER18: &[u8] = include_bytes!("../fonts/terminus/ter-u18b.bin");
-const TER32: &[u8] = include_bytes!("../fonts/terminus/ter-u32b.bin");
+/// The console's only font in psboot's kernels, TER10x18 (earlycon=efifb and fbcon have no other to choose):
+/// Terminus Font Bold, ' ' to '~', a row two bytes from the left, rows from the top.
+const FONT: &[u8] = include_bytes!("../fonts/terminus/ter-u18b.bin");
+const CW: usize = 10;
+const CH: usize = 18;
 
 const OURS: u32 = 0xffffff;
 const SHADOW: u32 = 0x000000;
@@ -192,18 +193,10 @@ fn screen() -> Option<(u64, String)> {
     Some((fs::metadata("/dev/fb0").ok()?.ino(), fs::read_to_string("/proc/fb").unwrap_or_default()))
 }
 
-/// The console's font on a screen `w` by `h`, as fbcon and earlycon=efifb choose it (lib/fonts/fonts.c
-/// get_default_font): width, height and glyphs.
-fn font(w: usize, h: usize) -> (usize, usize, &'static [u8]) {
-    // Smaller letters lose a point for every thousand cells past 20000; the first font wins a tie.
-    let points = |cw: usize, ch: usize| (20 - ((w / cw) * (h / ch) / 1000) as i64).min(0);
-    if points(16, 32) > points(10, 18) { (16, 32, TER32) } else { (10, 18, TER18) }
-}
-
-/// The rows of `c` in `font`: '?' for what it has not.
-fn glyph(font: &'static [u8], ch: usize, c: char) -> impl Iterator<Item = u16> {
+/// The rows of `c`: '?' for what the font has not.
+fn glyph(c: char) -> impl Iterator<Item = u16> {
     let i = if (' '..='~').contains(&c) { c as usize - 0x20 } else { '?' as usize - 0x20 };
-    font[i * 2 * ch..][..2 * ch].chunks_exact(2).map(|r| u16::from_be_bytes([r[0], r[1]]))
+    FONT[i * 2 * CH..][..2 * CH].chunks_exact(2).map(|r| u16::from_be_bytes([r[0], r[1]]))
 }
 
 struct Shown {
@@ -212,7 +205,6 @@ struct Shown {
     /// The picture without the lines.
     under: Vec<u32>,
     rows: usize,
-    font: (usize, usize, &'static [u8]),
 }
 
 impl Shown {
@@ -226,28 +218,27 @@ impl Shown {
             c.px[to * c.w + x..][..n].copy_from_slice(&row[..n]);
         }
         log!("the log over the boot logo ({w}x{h} at {x},{y})");
-        let font = font(c.w, c.h);
-        let rows = (c.h / font.1).clamp(1, KEPT);
-        Ok(Shown { fb, under: c.px.clone(), c, rows, font })
+        let rows = (c.h / CH).clamp(1, KEPT);
+        Ok(Shown { fb, under: c.px.clone(), c, rows })
     }
 
     fn draw(&mut self, all: bool) {
-        let (w, (cw, ch, font)) = (self.c.w, self.font);
-        let end = (self.rows * ch).min(self.c.h);
+        let w = self.c.w;
+        let end = (self.rows * CH).min(self.c.h);
         self.c.px[..end * w].copy_from_slice(&self.under[..end * w]);
         // Not while they are drawn: a line logged meanwhile waits for nothing.
         let lines: Vec<(u32, String)> = {
             let kept = LINES.lock().unwrap_or_else(|e| e.into_inner());
             kept.iter().skip(kept.len().saturating_sub(self.rows)).cloned().collect()
         };
-        // Under each letter, the same a pixel or two down and right (18 and 32 rows): the lines read over the logo.
-        for at in [ch / 16, 0] {
+        // Under each letter, the same a pixel down and right: the lines read over the logo.
+        for at in [1, 0] {
             for (i, (fg, line)) in lines.iter().enumerate() {
                 let colour = if at == 0 { *fg } else { SHADOW };
-                for (j, c) in line.chars().take(w / cw).enumerate() {
-                    for (y, row) in glyph(font, ch, c).enumerate().filter(|(y, _)| i * ch + y + at < end) {
-                        for x in (0..cw).filter(|x| row << x & 0x8000 != 0 && j * cw + x + at < w) {
-                            self.c.px[(i * ch + y + at) * w + j * cw + x + at] = colour;
+                for (j, c) in line.chars().take(w / CW).enumerate() {
+                    for (y, row) in glyph(c).enumerate().filter(|(y, _)| i * CH + y + at < end) {
+                        for x in (0..CW).filter(|x| row << x & 0x8000 != 0 && j * CW + x + at < w) {
+                            self.c.px[(i * CH + y + at) * w + j * CW + x + at] = colour;
                         }
                     }
                 }
@@ -395,16 +386,11 @@ mod tests {
     }
 
     #[test]
-    fn fonts() {
-        let size = |w, h| (font(w, h).0, font(w, h).1);
-        assert_eq!(size(1280, 720), (10, 18));
-        assert_eq!(size(1920, 1080), (10, 18));
-        assert_eq!(size(2560, 1440), (10, 18));
-        assert_eq!(size(3840, 2160), (16, 32));
-        assert_eq!((TER18.len(), TER32.len()), (95 * 36, 95 * 64));
+    fn font() {
+        assert_eq!(FONT.len(), 95 * 2 * CH);
         // Terminus's A: its bar on row 9 of 18; what it has not is a '?'.
-        assert_eq!(glyph(TER18, 18, 'A').nth(9), Some(0x7f80));
-        assert!(glyph(TER32, 32, 'é').eq(glyph(TER32, 32, '?')));
+        assert_eq!(glyph('A').nth(9), Some(0x7f80));
+        assert!(glyph('é').eq(glyph('?')));
     }
 
     #[test]
