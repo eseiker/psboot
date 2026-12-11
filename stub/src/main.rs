@@ -82,6 +82,8 @@ unsafe fn run(image: Handle, st: *const SystemTable, start: u64) -> Result<Statu
     let role = unsafe { vars::export(table, bs, li, profile, start) };
     // Under Secure Boot only what was verified: this image's sections, the drivers' and the addons'.
     let sb = efi::secure_boot(table);
+    // Before the drivers and the console mode, which take their time.
+    let menu = role == Role::Loader && unsafe { console::key(table, bs) };
     if role == Role::Loader {
         unsafe { drivers::load(bs, image, li, sb) };
         unsafe { console::set(table, bs, li) };
@@ -101,7 +103,7 @@ unsafe fn run(image: Handle, st: *const SystemTable, start: u64) -> Result<Statu
     step(4);
     let kli = unsafe { efi::protocol::<LoadedImageProtocol>(bs, kernel, &LoadedImageProtocol::GUID) };
     let kli = unsafe { &mut *kli.ok_or(Status::LOAD_ERROR)? };
-    let args = build_cmdline(this, given, sb, &addons, tree.spin);
+    let args = build_cmdline(this, given, sb, &addons, tree.spin, menu);
     unsafe { args.set(bs, kli) }?;
     if role == Role::Stub {
         let (image, params) = unsafe { measure::measure(bs, this, profile, tree.machine, &args) };
@@ -219,20 +221,23 @@ unsafe fn pick_devicetree<I: Iterator<Item = Pe<'static>>>(
     Tree { firmware, machine, installed, spin }
 }
 
-/// The kernel's arguments: `given`, else this image's .cmdline, then the addons' and, for CPUs on a spin table,
-/// nr_cpus=1 (psboot keeps to one CPU, and the next kernel starts them).
+/// The kernel's arguments: `given`, else this image's .cmdline, then the addons', for CPUs on a spin table
+/// nr_cpus=1 (psboot keeps to one CPU, and the next kernel starts them), and for a key pressed at the firmware's
+/// console psboot's menu without a countdown.
 pub struct Args<'a> {
     pub given: &'static [u16],
     own: &'static [u8],
     addons: &'a Addons,
     spin: bool,
+    menu: bool,
 }
 
 impl Args<'_> {
     pub fn extra(&self) -> impl Iterator<Item = &'static [u8]> + '_ {
         let one = self.spin.then_some(&b"nr_cpus=1"[..]);
+        let menu = self.menu.then_some(&b"psboot.menu=18446744073709551615"[..]);
         let addons = self.addons.iter().filter_map(|b| section(b, b".cmdline")).map(text);
-        addons.filter(|t| !t.is_empty()).chain(one)
+        addons.filter(|t| !t.is_empty()).chain(one).chain(menu)
     }
 
     /// As the kernel's load options.
@@ -249,11 +254,18 @@ impl Args<'_> {
 }
 
 /// Under Secure Boot a .cmdline is not overridden.
-fn build_cmdline<'a>(this: Pe<'static>, given: &'static [u16], sb: bool, addons: &'a Addons, spin: bool) -> Args<'a> {
+fn build_cmdline<'a>(
+    this: Pe<'static>,
+    given: &'static [u16],
+    sb: bool,
+    addons: &'a Addons,
+    spin: bool,
+    menu: bool,
+) -> Args<'a> {
     let cmdline = this.section(b".cmdline");
     let given = if sb && cmdline.is_some() { &[] } else { given };
     let own = if given.is_empty() { cmdline.map_or(&[][..], text) } else { &[] };
-    Args { given, own, addons, spin }
+    Args { given, own, addons, spin, menu }
 }
 
 /// A section's text: up to its NUL, without the spaces around it.

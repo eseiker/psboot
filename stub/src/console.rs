@@ -4,7 +4,7 @@ use crate::addon::{self, ascii};
 use crate::efi;
 use crate::text::Path;
 use crate::vars::LOADER;
-use uefi_raw::protocol::console::GraphicsOutputProtocol;
+use uefi_raw::protocol::console::{GraphicsOutputProtocol, InputKey};
 use uefi_raw::protocol::loaded_image::LoadedImageProtocol;
 use uefi_raw::table::boot::BootServices;
 use uefi_raw::table::system::SystemTable;
@@ -211,4 +211,22 @@ mod tests {
         assert_eq!(auto(Some((3840, 2160)), (80, 25), 0, 2), 1);
         assert_eq!(auto(None, (80, 25), 0, 1), 0);
     }
+}
+
+/// Whether a key is pressed or held at the firmware's console as the stub starts, for systemd-boot's hidden menu:
+/// psboot looks again once Linux has its keyboards, which on some machines come seconds late. Only a key a person
+/// types counts: a serial line without a terminal reads as 0xff.
+pub unsafe fn key(st: &SystemTable, bs: &BootServices) -> bool {
+    let input = st.stdin;
+    if input.is_null() {
+        return false;
+    }
+    (0..5).any(|_| {
+        let mut k = InputKey::default();
+        let got = unsafe { ((*input).read_key_stroke)(input, &mut k) } == Status::SUCCESS;
+        if !got {
+            let _ = unsafe { (bs.stall)(10_000) };
+        }
+        got && (k.scan_code != 0 || (0x08..0x7f).contains(&k.unicode_char))
+    })
 }
