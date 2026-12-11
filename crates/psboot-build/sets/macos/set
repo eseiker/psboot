@@ -1,0 +1,4 @@
+# macOS and the other systems an Apple Silicon Mac's boot picker shows, started by iBoot after a restart (plugins/macos): the NVRAM on its SPI flash.
+dir drivers/mtd
+module spi-apple
+bin PSBOOT_MACOS usr/lib/psboot/plugins/macos.so

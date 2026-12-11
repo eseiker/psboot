@@ -286,7 +286,7 @@ jobs:
         run: |
           sh build/rust.sh aarch64
           [ -e work/hostap/hostapd ] || bash build/hostap.sh work/hostap
-          export PSBOOT_FILES=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_files.so PSBOOT_BOOTC=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_bootc.so PSBOOT_LIVE=target/aarch64-unknown-linux-musl/release/psboot-live PSBOOT_HTTPS=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_https.so PSBOOT_WINDOWS=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_windows.so PSBOOT_WINPE=winpe/target/aarch64-pc-windows-msvc/release/psboot-winpe.exe WPA_SUPPLICANT=work/hostap/wpa_supplicant STUB=stub/target/aarch64-unknown-uefi/release/psboot-stub.efi \
+          export PSBOOT_FILES=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_files.so PSBOOT_BOOTC=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_bootc.so PSBOOT_LIVE=target/aarch64-unknown-linux-musl/release/psboot-live PSBOOT_HTTPS=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_https.so PSBOOT_WINDOWS=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_windows.so PSBOOT_MACOS=plugins/target/aarch64-unknown-linux-gnu/release/libpsboot_macos.so PSBOOT_WINPE=winpe/target/aarch64-pc-windows-msvc/release/psboot-winpe.exe WPA_SUPPLICANT=work/hostap/wpa_supplicant STUB=stub/target/aarch64-unknown-uefi/release/psboot-stub.efi \
             PSBOOTCTL=target/aarch64-unknown-linux-musl/release/psbootctl
           rustup target add aarch64-unknown-uefi
           cargo build -q --locked --release --manifest-path stub/Cargo.toml --target aarch64-unknown-uefi

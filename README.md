@@ -86,7 +86,7 @@ has its keyboard sooner than Linux on some machines, no root is found, or an ent
 `beep` (a PC's speaker; not under Secure Boot), `log-level` (below `info`, psboot's lines are in the kernel's
 log only; `debug` shows what it passed over), `auto-entries`, `auto-firmware`,
 `auto-reboot`, `auto-poweroff` and `reboot-on-error` (without it `no`: back to the menu) are systemd-boot's, and
-Windows, the firmware's setup, Restart and Shut down have its ids (`auto-windows`,
+Windows, macOS, the firmware's setup, Restart and Shut down have its ids (`auto-windows`, `auto-osx`,
 `auto-reboot-to-firmware-setup`, `auto-reboot`, `auto-poweroff`) for `bootctl` and `systemctl reboot
 --boot-loader-entry=`; the last three only for one boot. `console-mode` (and `LoaderConfigConsoleMode` before it)
 is set by psboot's stub, when the firmware started it, before the kernel takes the screen over: the menu shows
@@ -142,6 +142,8 @@ code (`crates/psboot-plugin`); under Secure Boot firmware, keymaps, programs and
   (permissive by default; enforcing when picked)
 - `windows`: Windows, WIMs, VHDs and installer ISOs, started by the firmware after a restart (real UEFI only);
   Windows by the boot option it made for itself where there is one (systemd-boot's `reboot-for-bitlocker`)
+- `macos` (arm64): macOS and the other systems in an Apple Silicon Mac's boot picker, started by iBoot after a
+  restart (asahi-bless's `--next`), when psboot came from m1n1
 - `uefi` (x86_64): U-Boot's UEFI for the entry when psboot was started without UEFI
 
 Network boot, what is trusted: an entry whose files come from an `https://` server that `psboot.url=`, an address

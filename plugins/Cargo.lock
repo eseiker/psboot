@@ -186,6 +186,14 @@ name = "psboot-json"
 version = "0.1.0"
 
 [[package]]
+name = "psboot-macos"
+version = "0.1.0"
+dependencies = [
+ "psboot-plugin",
+ "rustix",
+]
+
+[[package]]
 name = "psboot-plugin"
 version = "0.1.0"
 dependencies = [
