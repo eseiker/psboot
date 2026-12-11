@@ -1,8 +1,8 @@
 //! Unless psboot.logo_log=0: the firmware's boot logo (ACPI's BGRT) stays on the screen as its background, scaled
-//! to it, the kernel's log and psboot's over it from the top left, until the menu, a dialog, a shell or a failure
-//! takes the screen, or the kernel that boots does.
+//! to it, the kernel's log and psboot's over it in the console's rows, until the menu, a dialog, a shell or a
+//! failure takes the screen, or the kernel that boots does.
 use crate::fb::Fb;
-use crate::gfx::{Area, Canvas, Fonts, scale};
+use crate::gfx::{Area, Canvas, Fonts};
 use crate::turn::Turn;
 use psboot_core::log;
 use std::collections::VecDeque;
@@ -23,8 +23,10 @@ const KEPT: usize = 64;
 /// Records of the kernel's log read before the screen is drawn again.
 const BURST: usize = 2048;
 const TICK: Duration = Duration::from_millis(100);
-/// Text at [`crate::gfx::LINES`].
-const SIZE: f32 = 18.0;
+/// Text as big as a console font's letters in its rows, from the top: Inter's ascent and descent fill 1.21 em,
+/// the VGA font's baseline is under its 13th row of 16.
+const EM: f32 = 0.8;
+const BASELINE: f32 = 13.0 / 16.0;
 
 const OURS: u32 = 0xffffff;
 /// Under each letter, a pixel down and right: the lines read over the logo.
@@ -191,12 +193,18 @@ fn screen() -> Option<(u64, String)> {
     Some((fs::metadata("/dev/fb0").ok()?.ino(), fs::read_to_string("/proc/fb").unwrap_or_default()))
 }
 
-/// Where the lines go on a screen `h` high, from the top as a console's: the first's top row and the left
-/// edge, how many, and a line's height.
-fn rows(h: usize) -> (usize, usize, usize) {
-    let step = (SIZE * 1.4 * scale(h as f32)).ceil() as usize;
-    let top = step / 2;
-    (top, (h.saturating_sub(2 * top) / step).clamp(1, KEPT), step)
+/// The console's letters on a screen `w` by `h`, as fbcon and earlycon=efifb choose them (lib/fonts/fonts.c
+/// get_default_font) from VGA 8x16 and Terminus 16x32: width and height.
+fn cell(w: usize, h: usize) -> (usize, usize) {
+    // Smaller letters lose a point for every thousand cells past 20000; Terminus starts a point behind.
+    let points = |cw: usize, ch: usize, pref: i64| pref + (20 - ((w / cw) * (h / ch) / 1000) as i64).min(0);
+    if points(16, 32, -1) > points(8, 16, 0) { (16, 32) } else { (8, 16) }
+}
+
+/// The console's rows on a screen `w` by `h`: how many, and their height.
+fn rows(w: usize, h: usize) -> (usize, usize) {
+    let step = cell(w, h).1;
+    ((h / step).clamp(1, KEPT), step)
 }
 
 struct Shown {
@@ -204,7 +212,6 @@ struct Shown {
     c: Canvas,
     /// The picture without the lines.
     under: Vec<u32>,
-    top: usize,
     rows: usize,
     step: usize,
 }
@@ -220,25 +227,25 @@ impl Shown {
             c.px[to * c.w + x..][..n].copy_from_slice(&row[..n]);
         }
         log!("the log over the boot logo ({w}x{h} at {x},{y})");
-        let (top, rows, step) = rows(c.h);
-        Ok(Shown { fb, under: c.px.clone(), c, top, rows, step })
+        let (rows, step) = rows(c.w, c.h);
+        Ok(Shown { fb, under: c.px.clone(), c, rows, step })
     }
 
     fn draw(&mut self, fonts: &mut Fonts, all: bool) {
-        let (w, size) = (self.c.w, SIZE * self.c.scale());
-        let end = (self.top + self.rows * self.step + self.step).min(self.c.h);
+        let (w, size) = (self.c.w, EM * self.step as f32);
+        let end = (self.rows * self.step).min(self.c.h);
         self.c.px[..end * w].copy_from_slice(&self.under[..end * w]);
         // Not while they are drawn: a line logged meanwhile waits for nothing.
         let lines: Vec<(u32, String)> = {
             let kept = LINES.lock().unwrap_or_else(|e| e.into_inner());
             kept.iter().skip(kept.len().saturating_sub(self.rows)).cloned().collect()
         };
-        let (left, shadow) = (self.step as f32, self.c.scale().round().max(1.0));
+        let shadow = (self.step / 16) as f32;
         for (i, (colour, line)) in lines.iter().enumerate() {
-            let line = fonts.fit(false, size, line, w as f32 - 2.0 * left);
-            let y = (self.top + i * self.step) as f32 + size;
-            fonts.text(&mut self.c, false, size, left + shadow, y + shadow, SHADOW, &line);
-            fonts.text(&mut self.c, false, size, left, y, *colour, &line);
+            let line = fonts.fit(false, size, line, w as f32 - shadow);
+            let y = (i as f32 + BASELINE) * self.step as f32;
+            fonts.text(&mut self.c, false, size, shadow, y + shadow, SHADOW, &line);
+            fonts.text(&mut self.c, false, size, 0.0, y, *colour, &line);
         }
         let a = if all { self.c.all() } else { Area { x: 0, y: 0, w, h: end } };
         self.fb.show(&self.c, Turn::default(), a);
@@ -384,10 +391,15 @@ mod tests {
 
     #[test]
     fn lines() {
-        // 26 rows a line at 1080, from row 13: 40 of them; at 4K 51, 41 of them.
-        assert_eq!(rows(1080), (13, 40, 26));
-        assert_eq!(rows(2160), (25, 41, 51));
-        assert_eq!(rows(40), (0, 40, 1));
+        // As the PS5's kernel (VGA 8x16, Terminus 16x32 and smaller ones) has them.
+        assert_eq!(cell(1280, 720), (8, 16));
+        assert_eq!(cell(1920, 1080), (8, 16));
+        assert_eq!(cell(2560, 1440), (16, 32));
+        assert_eq!(cell(3840, 2160), (16, 32));
+        assert_eq!(rows(1920, 1080), (64, 16));
+        assert_eq!(rows(3840, 2160), (64, 32));
+        assert_eq!(rows(1024, 768), (48, 16));
+        assert_eq!(rows(8, 8), (1, 16));
     }
 
     #[test]
