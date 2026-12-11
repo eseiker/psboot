@@ -96,7 +96,7 @@ it where the firmware's text modes differ in resolution and no graphics driver t
 | Option | |
 |---|---|
 | `psboot.root=` | the root to boot: `LABEL=`, `UUID=`, `PARTUUID=`, a node, or `net`; not found, nothing boots by itself. Without it: the first root by its partition type, on the disk psboot was started from, then removable and USB disks, then the rest |
-| `psboot.dir=` | its directory, `<file system>[:<directory>]`, else the EFI variables name it; psboot-stub, as the boot loader, adds it for a Linux that cannot read those (U-Boot on Apple silicon); kernel command line only |
+| `psboot.dir=` | its directory, `<file system>[:<directory>]`, else the EFI variables name it; psboot-stub, as the boot loader, adds it too, for a Linux that cannot read those; kernel command line only |
 | `psboot.entry=` | the entry to boot, by its file name, not its place in the menu; or `auto-windows` |
 | `psboot.menu=` | seconds the menu waits; 0 for no menu, whatever is held |
 | `psboot.wait=` | seconds to wait for the root (30) |

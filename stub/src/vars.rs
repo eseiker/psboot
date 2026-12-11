@@ -254,7 +254,7 @@ fn firmware_update_failed(st: &SystemTable) -> bool {
 }
 
 /// `psboot.dir=` for the partition and directory of the image `li`, as the variables name them, for a Linux that
-/// cannot read those (U-Boot leaves Apple silicon's none): of printable ASCII without spaces, else none.
+/// cannot read those: of printable ASCII without spaces, else none.
 pub unsafe fn dir_option(bs: &BootServices, li: &LoadedImageProtocol) -> Option<&'static [u8]> {
     let (part, _) = unsafe { partition(bs, li) }?;
     let mut image = Path::new();
