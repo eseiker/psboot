@@ -504,8 +504,6 @@ impl Plugin for Wifi {
                 ui::Choice::Boot(k) => {
                     let Some(s) = found.get(k).cloned().or_else(|| hidden(title)) else { continue };
                     if self.join(&c, &ev, &s, title) {
-                        let _b =
-                            ui::busy(title, &format!("Connected to {}; looking for boot entries…", name(&s.ssid)), "");
                         return Picked::Roots(network::NET.retry());
                     }
                 }
