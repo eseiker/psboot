@@ -6,7 +6,7 @@ use crate::{MNT, rooted, uki::osrel};
 use std::path::Path;
 use std::sync::Arc;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Look {
     /// os-release NAME.
     pub name: String,
