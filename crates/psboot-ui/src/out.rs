@@ -123,11 +123,11 @@ impl Pixels {
         }
     }
 
-    /// The part `a` of `c` to the screen.
-    fn show(&mut self, c: &gfx::Canvas, turn: Turn, a: gfx::Area) {
+    /// The parts `areas` of `c` to the screen.
+    fn show(&mut self, c: &gfx::Canvas, turn: Turn, areas: &[gfx::Area]) {
         match self {
-            Pixels::Fb(f) => f.show(c, turn, a),
-            Pixels::Kms(k) => k.show(c, turn, a),
+            Pixels::Fb(f) => areas.iter().for_each(|&a| f.show(c, turn, a)),
+            Pixels::Kms(k) => k.show(c, turn, areas),
         }
     }
 }
@@ -148,7 +148,7 @@ pub(crate) struct Pic {
 }
 
 /// Where the menu goes: a picture on /dev/fb0, else through KMS, else text
-/// on the console; psboot.ui=kms tries KMS first, psboot.ui=text only text.
+/// on the console; psboot.ui=kms tries KMS first, psboot.ui=fb fb0 first, psboot.ui=text only text.
 /// The picture is turned as psboot.rotate= says, else as the kernel has the panel.
 pub(crate) struct Out {
     tty: File,
@@ -164,6 +164,9 @@ impl Out {
         let order: &[&str] = match ui.as_deref() {
             Some("text") => &[],
             Some("kms") => &["kms", "fb"],
+            Some("fb") => &["fb", "kms"],
+            // The kernel takes what is written to such an fb0 to the screen only every 50 ms.
+            _ if fb::copied() => &["kms", "fb"],
             _ => &["fb", "kms"],
         };
         for how in order {
@@ -252,9 +255,8 @@ impl Out {
         });
         let a = look::ring(&mut p.c, &p.theme, ring, left);
         p.under = cur.shown.then(|| p.c.arrow(cur.x, cur.y, ARROW * p.c.scale()));
-        for a in was.into_iter().chain([a]).chain(p.under.as_ref().map(|u| u.0)) {
-            p.px.show(&p.c, p.turn, a);
-        }
+        let areas: Vec<_> = was.into_iter().chain([a]).chain(p.under.as_ref().map(|u| u.0)).collect();
+        p.px.show(&p.c, p.turn, &areas);
         true
     }
 
@@ -262,7 +264,7 @@ impl Out {
     fn fresh(&mut self, cur: &Cursor) {
         if let Some(p) = &mut self.pic {
             p.under = cur.shown.then(|| p.c.arrow(cur.x, cur.y, ARROW * p.c.scale()));
-            p.px.show(&p.c, p.turn, p.c.all());
+            p.px.show(&p.c, p.turn, &[p.c.all()]);
         }
     }
 
@@ -274,9 +276,8 @@ impl Out {
                 a
             });
             p.under = cur.shown.then(|| p.c.arrow(cur.x, cur.y, ARROW * p.c.scale()));
-            for a in was.into_iter().chain(p.under.as_ref().map(|u| u.0)) {
-                p.px.show(&p.c, p.turn, a);
-            }
+            let areas: Vec<_> = was.into_iter().chain(p.under.as_ref().map(|u| u.0)).collect();
+            p.px.show(&p.c, p.turn, &areas);
         }
     }
 

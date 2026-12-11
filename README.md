@@ -101,7 +101,7 @@ it where the firmware's text modes differ in resolution and no graphics driver t
 | `psboot.wait=` | seconds to wait for the root (30) |
 | `psboot.shell` | a shell on the console; not under Secure Boot |
 | `psboot.theme=` | `themes/<name>/theme.toml` in its directory (`themes/` here has two) |
-| `psboot.ui=` | `text` or `kms` |
+| `psboot.ui=` | `text`, `kms` or `fb` (KMS comes first where fb0 is simpledrm's or another firmware framebuffer's) |
 | `psboot.rotate=` | `0`, `90`, `180` or `270`: the menu turned clockwise |
 | `psboot.keymap=` | keyboard layout: `us` (default); `de`, `fr`, `gb`, `es`, `it`, `dvorak` from the `keymap` plugin |
 | `psboot.url=` | a list of BLS entry files for network boot (without it, PXE) |

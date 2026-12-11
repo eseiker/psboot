@@ -147,13 +147,19 @@ impl Kms {
         Ok(k)
     }
 
-    /// The part `a` of `c`, which turned is the mode's size.
-    pub fn show(&mut self, c: &Canvas, turn: Turn, a: Area) {
+    /// The parts `areas` of `c`, which turned is the mode's size.
+    pub fn show(&mut self, c: &Canvas, turn: Turn, areas: &[Area]) {
         let out = unsafe { std::slice::from_raw_parts_mut(self.map.as_ptr(), self.len) };
-        let to = c.show(turn, a, out, self.pitch);
-        // Drivers that copy to the screen (virtio-gpu, USB) need telling; ENOSYS elsewhere.
-        let part = ClipRect::new(to.x as u16, to.y as u16, (to.x + to.w) as u16, (to.y + to.h) as u16);
-        let _ = self.card.dirty_framebuffer(self.fb, &[part]);
+        let parts: Vec<_> = areas
+            .iter()
+            .map(|&a| c.show(turn, a, out, self.pitch))
+            .filter(|to| to.w > 0 && to.h > 0)
+            .map(|to| ClipRect::new(to.x as u16, to.y as u16, (to.x + to.w) as u16, (to.y + to.h) as u16))
+            .collect();
+        // Drivers that copy to the screen (simpledrm, virtio-gpu, USB) need telling, in one go; ENOSYS elsewhere.
+        if !parts.is_empty() {
+            let _ = self.card.dirty_framebuffer(self.fb, &parts);
+        }
     }
 }
 
