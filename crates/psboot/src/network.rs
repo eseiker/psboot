@@ -77,7 +77,8 @@ impl Network {
         start(&mut self.0.lock().unwrap());
     }
 
-    /// Starts it again if it gave up (a Wi-Fi network was just picked), and its roots once up.
+    /// Starts it again if it gave up (a Wi-Fi network was just picked), and the roots it has already: the menu
+    /// takes the rest as they come, without waiting.
     pub fn retry(&self) -> Vec<Root> {
         // The first look may find it gave up before.
         for _ in 0..2 {
@@ -86,7 +87,7 @@ impl Network {
                 s.asked = true;
                 start(&mut s);
             }
-            let r = self.roots();
+            let r = self.fetched(Duration::ZERO);
             if !r.is_empty() || self.0.lock().unwrap().started {
                 return r;
             }
