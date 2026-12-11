@@ -2,6 +2,7 @@
 name = "psboot-registry"
 main = "worker.js"
 compatibility_date = "2026-11-01"
+routes = [{ pattern = "proxy.psboot.dev", custom_domain = true }]
 
 [vars]
 ORIGINS = "https://psboot.dev"
