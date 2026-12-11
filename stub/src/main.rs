@@ -84,6 +84,7 @@ unsafe fn run(image: Handle, st: *const SystemTable, start: u64) -> Result<Statu
     let sb = efi::secure_boot(table);
     // Before the drivers and the console mode, which take their time.
     let menu = role == Role::Loader && unsafe { console::key(table, bs) };
+    let dir = if role == Role::Loader { unsafe { vars::dir_option(bs, li) } } else { None };
     if role == Role::Loader {
         unsafe { drivers::load(bs, image, li, sb) };
         unsafe { console::set(table, bs, li) };
@@ -103,7 +104,7 @@ unsafe fn run(image: Handle, st: *const SystemTable, start: u64) -> Result<Statu
     step(4);
     let kli = unsafe { efi::protocol::<LoadedImageProtocol>(bs, kernel, &LoadedImageProtocol::GUID) };
     let kli = unsafe { &mut *kli.ok_or(Status::LOAD_ERROR)? };
-    let args = build_cmdline(this, given, sb, &addons, tree.spin, menu);
+    let args = build_cmdline(this, given, sb, &addons, tree.spin, menu, dir);
     unsafe { args.set(bs, kli) }?;
     if role == Role::Stub {
         let (image, params) = unsafe { measure::measure(bs, this, profile, tree.machine, &args) };
@@ -223,21 +224,32 @@ unsafe fn pick_devicetree<I: Iterator<Item = Pe<'static>>>(
 
 /// The kernel's arguments: `given`, else this image's .cmdline, then the addons', for CPUs on a spin table
 /// nr_cpus=1 (psboot keeps to one CPU, and the next kernel starts them), and for a key pressed at the firmware's
-/// console psboot's menu without a countdown.
+/// console psboot's menu without a countdown; as the boot loader, where it was started from (`psboot.dir=`).
 pub struct Args<'a> {
     pub given: &'static [u16],
     own: &'static [u8],
     addons: &'a Addons,
     spin: bool,
     menu: bool,
+    dir: Option<&'static [u8]>,
 }
+
+/// The option [`vars::dir_option`] gives, unless the arguments name the directory themselves.
+const DIR: &[u8] = b"psboot.dir=";
 
 impl Args<'_> {
     pub fn extra(&self) -> impl Iterator<Item = &'static [u8]> + '_ {
         let one = self.spin.then_some(&b"nr_cpus=1"[..]);
         let menu = self.menu.then_some(&b"psboot.menu=18446744073709551615"[..]);
         let addons = self.addons.iter().filter_map(|b| section(b, b".cmdline")).map(text);
-        addons.filter(|t| !t.is_empty()).chain(one).chain(menu)
+        let named = |t: &[u8]| t.windows(DIR.len()).any(|w| w == DIR);
+        let given: &[u16] = self.given;
+        let dir = self.dir.filter(|_| {
+            !(given.windows(DIR.len()).any(|w| w.iter().zip(DIR).all(|(&a, &b)| a == b as u16))
+                || named(self.own)
+                || self.addons.iter().filter_map(|b| section(b, b".cmdline")).any(named))
+        });
+        addons.filter(|t| !t.is_empty()).chain(one).chain(menu).chain(dir)
     }
 
     /// As the kernel's load options.
@@ -261,11 +273,12 @@ fn build_cmdline<'a>(
     addons: &'a Addons,
     spin: bool,
     menu: bool,
+    dir: Option<&'static [u8]>,
 ) -> Args<'a> {
     let cmdline = this.section(b".cmdline");
     let given = if sb && cmdline.is_some() { &[] } else { given };
     let own = if given.is_empty() { cmdline.map_or(&[][..], text) } else { &[] };
-    Args { given, own, addons, spin, menu }
+    Args { given, own, addons, spin, menu, dir }
 }
 
 /// A section's text: up to its NUL, without the spaces around it.

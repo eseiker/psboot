@@ -73,16 +73,12 @@ fn plain(root: &Path, dir: &Path) -> bool {
 
 fn place() -> Option<(String, PathBuf)> {
     crate::efivarfs();
-    place_in(&crate::kernel_cmdline(), Path::new(crate::text(crate::EFIVARS)), Path::new(CHOSEN))
+    place_in(&crate::kernel_cmdline(), Path::new(crate::text(crate::EFIVARS)))
 }
 
-/// The DeviceTree's /chosen.
-const CHOSEN: &str = "/proc/device-tree/chosen";
-
 /// Its file system as psboot.root= names one, and the directory: the option on `kernel`, the kernel's own
-/// command line (empty: none), else the variables in `vars`, else the ESP m1n1 names in `chosen` on Apple
-/// silicon, whose U-Boot starts EFI/BOOT's image there: for when Linux has no variables.
-fn place_in(kernel: &str, vars: &Path, chosen: &Path) -> Option<(String, PathBuf)> {
+/// command line (empty: none), else the variables in `vars`.
+fn place_in(kernel: &str, vars: &Path) -> Option<(String, PathBuf)> {
     if let Some(v) = crate::option_in(kernel, "dir") {
         let (spec, dir) = v.split_once(':').unwrap_or((&v, ""));
         return (!spec.is_empty()).then(|| (spec.into(), clean(Path::new(dir))));
@@ -95,19 +91,12 @@ fn place_in(kernel: &str, vars: &Path, chosen: &Path) -> Option<(String, PathBuf
         ("StubDevicePartMBR", efivar::LOADER, "Stub"),
         ("LoaderDevicePartUUID", efivar::LOADER, "Loader"),
     ];
-    pairs
-        .iter()
-        .find_map(|(part, guid, who)| {
-            let part = text(vars, &format!("{part}-{guid}"))?;
-            let image =
-                clean(Path::new(&text(vars, &efivar::loader(&format!("{who}ImageIdentifier")))?.replace('\\', "/")));
-            Some((format!("PARTUUID={part}"), image.parent()?.into()))
-        })
-        .or_else(|| {
-            let part = fs::read(chosen.join("asahi,efi-system-partition")).ok()?;
-            let part = std::str::from_utf8(&part).ok()?.trim_end_matches('\0');
-            (!part.is_empty()).then(|| (format!("PARTUUID={part}"), PathBuf::from("EFI/BOOT")))
-        })
+    pairs.iter().find_map(|(part, guid, who)| {
+        let part = text(vars, &format!("{part}-{guid}"))?;
+        let image =
+            clean(Path::new(&text(vars, &efivar::loader(&format!("{who}ImageIdentifier")))?.replace('\\', "/")));
+        Some((format!("PARTUUID={part}"), image.parent()?.into()))
+    })
 }
 
 /// A path for below a mount point: no `/` first, no `..`.
@@ -140,33 +129,26 @@ mod tests {
         let d = std::env::temp_dir().join(format!("psboot-home-{}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
         let at = |spec: &str, dir: &str| Some((spec.to_string(), PathBuf::from(dir)));
-        let none = Path::new("/nonexistent");
-        assert_eq!(place_in("quiet", &d, none), None);
-        // Apple silicon: no variables, m1n1's ESP.
-        let chosen = d.join("chosen");
-        fs::create_dir_all(&chosen).unwrap();
-        assert_eq!(place_in("quiet", &d, &chosen), None);
-        fs::write(chosen.join("asahi,efi-system-partition"), "0dd2a1f3-5c4b-4e2a-9b1c-1234567890ab\0").unwrap();
-        assert_eq!(place_in("quiet", &d, &chosen), at("PARTUUID=0dd2a1f3-5c4b-4e2a-9b1c-1234567890ab", "EFI/BOOT"));
+        assert_eq!(place_in("quiet", &d), None);
         var(&d, "LoaderDevicePartUUID", "6B6F6F74-0000-4000-8000-000000000001");
-        assert_eq!(place_in("quiet", &d, none), None);
+        assert_eq!(place_in("quiet", &d), None);
         var(&d, "LoaderImageIdentifier", "\\EFI\\systemd\\systemd-bootx64.efi");
-        assert_eq!(place_in("quiet", &d, &chosen), at("PARTUUID=6B6F6F74-0000-4000-8000-000000000001", "EFI/systemd"));
+        assert_eq!(place_in("quiet", &d), at("PARTUUID=6B6F6F74-0000-4000-8000-000000000001", "EFI/systemd"));
         // Half of the stub's: still the loader's.
         var(&d, "StubImageIdentifier", "\\psboot.efi");
-        assert_eq!(place_in("", &d, none).unwrap().1, Path::new("EFI/systemd"));
+        assert_eq!(place_in("", &d).unwrap().1, Path::new("EFI/systemd"));
         // An older stub's, under the loader's GUID, then the one under psboot's.
         var(&d, "StubDevicePartMBR", "1a2b3c4d-01");
-        assert_eq!(place_in("", &d, none), at("PARTUUID=1a2b3c4d-01", ""));
+        assert_eq!(place_in("", &d), at("PARTUUID=1a2b3c4d-01", ""));
         var_in(&d, &format!("StubDevicePartMBR-{}", efivar::PSBOOT), "5e6f7a8b-02");
-        assert_eq!(place_in("", &d, none), at("PARTUUID=5e6f7a8b-02", ""));
+        assert_eq!(place_in("", &d), at("PARTUUID=5e6f7a8b-02", ""));
         var(&d, "StubDevicePartUUID", "6b6f6f74-0000-4000-8000-000000000002");
-        assert_eq!(place_in("", &d, none), at("PARTUUID=6b6f6f74-0000-4000-8000-000000000002", ""));
+        assert_eq!(place_in("", &d), at("PARTUUID=6b6f6f74-0000-4000-8000-000000000002", ""));
         var(&d, "StubImageIdentifier", "\\EFI\\Linux/..\\psboot.efi");
-        assert_eq!(place_in("", &d, none).unwrap().1, Path::new("EFI/Linux"));
-        assert_eq!(place_in("psboot.dir=LABEL=BOOT:/boot/psboot/ quiet", &d, none), at("LABEL=BOOT", "boot/psboot"));
-        assert_eq!(place_in("psboot.dir=UUID=1 psboot.dir=/dev/sda1", &d, none), at("/dev/sda1", ""));
-        assert_eq!(place_in("psboot.dir=", &d, none), None);
+        assert_eq!(place_in("", &d).unwrap().1, Path::new("EFI/Linux"));
+        assert_eq!(place_in("psboot.dir=LABEL=BOOT:/boot/psboot/ quiet", &d), at("LABEL=BOOT", "boot/psboot"));
+        assert_eq!(place_in("psboot.dir=UUID=1 psboot.dir=/dev/sda1", &d), at("/dev/sda1", ""));
+        assert_eq!(place_in("psboot.dir=", &d), None);
         fs::remove_dir_all(d).unwrap();
     }
 
@@ -197,7 +179,6 @@ mod tests {
     fn no_option_from_a_disk() {
         crate::config::once("psboot.dir=LABEL=other");
         assert_eq!(crate::option("dir").as_deref(), Some("LABEL=other"));
-        let none = Path::new("/nonexistent");
-        assert_eq!(place_in(&crate::kernel_cmdline(), none, none), None);
+        assert_eq!(place_in(&crate::kernel_cmdline(), Path::new("/nonexistent")), None);
     }
 }
