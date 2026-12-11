@@ -82,7 +82,8 @@ sudo psbootctl once psboot.entry=fedora.conf quiet
 
 The menu waits as long as `psboot.menu=`, then `bootctl set-timeout`, then loader.conf's `timeout` says. When
 none does, or the last two say 0 (`menu-hidden`), there is no menu, as in systemd-boot, unless a key is held as
-psboot starts (on a serial console, one typed before), no root is found, or an entry did not start. loader.conf's `preferred`, `default`, `editor`,
+psboot starts (on a serial console, one typed before) or as psboot-stub starts it from the firmware, which
+has its keyboard sooner than Linux on some machines, no root is found, or an entry did not start. loader.conf's `preferred`, `default`, `editor`,
 `beep` (a PC's speaker; not under Secure Boot), `log-level` (below `info`, psboot's lines are in the kernel's
 log only; `debug` shows what it passed over), `auto-entries`, `auto-firmware`,
 `auto-reboot`, `auto-poweroff` and `reboot-on-error` (without it `no`: back to the menu) are systemd-boot's, and
@@ -95,7 +96,7 @@ it where the firmware's text modes differ in resolution and no graphics driver t
 | Option | |
 |---|---|
 | `psboot.root=` | the root to boot: `LABEL=`, `UUID=`, `PARTUUID=`, a node, or `net`; not found, nothing boots by itself. Without it: the first root by its partition type, on the disk psboot was started from, then removable and USB disks, then the rest |
-| `psboot.dir=` | its directory, `<file system>[:<directory>]`, else the EFI variables name it; kernel command line only |
+| `psboot.dir=` | its directory, `<file system>[:<directory>]`, else the EFI variables name it; psboot-stub, as the boot loader, adds it too, for a Linux that cannot read those; kernel command line only |
 | `psboot.entry=` | the entry to boot, by its file name, not its place in the menu; or `auto-windows` |
 | `psboot.menu=` | seconds the menu waits; 0 for no menu, whatever is held |
 | `psboot.wait=` | seconds to wait for the root (30) |
