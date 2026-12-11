@@ -181,7 +181,7 @@ The release's archives have it as `psboot/uboot-shim`.
 m1n1 names (`/chosen/asahi,efi-system-partition`) and keeps `ubootefi.var` there.
 
 In a browser psboot runs in [unkernel](https://github.com/pithings/unkernel) and hands the entry to the page
-(`web/`, on this repository's GitHub Pages) with `psboot.handoff=`.
+(`web/`, on this repository's GitHub Pages: [psboot.dev](https://psboot.dev)) with `psboot.handoff=`.
 
 ## Build
 
