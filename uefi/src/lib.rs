@@ -451,9 +451,11 @@ pub unsafe fn main(bp: u64, platform: unsafe fn(u64) -> Platform) -> u64 {
     ptr::copy(UBOOT_BIN.as_ptr(), UBOOT as *mut u8, UBOOT_BIN.len());
 
     // The map to hand on. A warm reboot through an EFI-booted kernel brings
-    // U-Boot's own map ("EL64" = booted via EFI), so reuse the first one seen.
-    // Its RSDP too: U-Boot's may lie in the platform's ACPI block, which the
-    // first map calls RAM, so the next kernel would find it overwritten.
+    // U-Boot's own map ("EL64" = booted via EFI), so reuse the first one seen,
+    // also in boot_params for the platform: a block it takes from U-Boot's map
+    // can be where U-Boot relocates itself in the first one. Its RSDP too:
+    // U-Boot's may lie in the platform's ACPI block, which the first map calls
+    // RAM, so the next kernel would find it overwritten.
     let sv = MAPSAVE as *mut Saved;
     if rd::<[u8; 4]>(bp + bp::EFI_LOADER_SIGNATURE) != *b"EL64" || (*sv).magic != *b"SHIMMAP1" {
         let n = (rd::<u8>(bp + bp::E820_ENTRIES) as usize).min(bp::E820_MAX as usize);
@@ -462,9 +464,14 @@ pub unsafe fn main(bp: u64, platform: unsafe fn(u64) -> Platform) -> u64 {
         (*sv).n = n as u32;
         (*sv).rsdp = rd::<u64>(bp + bp::ACPI_RSDP_ADDR);
         (*sv).magic = *b"SHIMMAP1";
-    } else if (1..1 << 32).contains(&(*sv).rsdp) && rd::<[u8; 8]>((*sv).rsdp) == *b"RSD PTR " {
+    } else {
+        let n = ((*sv).n as usize).min(bp::E820_MAX as usize);
+        ptr::copy((*sv).map.as_ptr(), (bp + bp::E820_TABLE) as *mut E820, n);
+        wr(bp + bp::E820_ENTRIES, n as u8);
         // A map saved by an older shim has no RSDP after it.
-        wr(bp + bp::ACPI_RSDP_ADDR, (*sv).rsdp);
+        if (1..1 << 32).contains(&(*sv).rsdp) && rd::<[u8; 8]>((*sv).rsdp) == *b"RSD PTR " {
+            wr(bp + bp::ACPI_RSDP_ADDR, (*sv).rsdp);
+        }
     }
     let map = &(&(*sv).map)[..((*sv).n as usize).min(bp::E820_MAX as usize)];
 
