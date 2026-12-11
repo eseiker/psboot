@@ -228,26 +228,36 @@ impl Inputs {
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, wait.as_millis() as _) };
         let (mut out, mut acts, profiles) = (vec![], vec![], &self.profiles);
         self.devs.retain_mut(|d| {
-            let mut b = [0u8; evdev::EVENT_SIZE * 32];
-            match d.file.read(&mut b) {
-                Ok(n) => {
-                    for ev in evdev::events(&b[..n]) {
-                        if let (Some(f), (EV_KEY, KEY_POWER, 1)) = (POWER.get(), ev) {
-                            f();
-                        }
-                        acts.extend(cur.event(d.kind, &mut d.track, ev));
-                        out.extend(match (d.pad, ev) {
-                            (Some(p), (EV_KEY, code, v)) => profiles[p].key(code).map(|c| (EV_KEY, c, v)),
-                            (Some(_), (EV_ABS, code @ (ABS_X | ABS_Y), v)) => {
-                                d.stick.as_mut().and_then(|s| s.event(code, v))
-                            }
-                            (None, (kind, code, _)) if pad::stray(kind, code) => None,
-                            _ => Some(ev),
-                        });
+            let mut b = [0u8; evdev::EVENT_SIZE * 64];
+            // All it has: a touchpad sends more in a frame of the menu than one read takes.
+            loop {
+                let n = match d.file.read(&mut b) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        return matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted);
                     }
-                    true
+                };
+                for ev in evdev::events(&b[..n]) {
+                    // The kernel dropped some: a touch goes on from where it is now.
+                    if ev.0 == EV_SYN && ev.1 == SYN_DROPPED {
+                        d.track = Default::default();
+                    }
+                    if let (Some(f), (EV_KEY, KEY_POWER, 1)) = (POWER.get(), ev) {
+                        f();
+                    }
+                    acts.extend(cur.event(d.kind, &mut d.track, ev));
+                    out.extend(match (d.pad, ev) {
+                        (Some(p), (EV_KEY, code, v)) => profiles[p].key(code).map(|c| (EV_KEY, c, v)),
+                        (Some(_), (EV_ABS, code @ (ABS_X | ABS_Y), v)) => {
+                            d.stick.as_mut().and_then(|s| s.event(code, v))
+                        }
+                        (None, (kind, code, _)) if pad::stray(kind, code) => None,
+                        _ => Some(ev),
+                    });
                 }
-                Err(e) => matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted),
+                if n < b.len() {
+                    return true;
+                }
             }
         });
         (out, acts)
