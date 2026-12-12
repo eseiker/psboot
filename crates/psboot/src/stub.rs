@@ -38,11 +38,12 @@ pub struct Stub {
 }
 
 impl Stub {
-    /// A disk's entry: a UKI (its file and profile) gets what systemd-stub adds; else a Type #1 entry, or one
-    /// edited.
-    pub fn entry(uki: Option<(PathBuf, u32)>) -> Stub {
-        let uki = uki.map(|(path, profile)| measure::Uki {
+    /// A disk's entry: a UKI (its file, the copy [`measure::staged`] made of it, its profile) gets what
+    /// systemd-stub adds; else a Type #1 entry, or one edited.
+    pub fn entry(uki: Option<(PathBuf, PathBuf, u32)>) -> Stub {
+        let uki = uki.map(|(path, image, profile)| measure::Uki {
             path,
+            image,
             profile,
             sets: vec![],
             addons: extras::Addons::default(),
@@ -98,6 +99,9 @@ impl Stub {
         let entry = self.uki.as_mut().filter(|u| id(&u.path).is_some_and(|i| Some(i) == id(file)));
         let counted = bli::before_boot(dev, file, !self.sealed)?;
         if let Some(u) = entry {
+            if u.image == u.path {
+                u.image = counted.file.clone();
+            }
             u.path = counted.file;
         }
         counted.arg
@@ -124,7 +128,7 @@ fn trusted(addon: &Path, b: &[u8]) -> bool {
 /// The UKI's `initrd` as systemd-stub lays it out: the addons' microcode before it, the last first; after it
 /// what is beside the UKI, the sections of its own that go to /.extra, and the addons' initrds.
 fn beside(u: &measure::Uki, initrd: PathBuf) -> PathBuf {
-    let embedded = extras::embedded(&u.path, u.profile);
+    let embedded = extras::embedded(&u.image, u.profile);
     let front: Vec<&[u8]> = u.addons.ucode.iter().rev().map(Vec::as_slice).collect();
     let back = u.sets.iter().map(|(_, b)| b).chain([&embedded]).chain(&u.addons.initrds);
     let back: Vec<&[u8]> = back.map(Vec::as_slice).filter(|b| !b.is_empty()).collect();

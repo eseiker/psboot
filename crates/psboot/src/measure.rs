@@ -14,13 +14,17 @@
 //! Not in the firmware's event log: Linux cannot add to it. When a measurement fails, each of these PCRs gets the
 //! TCG's error separator, so that nothing sealed to them opens; when even that fails, psboot does not boot it.
 use psboot_core::{efivar, extras, log, tpm, uki};
+use std::fs::{self, File};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 /// The UKI booted, and what systemd-stub would have added to it: the archives made of what is beside it, with
 /// their PCRs, its addons, the SMBIOS command line.
 pub struct Uki {
     pub path: PathBuf,
+    /// What is split, read and measured: its copy in memory ([`staged`]).
+    pub image: PathBuf,
     pub profile: u32,
     pub sets: Vec<(u32, Vec<u8>)>,
     pub addons: extras::Addons,
@@ -78,7 +82,7 @@ fn measure(kernel: &Path, initrd: &Path, cmdline: &str, uki: Option<&Uki>, loade
     let options = efivar::utf16([cmdline]);
     match uki {
         Some(u) => {
-            let mut f = file(&u.path)?;
+            let mut f = file(&u.image)?;
             if u.profile > 0 {
                 tpm::extend(tpm::KERNEL_CONFIG, &efivar::utf16([u.profile.to_string().as_str()]))?;
             }
@@ -120,11 +124,53 @@ fn measure(kernel: &Path, initrd: &Path, cmdline: &str, uki: Option<&Uki>, loade
 /// The kernel's EFI stub's PCR.
 const INITRD: u32 = 9;
 
+/// `file`, or a copy of it in memory as `name` when it is on a device and a TPM measures it: a device read twice
+/// could give kexec one file and the TPM another.
+pub fn staged(file: &Path, name: &str) -> io::Result<PathBuf> {
+    match tpm::there() {
+        true => stage(file, &Path::new(psboot_core::SCRATCH).join(name), in_memory),
+        false => Ok(file.to_path_buf()),
+    }
+}
+
+fn stage(file: &Path, to: &Path, in_memory: impl Fn(&File) -> bool) -> io::Result<PathBuf> {
+    let mut f = psboot_core::open_file(file, 0)?;
+    if in_memory(&f) {
+        return Ok(file.to_path_buf());
+    }
+    fs::create_dir_all(to.parent().unwrap_or(Path::new("/")))?;
+    io::copy(&mut f, &mut File::create(to)?)?;
+    Ok(to.to_path_buf())
+}
+
+fn in_memory(f: &File) -> bool {
+    let mut s: libc::statfs = unsafe { std::mem::zeroed() };
+    let memory: [i64; 2] = [0x0102_1994, 0x8584_58f6]; // tmpfs, ramfs
+    unsafe { libc::fstatfs(f.as_raw_fd(), &mut s) == 0 && memory.contains(&(s.f_type as i64)) }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn active_banks() {
         assert!(super::banks("0x00000002") && super::banks("0x0000000a"));
         assert!(!super::banks("0x00000000") && !super::banks("") && !super::banks("sha256"));
+    }
+
+    #[test]
+    fn a_file_on_a_device_is_measured_as_copied() {
+        let d = std::env::temp_dir().join(format!("psboot-measure-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let (file, to) = (d.join("vmlinuz"), d.join("scratch/kernel"));
+        fs::write(&file, b"LOADED").unwrap();
+        assert_eq!(stage(&file, &to, |_| true).unwrap(), file);
+        assert!(!to.exists());
+        assert_eq!(stage(&file, &to, |_| false).unwrap(), to);
+        fs::write(&file, b"SECOND READ").unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"LOADED");
+        assert!(stage(&d.join("none"), &to, |_| false).is_err());
+        fs::remove_dir_all(d).unwrap();
     }
 }
