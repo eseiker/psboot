@@ -940,7 +940,7 @@ fn failed_boot(why: String) -> ! {
     fail(power(Power::Restart))
 }
 
-/// A read-only device (LVM, LUKS) cannot replay a journal.
+/// Read-only, its journal replayed; without that on a read-only device (LVM, LUKS), which cannot.
 pub(crate) fn mount(dev: &Path) -> io::Result<()> {
     disk::mount(dev, libc::MS_RDONLY).or_else(|_| disk::peek(dev))
 }
