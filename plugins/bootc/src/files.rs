@@ -1,5 +1,4 @@
 //! Files in memory (psboot's root is a tmpfs): the downloads, the image, the initrd.
-use crate::blob::Blob;
 use crate::squashfs::Out;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -7,6 +6,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use rustix::fd::OwnedFd;
 use rustix::fs::{self, Mode, OFlags};
+use sha2::{Digest, Sha256};
 
 pub const DIR: &str = "/tmp/psboot-bootc";
 
@@ -33,21 +33,30 @@ pub fn remove(p: &str) {
     let _ = fs::unlink(p);
 }
 
-/// The whole file, `max` bytes at most.
-pub fn read(p: &str, max: usize) -> Result<Vec<u8>, String> {
+/// The file to `to`, a piece at a time.
+fn each(p: &str, to: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
     let fd = open(p)?;
-    let mut b = vec![];
     let mut chunk = vec![0u8; 64 << 10];
     loop {
         let n = rustix::io::read(&fd, &mut chunk).map_err(err(p))?;
         if n == 0 {
-            return Ok(b);
+            return Ok(());
         }
-        if b.len() + n > max {
+        to(&chunk[..n])?;
+    }
+}
+
+/// The whole file, `max` bytes at most.
+pub fn read(p: &str, max: usize) -> Result<Vec<u8>, String> {
+    let mut b = vec![];
+    each(p, &mut |c| {
+        if b.len() + c.len() > max {
             return Err(format!("{p}: too big"));
         }
-        b.extend_from_slice(&chunk[..n]);
-    }
+        b.extend_from_slice(c);
+        Ok(())
+    })?;
+    Ok(b)
 }
 
 pub fn text(p: &str) -> Result<String, String> {
@@ -60,7 +69,12 @@ pub fn write(p: &str, b: &[u8]) -> Result<(), String> {
 
 /// "sha256:<hex>" of the file.
 pub fn digest(p: &str) -> Result<String, String> {
-    Blob::new(open(p)?).digest()
+    let mut hash = Sha256::new();
+    each(p, &mut |c| {
+        hash.update(c);
+        Ok(())
+    })?;
+    Ok(format!("sha256:{}", hash.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()))
 }
 
 /// What /proc/meminfo says of `key` ("MemAvailable"), in bytes.

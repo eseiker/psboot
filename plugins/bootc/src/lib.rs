@@ -318,6 +318,25 @@ fn label<O: squashfs::Out>(w: &mut squashfs::Writer<O>, kept: &Kept) -> Result<O
     Ok(policy)
 }
 
+/// The layer `l`, downloaded to `at`, into the image once it is what its digest names.
+fn unpack<O: squashfs::Out>(
+    at: &str,
+    l: &registry::Layer,
+    w: &mut squashfs::Writer<O>,
+    gone: &mut layer::Gone,
+    kept: &mut Kept,
+) -> Result<(), String> {
+    if files::digest(at)? != l.digest {
+        return Err(format!("{}: the registry sent something else", l.digest));
+    }
+    let tar = || blob::Tar::new(&l.media, blob::Blob::new(files::open(at)?));
+    let later = layer::unpack(&mut tar()?, w, gone, kept)?;
+    if !later.is_empty() {
+        layer::links(&mut tar()?, w, &later, kept)?;
+    }
+    Ok(())
+}
+
 /// The kernel, initrd and arguments; None for Esc.
 fn build(
     c: &mut registry::Client,
@@ -339,15 +358,7 @@ fn build(
         let at = files::tmp("layer");
         c.get(&format!("blobs/{}", l.digest), &at, l.size, None)?;
         host::busy(&format!("{r}: {what}, unpacking ({} so far)", mib(w.size())));
-        let mut tar = blob::Tar::new(&l.media, blob::Blob::new(files::open(&at)?))?;
-        let later = layer::unpack(&mut tar, &mut w, &mut gone, &mut kept)?;
-        if tar.blob().digest()? != l.digest {
-            return Err(format!("{}: the registry sent something else", l.digest));
-        }
-        if !later.is_empty() {
-            let mut tar = blob::Tar::new(&l.media, blob::Blob::new(files::open(&at)?))?;
-            layer::links(&mut tar, &mut w, &later, &mut kept)?;
-        }
+        unpack(&at, l, &mut w, &mut gone, &mut kept)?;
         files::remove(&at);
     }
     let kver = kept.kver().ok_or("no kernel in /usr/lib/modules")?;
@@ -460,6 +471,29 @@ mod tests {
         assert_eq!(&h[54..62], b"00000005");
         assert_eq!(h.len() % 4, 0);
         assert!(cpio("big", 0o100644, CPIO_MAX + 1).is_err());
+    }
+
+    /// A layer that is not what its digest names puts nothing in the image.
+    #[test]
+    fn layer_checked_first() {
+        let dir = std::env::temp_dir().join(format!("psboot-digest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tar = dir.join("layer.tar");
+        let k = "usr/lib/modules/6.9/vmlinuz";
+        let sh = format!("mkdir -p {k}; rmdir {k}; echo k > {k}; tar -cf layer.tar usr");
+        assert!(std::process::Command::new("sh").args(["-ec", &sh]).current_dir(&dir).status().unwrap().success());
+        let tar = tar.to_str().unwrap();
+        let mut l = registry::Layer { digest: files::digest(tar).unwrap(), size: 0, media: "tar".into() };
+        let unpacked = |l: &registry::Layer| {
+            let (mut w, mut kept) = (squashfs::Writer::new(vec![], 0), Kept::default());
+            let r = unpack(tar, l, &mut w, &mut layer::Gone::default(), &mut kept);
+            (r.is_ok(), w.find(k).is_some(), kept.files.len())
+        };
+        assert_eq!(unpacked(&l), (true, true, 1));
+        l.digest = format!("sha256:{}", "0".repeat(64));
+        assert_eq!(unpacked(&l), (false, false, 0));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A layer's files labelled in the squashfs from the image's file_contexts, over the labels the layer had.

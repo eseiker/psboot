@@ -591,7 +591,7 @@ mod tests {
             let later = unpack(&mut tar, &mut w, &mut gone, &mut kept).unwrap();
             let sum = Command::new("sha256sum").arg(dir.join(f)).output().unwrap();
             let sum = String::from_utf8_lossy(&sum.stdout).split_whitespace().next().unwrap().to_string();
-            assert_eq!(tar.blob().digest().unwrap(), format!("sha256:{sum}"));
+            assert_eq!(crate::files::digest(dir.join(f).to_str().unwrap()).unwrap(), format!("sha256:{sum}"));
             links(&mut Tar::new(media, open()).unwrap(), &mut w, &later, &mut kept).unwrap();
         }
         assert_eq!(kept.0, ["usr/lib/modules/6.9/vmlinuz=kernel\n"]);
