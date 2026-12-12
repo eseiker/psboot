@@ -97,8 +97,11 @@ const disksFor = async (cmdline) =>
   Promise.all(cmdline.split(" ").flatMap((a) => (a.startsWith("web.image=") ? [openDistroDisk(a.slice(10))] : [])));
 
 // Container images pulled before (their disks are kept in IndexedDB), and
-// the registry proxy (registry-proxy/; ?proxy= for another).
-const PROXY = new URLSearchParams(location.search).get("proxy") ?? config.proxy;
+// the registry proxy (registry-proxy/; ?proxy= for one on this machine: a
+// link must not send pulls through any server).
+const asked = URL.parse(new URLSearchParams(location.search).get("proxy") ?? "");
+const local = asked?.protocol === "http:" && ["localhost", "127.0.0.1"].includes(asked.hostname);
+const PROXY = local ? asked.href : config.proxy;
 const KEY = "psboot.images";
 const saved = () => {
   try {
