@@ -15,7 +15,10 @@ pub static BT: Bluetooth = Bluetooth { kmsg: Mutex::new(None) };
 fn keys(text: &str) -> Vec<bt::Key> {
     let Some(j) = Json::parse(text) else { return vec![] };
     let key = |d: &Json| {
-        let kind = d.num("type").unwrap_or(4.0) as u8;
+        let kind = match d.num("type") {
+            None => 4,
+            Some(n) => u8::try_from(n as i64).ok().filter(|_| n.fract() == 0.0)?,
+        };
         bt::Key::parse(d.str("peer")?, d.str("key")?, kind, d.str("name").unwrap_or_default())
     };
     j.list("devices").iter().filter_map(key).collect()
@@ -96,7 +99,7 @@ mod tests {
 
     #[test]
     fn devices() {
-        let loader = r#"{"version":2,"adapter":null,"devices":[{"peer":"A0:5A:5E:01:02:03","name":"Wireless Controller","class":9480,"type":4,"key":"00112233445566778899AABBCCDDEEFF"},{"peer": "bad","key":"00"}],"skipped":0,
+        let loader = r#"{"version":2,"adapter":null,"devices":[{"peer":"A0:5A:5E:01:02:03","name":"Wireless Controller","class":9480,"type":4,"key":"00112233445566778899AABBCCDDEEFF"},{"peer": "bad","key":"00"},{"peer":"A0:5A:5E:01:02:04","type":9,"key":"00112233445566778899AABBCCDDEEFF"},{"peer":"A0:5A:5E:01:02:05","type":4.5,"key":"00112233445566778899AABBCCDDEEFF"}],"skipped":0,
             "networks":[{"ssid":"Home","psk":"a\"b"},{"ssid":"Cafe"}]}"#;
         let k = keys(loader);
         assert_eq!((k.len(), k[0].peer[5], k[0].val[15], k[0].kind), (1, 0xa0, 0xff, 4));

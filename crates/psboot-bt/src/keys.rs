@@ -31,9 +31,13 @@ fn hex16(s: &str) -> Option<[u8; 16]> {
     b.try_into().ok()
 }
 
+/// P-256 authenticated: the kernel refuses all the keys of a LOAD_LINK_KEYS that has one of a later type.
+const MAX_KIND: u8 = 8;
+
 impl Key {
     /// From an address as printed (AA:BB:..) and the key in hex.
     pub fn parse(peer: &str, key: &str, kind: u8, name: &str) -> Option<Key> {
+        (kind <= MAX_KIND).then_some(())?;
         Some(Key { peer: addr(peer)?, kind, val: hex16(key)?, name: name.into() })
     }
 }
@@ -54,6 +58,7 @@ mod tests {
         assert_eq!(show(k.peer), "A0:5A:5E:01:02:03");
         assert!(!format!("{k:?}").contains("255") && format!("{k:?}").contains("peer"));
         assert!(Key::parse("bad", "00", 4, "").is_none());
+        assert!(Key::parse("A0:5A:5E:01:02:03", "00112233445566778899AABBCCDDEEFF", 9, "").is_none());
         // 32 bytes, not 32 hex digits.
         assert!(Key::parse("A0:5A:5E:01:02:03", &format!("0{}0", "é".repeat(15)), 4, "").is_none());
         assert!(Key::parse("A0:5A:5E:01:02:03", &"+1".repeat(16), 4, "").is_none());
