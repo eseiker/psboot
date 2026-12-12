@@ -431,8 +431,14 @@ fn answer(m: FromPlugin) -> ToPlugin {
             typed.map_or(ToPlugin::Back, ToPlugin::Typed)
         }
         FromPlugin::Busy { text, note } => {
-            let b = ui::busy(title, &text, &note);
-            IN.with(|i| i.borrow_mut().as_mut().map(|i| i.busy = Some(b)));
+            IN.with(|i| {
+                let mut i = i.borrow_mut();
+                let Some(i) = i.as_mut() else { return };
+                match &mut i.busy {
+                    Some(b) => b.say(title, &text, &note),
+                    None => i.busy = Some(ui::busy(title, &text, &note)),
+                }
+            });
             ToPlugin::Ok
         }
         FromPlugin::Tell { label, note } => {
