@@ -1,0 +1,29 @@
+# bootc's composefs backend installs systemd-boot with bootctl, which psboot machines run without EFI: upstream
+# systemd's behaviour, so checked each day rather than on each pull request.
+name: bootctl-no-efi
+
+on:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # As tests.yml's.
+  FEDORA: 45
+
+jobs:
+  bootctl-no-efi:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - run: |
+          docker run --rm "quay.io/fedora/fedora:$FEDORA" bash -eo pipefail -c '
+            dnf install -y -q systemd systemd-boot-unsigned
+            test ! -e /sys/firmware/efi
+            mkdir /esp
+            SYSTEMD_RELAX_ESP_CHECKS=1 SYSTEMD_IN_CHROOT=0 bootctl install --root / --esp-path /esp
+            find /esp -type f
+            test -f /esp/EFI/systemd/systemd-bootx64.efi && test -f /esp/loader/loader.conf'
