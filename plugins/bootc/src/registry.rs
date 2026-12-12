@@ -124,6 +124,45 @@ fn param(c: &str, k: &str) -> Option<String> {
     }
 }
 
+/// `get` with `token`, logged in again once when the registry turns it away: a pull token can run out before the
+/// pull ends.
+fn authorized(
+    url: &str,
+    token: &mut Option<String>,
+    get: &mut dyn FnMut(Option<&str>) -> Result<u64, GetError>,
+    login: &mut dyn FnMut(&str) -> Result<String, String>,
+) -> Result<u64, String> {
+    let mut renewed = false;
+    loop {
+        match get(token.as_deref()) {
+            Err(GetError::Status(Status { code: 401, authenticate: Some(c) })) if !renewed => {
+                *token = Some(login(&c)?);
+                renewed = true;
+            }
+            r => return r.map_err(|e| format!("{url}: {e}")),
+        }
+    }
+}
+
+/// A token for an anonymous pull from the registry at `base`, from where the challenge `c` says.
+fn login(base: &str, c: &str) -> Result<String, String> {
+    let realm = param(c, "realm").ok_or_else(|| format!("the registry asks for {c}"))?;
+    if base.starts_with("https://") && !realm.starts_with("https://") {
+        return Err(format!("the registry's token server {realm} is not https:// as it is"));
+    }
+    let mut url = realm.clone();
+    for k in ["service", "scope"] {
+        if let Some(v) = param(c, k) {
+            url += &format!("{}{k}={}", if url.contains('?') { '&' } else { '?' }, encoded(&v));
+        }
+    }
+    let to = files::tmp("token");
+    host::get(&url, &to, MAX_TOKEN, &[]).map_err(|e| format!("{url}: {e}"))?;
+    let j = Json::parse(&files::text(&to)?).ok_or("the registry's token is not JSON")?;
+    files::remove(&to);
+    j.str("token").or(j.str("access_token")).map(String::from).ok_or_else(|| "the registry sent no token".into())
+}
+
 /// `s` as a query's value.
 fn encoded(s: &str) -> String {
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~".contains(&b);
@@ -138,40 +177,18 @@ impl Client {
     /// `/v2/name/<path>` into the file `to`, `max` bytes at most.
     pub fn get(&mut self, path: &str, to: &str, max: u64, accept: Option<&str>) -> Result<u64, String> {
         let url = format!("{}/{path}", self.r.base);
-        loop {
+        let base = &self.r.base;
+        let mut get = |token: Option<&str>| {
             let mut headers = Vec::new();
             if let Some(a) = accept {
                 headers.push(format!("Accept: {a}"));
             }
-            if let Some(t) = &self.token {
+            if let Some(t) = token {
                 headers.push(format!("Authorization: Bearer {t}"));
             }
-            match host::get(&url, to, max, &headers) {
-                Err(GetError::Status(Status { code: 401, authenticate: Some(c) })) if self.token.is_none() => {
-                    self.token = Some(self.login(&c)?);
-                }
-                r => return r.map_err(|e| format!("{url}: {e}")),
-            }
-        }
-    }
-
-    /// A token for an anonymous pull, from where the challenge `c` says.
-    fn login(&self, c: &str) -> Result<String, String> {
-        let realm = param(c, "realm").ok_or_else(|| format!("the registry asks for {c}"))?;
-        if self.r.base.starts_with("https://") && !realm.starts_with("https://") {
-            return Err(format!("the registry's token server {realm} is not https:// as it is"));
-        }
-        let mut url = realm.clone();
-        for k in ["service", "scope"] {
-            if let Some(v) = param(c, k) {
-                url += &format!("{}{k}={}", if url.contains('?') { '&' } else { '?' }, encoded(&v));
-            }
-        }
-        let to = files::tmp("token");
-        host::get(&url, &to, MAX_TOKEN, &[]).map_err(|e| format!("{url}: {e}"))?;
-        let j = Json::parse(&files::text(&to)?).ok_or("the registry's token is not JSON")?;
-        files::remove(&to);
-        j.str("token").or(j.str("access_token")).map(String::from).ok_or_else(|| "the registry sent no token".into())
+            host::get(&url, to, max, &headers)
+        };
+        authorized(&url, &mut self.token, &mut get, &mut |c| login(base, c))
     }
 
     fn manifest(&mut self, reference: &str) -> Result<Json, String> {
@@ -264,5 +281,35 @@ mod tests {
         assert_eq!((param(c, "scope").unwrap(), param(c, "service").unwrap()), ("plain".into(), "a b&c=d".into()));
         assert_eq!(param(r#"Basic realm="r""#, "realm"), None);
         assert_eq!(encoded("repository:a/b:pull a&b=c"), "repository%3Aa%2Fb%3Apull%20a%26b%3Dc");
+    }
+
+    /// The registry takes only the token `valid`; each login hands out the next of `tokens`.
+    fn pull(token: Option<&str>, valid: &str, tokens: &[&str]) -> (Result<u64, String>, usize) {
+        let mut token = token.map(String::from);
+        let (mut logins, mut tries) = (0, 0);
+        let mut get = |t: Option<&str>| {
+            tries += 1;
+            if t == Some(valid) {
+                return Ok(1);
+            }
+            Err(GetError::Status(Status { code: 401, authenticate: Some(r#"Bearer realm="https://t""#.into()) }))
+        };
+        let mut login = |_: &str| {
+            logins += 1;
+            Ok(tokens[logins - 1].to_string())
+        };
+        let r = authorized("u", &mut token, &mut get, &mut login);
+        assert!(tries <= 2);
+        (r, logins)
+    }
+
+    #[test]
+    fn tokens_renewed() {
+        assert_eq!(pull(None, "a", &["a"]), (Ok(1), 1));
+        assert_eq!(pull(Some("a"), "a", &[]), (Ok(1), 0));
+        // Run out during the pull.
+        assert_eq!(pull(Some("old"), "new", &["new"]), (Ok(1), 1));
+        // Turned away again: once is all.
+        assert!(matches!(pull(Some("old"), "x", &["new", "newer"]), (Err(_), 1)));
     }
 }
