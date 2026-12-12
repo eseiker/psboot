@@ -1,8 +1,8 @@
 //! HTTP/1.0 GET. Servers should answer it without chunks; some chunk anyway.
 //! A server is not trusted with psboot's memory or time: lines, headers, bodies and the whole answer have bounds.
 
-use psboot_url::Head;
 pub use psboot_url::join;
+use psboot_url::{Head, is_header};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
@@ -62,19 +62,10 @@ fn target(s: &str) -> io::Result<String> {
     Ok(t)
 }
 
-/// "Name: value", a token for its name and no control characters in its value.
-fn header(h: &str) -> bool {
-    h.split_once(':').is_some_and(|(k, v)| {
-        !k.is_empty()
-            && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-            && !v.chars().any(|c| c.is_control() && c != '\t')
-    })
-}
-
 /// The body of `url`, `max` bytes at most, written to `out` within `wait`; up to three redirects are followed.
 /// `headers` ("Name: value") go to the first host and port only. An answer other than 200 is the error [`Status`].
 fn get(url: &str, out: &mut dyn Write, max: u64, wait: Duration, headers: &[String]) -> io::Result<u64> {
-    if !headers.iter().all(|h| header(h)) {
+    if !headers.iter().all(|h| is_header(h)) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "a header that is not one"));
     }
     let mut url = url.to_string();
@@ -204,7 +195,6 @@ mod tests {
         assert_eq!(parse("http://h#f").unwrap().2, "/");
         assert!(parse("http://h/a\r\nX: y").is_err());
         assert!(parse("http://u@h/").is_err());
-        assert!(header("Accept: a/b") && !header("Accept: a\r\nX: y") && !header("A b: c") && !header("x"));
     }
 
     /// The URL of a server that answers its connections with `answers`, in order.
