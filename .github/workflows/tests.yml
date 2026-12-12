@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 env:
-  # Fedora's release for fedora-bootc and the bootctl run.
+  # Fedora's release for fedora-bootc, and bootctl.yml's.
   FEDORA: 45
 
 jobs:
@@ -448,26 +448,10 @@ jobs:
             gh release create nightly psboot/* --prerelease --target "$GITHUB_SHA" --title "psboot nightly" --notes-file notes.md
           fi
 
-  # bootc's composefs backend installs systemd-boot this way; psboot machines have no EFI.
-  bootctl-no-efi:
-    needs: changes
-    if: needs.changes.outputs.run == 'true'
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
-    steps:
-      - run: |
-          docker run --rm "quay.io/fedora/fedora:$FEDORA" bash -eo pipefail -c '
-            dnf install -y -q systemd systemd-boot-unsigned
-            test ! -e /sys/firmware/efi
-            mkdir /esp
-            SYSTEMD_RELAX_ESP_CHECKS=1 SYSTEMD_IN_CHROOT=0 bootctl install --root / --esp-path /esp
-            find /esp -type f
-            test -f /esp/EFI/systemd/systemd-bootx64.efi && test -f /esp/loader/loader.conf'
-
   # The required check: green when every test passed or was skipped (a PR of only .md files).
   tests-ok:
     if: always()
-    needs: [changes, web, crates, build, qemu, qemu-arm, unkernel, bootctl-no-efi]
+    needs: [changes, web, crates, build, qemu, qemu-arm, unkernel]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
