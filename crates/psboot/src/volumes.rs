@@ -35,7 +35,7 @@ fn unlock() -> bool {
             .collect();
         let label = format!("Passphrase for {}", names.join(", "));
         log!("{label}?");
-        let Some(pass) = ui::ask(title(), &label, &note) else { return false };
+        let Some(pass) = ui::secret(title(), &label, &note) else { return false };
         let mut opened = false;
         for v in &locked {
             match v.open(pass.as_bytes()) {
