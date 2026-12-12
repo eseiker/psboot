@@ -146,9 +146,10 @@ INITRD_ONLY=1           no kernel or UKI; a tree without (usr/)lib/modules gives
 PLUGINS=<set>,...       the only plugins to make, default every set not in WITH
 SETS=<dir>              more sets, or ones in place of the built-in ones
 STUB=<psboot-stub.efi>  the UKI's stub in place of systemd-stub
-PSBOOTCTL=<psbootctl>  in the UKI on STUB, which a shell then runs
+PSBOOTCTL=<psbootctl>   in the UKI (made on STUB without ukify, a shell then runs it)
 BUILD=<build>           the UKI's version, <crate version>+<build>, by which psbootctl update orders them
-UKIFY_ARGS=<args>       more ukify arguments; with --secureboot-private-key the plugins are signed too
+SIGN_KEY=<key.pem>      with SIGN_CERT=<cert.pem>: the UKI signed (by ukify) and the plugins
+UKIFY_ARGS=<args>       more ukify arguments (the UKI is then made by ukify)
 A set's programs (each given, or the set makes no plugin):",
     );
     for s in sets().unwrap_or_default().iter().filter(|s| !s.bins.is_empty()) {
@@ -242,6 +243,7 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
             Some((kdir, kver))
         }
     };
+    let keys = signing(&env("SIGN_KEY"), &env("SIGN_CERT"))?;
     let out = Path::new(out);
     fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let names = |k: &str| -> Vec<String> { env(k).split(',').filter(|s| !s.is_empty()).map(String::from).collect() };
@@ -268,17 +270,10 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
     let initrd = out.join(format!("{name}.initrd"));
     pack(&entries, &initrd)?;
     // Signed with the UKI's key, Secure Boot lets them bring programs.
-    let ukify_args = env("UKIFY_ARGS");
-    let key = ukify_args.split_whitespace().scan(false, |next, a| {
-        let k = if *next { Some(a) } else { a.strip_prefix("--secureboot-private-key=") };
-        *next = a == "--secureboot-private-key";
-        Some(k)
-    });
-    let key = key.flatten().next();
     for (f, list) in &plugins {
         let to = out.join(format!("psboot-{arch}-{f}.psb"));
         pack(list, &to)?;
-        key.map_or(Ok(()), |k| sign(k, &to))?;
+        keys.as_ref().map_or(Ok(()), |(key, _)| sign(key, &to))?;
     }
     for (what, n) in sizes {
         println!("{what}: {n} modules{}", if with.iter().any(|w| w == what) { ", in the initramfs" } else { "" });
@@ -287,7 +282,7 @@ fn build(psboot: &str, tree: &str, out: &str, cmdline: &str) -> Result {
 
     let Some((kdir, kver)) = kernel.filter(|_| !initrd_only) else { return Ok(()) };
     let pe = self::kernel(&arch, tree, &kdir, &kver, out)?;
-    uki(efi, &kver, &pe, &initrd, cmdline, &ukify_args, &out.join(format!("{name}.efi")))
+    uki(efi, &kver, &pe, &initrd, cmdline, keys.as_ref(), &out.join(format!("{name}.efi")))
 }
 
 /// The sets none of whose programs are given, which make no plugin. One with only some of them, or in WITH
@@ -525,17 +520,48 @@ fn version(build: &str) -> Option<String> {
     Some(build).filter(|b| !b.is_empty()).map(|b| format!("{}+{b}", env!("CARGO_PKG_VERSION")))
 }
 
-/// The UKI at `to`, of the kernel `pe` and `initrd`: on STUB without ukify, unless UKIFY_ARGS (signing) are given.
-fn uki(efi: &str, kver: &str, pe: &Path, initrd: &Path, cmdline: &str, ukify_args: &str, to: &Path) -> Result {
-    let cmdline = match ukify_args.contains("--secureboot-") {
-        false => cmdline.to_string(),
-        true => format!("{cmdline} {SIGNED}").trim().to_string(),
+/// SIGN_KEY= and SIGN_CERT=, which sign the UKI and the plugins: both or neither.
+fn signing(key: &str, cert: &str) -> Result<Option<(String, String)>> {
+    match (key, cert) {
+        ("", "") => Ok(None),
+        ("", _) | (_, "") => Err("SIGN_KEY= and SIGN_CERT= go together".into()),
+        (k, c) => Ok(Some((k.into(), c.into()))),
+    }
+}
+
+/// PSBOOTCTL= gzipped, for the UKI's [`psboot_core::uki::CTL`] section.
+fn psbootctl() -> Result<Option<Vec<u8>>> {
+    let c = env("PSBOOTCTL");
+    if c.is_empty() {
+        return Ok(None);
+    }
+    let b = fs::read(&c).map_err(|e| format!("{c}: {e}"))?;
+    let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::best());
+    gz.write_all(&b).map_err(|e| e.to_string())?;
+    gz.finish().map(Some).map_err(|e| e.to_string())
+}
+
+/// The UKI at `to`, of the kernel `pe` and `initrd`: on STUB without ukify, unless it is signed (`keys`) or
+/// UKIFY_ARGS are given.
+fn uki(
+    efi: &str,
+    kver: &str,
+    pe: &Path,
+    initrd: &Path,
+    cmdline: &str,
+    keys: Option<&(String, String)>,
+    to: &Path,
+) -> Result {
+    let cmdline = match keys {
+        None => cmdline.to_string(),
+        Some(_) => format!("{cmdline} {SIGNED}").trim().to_string(),
     };
     let cmdline = cmdline.as_str();
     let osrel = format!("ID=psboot\nNAME=psboot\nPRETTY_NAME=\"psboot ({kver})\"\n");
-    let stub = env("STUB");
+    let (stub, ukify_args) = (env("STUB"), env("UKIFY_ARGS"));
     let version = version(&env("BUILD"));
-    if !stub.is_empty() && ukify_args.is_empty() {
+    let ctl = psbootctl()?;
+    if !stub.is_empty() && keys.is_none() && ukify_args.is_empty() {
         let read = |p: &Path| fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
         let (linux, initrd) = (read(pe)?, read(initrd)?);
         let mut parts = vec![(".osrel", osrel.as_bytes())];
@@ -546,16 +572,8 @@ fn uki(efi: &str, kver: &str, pe: &Path, initrd: &Path, cmdline: &str, ukify_arg
             parts.push((".cmdline", cmdline.as_bytes()));
         }
         parts.extend([(".initrd", &initrd[..]), (".linux", &linux[..])]);
-        let ctl = match env("PSBOOTCTL") {
-            c if c.is_empty() => vec![],
-            c => {
-                let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::best());
-                gz.write_all(&read(Path::new(&c))?).map_err(|e| e.to_string())?;
-                gz.finish().map_err(|e| e.to_string())?
-            }
-        };
-        if !ctl.is_empty() {
-            parts.push((psboot_core::uki::CTL, &ctl));
+        if let Some(c) = &ctl {
+            parts.push((psboot_core::uki::CTL, c));
         }
         let b = psboot_core::uki::build(&read(Path::new(&stub))?, &parts).map_err(|e| format!("{stub}: {e}"))?;
         return fs::write(to, b).map_err(|e| format!("{}: {e}", to.display()));
@@ -570,6 +588,15 @@ fn uki(efi: &str, kver: &str, pe: &Path, initrd: &Path, cmdline: &str, ukify_arg
     }
     if let Some(v) = &version {
         u.arg(format!("--section={}:{v}", psboot_core::uki::VERSION));
+    }
+    let dir = scratch()?;
+    if let Some(c) = &ctl {
+        let gz = dir.join("psbctl.gz");
+        fs::write(&gz, c).map_err(|e| format!("{}: {e}", gz.display()))?;
+        u.arg(format!("--section={}:@{}", psboot_core::uki::CTL, gz.display()));
+    }
+    if let Some((key, cert)) = keys {
+        u.args(["--secureboot-private-key", key, "--secureboot-certificate", cert]);
     }
     // A kernel signed on its own would start without the UKI's command line, not locked down.
     u.arg("--os-release").arg(osrel).arg("--no-sign-kernel");
@@ -815,6 +842,13 @@ mod tests {
         assert_eq!(version(""), None);
         let v = version("nightly.20261209000000-gabc1234").unwrap();
         assert_eq!(v, format!("{}+nightly.20261209000000-gabc1234", env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn sign_key_and_cert() {
+        assert_eq!(signing("", ""), Ok(None));
+        assert_eq!(signing("db.key", "db.crt"), Ok(Some(("db.key".into(), "db.crt".into()))));
+        assert!(signing("db.key", "").is_err() && signing("", "db.crt").is_err());
     }
 
     #[test]
