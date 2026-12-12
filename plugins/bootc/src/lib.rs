@@ -402,8 +402,12 @@ fn build(
     let own = String::from_utf8(files::read("/proc/cmdline", 1 << 16)?).unwrap_or_default();
     let consoles = own.split_whitespace().filter(|a| a.starts_with("console="));
     let Some(mode) = login::selinux(&policy) else { return Ok(None) };
-    let options: Vec<String> =
-        kept.kargs().into_iter().chain(consoles.map(String::from)).chain([mode.to_string()]).collect();
+    let options: Vec<String> = kept
+        .kargs()
+        .into_iter()
+        .chain(consoles.map(String::from))
+        .chain((!mode.is_empty()).then(|| mode.to_string()))
+        .collect();
     let Some(options) = host::ask(&format!("Kernel arguments for {r}"), "Esc goes back", &options.join(" ")) else {
         return Ok(None);
     };

@@ -36,8 +36,25 @@ pub fn ask() -> Option<String> {
     }
 }
 
-/// SELinux's mode for the image, as its kernel argument; None for Esc. Enforcing needs the image's policy: its files
-/// were labelled from it, and the live /init loads it before it writes to them.
+/// SELinux's modes, by their index in the menu, with their kernel argument.
+const MODES: [(&str, &str); 2] = [("permissive", "enforcing=0"), ("enforcing", "enforcing=1")];
+
+/// The mode the image boots in without an `enforcing=`: its config's, or permissive when the live /init loads no
+/// policy (none enforces nothing); None for a mode SELinux does not know.
+fn own(mode: Option<&str>) -> Option<usize> {
+    match mode {
+        Some(m) if m != "disabled" => MODES.iter().position(|(name, _)| *name == m),
+        _ => Some(0),
+    }
+}
+
+/// The kernel argument for the mode picked: none when it is the image's own.
+fn argument(own: Option<usize>, picked: usize) -> &'static str {
+    if own == Some(picked) { "" } else { MODES[picked].1 }
+}
+
+/// SELinux's mode for the image, as its kernel argument ("" for the image's own); None for Esc. Enforcing needs the
+/// image's policy: its files were labelled from it, and the live /init loads it before it writes to them.
 pub fn selinux(policy: &Result<Option<Policy>, String>) -> Option<&'static str> {
     let why = match policy {
         Ok(Some(p)) if p.mode == "disabled" => Some("Not available: the image has SELinux disabled".into()),
@@ -45,21 +62,26 @@ pub fn selinux(policy: &Result<Option<Policy>, String>) -> Option<&'static str> 
         Ok(None) => Some("Not available: the image has no /etc/selinux/config".into()),
         Err(e) => Some(format!("Not available: {e}")),
     };
-    let item = |id: &str, title: &str, sub: &str, off: bool| Item {
-        id: id.into(),
+    let own = own(policy.as_ref().ok().and_then(|p| p.as_ref()).map(|p| p.mode.as_str()));
+    let sub = |n: usize, what: &str| match argument(own, n) {
+        "" => format!("{what}, as the image has it"),
+        arg => format!("{what} ({arg})"),
+    };
+    let item = |n: usize, title: &str, sub: String, off: bool| Item {
+        id: MODES[n].0.into(),
         title: title.into(),
-        sub: sub.into(),
+        sub,
         icon: "locked".into(),
         off,
     };
     let items = vec![
-        item("permissive", "Permissive", "Denials are logged, not enforced (enforcing=0)", false),
-        item("enforcing", "Enforcing", why.as_deref().unwrap_or("Denials are refused (enforcing=1)"), why.is_some()),
+        item(0, "Permissive", sub(0, "Denials are logged, not enforced"), false),
+        item(1, "Enforcing", why.clone().unwrap_or_else(|| sub(1, "Denials are refused")), why.is_some()),
     ];
     loop {
-        match (host::choose("SELinux", items.clone(), 0)?, &why) {
-            (0, _) => return Some("enforcing=0"),
-            (_, None) => return Some("enforcing=1"),
+        match (host::choose("SELinux", items.clone(), own.unwrap_or(0))?, &why) {
+            (0, _) => return Some(argument(own, 0)),
+            (_, None) => return Some(argument(own, 1)),
             (_, Some(w)) => host::tell("Enforcing is not available", w),
         }
     }
@@ -197,5 +219,24 @@ mod tests {
         let o = String::from_utf8(o.output().unwrap().stdout).unwrap();
         assert_eq!(super::sha512_crypt(&long, b"abcdefgh"), o.trim());
         assert!(super::valid("me") && !super::valid("Me") && !super::valid("1a") && !super::valid("root"));
+    }
+
+    #[test]
+    fn selinux_mode() {
+        use super::{argument, own};
+        // (the image's mode, preselected, argument when kept, argument when the other is picked)
+        for (mode, at, kept, other) in [
+            (Some("enforcing"), Some(1), "", "enforcing=0"),
+            (Some("permissive"), Some(0), "", "enforcing=1"),
+            (Some("disabled"), Some(0), "", "enforcing=1"),
+            (None, Some(0), "", "enforcing=1"),
+        ] {
+            let o = own(mode);
+            assert_eq!(o, at, "{mode:?}");
+            let picked = o.unwrap();
+            assert_eq!((argument(o, picked), argument(o, 1 - picked)), (kept, other), "{mode:?}");
+        }
+        assert_eq!(own(Some("")), None);
+        assert_eq!((argument(None, 0), argument(None, 1)), ("enforcing=0", "enforcing=1"));
     }
 }

@@ -1171,7 +1171,7 @@ if group pc && have "pc, psbootctl, bios-pc, board, board-locked, net, net-menu,
     fi
     # A bootc image from a registry, run in memory: Advanced, Container image, its name, its kernel arguments.
     if [ -e "$PSBOOT_OUT/psboot-$ARCH-bootc.psb" ] || skipped bootc "no psboot-$ARCH-bootc.psb in PSBOOT_OUT"; then
-        # Advanced, Network (no entries), Container image, then a user with a password and SELinux permissive.
+        # Advanced, Network (no entries), Container image, then a user with a password and SELinux as the image has it.
         registry "$W/registry"
         "$BUSYBOX" httpd -f -p 127.0.0.1:8089 -h "$W/registry" &
         BG+=("$!")
@@ -1180,8 +1180,9 @@ if group pc && have "pc, psbootctl, bios-pc, board, board-locked, net, net-menu,
         SERIAL_KEYS+="http://10.0.2.2:8089/test:latest\r|psboot: Log in|\x1b[B\r|User name?|psboot\r|"
         SERIAL_KEYS+="Password for psboot?|psboot 42\r|again?|psboot 42\r|psboot: SELinux|\r|Kernel arguments for|\r"
         NET=http://10.0.2.2:8089/none FW=board run bootc \
-            "PSBOOT-QEMU-BOOTC overlay -gone-opaque-new-rw-user psboot-test=bootc console=$CON enforcing=0" \
+            "PSBOOT-QEMU-BOOTC overlay -gone-opaque-new-rw-user psboot-test=bootc console=$CON" \
             "psboot.dir=LABEL=pcroot:psboot"
+        ! told bootc "PSBOOT-QEMU-BOOTC .*enforcing=" || { echo "bootc: enforcing= for an image without SELinux"; exit 1; }
         unset SERIAL_KEYS
         kill $!
     fi
