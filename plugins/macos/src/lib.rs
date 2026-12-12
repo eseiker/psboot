@@ -80,8 +80,20 @@ impl host::Plugin for Macos {
     }
 }
 
+/// The stub of `esp`: an APFS container right next to it on the disk (the Asahi installer puts it before; moved, it
+/// can be after), of a stub's size (the installer makes 2.5 GB ones), never a macOS.
+fn stub(parts: &[apfs::Part], esp: &apfs::Part, sector: u64) -> Option<usize> {
+    const MOST: u64 = 4 << 30;
+    const GAP: u64 = 16 << 20;
+    let gap =
+        |p: &apfs::Part| if p.last < esp.first { esp.first - p.last - 1 } else { p.first.saturating_sub(esp.last + 1) };
+    let next = |p: &&apfs::Part| p.kind == apfs::APFS && gap(p) * sector <= GAP;
+    let small = |p: &&apfs::Part| (p.last + 1 - p.first) * sector <= MOST;
+    parts.iter().filter(next).filter(small).min_by_key(|p| gap(p)).map(|p| p.n)
+}
+
 /// The volume groups with a system in the APFS containers of the Mac's disk, but the stub of the ESP psboot came
-/// from: the one before it, as the Asahi installer makes them.
+/// from.
 fn look() -> Vec<Found> {
     let Ok(esp) = read_file(ESP) else { return Vec::new() };
     let esp = String::from_utf8_lossy(&esp).trim_end_matches('\0').trim().to_ascii_uppercase();
@@ -92,7 +104,10 @@ fn look() -> Vec<Found> {
         .and_then(|s| String::from_utf8_lossy(&s).trim().parse().ok())
         .unwrap_or(4096);
     let parts = apfs::gpt(&read, sector);
-    let own = parts.iter().find(|p| guid(&p.id, true) == esp).map(|p| p.n - 1);
+    let own = parts.iter().find(|p| guid(&p.id, true) == esp).and_then(|e| stub(&parts, e, sector));
+    if let Some(n) = own {
+        host::log(&format!("macos: {DISK}p{n} is the stub psboot came from"));
+    }
     let mut found = Vec::new();
     for part in parts.into_iter().filter(|p| p.kind == apfs::APFS && Some(p.n) != own) {
         let dev = format!("{DISK}p{}", part.n);
@@ -223,5 +238,38 @@ mod tests {
     fn guids() {
         assert_eq!(guid(&apfs::APFS, false), "EF57347C-0000-AA11-AA11-00306543ECAC");
         assert_eq!(guid(&apfs::APFS, true), "7C3457EF-0000-11AA-AA11-00306543ECAC");
+    }
+
+    #[test]
+    fn stubs() {
+        const GB: u64 = (1 << 30) / 4096;
+        let part = |n, kind, first, size| apfs::Part { n, kind, id: [n as u8; 16], first, last: first + size - 1 };
+        let esp = [0x28; 16];
+        // macOS, Fedora's stub, ESP and root, psboot's stub and ESP.
+        let disk = [
+            part(2, apfs::APFS, 100, 200 * GB),
+            part(3, apfs::APFS, 601 * GB / 2, 5 * GB / 2),
+            part(4, esp, 303 * GB, GB / 2),
+            part(5, [9; 16], 607 * GB / 2, GB),
+            part(6, apfs::APFS, 609 * GB / 2, 5 * GB / 2),
+            part(7, esp, 307 * GB, GB / 2),
+        ];
+        assert_eq!(stub(&disk, &disk[2], 4096), Some(3));
+        assert_eq!(stub(&disk, &disk[5], 4096), Some(6));
+        // This Mac's after a change: macOS, then psboot's ESP with its stub after it.
+        let mac = [
+            part(2, apfs::APFS, 100, 400 * GB),
+            part(3, esp, 491 * GB, GB / 2),
+            part(4, apfs::APFS, 491 * GB + GB / 2, 5 * GB / 2),
+        ];
+        assert_eq!(stub(&mac, &mac[1], 4096), Some(4));
+        let far = [
+            part(2, apfs::APFS, 100, 200 * GB),
+            part(3, esp, 200 * GB + 100, GB / 2),
+            part(4, apfs::APFS, 300 * GB, 5 * GB / 2),
+        ];
+        assert_eq!(stub(&far, &far[1], 4096), None);
+        let first = [part(1, esp, 100, GB / 2), part(2, apfs::APFS, 100 + GB / 2, 200 * GB)];
+        assert_eq!(stub(&first, &first[0], 4096), None);
     }
 }
