@@ -81,6 +81,15 @@ pub fn join(base: &str, rel: &str) -> String {
     s
 }
 
+/// Whether `h` is a request header "Name: value": a token for its name and no control characters in its value.
+pub fn is_header(h: &str) -> bool {
+    h.split_once(':').is_some_and(|(k, v)| {
+        !k.is_empty()
+            && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            && !v.chars().any(|c| c.is_control() && c != '\t')
+    })
+}
+
 /// What an HTTP response's status line and headers say of how to read it.
 #[derive(Debug, Default, PartialEq)]
 pub struct Head {
@@ -148,6 +157,11 @@ mod tests {
         for not in ["", "220 smtp ready", "SSH-2.0-x 200", "HTTP/1.1 OK"] {
             assert_eq!(head(&[not]), Err("not HTTP"), "{not}");
         }
+    }
+
+    #[test]
+    fn headers() {
+        assert!(is_header("Accept: a/b") && !is_header("Accept: a\r\nX: y") && !is_header("A b: c") && !is_header("x"));
     }
 
     #[test]

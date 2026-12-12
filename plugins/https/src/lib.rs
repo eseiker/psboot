@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::net::{Ipv4Addr, SocketAddrV4};
 use core::time::Duration;
 use psboot_plugin::{self as host, GetError, Status};
-use psboot_url::Head;
+use psboot_url::{Head, is_header};
 use rustix::fd::OwnedFd;
 use rustix::fs::{self, Mode, OFlags};
 use rustix::net::{self, AddressFamily, RecvFlags, SendFlags, SocketType, sockopt};
@@ -25,6 +25,8 @@ const RECORD: usize = 18 << 10;
 const CERTS: &str = "/etc/psboot/certs";
 const REDIRECTS: usize = 3;
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// The whole download's: a server that sends a byte now and then does not hold the boot menu forever.
+const DEADLINE: Duration = Duration::from_secs(1800);
 
 struct Https;
 
@@ -72,11 +74,15 @@ fn parse(url: &str) -> Result<(String, u16, String), String> {
 /// The body of `url` into `out`, `max` bytes at most, asked with `headers` (only of the same host and port);
 /// follows REDIRECTS redirects, to https only.
 fn fetch(url: &str, out: &OwnedFd, max: u64, headers: &[String]) -> Result<u64, GetError> {
+    if !headers.iter().all(|h| is_header(h)) {
+        return Err("a header that is not one".into());
+    }
+    let end = now() + DEADLINE;
     let mut url = url.to_string();
     let (first, first_port, _) = parse(&url)?;
     for _ in 0..=REDIRECTS {
         let (host, port, path) = parse(&url)?;
-        let mut c = Conn::open(&host, port)?;
+        let mut c = Conn::open(&host, port, end)?;
         // RFC 9110, 7.2: the port too when it is not the scheme's.
         let authority = if port == 443 { host.clone() } else { format!("{host}:{port}") };
         let mut ask =
@@ -171,6 +177,8 @@ fn certs() -> Vec<Vec<u8>> {
 struct Conn {
     tls: UnbufferedClientConnection,
     fd: OwnedFd,
+    /// When the download must be done, on the monotonic clock.
+    end: Duration,
     tls_in: Vec<u8>,
     used: usize,
     tls_out: Vec<u8>,
@@ -182,21 +190,20 @@ struct Conn {
 }
 
 impl Conn {
-    fn open(host: &str, port: u16) -> Result<Conn, String> {
+    fn open(host: &str, port: u16, end: Duration) -> Result<Conn, String> {
         let ip: Ipv4Addr = match host.parse() {
             Ok(ip) => ip,
             Err(_) => host::resolve(host)?.parse().map_err(err)?,
         };
         let fd = net::socket(AddressFamily::INET, SocketType::STREAM, None).map_err(err)?;
-        for t in [sockopt::Timeout::Recv, sockopt::Timeout::Send] {
-            sockopt::set_socket_timeout(&fd, t, Some(TIMEOUT)).map_err(err)?;
-        }
+        wait(&fd, end)?;
         net::connect(&fd, &SocketAddrV4::new(ip, port)).map_err(|e| format!("{host}: {e}"))?;
         let name = ServerName::try_from(host.to_string()).map_err(err)?;
         let tls = UnbufferedClientConnection::new(config()?, name).map_err(err)?;
         Ok(Conn {
             tls,
             fd,
+            end,
             tls_in: vec![0; RECORD],
             used: 0,
             tls_out: vec![],
@@ -214,6 +221,7 @@ impl Conn {
     /// Runs TLS until `data` is sent, or with none until it brings something to read or ends.
     fn drive(&mut self, mut data: Option<&[u8]>) -> Result<(), String> {
         loop {
+            wait(&self.fd, self.end)?;
             let UnbufferedStatus { mut discard, state } = self.tls.process_tls_records(&mut self.tls_in[..self.used]);
             let (mut more, mut done) = (false, false);
             match state.map_err(|e| format!("TLS: {e}"))? {
@@ -371,6 +379,23 @@ impl Conn {
     }
 }
 
+/// The socket's timeouts: TIMEOUT, or less where `end` is sooner.
+fn wait(fd: &OwnedFd, end: Duration) -> Result<(), String> {
+    let left = end.saturating_sub(now());
+    if left.is_zero() {
+        return Err("timed out".into());
+    }
+    for t in [sockopt::Timeout::Recv, sockopt::Timeout::Send] {
+        sockopt::set_socket_timeout(fd, t, Some(left.min(TIMEOUT))).map_err(err)?;
+    }
+    Ok(())
+}
+
+fn now() -> Duration {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
 fn send_all(fd: &OwnedFd, mut b: &[u8]) -> Result<(), String> {
     while !b.is_empty() {
         b = &b[net::send(fd, b, SendFlags::NOSIGNAL).map_err(err)?..];
@@ -407,6 +432,16 @@ mod tests {
         assert_eq!(to("https://a/b", "http://x/"), "http://x/");
         assert_eq!(to("https://a/b/c", "/login?next=https://a/b/c"), "https://a/login?next=https://a/b/c");
         assert_eq!(to("https://a/b/c", "//cdn.a/x"), "https://cdn.a/x");
+    }
+
+    #[test]
+    fn headers_and_deadline() {
+        let to = std::env::temp_dir().join(format!("psboot-https-{}", std::process::id()));
+        let r = download("https://127.0.0.1:1/", to.to_str().unwrap(), 1, &["A: b\r\nC: d".into()]);
+        assert!(matches!(r, Err(GetError::Other(e)) if e == "a header that is not one"));
+        let fd = net::socket(AddressFamily::INET, SocketType::STREAM, None).unwrap();
+        assert!(wait(&fd, now() + TIMEOUT).is_ok());
+        assert_eq!(wait(&fd, now()), Err("timed out".into()));
     }
 
     /// PSBOOT_TEST_URL=https://127.0.0.1:.../file, its CA in /etc/psboot/certs.
