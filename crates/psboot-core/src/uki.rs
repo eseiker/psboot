@@ -13,7 +13,7 @@ struct Section {
     virt: u64,
 }
 
-/// The most entries of a section table read: a UKI with profiles has a few dozen.
+/// The most entries of a section table, as Windows' loader allows: a UKI with profiles has a few dozen.
 const SECTIONS_MAX: usize = 96;
 /// The largest text section read (.cmdline, .osrel, .profile): one of a megabyte is no command line.
 const TEXT_MAX: u64 = 1 << 20;
@@ -47,7 +47,10 @@ fn sections(f: &mut (impl Read + Seek)) -> io::Result<Vec<Section>> {
         return Err(bad("no PE header"));
     }
     let (count, opt) = (u16_at(&coff, 6) as usize, u16_at(&coff, 20) as u64);
-    let mut table = vec![0u8; count.min(SECTIONS_MAX) * 40];
+    if count > SECTIONS_MAX {
+        return Err(bad("too many sections"));
+    }
+    let mut table = vec![0u8; count * 40];
     f.seek(SeekFrom::Start(pe + 24 + opt))?;
     f.read_exact(&mut table)?;
     Ok(table
@@ -492,6 +495,16 @@ pub(crate) mod tests {
         odd = stub.clone();
         odd[0x54] = 0x40;
         assert!(build(&odd, &parts).is_err(), "an optional header without a security directory");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_section_table_past_the_most_is_refused() {
+        let dir = std::env::temp_dir().join(format!("psboot-uki-sections-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let count = |n| sections(&mut File::open(fake(&dir, &vec![(".x", &b"x"[..]); n])).unwrap()).map(|s| s.len());
+        assert_eq!(count(SECTIONS_MAX).unwrap(), SECTIONS_MAX);
+        assert!(count(SECTIONS_MAX + 1).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 
