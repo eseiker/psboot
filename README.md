@@ -71,9 +71,9 @@ Options are read from its kernel command line, then `config` in its directory (t
 and `save` write it, and `psbootctl config`), then the EFI variable `PsbootOptionsOneShot`, removed once read (without EFI variables
 there is none); later ones win. Other words are kernel arguments for every entry it boots, by design: its own
 command line's too (a loader's `cmdline.txt`, say), and under Secure Boot only those; a signed UKI with a command
-line of its own takes none then, as with systemd-stub. Its directory is the one
-`psboot.efi` was started from, then `psboot/` at the top of that file system: psboot reads its config, plugins,
-themes and `connection.json` only there. Options for the next boot only, from Linux:
+line of its own takes none then, as with systemd-stub. Its directory is one, as GRUB's prefix: `psboot/` at the
+top of the partition `psboot.efi` was started from, wherever on it the `.efi` is (`psboot.dir=` names another);
+psboot reads its config, plugins, themes and `connection.json` only there. Options for the next boot only, from Linux:
 
 ```sh
 sudo psbootctl once psboot.entry=fedora.conf quiet
@@ -103,7 +103,7 @@ Windows, macOS, the firmware's setup, Restart and Shut down have systemd-boot's 
 | Option | |
 |---|---|
 | `psboot.root=` | the root to boot: `LABEL=`, `UUID=`, `PARTUUID=`, a node, or `net`; not found, nothing boots by itself. Without it: the first root by its partition type, on the disk psboot was started from, then removable and USB disks, then the rest |
-| `psboot.dir=` | its directory, `<file system>[:<directory>]`, else the EFI variables name it; psboot-stub, as the boot loader, adds it too, for a Linux that cannot read those; kernel command line only |
+| `psboot.dir=` | its directory: `<file system>` for `psboot/` at its top, `<file system>:<directory>` for that directory; else the EFI variables name the partition; psboot-stub, as the boot loader, adds `psboot.dir=PARTUUID=<its partition>` for a Linux that cannot read those; kernel command line only |
 | `psboot.entry=` | the entry to boot, by its file name, not its place in the menu; or `auto-windows` |
 | `psboot.menu=` | seconds the menu waits; 0 for no menu, whatever is held |
 | `psboot.wait=` | seconds to wait for the root (30) |
