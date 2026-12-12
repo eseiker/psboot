@@ -204,7 +204,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: build-x86_64
-      - name: psboot boots entries through its menu (fb0, KMS), UKIs from an ESP, the bootc install, LUKS and LVM; started by UEFI, with Secure Boot, and BIOS; PC, board; over wired and Wi-Fi networks
+      - name: tests/qemu.sh, the group's runs
         run: |
           tar -xf build.tar
           GROUP=${{ matrix.group }} ${{ matrix.group == 'bootc' && 'BOOTC_DISK=work/bootc.img' || '' }} \
@@ -433,12 +433,7 @@ jobs:
           cat > notes.md <<EOF
           psboot from main at ${GITHUB_SHA::7}, on its own kernel: Linux $kver, kernel.org's source unmodified, with \`psboot-<arch>.config\`; replaced on each push to main.
 
-          \`psboot-<arch>.zip\` is all an ESP needs: unpack it at the top of a FAT partition. It holds \`psboot-<arch>.efi\` as \`EFI/BOOT/BOOT<X64|AA64>.EFI\`, the plugins that are not in it in \`psboot/plugins/\`, and for machines without UEFI \`psboot/uboot-shim\`. The same files one by one:
-
-          - \`psboot-<arch>.efi\` (UKI), \`psboot-<arch>.linux\` + \`psboot-<arch>.initrd\`: Bluetooth, game pads, wired network and Wi-Fi in it.
-          - \`psboot-<arch>-minimal.efi\`, \`psboot-<arch>-minimal.initrd\` (with the same \`.linux\`): disks, USB, input and file systems only.
-          - \`psboot-<arch>-<feature>.psb\`: plugins, next to \`psboot-<arch>.efi\`, one directory below it, or in \`psboot/\` on its file system, which \`psboot.dir=\` names for the \`.linux\` (\`uefi\`, U-Boot's UEFI: x86_64 only).
-          - \`psbootctl-<arch>\`: installs and manages psboot from Linux, also in each \`.efi\`: \`sudo sh psboot-<arch>.efi install\`.
+          The files: [README]($GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_SHA/README.md#files); their sha256s in \`SHA256SUMS\`.
           EOF
           if gh release view nightly > /dev/null 2>&1; then
             gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true > /dev/null
