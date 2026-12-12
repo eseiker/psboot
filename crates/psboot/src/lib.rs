@@ -879,7 +879,9 @@ fn signed(uki: &Path, image: &Path, profile: u32) -> Result<(PathBuf, PathBuf, O
     let at = |e: io::Error| format!("{}: {e}", uki.display());
     // Read once: what is checked is what boots.
     let b = psboot_core::open_file(image, 0).and_then(|f| psboot_core::read_all(f, psboot_core::room())).map_err(at)?;
-    psboot_sig::pe::verify(&b).map_err(|e| format!("Secure Boot refused {}: {e}", uki.display()))?;
+    psboot_sig::pe::verify(&b)
+        .and_then(|()| psboot_sig::sbat::verify(&b))
+        .map_err(|e| format!("Secure Boot refused {}: {e}", uki.display()))?;
     let mut f = io::Cursor::new(&b);
     let own = psboot_core::uki::info_at(&mut f, profile).map_err(at)?.cmdline;
     let (kernel, initrd) = psboot_core::uki::split_at(&mut f, Path::new(psboot_core::SCRATCH), profile).map_err(at)?;

@@ -3,6 +3,7 @@
 //! those in dbx and MokListX, which also revoke a plugin by its SHA-256. The kernel checks the signature: psboot
 //! puts the certificates in a keyring of its own, as the kernel's .platform one is not for userspace.
 pub mod pe;
+pub mod sbat;
 
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::ffi::CString;
@@ -65,6 +66,8 @@ pub(crate) struct Trust {
     /// What dbx and MokListX revoke, and a keyring of their certificates.
     pub no: Lists,
     pub no_ring: Ring,
+    /// shim's SbatLevelRT.
+    pub sbat_level: Option<Vec<u8>>,
 }
 
 pub(crate) fn trust() -> &'static Trust {
@@ -92,7 +95,7 @@ fn firmware() -> Trust {
     for b in [db("dbx"), mok("MokListXRT")].into_iter().flatten() {
         no.read(&b);
     }
-    Trust::new(ok, no)
+    Trust { sbat_level: mok("SbatLevelRT"), ..Trust::new(ok, no) }
 }
 
 /// A MOK list variable's data when shim made it: volatile. A non-volatile one came from elsewhere, such as a
@@ -121,7 +124,7 @@ impl Trust {
         for c in &no.certs {
             add_key(c, &no_ring);
         }
-        Trust { keys, certs, ring, no, no_ring }
+        Trust { keys, certs, ring, no, no_ring, sbat_level: None }
     }
 }
 

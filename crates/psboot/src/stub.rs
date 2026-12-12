@@ -118,7 +118,10 @@ impl Stub {
 
 /// An addon as the firmware would load it for systemd-stub: under Secure Boot, only one a trusted key signed.
 fn trusted(addon: &Path, b: &[u8]) -> bool {
-    let refused = crate::policy().locked.then(|| psboot_sig::pe::verify(b).err()).flatten();
+    let refused = crate::policy()
+        .locked
+        .then(|| psboot_sig::pe::verify(b).and_then(|()| psboot_sig::sbat::verify(b)).err())
+        .flatten();
     if let Some(e) = &refused {
         log!("Secure Boot refused {}: {e}", addon.display());
     }
