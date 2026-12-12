@@ -468,7 +468,6 @@ pub unsafe fn main(bp: u64, platform: unsafe fn(u64) -> Platform) -> u64 {
         let n = ((*sv).n as usize).min(bp::E820_MAX as usize);
         ptr::copy((*sv).map.as_ptr(), (bp + bp::E820_TABLE) as *mut E820, n);
         wr(bp + bp::E820_ENTRIES, n as u8);
-        // A map saved by an older shim has no RSDP after it.
         if (1..1 << 32).contains(&(*sv).rsdp) && rd::<[u8; 8]>((*sv).rsdp) == *b"RSD PTR " {
             wr(bp + bp::ACPI_RSDP_ADDR, (*sv).rsdp);
         }

@@ -1,1 +1,5 @@
 # Keyboard layouts for psboot.keymap= (US needs none): text files, no modules.
+# A keymap has a line for each key that types: its evdev name without KEY_ (Q, 1, MINUS, 102ND) or code, then what
+# it types plain, with Shift, with AltGr (Right Alt) and with both: a character, U+<hex> (U+002D for -), or - for
+# nothing. # starts a comment line. Caps Lock is Shift on the keys whose Shift types their character in capitals.
+# There are no dead keys: such a key types its accent at once. The keyboard on the screen stays US.

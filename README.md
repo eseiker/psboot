@@ -50,9 +50,8 @@ sudo sh psboot-x86_64.efi install
 
 As a shell script it puts `psbootctl` in `/usr/local/bin` (a user's: `~/.local/bin`; `PSBOOTCTL_DIR=` elsewhere; it
 takes `gzip`) and runs it, which puts psboot on the ESP as `EFI/psboot/psboot.efi`, first in the firmware's boot
-order; without EFI variables or under U-Boot as `EFI/BOOT/BOOTX64.EFI`. Then `psbootctl` shows what is there and
-what booted, and `psbootctl --help` the rest: `update`, `remove`, `config`, `once`, and `bootctl`'s `set-default`,
-`set-oneshot` and `set-timeout` for systems without it. `psbootctl-<arch>` in the release is the same program.
+order; without EFI variables or under U-Boot as `EFI/BOOT/BOOTX64.EFI`. `psbootctl --help` lists the rest.
+`psbootctl-<arch>` in the release is the same program.
 
 `psbootctl --graceful update <psboot.efi>` works as `bootctl --graceful update` does in systemd-boot-update.service:
 an OS image that ships psboot.efi runs it every boot, and it replaces the copies on the ESP only with a newer one (by
@@ -81,17 +80,25 @@ sudo psbootctl once psboot.entry=fedora.conf quiet
 ```
 
 The menu waits as long as `psboot.menu=`, then `bootctl set-timeout`, then loader.conf's `timeout` says. When
-none does, or the last two say 0 (`menu-hidden`), there is no menu, as in systemd-boot, unless a key is held as
-psboot starts (on a serial console, one typed before) or as psboot-stub starts it from the firmware, which
-has its keyboard sooner than Linux on some machines, no root is found, or an entry did not start. loader.conf's `preferred`, `default`, `editor`,
-`beep` (a PC's speaker; not under Secure Boot), `log-level` (below `info`, psboot's lines are in the kernel's
-log only; `debug` shows what it passed over), `auto-entries`, `auto-firmware`,
-`auto-reboot`, `auto-poweroff` and `reboot-on-error` (without it `no`: back to the menu) are systemd-boot's, and
-Windows, macOS, the firmware's setup, Restart and Shut down have its ids (`auto-windows`, `auto-osx`,
-`auto-reboot-to-firmware-setup`, `auto-reboot`, `auto-poweroff`) for `bootctl` and `systemctl reboot
---boot-loader-entry=`; the last three only for one boot. `console-mode` (and `LoaderConfigConsoleMode` before it)
-is set by psboot's stub, when the firmware started it, before the kernel takes the screen over: the menu shows
-it where the firmware's text modes differ in resolution and no graphics driver takes the screen.
+none does, or the last two say 0 (`menu-hidden`), there is no menu, as in systemd-boot, unless:
+
+- a key is held as psboot starts (on a serial console, one typed before) or as psboot-stub starts it from the
+  firmware, which has the keyboard sooner than Linux on some machines
+- no root is found, or an entry did not start
+
+loader.conf as systemd-boot reads it:
+
+- `preferred`, `default`, `editor`, `auto-entries`, `auto-firmware`, `auto-reboot`, `auto-poweroff`
+- `beep`: a PC's speaker; not under Secure Boot
+- `log-level`: below `info`, psboot's lines are in the kernel's log only; `debug` shows what it passed over
+- `reboot-on-error`: without it `no`, back to the menu
+- `console-mode` (and `LoaderConfigConsoleMode` before it): set by psboot's stub, when the firmware started it,
+  before the kernel takes the screen over; the menu shows it where the firmware's text modes differ in resolution
+  and no graphics driver takes the screen
+
+Windows, macOS, the firmware's setup, Restart and Shut down have systemd-boot's ids (`auto-windows`, `auto-osx`,
+`auto-reboot-to-firmware-setup`, `auto-reboot`, `auto-poweroff`) for `bootctl` and
+`systemctl reboot --boot-loader-entry=`; the last three only for one boot.
 
 | Option | |
 |---|---|
@@ -169,12 +176,8 @@ Pairings and Wi-Fi networks come only from `/psboot/connection.json` in its init
  "networks": [{"ssid": "Home", "psk": "correct horse"}]}
 ```
 
-A keymap, `/usr/share/psboot/keymaps/<name>` from the initramfs or a plugin (never a disk's other files), has a line
-for each key that types: its evdev name without `KEY_` (`Q`, `1`, `MINUS`, `102ND`) or code, then what it types
-plain, with Shift, with AltGr (Right Alt) and with both: a character, `U+<hex>` (`U+002D` for `-`), or `-` for
-nothing. `#` starts a comment line. Caps Lock is Shift on the keys whose Shift types their character in capitals.
-There are no dead keys: such a key types its accent at once, without waiting for the next key. The keyboard on the
-screen stays US.
+A keymap is `/usr/share/psboot/keymaps/<name>` from the initramfs or a plugin, never a disk's other files; its format
+is in `crates/psboot-build/sets/keymap/set`.
 
 ## Without UEFI, in a browser
 
@@ -198,17 +201,8 @@ cargo run -p psboot-build -- target/x86_64-unknown-linux-musl/release/psboot wor
 ```
 
 `psboot-build` without arguments prints its usage. What the initramfs and each plugin hold is a set in
-`crates/psboot-build/sets` (`SETS=<dir>` adds or replaces sets): `<name>/files/` goes in as it is, with its
-modes (a `files/init` in the initramfs replaces psboot's), and `<name>/set` lists the rest. `INITRD_ONLY=1` makes
-the initramfs and plugins alone, also from a tree without modules; `PLUGINS=<set>,...` names the plugins to make.
-
-```
-dir drivers/gpu/drm/amd    # modules: a directory under kernel/ and all below it
-files drivers/scsi         # the ones right in a directory
-module simpledrm           # one by name
-always hidp                # loaded whatever the devices
-bin WPA_SUPPLICANT usr/sbin/wpa_supplicant   # a program: the variable naming the file, where it goes
-```
+`crates/psboot-build/sets`: `<name>/files/` goes in as it is, with its modes (a `files/init` in the initramfs
+replaces psboot's), and `<name>/set` lists its modules and programs (`Set::parse` in psboot-build).
 
 `crates/psboot`'s cargo features `bootc`, `bt`, `commands`, `handoff`, `luks`, `lvm`, `net`, `plugins`, `svg`,
 `uefi` and `wifi` are its built-in plugins.
