@@ -165,9 +165,14 @@ impl Out {
             Some("text") => &[],
             Some("kms") => &["kms", "fb"],
             Some("fb") => &["fb", "kms"],
-            // The kernel takes what is written to such an fb0 to the screen only every 50 ms.
-            _ if fb::copied() => &["kms", "fb"],
-            _ => &["fb", "kms"],
+            _ => match fb::copied() {
+                // The kernel takes what is written to such an fb0 to the screen only every 50 ms.
+                Some(name) => {
+                    log!("fb0 is {name}'s copy: KMS first");
+                    &["kms", "fb"]
+                }
+                None => &["fb", "kms"],
+            },
         };
         for how in order {
             match Pixels::open(how, &tty) {

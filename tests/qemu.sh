@@ -723,6 +723,8 @@ run() { # <name> <what the serial log must show at the end> <extra kernel argume
     [ "$ui" = serial ] && menu="psboot: no screen; the boot menu on the serial console"
     # Kernels without FB_DEVICE (Fedora's) have no /dev/fb0.
     told "$name" "psboot: no fb menu: No such file" && [ "$ui" = fb ] && menu="psboot: menu through kms"
+    # simpledrm and the like: through KMS, at once.
+    told "$name" "KMS first" && [ "$ui" = fb ] && menu="psboot: menu through kms"
     [[ "$args" == *psboot.entry=* ]] || told "$name" "$menu" ||
         { echo "$name: the menu did not use $ui"; grep -a "psboot: \(no \|menu\)" "$W/serial"; return 1; }
     told "$name" -E "$want" || { echo "$name: no '$want'"; grep -aE "psboot(-stub)?:|BdsDxe" "$W/serial"; tail -40 "$W/serial"; return 1; }
