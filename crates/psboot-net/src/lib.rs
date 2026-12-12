@@ -16,6 +16,12 @@ use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+/// A text file, such as a list of entries: its most bytes, and how long it may take.
+const TEXT_MAX: u64 = 1 << 20;
+const TEXT_WAIT: Duration = Duration::from_secs(30);
+/// How long a file may take.
+const FILE_WAIT: Duration = Duration::from_secs(1800);
+
 static STATUS: Mutex<String> = Mutex::new(String::new());
 static LEASE: Mutex<Option<(String, Lease)>> = Mutex::new(None);
 

@@ -141,13 +141,13 @@ fn get(url: &str, out: &mut dyn Write, max: u64, wait: Duration) -> io::Result<u
 
 /// `url` into the file `to`, `max` bytes at most, within half an hour; a partial one is removed.
 pub fn file(url: &str, to: &Path, max: u64) -> io::Result<u64> {
-    crate::save(to, |out| get(url, out, max, Duration::from_secs(1800)))
+    crate::save(to, |out| get(url, out, max, crate::FILE_WAIT))
 }
 
 /// A text file: 1 MiB at most, within 30 s.
 pub fn text(url: &str) -> io::Result<String> {
     let mut b = vec![];
-    get(url, &mut b, 1 << 20, Duration::from_secs(30))?;
+    get(url, &mut b, crate::TEXT_MAX, crate::TEXT_WAIT)?;
     String::from_utf8(b).map_err(|_| io::Error::other(format!("{url}: not text")))
 }
 

@@ -167,13 +167,13 @@ fn unchunk(r: &mut impl BufRead, out: &mut dyn Write, max: u64) -> io::Result<u6
 /// A list of entries or the like: 1 MiB at most, within 30 s.
 pub fn text(url: &str) -> io::Result<String> {
     let mut b = vec![];
-    get(url, &mut b, 1 << 20, Duration::from_secs(30), &[])?;
+    get(url, &mut b, crate::TEXT_MAX, crate::TEXT_WAIT, &[])?;
     String::from_utf8(b).map_err(io::Error::other)
 }
 
 /// `url` to the file `to`, which is in memory: `max` bytes at most, within half an hour.
 pub fn file(url: &str, to: &Path, max: u64, headers: &[String]) -> io::Result<u64> {
-    crate::save(to, |out| get(url, out, max, Duration::from_secs(1800), headers))
+    crate::save(to, |out| get(url, out, max, crate::FILE_WAIT, headers))
 }
 
 #[cfg(test)]
