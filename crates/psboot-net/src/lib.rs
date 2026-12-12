@@ -1,58 +1,74 @@
 //! Networking for a boot loader: links up, DHCP, and files by HTTP or TFTP. What is trusted: the README's
-//! "Network boot, what is trusted".
+//! "Network boot, what is trusted". Without the std feature, only [`http1`].
+#![cfg_attr(not(feature = "std"), no_std)]
+extern crate alloc;
+
+#[cfg(feature = "std")]
 mod dhcp;
+#[cfg(feature = "std")]
 pub mod dns;
+#[cfg(feature = "std")]
 pub mod http;
+pub mod http1;
+#[cfg(feature = "std")]
 pub mod tftp;
+#[cfg(feature = "std")]
 pub mod wpa;
 
+#[cfg(feature = "std")]
 pub use dhcp::Lease;
 
-use std::fs;
-use std::io;
-use std::net::Ipv4Addr;
-use std::path::Path;
-use std::sync::Mutex;
-use std::thread::sleep;
-use std::time::{Duration, Instant};
+#[cfg(feature = "std")]
+use std::{
+    fs, io,
+    net::Ipv4Addr,
+    path::Path,
+    sync::Mutex,
+    thread::sleep,
+    time::{Duration, Instant},
+};
 
 /// A text file, such as a list of entries: its most bytes, and how long it may take.
+#[cfg(feature = "std")]
 const TEXT_MAX: u64 = 1 << 20;
+#[cfg(feature = "std")]
 const TEXT_WAIT: Duration = Duration::from_secs(30);
 /// How long a file may take.
+#[cfg(feature = "std")]
 const FILE_WAIT: Duration = Duration::from_secs(1800);
 
+#[cfg(feature = "std")]
 static STATUS: Mutex<String> = Mutex::new(String::new());
+#[cfg(feature = "std")]
 static LEASE: Mutex<Option<(String, Lease)>> = Mutex::new(None);
 
 /// For the menu: what the network is doing.
+#[cfg(feature = "std")]
 pub fn status() -> String {
     STATUS.lock().map(|s| s.clone()).unwrap_or_default()
 }
 
+#[cfg(feature = "std")]
 fn set(s: String) {
     if let Ok(mut st) = STATUS.lock() {
         *st = s;
     }
 }
 
-/// `<scheme>://host[:port]<rest>`: the host, the port (`port` when it names none) and the rest.
+/// [`http1::split`], its error one that names the URL.
+#[cfg(feature = "std")]
 fn split<'a>(url: &'a str, scheme: &str, port: u16) -> io::Result<(String, u16, &'a str)> {
-    let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidInput, format!("{url}: {what}"));
-    let rest = url.strip_prefix(scheme).and_then(|r| r.strip_prefix("://"));
-    let rest = rest.ok_or_else(|| bad(&format!("only {scheme}://")))?;
-    let (authority, rest) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse().map_err(|_| bad("port"))?),
-        None => (authority, port),
+    let what = |bad| match bad {
+        http1::Bad::Scheme => format!("only {scheme}://"),
+        http1::Bad::Port => "port".into(),
+        http1::Bad::Host => "host".into(),
     };
-    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)) {
-        return Err(bad("host"));
-    }
-    Ok((host.to_string(), port, rest))
+    http1::split(url, scheme, port)
+        .map_err(|b| io::Error::new(io::ErrorKind::InvalidInput, format!("{url}: {}", what(b))))
 }
 
 /// From /dev/urandom, which does not wait for the pool early in boot as getrandom(2) may.
+#[cfg(feature = "std")]
 fn random<const N: usize>() -> io::Result<[u8; N]> {
     let mut b = [0u8; N];
     io::Read::read_exact(&mut fs::File::open("/dev/urandom")?, &mut b)?;
@@ -60,6 +76,7 @@ fn random<const N: usize>() -> io::Result<[u8; N]> {
 }
 
 /// What `get` writes, into the file `to`; a partial one is removed.
+#[cfg(feature = "std")]
 fn save(to: &Path, get: impl FnOnce(&mut dyn io::Write) -> io::Result<u64>) -> io::Result<u64> {
     if let Some(d) = to.parent() {
         fs::create_dir_all(d)?;
@@ -73,12 +90,14 @@ fn save(to: &Path, get: impl FnOnce(&mut dyn io::Write) -> io::Result<u64>) -> i
 }
 
 /// The interface and lease once there is one.
+#[cfg(feature = "std")]
 pub fn lease() -> Option<(String, Lease)> {
     LEASE.lock().ok()?.clone()
 }
 
 /// Ethernet and Wi-Fi interfaces, not bridges or tunnels; a paravirtual
 /// one (unkernel's) has no device in sysfs.
+#[cfg(feature = "std")]
 fn ethernet(p: &Path) -> bool {
     fs::read_to_string(p.join("type")).is_ok_and(|t| t.trim() == "1")
         && !p.join("bridge").exists()
@@ -86,6 +105,7 @@ fn ethernet(p: &Path) -> bool {
 }
 
 /// The Ethernet and Wi-Fi interfaces `keep` takes by their directories in sysfs, in the order of their names.
+#[cfg(feature = "std")]
 fn interfaces(keep: impl Fn(&Path) -> bool) -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir("/sys/class/net")
         .into_iter()
@@ -99,16 +119,19 @@ fn interfaces(keep: impl Fn(&Path) -> bool) -> Vec<String> {
 }
 
 /// The Ethernet and Wi-Fi interfaces nothing else has given an address.
+#[cfg(feature = "std")]
 fn links() -> Vec<String> {
     interfaces(|_| true).into_iter().filter(|i| !addressed(i)).collect()
 }
 
 /// The Wi-Fi ones of them.
+#[cfg(feature = "std")]
 pub fn wireless() -> Vec<String> {
     interfaces(|p| p.join("wireless").exists()).into_iter().filter(|i| !addressed(i)).collect()
 }
 
 /// A wired link with a cable in, if any. The menu's icons each ask every second: looked for twice a second at most.
+#[cfg(feature = "std")]
 pub fn wired() -> Option<String> {
     static LAST: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap();
@@ -125,6 +148,7 @@ pub fn wired() -> Option<String> {
 
 /// Brings the links up and takes the first lease one gets within `wait`,
 /// waiting for a driver and a cable or an association meanwhile.
+#[cfg(feature = "std")]
 pub fn up(wait: Duration) -> Option<(String, Lease)> {
     let end = Instant::now() + wait;
     let mut tried = vec![];
@@ -158,6 +182,7 @@ pub fn up(wait: Duration) -> Option<(String, Lease)> {
     None
 }
 
+#[cfg(feature = "std")]
 fn configure(i: &str, wait: Duration) -> io::Result<Lease> {
     let (index, mac) = (index(i)?, mac(i)?);
     let l = dhcp::lease(index, mac, wait)?;
@@ -172,16 +197,19 @@ fn configure(i: &str, wait: Duration) -> io::Result<Lease> {
     Ok(l)
 }
 
+#[cfg(feature = "std")]
 fn index(i: &str) -> io::Result<i32> {
     fs::read_to_string(format!("/sys/class/net/{i}/ifindex"))?.trim().parse().map_err(io::Error::other)
 }
 
+#[cfg(feature = "std")]
 pub fn mac(i: &str) -> io::Result<[u8; 6]> {
     let s = fs::read_to_string(format!("/sys/class/net/{i}/address"))?;
     let b: Vec<u8> = s.trim().split(':').filter_map(|x| u8::from_str_radix(x, 16).ok()).collect();
     b.try_into().map_err(|_| io::Error::other(format!("{i}: no MAC address")))
 }
 
+#[cfg(feature = "std")]
 fn ifreq(i: &str) -> libc::ifreq {
     let mut r: libc::ifreq = unsafe { std::mem::zeroed() };
     for (d, s) in r.ifr_name.iter_mut().zip(i.bytes().take(libc::IFNAMSIZ - 1)) {
@@ -190,6 +218,7 @@ fn ifreq(i: &str) -> libc::ifreq {
     r
 }
 
+#[cfg(feature = "std")]
 fn ioctl(req: libc::Ioctl, arg: *mut libc::c_void) -> io::Result<()> {
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
@@ -201,11 +230,13 @@ fn ioctl(req: libc::Ioctl, arg: *mut libc::c_void) -> io::Result<()> {
     if r < 0 { Err(e) } else { Ok(()) }
 }
 
+#[cfg(feature = "std")]
 fn addressed(i: &str) -> bool {
     let mut r = ifreq(i);
     ioctl(libc::SIOCGIFADDR as _, (&raw mut r).cast()).is_ok()
 }
 
+#[cfg(feature = "std")]
 fn link_up(i: &str) -> io::Result<()> {
     let mut r = ifreq(i);
     ioctl(libc::SIOCGIFFLAGS as _, (&raw mut r).cast())?;
@@ -213,6 +244,7 @@ fn link_up(i: &str) -> io::Result<()> {
     ioctl(libc::SIOCSIFFLAGS as _, (&raw mut r).cast())
 }
 
+#[cfg(feature = "std")]
 fn sin(a: Ipv4Addr) -> libc::sockaddr_in {
     let mut s: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     s.sin_family = libc::AF_INET as _;
@@ -220,6 +252,7 @@ fn sin(a: Ipv4Addr) -> libc::sockaddr_in {
     s
 }
 
+#[cfg(feature = "std")]
 fn set_addr(i: &str, req: libc::c_ulong, a: Ipv4Addr) -> io::Result<()> {
     let mut r = ifreq(i);
     // The union's sockaddr is as big as a sockaddr_in, and aligned for one.
@@ -229,6 +262,7 @@ fn set_addr(i: &str, req: libc::c_ulong, a: Ipv4Addr) -> io::Result<()> {
 
 /// struct rtentry, which the libc crate has for musl only; its sockaddrs as the sockaddr_ins they hold.
 #[repr(C)]
+#[cfg(feature = "std")]
 struct RtEntry {
     pad1: libc::c_ulong,
     dst: libc::sockaddr_in,
@@ -245,6 +279,7 @@ struct RtEntry {
     irtt: libc::c_ushort,
 }
 
+#[cfg(feature = "std")]
 fn default_route(i: &str, via: Ipv4Addr) -> io::Result<()> {
     let mut dev = ifreq(i).ifr_name;
     let mut rt = RtEntry {
