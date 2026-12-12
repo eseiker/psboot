@@ -76,9 +76,13 @@ pub fn text(tty: i32) {
 
 /// fb0 is the copy a firmware-framebuffer DRM driver keeps (simpledrm and the like), which the kernel takes to
 /// the screen only every 50 ms: through KMS each change goes at once.
-pub fn copied() -> bool {
-    let name = std::fs::read_to_string("/sys/class/graphics/fb0/name").unwrap_or_default();
-    ["simpledrm", "efidrm", "vesadrm", "ofdrm", "corebootdrm"].iter().any(|d| name.trim() == format!("{d}drmfb"))
+pub fn copied() -> Option<String> {
+    let name = std::fs::read_to_string("/sys/class/graphics/fb0/name").ok()?;
+    let name = name.trim();
+    ["simpledrm", "efidrm", "vesadrm", "ofdrm", "corebootdrm"]
+        .iter()
+        .any(|d| name == format!("{d}drmfb"))
+        .then(|| name.to_string())
 }
 
 /// Whether a KMS output is lit; true without KMS (efifb, simpledrm alone
