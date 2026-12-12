@@ -1,5 +1,6 @@
 //! Which file system a device holds, from its superblock.
 use std::fs::File;
+use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
@@ -98,6 +99,22 @@ pub fn probe(dev: &Path) -> Option<Fs> {
         fs.label = l;
     }
     Some(fs)
+}
+
+/// Where a swap area's signature ends: its first page, of 4 to 64 KiB as the kernel that wrote it had.
+const SWAP_PAGES: [usize; 5] = [4 << 10, 8 << 10, 16 << 10, 32 << 10, 64 << 10];
+/// What the kernel or uswsusp puts there in place of SWAPSPACE2 as it hibernates, as blkid knows them.
+const HIBERNATED: [&[u8; 9]; 3] = [b"S1SUSPEND", b"S2SUSPEND", b"ULSUSPEND"];
+
+/// Whether `b`, the start of a device, is a swap area a system hibernated to.
+pub fn hibernated_in(b: &[u8]) -> bool {
+    SWAP_PAGES.iter().filter_map(|&page| b.get(page - 10..page - 1)).any(|sig| HIBERNATED.iter().any(|h| sig == *h))
+}
+
+/// [`hibernated_in`] for the device `dev`.
+pub fn hibernated(dev: &Path) -> bool {
+    let mut b = Vec::with_capacity(SWAP_PAGES[4]);
+    File::open(dev).and_then(|f| f.take(SWAP_PAGES[4] as u64).read_to_end(&mut b)).is_ok() && hibernated_in(&b)
 }
 
 /// The volume label entry in the root directory's first cluster.
@@ -257,5 +274,24 @@ mod tests {
         assert_eq!(iso_uuid(b"2024042312345\n00"), "");
         assert_eq!(iso_uuid(b"20240423 ExecSt"), "");
         assert_eq!(iso_uuid(&[0; 16]), "");
+    }
+
+    /// A swap area's last ten bytes of its first page: SWAPSPACE2 as mkswap writes it, S1SUSPEND as Linux
+    /// hibernates to it, at each page size; cut short; elsewhere.
+    #[test]
+    fn hibernated_swap() {
+        let swap = |page: usize, sig: &[u8]| {
+            let mut b = vec![0; 64 << 10];
+            b[page - 10..page - 10 + sig.len()].copy_from_slice(sig);
+            b
+        };
+        for page in SWAP_PAGES {
+            assert!(!hibernated_in(&swap(page, b"SWAPSPACE2")));
+            assert!(hibernated_in(&swap(page, b"S1SUSPEND\0")));
+            assert!(hibernated_in(&swap(page, b"ULSUSPEND")));
+            assert!(!hibernated_in(&swap(page, b"S1SUSPEND\0")[..page - 2]));
+        }
+        assert!(!hibernated_in(&swap(4096 + 512, b"S1SUSPEND\0")));
+        assert!(!hibernated_in(&[]));
     }
 }
