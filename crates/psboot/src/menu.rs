@@ -588,6 +588,9 @@ fn ended(h: ui::Hot, r: Resume, at: &[At]) -> Pick {
 }
 
 #[cfg(test)]
+mod plugin_hooks;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
