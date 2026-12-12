@@ -35,10 +35,12 @@ pub struct Gone {
 impl Gone {
     /// Whether `p`, or a directory it is in, was whited out.
     fn hides(&self, p: &str) -> bool {
-        p.match_indices('/').map(|(i, _)| i).chain([p.len()]).any(|i| {
-            let a = &p[..i];
-            self.paths.contains(a) || (i < p.len() && self.opaque.contains(a))
-        })
+        let under_opaque_root = !p.is_empty() && self.opaque.contains("");
+        under_opaque_root
+            || p.match_indices('/').map(|(i, _)| i).chain([p.len()]).any(|i| {
+                let a = &p[..i];
+                self.paths.contains(a) || (i < p.len() && self.opaque.contains(a))
+            })
     }
 }
 
@@ -275,6 +277,7 @@ pub fn unpack<O: Out>(
     keep: &mut dyn Keep,
 ) -> Result<Later, String> {
     let mut own = Gone::default();
+    let mut mine = BTreeSet::new();
     let mut entries = Entries::default();
     let mut buf = vec![0u8; 64 << 10];
     let mut left_out = BTreeSet::new();
@@ -282,7 +285,7 @@ pub fn unpack<O: Out>(
     let mut seen = Seen::default();
     while let Some(e) = entries.next(r)? {
         seen.more(e.weight(), keep)?;
-        let node = put(w, gone, &mut own, &e)?;
+        let node = put(w, gone, &mut own, &mut mine, &e)?;
         match node {
             Some(Put::Node) if e.file() => {
                 let mut kept = None;
@@ -392,8 +395,15 @@ fn split<'a, O: Out>(w: &mut Writer<O>, path: &'a str) -> Option<(usize, &'a str
     Some((w.dir(dir)?, base))
 }
 
-/// Puts the entry in the image if nothing above has it: None when it is left out.
-fn put<O: Out>(w: &mut Writer<O>, gone: &Gone, own: &mut Gone, e: &Entry) -> Result<Option<Put>, String> {
+/// Puts the entry in the image if nothing above has it, in place of what this layer's earlier entries (`mine`) put
+/// at its path: None when it is left out.
+fn put<O: Out>(
+    w: &mut Writer<O>,
+    gone: &Gone,
+    own: &mut Gone,
+    mine: &mut BTreeSet<usize>,
+    e: &Entry,
+) -> Result<Option<Put>, String> {
     let path = e.path.as_str();
     let (dir, base) = path.rsplit_once('/').unwrap_or(("", path));
     if base == ".wh..wh..opq" {
@@ -408,10 +418,16 @@ fn put<O: Out>(w: &mut Writer<O>, gone: &Gone, own: &mut Gone, e: &Entry) -> Res
         return Ok(None);
     }
     if let Some(n) = w.find(path) {
-        if e.kind == b'5' && w.implied(n) {
+        let replaced = mine.contains(&n);
+        // A directory over a directory gives it its metadata and keeps what is in it.
+        if e.kind == b'5' && w.is_dir(n) && (replaced || w.implied(n)) {
             w.describe(n, &e.m);
+            return Ok(None);
         }
-        return Ok(None);
+        if !replaced {
+            return Ok(None);
+        }
+        w.unlink(path);
     }
     if e.kind == b'1' {
         return Ok(Some(Put::Link(norm(&e.link)?)));
@@ -427,7 +443,8 @@ fn put<O: Out>(w: &mut Writer<O>, gone: &Gone, own: &mut Gone, e: &Entry) -> Res
         b'6' => Kind::Fifo,
         _ => return Ok(None),
     };
-    w.add(parent, base, k, &e.m).map(|_| Some(Put::Node))
+    mine.insert(w.add(parent, base, k, &e.m)?);
+    Ok(Some(Put::Node))
 }
 
 #[cfg(test)]
@@ -515,6 +532,76 @@ mod tests {
         assert_eq!(unpack(tar_of("big", ROOM_EVERY as usize - 512, 0)), Err("out of memory".into()));
         let many: Vec<u8> = (0..ROOM_EVERY / 512).flat_map(|i| tar_of(&format!("{i}"), 0, 0)).collect();
         assert_eq!(unpack(many), Err("out of memory".into()));
+    }
+
+    /// A tar entry of type `kind` and mode `mode`, its data `size` bytes of `fill`.
+    fn entry(name: &str, kind: u8, mode: &[u8; 7], size: usize, fill: u8) -> Vec<u8> {
+        let mut t = tar_of(name, size, fill);
+        t[156] = kind;
+        t[100..107].copy_from_slice(mode);
+        t
+    }
+
+    /// The layers, top first, as a squashfs unpacked into `dir`.
+    fn unpacked(dir: &std::path::Path, layers: &[Vec<u8>]) -> std::path::PathBuf {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let (mut w, mut gone) = (Writer::new(vec![], 0), Gone::default());
+        for l in layers {
+            unpack(&mut &l[..], &mut w, &mut gone, &mut Kept::default()).unwrap();
+        }
+        let (out, size) = w.finish(0).unwrap();
+        std::fs::write(dir.join("img"), &out[..size as usize]).unwrap();
+        let x = dir.join("x");
+        let r = Command::new("unsquashfs").args(["-no-xattrs", "-d"]).arg(&x).arg(dir.join("img")).output().unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        x
+    }
+
+    /// An opaque whiteout at the root hides all of the layers below.
+    #[test]
+    fn opaque_root() {
+        let dir = std::env::temp_dir().join(format!("psboot-opaque-{}", std::process::id()));
+        let up = [tar_of("./.wh..wh..opq", 0, 0), tar_of("b", 1, b'b')].concat();
+        let low = [tar_of("a", 1, b'a'), tar_of("d/x", 1, b'x'), tar_of("b", 1, b'o')].concat();
+        let x = unpacked(&dir, &[up, low]);
+        let mut names: Vec<_> = std::fs::read_dir(&x).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["b"]);
+        assert_eq!(std::fs::read(x.join("b")).unwrap(), b"b");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A path a layer has twice is its later entry, as extracting the tar makes it; a directory over a directory
+    /// keeps what is in it.
+    #[test]
+    fn later_entry_wins() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("psboot-twice-{}", std::process::id()));
+        let mut link = entry("t", b'1', b"0000644", 0, 0);
+        link[157] = b'f';
+        let layer = [
+            tar_of("f", 3, b'1'),
+            tar_of("f", 5, b'2'),
+            tar_of("g", 1, b'g'),
+            entry("g", b'5', b"0000700", 0, 0),
+            tar_of("g/in", 1, b'i'),
+            entry("d", b'5', b"0000755", 0, 0),
+            tar_of("d/in", 1, b'd'),
+            entry("d", b'5', b"0000700", 0, 0),
+            tar_of("t", 1, b't'),
+            link,
+        ]
+        .concat();
+        let x = unpacked(&dir, &[tar_of("f", 2, b'u'), layer.clone()]);
+        assert_eq!(std::fs::read(x.join("f")).unwrap(), b"uu", "an upper layer still wins");
+        let x = unpacked(&dir, &[layer]);
+        assert_eq!(std::fs::read(x.join("f")).unwrap(), b"22222");
+        assert_eq!(std::fs::read(x.join("g/in")).unwrap(), b"i");
+        assert_eq!(std::fs::read(x.join("d/in")).unwrap(), b"d");
+        assert_eq!(std::fs::metadata(x.join("d")).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::read(x.join("t")).unwrap(), b"22222");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn sh(dir: &std::path::Path, script: &str) {
