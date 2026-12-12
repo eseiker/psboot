@@ -366,7 +366,7 @@ fn the_loader() -> bool {
 
 /// The entry booted: LoaderEntryLastBooted when the default is `@saved`; and, as the boot loader, the entries
 /// of its root, the `items` with systemd-boot's ids after them, and that one. systemd-boot sets these two for
-/// one boot; from Linux only a variable that stays can be made, so they are written when they change.
+/// one boot; from Linux only a variable that stays can be made, which psboot-stub removes at the next boot.
 pub fn report(list: &[(PathBuf, Entry)], items: &[String], booted: &(PathBuf, Entry)) {
     let id = bls::loader_id(&booted.0, &booted.1);
     let mut vars = vec![];

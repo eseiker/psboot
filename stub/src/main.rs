@@ -111,6 +111,7 @@ unsafe fn run(image: Handle, st: *const SystemTable, start: u64) -> Result<Statu
         unsafe { vars::measured(table, image, params, false) };
     }
     step(5);
+    unsafe { vars::forget_earlier(table, bs) };
     unsafe { vars::starting(table) };
     unsafe { start_kernel(st, kernel, kli, linux, handover, &tree) }
 }
