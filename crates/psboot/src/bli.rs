@@ -475,7 +475,7 @@ pub fn forget_counted() {
 /// Before the entry in `file`, on the root on /mnt, boots: its boot counted, when its name has a counter and
 /// the system can be told ([`tell`]; `arg_ok`: it may get a kernel argument), and the random seed of its boot
 /// partition used and replaced ([`psboot_core::seed`]); both write to its disk, `dev`. A directory (a network's
-/// entries) is no disk: nothing there is written.
+/// entries) is no disk: nothing there is written, nor on one [`disk::unwritable`].
 pub fn before_boot(dev: &Path, file: &Path, arg_ok: bool) -> Option<Counted> {
     let root = Path::new(psboot_core::MNT);
     if disk::Kind::of(dev) != disk::Kind::Disk {
@@ -491,6 +491,10 @@ pub fn before_boot(dev: &Path, file: &Path, arg_ok: bool) -> Option<Counted> {
     let seed = Some(bls::top(root)).filter(|t| t == root).map(|t| t.join("loader"));
     let seed = seed.filter(|l| fs::symlink_metadata(l).is_ok_and(|m| m.is_dir()));
     if how.is_none() && seed.is_none() {
+        return None;
+    }
+    if let Some(why) = disk::unwritable(psboot_core::MNT_C) {
+        log!("not counting this boot or using a random seed: {why}");
         return None;
     }
     if !disk::remount_rw_at(psboot_core::MNT_C) {
