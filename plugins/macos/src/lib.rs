@@ -15,7 +15,6 @@ use rustix::ioctl::{Setter, ioctl, opcode};
 
 /// What m1n1 names the ESP it was installed with: there only on a Mac.
 const ESP: &str = "/proc/device-tree/chosen/asahi,efi-system-partition";
-const DISK: &str = "/dev/nvme0n1";
 /// The volume group iBoot started (the stub's), where m1n1 passes it on (aurora-silicon's).
 const STARTED: &str = "/proc/device-tree/chosen/apfs-preboot-uuid";
 const ALT_BOOT: &[u8] = b"alt-boot-volume";
@@ -23,6 +22,7 @@ const ALT_BOOT: &[u8] = b"alt-boot-volume";
 #[derive(Clone)]
 struct Found {
     part: apfs::Part,
+    dev: String,
     group: apfs::Group,
 }
 
@@ -60,7 +60,7 @@ impl host::Plugin for Macos {
         let item = |(n, f): (usize, &Found)| Item {
             id: id(n),
             title: f.group.name.clone(),
-            sub: format!("{}p{}, after a restart", DISK.trim_start_matches("/dev/"), f.part.n),
+            sub: format!("{}, after a restart", f.dev.trim_start_matches("/dev/")),
             icon: "macos".into(),
             off: false,
         };
@@ -99,12 +99,9 @@ fn stub(parts: &[apfs::Part], esp: &apfs::Part, sector: u64) -> Option<usize> {
 fn look() -> Vec<Found> {
     let Ok(esp) = host::read_file(ESP, usize::MAX) else { return Vec::new() };
     let esp = String::from_utf8_lossy(&esp).trim_end_matches('\0').trim().to_ascii_uppercase();
-    let Ok(fd) = rustix::fs::open(DISK, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()) else { return Vec::new() };
+    let Some((disk, sector)) = disk_of(&esp) else { return Vec::new() };
+    let Ok(fd) = rustix::fs::open(&disk, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()) else { return Vec::new() };
     let read = |at: u64, b: &mut [u8]| read_at(&fd, at, b);
-    let sector = host::read_file("/sys/class/block/nvme0n1/queue/logical_block_size", usize::MAX)
-        .ok()
-        .and_then(|s| String::from_utf8_lossy(&s).trim().parse().ok())
-        .unwrap_or(4096);
     let parts = apfs::gpt(&read, sector);
     let started = host::read_file(STARTED, usize::MAX)
         .ok()
@@ -115,11 +112,11 @@ fn look() -> Vec<Found> {
         None => parts.iter().find(|p| guid(&p.id, true) == esp).and_then(|e| stub(&parts, e, sector)),
     };
     if let Some(n) = own {
-        host::log(&format!("macos: {DISK}p{n} is the stub psboot came from"));
+        host::log(&format!("macos: {} is the stub psboot came from", part_dev(&disk, n)));
     }
     let mut found = Vec::new();
     for part in parts.into_iter().filter(|p| p.kind == apfs::APFS && Some(p.n) != own) {
-        let dev = format!("{DISK}p{}", part.n);
+        let dev = part_dev(&disk, part.n);
         let Ok(fd) = rustix::fs::open(&dev, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()) else { continue };
         for group in apfs::groups(&|at, b| read_at(&fd, at, b)) {
             if started.as_deref() == Some(guid(&group.id, false).as_str()) {
@@ -127,10 +124,30 @@ fn look() -> Vec<Found> {
                 continue;
             }
             host::log(&format!("macos: {} on {dev}", group.name));
-            found.push(Found { part: part.clone(), group });
+            found.push(Found { part: part.clone(), dev: dev.clone(), group });
         }
     }
     found
+}
+
+/// The disk the partition `partuuid` is on ("/dev/nvme0n1"), and its logical block size.
+fn disk_of(partuuid: &str) -> Option<(String, u64)> {
+    let has = |p: &String| {
+        host::read_file(&format!("/sys/class/block/{p}/uevent"), usize::MAX).is_ok_and(|u| {
+            String::from_utf8_lossy(&u)
+                .lines()
+                .any(|l| l.strip_prefix("PARTUUID=").is_some_and(|v| v.eq_ignore_ascii_case(partuuid)))
+        })
+    };
+    let part = psboot_efiboot::list("/sys/class/block").into_iter().find(has)?;
+    let (disk, sector, _) = psboot_efiboot::disk(&part)?;
+    Some((disk, sector))
+}
+
+/// Partition `n` of `disk`, named as Linux does: "p" between where the disk's name ends in a digit.
+fn part_dev(disk: &str, n: usize) -> String {
+    let p = if disk.ends_with(|c: char| c.is_ascii_digit()) { "p" } else { "" };
+    format!("{disk}{p}{n}")
 }
 
 /// Has iBoot start `f` once, at the next restart.
@@ -239,6 +256,12 @@ mod tests {
     fn guids() {
         assert_eq!(guid(&apfs::APFS, false), "EF57347C-0000-AA11-AA11-00306543ECAC");
         assert_eq!(guid(&apfs::APFS, true), "7C3457EF-0000-11AA-AA11-00306543ECAC");
+    }
+
+    #[test]
+    fn part_devs() {
+        assert_eq!(part_dev("/dev/nvme0n1", 2), "/dev/nvme0n1p2");
+        assert_eq!(part_dev("/dev/sda", 2), "/dev/sda2");
     }
 
     #[test]

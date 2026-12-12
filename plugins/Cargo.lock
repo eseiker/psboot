@@ -191,6 +191,7 @@ version = "0.1.0"
 name = "psboot-macos"
 version = "0.1.0"
 dependencies = [
+ "psboot-efiboot",
  "psboot-plugin",
  "rustix",
 ]
