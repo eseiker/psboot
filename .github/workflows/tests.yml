@@ -88,7 +88,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: work/u-boot
-          key: u-boot-x86_64-${{ hashFiles('uefi/build.sh', 'uefi/u-boot.rev', 'uefi/u-boot.patch', 'uefi/psboot_defconfig') }}
+          key: u-boot-x86_64-${{ hashFiles('uefi/build.sh', 'uefi/u-boot.rev', 'uefi/u-boot.patch', 'uefi/psboot_defconfig', 'uefi/bootcmd.cmd', 'uefi/preboot.cmd', 'uefi/src/bda.rs') }}
       # What cargo downloaded and built, from main's last run with these lock files, else its last with this rustc:
       # the crates.io crates are not built again. Only main saves it.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

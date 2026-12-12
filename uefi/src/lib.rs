@@ -104,29 +104,9 @@ mod lb {
     pub const SERIAL_MEMORY_MAPPED: u32 = 2;
 }
 
-/// BDA scratch that U-Boot's preboot and bootcmd read (psboot_defconfig).
-pub mod bda {
-    /// LoaderEntryOneShot: address, size.
-    pub const ONESHOT: u64 = 0x4c0;
-    /// "bootargs=...": address, length.
-    pub const CMDLINE: u64 = 0x4d0;
-    /// The platform's hook, which "go ${hook} <n>" and psboot-stub call, or 0.
-    pub const HOOK: u64 = 0x4e0;
-    /// The platform's environment text, NUL-terminated, or 0.
-    pub const ENV: u64 = 0x4e8;
-    /// Its length.
-    pub const ENV_LEN: u64 = 0x480;
-    /// An EFI application at the start of the initrd: address, size.
-    pub const EFI: u64 = 0x4a0;
-    /// What follows the ESP image or the EFI application, its initrd: address, size.
-    pub const MORE: u64 = 0x4b0;
-    /// The ESP image: address, size.
-    pub const ESP: u64 = 0x4f0;
-    /// The platform's own 16 bytes, for what its hook needs.
-    pub const PLATFORM: u64 = 0x490;
-}
+pub mod bda;
 
-// Each of the 16-byte slots above on its own (HOOK and ENV share one, 8 bytes each).
+// Each of the 16-byte slots in bda on its own (HOOK and ENV share one, 8 bytes each).
 const _: () = {
     assert!(MAPSAVE == 0x84_7000, "psboot-stub reads the magic there");
     assert!(MAPSAVE + size_of::<Saved>() as u64 <= STARTED, "psboot-stub reads STARTED");
@@ -157,10 +137,10 @@ static UBOOT_BIN: [u8; include_bytes!(env!("UBOOT_BIN")).len()] = *include_bytes
 /// What the machine needs besides a PC's.
 #[derive(Default)]
 pub struct Platform {
-    /// U-Boot environment, "name=value\n" lines, that preboot imports. psboot_defconfig
-    /// reads usb=0 (no "usb start") and stall=1 (stop after a bootefi that failed).
+    /// U-Boot environment, "name=value\n" lines, that preboot imports. preboot.cmd and
+    /// bootcmd.cmd read usb=0 (no "usb start") and stall=1 (stop after a bootefi that failed).
     pub env: &'static str,
-    /// Called at each step of the boot, by U-Boot's "go" (psboot_defconfig) and by
+    /// Called at each step of the boot, by U-Boot's "go" (preboot.cmd, bootcmd.cmd) and by
     /// psboot-stub; from [`hook`], or 0.
     pub hook: u64,
     /// No COM1, whatever its LSR reads.

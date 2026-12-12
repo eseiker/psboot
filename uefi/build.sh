@@ -12,6 +12,15 @@ esac
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+# CONFIG_<$1> from the U-Boot script $2: its lines joined into one, @NAME@ (@NAME+8@) the address of bda::NAME (+8).
+script() {
+    bda=$(sed -n 's/^pub const \([A-Z_]*\): u64 = 0x\([0-9a-f]*\);$/\1 \2/p' "$here/src/bda.rs" |
+        while read -r n v; do printf 's/@%s@/%x/g; s/@%s+8@/%x/g; ' "$n" $((0x$v)) "$n" $((0x$v + 8)); done)
+    line=$(sed -e 's/^[[:space:]]*//' -e '/^#/d' -e '/^$/d' -e "$bda" "$here/$2" |
+        awk '{ printf "%s%s", sep, $0; sep = /(then|else|do)$/ ? " " : "; " }')
+    case $line in *@*) echo "$2: $line" >&2; exit 1 ;; esac
+    printf 'CONFIG_%s="%s"\n' "$1" "$(printf '%s' "$line" | sed 's/[\\"]/\\&/g')"
+}
 [ -n "${UBOOT:-}" ] || [ ! -f "${KEPT:-}/$bin" ] || UBOOT=$KEPT
 if [ -z "${UBOOT:-}" ]; then
     UBOOT=$work/u-boot
@@ -20,6 +29,7 @@ if [ -z "${UBOOT:-}" ]; then
     git -C "$UBOOT" checkout -q FETCH_HEAD
     git -C "$UBOOT" apply "$here/u-boot.patch"
     cp "$here/${cfg}_defconfig" "$UBOOT/configs/"
+    [ "$cfg" != psboot ] || { script BOOTCOMMAND bootcmd.cmd && script PREBOOT preboot.cmd; } >> "$UBOOT/configs/${cfg}_defconfig"
     [ ! -f "${SHIM:-}/u-boot.config" ] || cat "$SHIM/u-boot.config" >> "$UBOOT/configs/${cfg}_defconfig"
     make -s -C "$UBOOT" ${cross:+CROSS_COMPILE=$cross} "${cfg}_defconfig"
     make -s -C "$UBOOT" ${cross:+CROSS_COMPILE=$cross} -j"$(nproc)" "$bin"
