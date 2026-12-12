@@ -1,5 +1,5 @@
-//! Networking for a boot loader: links up, DHCP, and files by HTTP or TFTP. Kernels are verified by kexec under
-//! Secure Boot, not by the transport.
+//! Networking for a boot loader: links up, DHCP, and files by HTTP or TFTP. What is trusted: the README's
+//! "Network boot, what is trusted".
 mod dhcp;
 pub mod dns;
 pub mod http;

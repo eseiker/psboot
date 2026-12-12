@@ -140,8 +140,7 @@ pub fn stop() {
     }
 }
 
-/// Set Default System Configuration: interlaced page scan, window = interval
-/// = 11.25 ms, i.e. scanning all the time.
+/// Set Default System Configuration: interlaced page scan, window = interval = 11.25 ms.
 fn page_scan() -> Vec<u8> {
     [(0x0000u16, 1u16), (0x0001, 0x0012), (0x0002, 0x0012)]
         .iter()
@@ -195,8 +194,7 @@ fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
         p.push(0);
     }
     m.cmd(mgmt::LOAD_LINK_KEYS, index, &p)?;
-    // A pad pages its host; BlueZ's default page scan (11.25 ms every 1.28 s)
-    // may be what makes it take seconds. A boot loader can scan all the time.
+    // A pad pages its host; with BlueZ's default page scan (11.25 ms every 1.28 s) that may take seconds.
     if let Err(e) = m.cmd(mgmt::SET_DEF_SYSTEM_CONFIG, index, &page_scan()) {
         note(format!("page scan: {e}"));
     }
