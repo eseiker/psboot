@@ -45,7 +45,7 @@ jobs:
       - name: The crates, on files, loop devices and dm
         run: |
           sh .github/apt.sh install e2fsprogs fdisk dosfstools cryptsetup-bin lvm2 exfatprogs ntfs-3g xorriso squashfs-tools wimtools
-          cargo test --workspace --locked -- --include-ignored
+          cargo test --workspace --locked --features psboot/handoff -- --include-ignored
           cargo test --locked --manifest-path plugins/Cargo.toml
           cargo test --locked --manifest-path stub/Cargo.toml
           # Each built-in plugin builds without the others.
@@ -346,7 +346,7 @@ jobs:
         run: |
           rustup target add aarch64-unknown-linux-musl
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
-            cargo build --locked --release -p psboot --target aarch64-unknown-linux-musl
+            cargo build --locked --release -p psboot --features handoff --target aarch64-unknown-linux-musl
           cd web && npm ci --no-audit --no-fund && node test.mjs ../target/aarch64-unknown-linux-musl/release/psboot
           node container-test.mjs ../target/aarch64-unknown-linux-musl/release/psboot
       - name: The page, with its sample disks

@@ -193,7 +193,8 @@ Apple Silicon Macs start psboot through m1n1 and Asahi's U-Boot: [psboot-asahi](
 builds both and an installer.
 
 In a browser psboot runs in [unkernel](https://github.com/pithings/unkernel) and hands the entry to the page
-(`web/`, on this repository's GitHub Pages: [psboot.dev](https://psboot.dev)) with `psboot.handoff=`.
+(`web/`, on this repository's GitHub Pages: [psboot.dev](https://psboot.dev)) with `psboot.handoff=`. Only that build has
+the cargo feature `handoff`.
 
 ## Build
 
