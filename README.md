@@ -26,8 +26,9 @@ from the `grub2/grubenv` of its file system when it has one, as GRUB does.
 
 ## Files
 
-The [nightly release](https://github.com/psboot-dev/psboot/releases/tag/nightly) and `ghcr.io/psboot-dev/psboot:latest`
-(`podman artifact pull`) hold, for x86_64 and arm64, unsigned:
+The [nightly release](https://github.com/psboot-dev/psboot/releases/tag/nightly) (their sha256s in `SHA256SUMS`) and
+`ghcr.io/psboot-dev/psboot:latest`, also tagged with the commit's first 12 digits (`podman artifact pull`), hold, for
+x86_64 and arm64, unsigned:
 
 | File | |
 |---|---|
