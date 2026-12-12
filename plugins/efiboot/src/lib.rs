@@ -208,7 +208,8 @@ fn request(v: &Vars, b: &[u8]) -> Result<(), String> {
     }
     let current = v.get("BootCurrent").filter(|b| b.len() == 2).ok_or("psboot was not started by a boot option")?;
     v.set(chain::NAME, b)?;
-    v.set("BootNext", &current)
+    // Not left for the next ordinary start of psboot-stub to take.
+    v.set("BootNext", &current).inspect_err(|_| drop(v.unset(chain::NAME)))
 }
 
 /// The firmware's variables, not U-Boot's, which it forgets.
@@ -399,6 +400,19 @@ mod tests {
         assert_eq!((&b[at..at + 2], &b[at + 2..at + 5], b[at + 13]), (&[3, 0][..], &b"BCD"[..], 0));
         let runs = &b[at + 18..];
         assert_eq!(runs, [&[4, 0][..], b"regf", &[0xfc, 0x0f][..], &[4, 0][..], b"hbin", &[100, 0][..]].concat());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn chain_without_boot_next() {
+        let dir = std::env::temp_dir().join(format!("psboot-chain-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(format!("BootNext-{GLOBAL}"))).unwrap();
+        let v = Vars(dir.to_str().unwrap());
+        v.set("BootCurrent", &[3, 0]).unwrap();
+        let p = gpt();
+        let c = Chain { part: &p, size: 4096, file: (2048, 100), extents: &[(1 << 20, 4096)] };
+        assert!(c.set(&v).is_err());
+        assert_eq!(v.get(chain::NAME), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
