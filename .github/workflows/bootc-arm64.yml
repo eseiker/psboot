@@ -14,7 +14,7 @@ jobs:
       matrix:
         image: [quay.io/fedora/fedora-bootc:45, quay.io/centos-bootc/centos-bootc:stream10]
         backend: [ostree, composefs]
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -23,7 +23,7 @@ jobs:
           node-version: 24
       - name: podman, Rust
         run: |
-          command -v podman || { sudo apt-get update -qq && sudo apt-get install -y -qq podman >/dev/null; }
+          command -v podman || sh .github/apt.sh install podman
           sh .github/rust.sh
       - name: psboot
         run: |
