@@ -1,7 +1,7 @@
 //! What psboot does for the entry it boots in place of systemd-stub and systemd-boot's last steps, which a kexec
 //! runs neither of: [`Stub::entry`] picks the [`Step`]s once, from what the entry is, and each runs at its point of
 //! the boot.
-use crate::{bli, log, measure, scratch};
+use crate::{bli, log, measure};
 use psboot_core::extras;
 use std::fs;
 use std::io::{self, Write as _};
@@ -131,13 +131,13 @@ fn beside(u: &measure::Uki, initrd: PathBuf) -> PathBuf {
     if front.is_empty() && back.is_empty() {
         return initrd;
     }
-    let out = Path::new(scratch::TMP).join("initrd-extras");
+    let out = Path::new(psboot_core::SCRATCH).join("initrd-extras");
     match joined(&front, &initrd, &back, &out) {
         Ok(()) => {
             if !(u.sets.is_empty() && u.addons.is_empty()) {
                 log!("with what is beside {}: {}", u.path.display(), listed(u));
             }
-            if initrd.starts_with(scratch::TMP) {
+            if initrd.starts_with(psboot_core::SCRATCH) {
                 let _ = fs::remove_file(&initrd);
             }
             out

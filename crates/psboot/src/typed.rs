@@ -49,8 +49,8 @@ impl Typed {
         let file = self.file(args.next().ok_or_else(|| format!("{word} <file> [<argument>...]"))?)?;
         let kernel = match word {
             "uki" => {
-                let (kernel, initrd) =
-                    uki::split(&file, Path::new(scratch::TMP)).map_err(|e| format!("{}: {e}", file.display()))?;
+                let (kernel, initrd) = uki::split(&file, Path::new(psboot_core::SCRATCH))
+                    .map_err(|e| format!("{}: {e}", file.display()))?;
                 self.initrd = vec![initrd];
                 kernel
             }
