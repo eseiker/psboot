@@ -11,16 +11,23 @@ use std::time::Duration;
 
 /// A message on the screen, or the console, while something takes a while; gone when dropped.
 pub struct Busy {
-    _out: Option<OnScreen>,
+    out: Option<OnScreen>,
 }
 
 pub fn busy(title: &str, text: &str, note: &str) -> Busy {
-    log!("{text}");
-    let mut out = OnScreen::open();
-    if let Some(out) = &mut out {
-        out.prompt(title, text, None, note, None, &Cursor::new(0, 0), &[]);
+    let mut b = Busy { out: OnScreen::open() };
+    b.say(title, text, note);
+    b
+}
+
+impl Busy {
+    /// Another message, on the same screen: no console in between.
+    pub fn say(&mut self, title: &str, text: &str, note: &str) {
+        log!("{text}");
+        if let Some(out) = &mut self.out {
+            out.prompt(title, text, None, note, None, &Cursor::new(0, 0), &[]);
+        }
     }
-    Busy { _out: out }
 }
 
 /// A message on the screen until Enter, Esc or a pad's button; on the console, only logged.
