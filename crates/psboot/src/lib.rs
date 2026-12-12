@@ -810,14 +810,18 @@ fn boot_entry(o: &Opts, roots: &[Root], args: &[String], c: menu::Chosen) -> ! {
                 p.fetch(&dev, &bls::entry_files(e)).unwrap_or_else(|e| fail(e));
             }
             let uki = bls::mounted().uki_file(e);
-            let (kernel, initrd, own) = match uki.as_ref().filter(|_| policy().locked) {
-                Some(u) => signed(u, e.profile),
-                None => bls::mounted().boot_files(conf, e, Path::new(psboot_core::SCRATCH)).map(|(k, i)| (k, i, None)),
+            let image =
+                uki.as_deref().map(|u| measure::staged(u, "uki.efi").map_err(|err| format!("{}: {err}", u.display())));
+            let image = image.transpose().unwrap_or_else(|e| fail(e));
+            let read = &bls::Entry { file: image.clone().or_else(|| e.file.clone()), ..e.clone() };
+            let (kernel, initrd, own) = match uki.as_deref().zip(image.as_deref()).filter(|_| policy().locked) {
+                Some((u, i)) => signed(u, i, e.profile),
+                None => bls::mounted().boot_files(conf, read, Path::new(psboot_core::SCRATCH)).map(|(k, i)| (k, i, None)),
             }
             .unwrap_or_else(|e| fail(e));
-            let mut stub = Stub::entry(uki.map(|u| (u, e.profile)));
+            let mut stub = Stub::entry(uki.zip(image).map(|(u, i)| (u, i, e.profile)));
             stub.sealed = own.is_some();
-            stub.tree = devicetree(e).unwrap_or_else(|e| fail(e));
+            stub.tree = devicetree(read).unwrap_or_else(|e| fail(e));
             let (initrd, own) = stub.files(initrd, own.unwrap_or_else(|| bls::options(e)));
             let (options, extra) = if stub.sealed { (own, vec![]) } else { arguments(o, args, &dev, own) };
             (kernel, initrd, options, extra, stub)
@@ -871,10 +875,10 @@ fn uki_url(e: bls::Entry) -> Result<bls::Entry, String> {
 
 /// A UKI as the firmware starts one under Secure Boot: its kernel and initrd when a Secure Boot key signed it,
 /// and its own command line when it has one, which systemd-stub then takes in place of the entry's options.
-fn signed(uki: &Path, profile: u32) -> Result<(PathBuf, PathBuf, Option<Vec<String>>), String> {
+fn signed(uki: &Path, image: &Path, profile: u32) -> Result<(PathBuf, PathBuf, Option<Vec<String>>), String> {
     let at = |e: io::Error| format!("{}: {e}", uki.display());
     // Read once: what is checked is what boots.
-    let b = psboot_core::open_file(uki, 0).and_then(|f| psboot_core::read_all(f, psboot_core::room())).map_err(at)?;
+    let b = psboot_core::open_file(image, 0).and_then(|f| psboot_core::read_all(f, psboot_core::room())).map_err(at)?;
     psboot_sig::pe::verify(&b).map_err(|e| format!("Secure Boot refused {}: {e}", uki.display()))?;
     let mut f = io::Cursor::new(&b);
     let own = psboot_core::uki::info_at(&mut f, profile).map_err(at)?.cmdline;
@@ -902,16 +906,20 @@ pub(crate) fn launch(mut b: Boot) -> ! {
 
 /// Kexecs `b` as these files, which a plugin may have made of its own.
 pub(crate) fn exec_boot(b: &Boot, kernel: &Path, initrd: &Path, cmdline: &str) -> ! {
-    let measured = || b.stub.loaded(kernel, initrd, cmdline);
     // Not through a shim, whose U-Boot starts the entry's kernel only later.
+    let own = kernel == b.kernel;
+    let staged =
+        |f: &Path, name| measure::staged(f, name).unwrap_or_else(|e| failed_boot(format!("{}: {e}", f.display())));
+    let (loaded, initrd) = (staged(kernel, "staged-kernel"), staged(initrd, "staged-initrd"));
+    let measured = || b.stub.loaded(&loaded, &initrd, cmdline);
     let before = || {
         late_key();
         stop();
-        if kernel == b.kernel {
+        if own {
             bli::exec_time();
         }
     };
-    let err = kexec::exec(kernel, initrd, cmdline, b.stub.tree.as_deref(), &measured, &before).unwrap_err();
+    let err = kexec::exec(&loaded, &initrd, cmdline, b.stub.tree.as_deref(), &measured, &before).unwrap_err();
     let unsigned = matches!(
         err.raw_os_error(),
         Some(libc::EPERM | libc::EKEYREJECTED | libc::ENOKEY | libc::EBADMSG | libc::ENODATA)
