@@ -97,17 +97,18 @@ fn stub(parts: &[apfs::Part], esp: &apfs::Part, sector: u64) -> Option<usize> {
 /// The volume groups with a system in the APFS containers of the Mac's disk, but the stub of the ESP psboot came
 /// from.
 fn look() -> Vec<Found> {
-    let Ok(esp) = read_file(ESP) else { return Vec::new() };
+    let Ok(esp) = host::read_file(ESP, usize::MAX) else { return Vec::new() };
     let esp = String::from_utf8_lossy(&esp).trim_end_matches('\0').trim().to_ascii_uppercase();
     let Ok(fd) = rustix::fs::open(DISK, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()) else { return Vec::new() };
     let read = |at: u64, b: &mut [u8]| read_at(&fd, at, b);
-    let sector = read_file("/sys/class/block/nvme0n1/queue/logical_block_size")
+    let sector = host::read_file("/sys/class/block/nvme0n1/queue/logical_block_size", usize::MAX)
         .ok()
         .and_then(|s| String::from_utf8_lossy(&s).trim().parse().ok())
         .unwrap_or(4096);
     let parts = apfs::gpt(&read, sector);
-    let started =
-        read_file(STARTED).ok().map(|u| String::from_utf8_lossy(&u).trim_end_matches('\0').trim().to_ascii_uppercase());
+    let started = host::read_file(STARTED, usize::MAX)
+        .ok()
+        .map(|u| String::from_utf8_lossy(&u).trim_end_matches('\0').trim().to_ascii_uppercase());
     // Without it, the stub of the ESP m1n1 names.
     let own = match &started {
         Some(_) => None,
@@ -177,7 +178,8 @@ fn nvram_mtd() -> Option<String> {
         let name = e.file_name().to_string_lossy().to_string();
         if name.starts_with("mtd")
             && !name.ends_with("ro")
-            && read_file(&format!("/sys/class/mtd/{name}/name")).is_ok_and(|n| n.trim_ascii() == b"nvram")
+            && host::read_file(&format!("/sys/class/mtd/{name}/name"), usize::MAX)
+                .is_ok_and(|n| n.trim_ascii() == b"nvram")
         {
             return Some(format!("/dev/{name}"));
         }
@@ -186,7 +188,7 @@ fn nvram_mtd() -> Option<String> {
 }
 
 fn mtd_size(mtd: &str) -> Option<usize> {
-    let s = read_file(&format!("/sys/class/mtd/{}/size", mtd.trim_start_matches("/dev/"))).ok()?;
+    let s = host::read_file(&format!("/sys/class/mtd/{}/size", mtd.trim_start_matches("/dev/")), usize::MAX).ok()?;
     String::from_utf8_lossy(&s).trim().parse().ok()
 }
 
@@ -227,19 +229,6 @@ fn read_at(fd: &rustix::fd::OwnedFd, mut at: u64, mut b: &mut [u8]) -> bool {
         }
     }
     true
-}
-
-fn read_file(path: &str) -> Result<Vec<u8>, String> {
-    let fd =
-        rustix::fs::open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).map_err(|e| format!("{path}: {e}"))?;
-    let (mut v, mut b) = (Vec::new(), [0u8; 4096]);
-    loop {
-        match rustix::io::read(&fd, &mut b) {
-            Ok(0) => return Ok(v),
-            Ok(n) => v.extend_from_slice(&b[..n]),
-            Err(e) => return Err(format!("{path}: {e}")),
-        }
-    }
 }
 
 #[cfg(test)]

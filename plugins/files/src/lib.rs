@@ -266,12 +266,6 @@ fn arguments(name: &str, given: &str) -> Option<String> {
     host::ask(&format!("Kernel arguments for {name}"), "Esc goes back", given)
 }
 
-/// psboot's own console=, so that the kernel writes where psboot did.
-fn consoles() -> String {
-    let own = text("/proc/cmdline").unwrap_or_default();
-    own.split_whitespace().filter(|a| a.starts_with("console=")).collect::<Vec<_>>().join(" ")
-}
-
 /// A kernel: an initrd from its folder, or none, then its arguments; the error, or None for Esc.
 fn kernel(n: &str, dev: &str, top: &str, k: &str) -> Option<String> {
     let dir = parent(k);
@@ -293,7 +287,7 @@ fn kernel(n: &str, dev: &str, top: &str, k: &str) -> Option<String> {
     items.push(Item { title: "No initrd".into(), icon: "file".into(), ..Default::default() });
     let i = host::choose(&format!("Initrd for {n}"), items, 0)?;
     let initrd = initrds.get(i).cloned().unwrap_or_default();
-    let args = arguments(n, &consoles())?;
+    let args = arguments(n, &host::consoles().join(" "))?;
     Some(host::boot(n, k, &initrd, &args, dev))
 }
 
