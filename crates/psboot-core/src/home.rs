@@ -83,12 +83,10 @@ fn place_in(kernel: &str, vars: &Path) -> Option<(String, PathBuf)> {
         let (spec, dir) = v.split_once(':').unwrap_or((&v, ""));
         return (!spec.is_empty()).then(|| (spec.into(), clean(Path::new(dir))));
     }
-    // PartMBR is psboot-stub's own: an MBR disk's partition, as Linux's PARTUUID has it. Older stubs set it under the
-    // loader's GUID: read there too, for a release.
+    // PartMBR is psboot-stub's own: an MBR disk's partition, as Linux's PARTUUID has it.
     let pairs = [
         ("StubDevicePartUUID", efivar::LOADER, "Stub"),
         ("StubDevicePartMBR", efivar::PSBOOT, "Stub"),
-        ("StubDevicePartMBR", efivar::LOADER, "Stub"),
         ("LoaderDevicePartUUID", efivar::LOADER, "Loader"),
     ];
     pairs.iter().find_map(|(part, guid, who)| {
@@ -137,9 +135,9 @@ mod tests {
         // Half of the stub's: still the loader's.
         var(&d, "StubImageIdentifier", "\\psboot.efi");
         assert_eq!(place_in("", &d).unwrap().1, Path::new("EFI/systemd"));
-        // An older stub's, under the loader's GUID, then the one under psboot's.
+        // Under the loader's GUID it is not psboot-stub's.
         var(&d, "StubDevicePartMBR", "1a2b3c4d-01");
-        assert_eq!(place_in("", &d), at("PARTUUID=1a2b3c4d-01", ""));
+        assert_eq!(place_in("", &d).unwrap().1, Path::new("EFI/systemd"));
         var_in(&d, &format!("StubDevicePartMBR-{}", efivar::PSBOOT), "5e6f7a8b-02");
         assert_eq!(place_in("", &d), at("PARTUUID=5e6f7a8b-02", ""));
         var(&d, "StubDevicePartUUID", "6b6f6f74-0000-4000-8000-000000000002");
