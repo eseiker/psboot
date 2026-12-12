@@ -297,23 +297,23 @@ fn kernel(n: &str, dev: &str, top: &str, k: &str) -> Option<String> {
     Some(host::boot(n, k, &initrd, &args, dev))
 }
 
-/// A BLS type 1 entry's title, linux or efi, first initrd and options.
+/// A BLS type 1 entry's title, linux or efi, initrds and options.
 struct Entry {
     title: String,
     linux: String,
-    initrd: String,
+    initrds: Vec<String>,
     options: String,
 }
 
 fn entry(p: &str) -> Option<Entry> {
     let t = text(p)?;
-    let mut e = Entry { title: String::new(), linux: String::new(), initrd: String::new(), options: String::new() };
+    let mut e = Entry { title: String::new(), linux: String::new(), initrds: Vec::new(), options: String::new() };
     for l in t.lines() {
         let (k, v) = l.trim().split_once(char::is_whitespace).map_or((l.trim(), ""), |(k, v)| (k, v.trim()));
         match k {
             "title" => e.title = v.into(),
             "linux" | "efi" | "uki" => e.linux = v.into(),
-            "initrd" if e.initrd.is_empty() => e.initrd = v.into(),
+            "initrd" => e.initrds.push(v.into()),
             "options" => e.options = [e.options.as_str(), v].join(" ").trim().into(),
             _ => {}
         }
@@ -333,13 +333,14 @@ fn boot_entry(dev: &str, top: &str, conf: &str) -> Option<String> {
     let e = entry(conf)?;
     let title = if e.title.is_empty() { name(conf).trim_end_matches(".conf").into() } else { e.title.clone() };
     let Some(kernel) = named(top, conf, &e.linux) else { return Some(format!("{}: not found", e.linux)) };
-    let initrd = match e.initrd.as_str() {
-        "" => String::new(),
-        i => match named(top, conf, i) {
-            Some(p) => p,
+    let mut initrds = Vec::new();
+    for i in &e.initrds {
+        match named(top, conf, i) {
+            Some(p) => initrds.push(p),
             None => return Some(format!("{i}: not found")),
-        },
-    };
+        }
+    }
+    let initrd = initrds.join("\n");
     let given = if e.options.is_empty() && kind(&kernel) == Kind::Uki {
         host::uki(&kernel).unwrap_or_default()
     } else {
@@ -375,6 +376,9 @@ mod tests {
         assert_eq!(l, ["initrd-6", "loader", "vmlinuz-6"]);
         let e = entry(&conf).unwrap();
         assert_eq!((e.title.as_str(), e.options.as_str()), ("A", "root=x quiet"));
+        assert_eq!(e.initrds, ["/initrd-6"]);
+        std::fs::write(&conf, "linux /vmlinuz-6\ninitrd /ucode\ninitrd /initrd-6\n").unwrap();
+        assert_eq!(entry(&conf).unwrap().initrds, ["/ucode", "/initrd-6"]);
         // /boot on the root: the entry's paths are below boot/.
         assert_eq!(named(d, &conf, &e.linux), Some(join(d, "boot/vmlinuz-6")));
         // A path or a link out of the file system names no file; a FIFO is not waited for.
