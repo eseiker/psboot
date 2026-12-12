@@ -367,33 +367,12 @@ fn ui_item(i: &Item) -> ui::Item {
 }
 
 fn answer(m: FromPlugin) -> ToPlugin {
-    // What is shown stays through a log line or a download.
-    let keep = matches!(m, FromPlugin::Busy { .. } | FromPlugin::Get { .. } | FromPlugin::Log(_));
-    let Some((k, picked)) = IN.with(|i| {
-        let mut i = i.borrow_mut();
-        let i = i.as_mut()?;
-        if !keep {
-            i.busy = None;
-        }
-        Some((i.k, i.picked))
-    }) else {
+    let Some((k, picked)) = asker(&m) else {
         return ToPlugin::Error("not from a thread psboot did not start".into());
     };
-    let shows = matches!(
-        m,
-        FromPlugin::Choose { .. }
-            | FromPlugin::Ask { .. }
-            | FromPlugin::Busy { .. }
-            | FromPlugin::Tell { .. }
-            | FromPlugin::Show { .. }
-            | FromPlugin::Boot { .. }
-            | FromPlugin::Restart
-            | FromPlugin::Open(_)
-    );
-    if shows && !picked {
+    if on_screen(&m) && !picked {
         return ToPlugin::Error("only once one of its items is picked".into());
     }
-    let title = title();
     match m {
         FromPlugin::Spawn(id) => {
             std::thread::spawn(move || call(k, false, Hook::Thread(id)));
@@ -409,47 +388,12 @@ fn answer(m: FromPlugin) -> ToPlugin {
             log!("a plugin panicked: {t}");
             std::process::exit(1);
         }
-        FromPlugin::Choose { head, items, default } => {
-            log!("{head}");
-            let shown: Vec<ui::Item> = items.iter().map(ui_item).collect();
-            if shown.is_empty() {
-                return ToPlugin::Back;
-            }
-            let d = default.min(shown.len() - 1);
-            match ui::choose(ui::Menu { title: &head, entries: &shown, default: d, back: true, ..Default::default() }) {
-                ui::Choice::Boot(i) => ToPlugin::Chose(i),
-                _ => ToPlugin::Back,
-            }
-        }
-        FromPlugin::Ask { label, note, text, secret } => {
-            log!("{label}?");
-            let typed = match (secret, text.is_empty()) {
-                (true, _) => ui::secret(title, &label, &note),
-                (false, true) => ui::ask(title, &label, &note),
-                (false, false) => ui::edit(title, &label, &note, &text),
-            };
-            typed.map_or(ToPlugin::Back, ToPlugin::Typed)
-        }
-        FromPlugin::Busy { text, note } => {
-            IN.with(|i| {
-                let mut i = i.borrow_mut();
-                let Some(i) = i.as_mut() else { return };
-                match &mut i.busy {
-                    Some(b) => b.say(title, &text, &note),
-                    None => i.busy = Some(ui::busy(title, &text, &note)),
-                }
-            });
-            ToPlugin::Ok
-        }
-        FromPlugin::Tell { label, note } => {
-            if !note.is_empty() {
-                log!("{label}: {note}");
-            }
-            ui::tell(title, &label, &note);
-            ToPlugin::Ok
-        }
+        FromPlugin::Choose { head, items, default } => choose(&head, &items, default),
+        FromPlugin::Ask { label, note, text, secret } => ask(&label, &note, &text, secret),
+        FromPlugin::Busy { text, note } => busy(&text, &note),
+        FromPlugin::Tell { label, note } => tell(&label, &note),
         FromPlugin::Show { head, text } => {
-            ui::show(title, &head, &text);
+            ui::show(title(), &head, &text);
             ToPlugin::Ok
         }
         FromPlugin::Disks => ToPlugin::Disks(disks()),
@@ -462,14 +406,88 @@ fn answer(m: FromPlugin) -> ToPlugin {
             ToPlugin::Error(boot(what, &kernel, &initrd, &cmdline, &root))
         }
         FromPlugin::Restart => ToPlugin::Error(crate::power(crate::Power::Restart)),
-        FromPlugin::Open(file) => {
-            let n = PLUGINS.lock().unwrap().len();
-            let took = (0..n)
-                .filter(|&o| o != k)
-                .any(|o| matches!(call(o, true, Hook::Open(file.clone())), Answer::Roots(_) | Answer::Rescan));
-            if took { ToPlugin::Ok } else { ToPlugin::Error("no plugin opens it".into()) }
-        }
+        FromPlugin::Open(file) => open(k, file),
     }
+}
+
+/// The plugin this thread runs as, and whether one of its items was picked.
+fn asker(m: &FromPlugin) -> Option<(usize, bool)> {
+    // What is shown stays through a log line or a download.
+    let keep = matches!(m, FromPlugin::Busy { .. } | FromPlugin::Get { .. } | FromPlugin::Log(_));
+    IN.with(|i| {
+        let mut i = i.borrow_mut();
+        let i = i.as_mut()?;
+        if !keep {
+            i.busy = None;
+        }
+        Some((i.k, i.picked))
+    })
+}
+
+fn on_screen(m: &FromPlugin) -> bool {
+    matches!(
+        m,
+        FromPlugin::Choose { .. }
+            | FromPlugin::Ask { .. }
+            | FromPlugin::Busy { .. }
+            | FromPlugin::Tell { .. }
+            | FromPlugin::Show { .. }
+            | FromPlugin::Boot { .. }
+            | FromPlugin::Restart
+            | FromPlugin::Open(_)
+    )
+}
+
+fn choose(head: &str, items: &[Item], default: usize) -> ToPlugin {
+    log!("{head}");
+    let shown: Vec<ui::Item> = items.iter().map(ui_item).collect();
+    if shown.is_empty() {
+        return ToPlugin::Back;
+    }
+    let d = default.min(shown.len() - 1);
+    match ui::choose(ui::Menu { title: head, entries: &shown, default: d, back: true, ..Default::default() }) {
+        ui::Choice::Boot(i) => ToPlugin::Chose(i),
+        _ => ToPlugin::Back,
+    }
+}
+
+fn ask(label: &str, note: &str, text: &str, secret: bool) -> ToPlugin {
+    log!("{label}?");
+    let typed = match (secret, text.is_empty()) {
+        (true, _) => ui::secret(title(), label, note),
+        (false, true) => ui::ask(title(), label, note),
+        (false, false) => ui::edit(title(), label, note, text),
+    };
+    typed.map_or(ToPlugin::Back, ToPlugin::Typed)
+}
+
+fn busy(text: &str, note: &str) -> ToPlugin {
+    IN.with(|i| {
+        let mut i = i.borrow_mut();
+        let Some(i) = i.as_mut() else { return };
+        match &mut i.busy {
+            Some(b) => b.say(title(), text, note),
+            None => i.busy = Some(ui::busy(title(), text, note)),
+        }
+    });
+    ToPlugin::Ok
+}
+
+fn tell(label: &str, note: &str) -> ToPlugin {
+    if !note.is_empty() {
+        log!("{label}: {note}");
+    }
+    ui::tell(title(), label, note);
+    ToPlugin::Ok
+}
+
+/// `file` to the other plugins, until one opens it.
+fn open(k: usize, file: String) -> ToPlugin {
+    let n = PLUGINS.lock().unwrap().len();
+    let took = (0..n)
+        .filter(|&o| o != k)
+        .any(|o| matches!(call(o, true, Hook::Open(file.clone())), Answer::Roots(_) | Answer::Rescan));
+    if took { ToPlugin::Ok } else { ToPlugin::Error("no plugin opens it".into()) }
 }
 
 #[cfg(feature = "net")]
