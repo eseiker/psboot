@@ -169,6 +169,7 @@ fn taken() -> Vec<String> {
         "LoaderConfigTimeoutOneShot",
         "LoaderEntries",
         "LoaderEntrySelected",
+        "LoaderBootCountPath",
         "LoaderTimeExecUSec",
     ];
     let own = efivar::name(efivar::OPTIONS_ONE_SHOT, efivar::PSBOOT);
@@ -603,6 +604,11 @@ mod tests {
         let b = with_var(&b, "B", g, 7, None);
         assert_eq!(names(&b), [("A".into(), b"\x07\0\0\0three".to_vec())]);
         assert_eq!(with_var(b"not U-Boot's", "A", g, 7, None).len(), 24);
+    }
+
+    #[test]
+    fn this_boots_count_path_is_not_put_back() {
+        assert!(taken().contains(&efivar::loader("LoaderBootCountPath")));
     }
 
     #[test]
