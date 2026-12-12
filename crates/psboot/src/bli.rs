@@ -65,7 +65,7 @@ impl Default for Conf {
             editor: true,
             enroll: Enroll::default(),
             auto: [None; 4],
-            on_error: OnError::No,
+            on_error: OnError::Auto,
             beep: false,
             level: None,
             text: None,
@@ -88,19 +88,19 @@ pub fn beep() -> bool {
 pub enum OnError {
     /// Restart.
     Yes,
-    /// Back to psboot's menu; psboot's own default, where systemd-boot's is `auto`: it has a menu to go back to.
+    /// Back to psboot's menu.
     No,
-    /// Restart when the entry's boot was counted and it has tries left.
+    /// Restart when the entry's boot was counted and it had tries left before it; the default, as systemd-boot's.
     Auto,
 }
 
-/// The tries left of the entry whose boot was counted ([`count`]); none counted: `u32::MAX`.
+/// The tries the entry whose boot was counted ([`count`]) had left before it; none counted: `u32::MAX`.
 static TRIES_LEFT: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// Whether to restart after the entry did not start.
 pub fn restart_on_error() -> bool {
     let left = Some(TRIES_LEFT.load(Ordering::Relaxed)).filter(|l| *l != u32::MAX);
-    restarts(CONF.get().map_or(OnError::No, |c| c.on_error), left)
+    restarts(CONF.get().map_or(OnError::Auto, |c| c.on_error), left)
 }
 
 fn restarts(on_error: OnError, tries_left: Option<u32>) -> bool {
@@ -538,7 +538,7 @@ fn count(dev: &Path, root: &Path, file: &Path, how: Tell) -> Option<Counted> {
         }
         return None;
     }
-    let left = bls::counter(&to.file_name().unwrap_or_default().to_string_lossy()).1.map_or(u32::MAX, |t| t.0);
+    let left = bls::counter(&name).1.map_or(u32::MAX, |t| t.0);
     TRIES_LEFT.store(left, Ordering::Relaxed);
     log!("counting this boot of {name}: {}", path.unwrap_or_else(|| to.display().to_string()));
     Some(Counted { file: to, arg })
@@ -648,7 +648,8 @@ mod tests {
         assert_eq!(names(&x), want);
         assert_eq!((c.auto, c.on_error), ([Some(false), None, Some(false), None], OnError::Auto));
         assert_eq!(conf("reboot-on-error yes").on_error, OnError::Yes);
-        assert_eq!((conf("reboot-on-error x").on_error, Conf::default().on_error), (OnError::No, OnError::No));
+        assert_eq!((conf("reboot-on-error x").on_error, Conf::default().on_error), (OnError::Auto, OnError::Auto));
+        assert_eq!(conf("reboot-on-error no").on_error, OnError::No);
         // What loader.conf does not say stays as psboot shows it.
         let hidden = |id| hides(&c.auto, id) == Some(true);
         assert!(hidden("auto-reboot") && hidden("auto-windows") && hidden("auto-windows-2"));
