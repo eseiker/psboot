@@ -16,7 +16,7 @@ use rustix::ioctl::{Setter, ioctl, opcode};
 /// What m1n1 names the ESP it was installed with: there only on a Mac.
 const ESP: &str = "/proc/device-tree/chosen/asahi,efi-system-partition";
 const DISK: &str = "/dev/nvme0n1";
-/// The volume group iBoot started (the stub's), where m1n1 passes it on (aurora-silicon's, psboot-asahi's).
+/// The volume group iBoot started (the stub's), where m1n1 passes it on (aurora-silicon's).
 const STARTED: &str = "/proc/device-tree/chosen/apfs-preboot-uuid";
 const ALT_BOOT: &[u8] = b"alt-boot-volume";
 
