@@ -202,11 +202,16 @@ impl FsKind {
 fn mount_as(dev: &Path, at: &CStr, flags: libc::c_ulong, kind: Option<&'static str>) -> io::Result<()> {
     let fs = FsKind::of(dev, kind)?;
     let subvolume = fs.subvolume(dev, false);
-    if fs.no_replay.is_some() && flags & libc::MS_RDONLY != 0 && hibernated() {
+    if fs.no_replay.is_some() && hibernated() {
+        if flags & libc::MS_RDONLY == 0 {
+            return Err(io::Error::new(io::ErrorKind::ReadOnlyFilesystem, HIBERNATED));
+        }
         return peek_raw(dev, at, fs, subvolume.as_deref());
     }
     mount_raw(dev, at, flags, fs, subvolume.as_deref())
 }
+
+const HIBERNATED: &str = "the system hibernated";
 
 /// systemd's EFI variable naming where it hibernated to, a swap file too, until the system resumes.
 const HIBERNATE_LOCATION: &str = "HibernateLocation-8cf2644b-4b0b-428f-9387-6d876050dc67";
@@ -444,8 +449,35 @@ pub fn umount(at: &CStr) {
     }
 }
 
+/// Read-write, unless [`unwritable`].
 pub fn remount_rw_at(at: &CStr) -> bool {
+    if let Some(why) = unwritable(at) {
+        log!("{} stays read-only: {why}", at.to_string_lossy());
+        return false;
+    }
     sys_mount(None, at, None, libc::MS_REMOUNT | KEPT, None).is_ok()
+}
+
+/// Why the file system on `at` is not to be made writable.
+pub fn unwritable(at: &CStr) -> Option<&'static str> {
+    let info = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    unwritable_in(&info, at.to_str().ok()?, hibernated)
+}
+
+const FAT: [&str; 2] = ["vfat", "msdos"];
+
+/// [`unwritable`] in `info`, mountinfo: one not FAT when the system `hibernated`, and one mounted without
+/// replaying its journal, which ext4 would then write without.
+fn unwritable_in(info: &str, at: &str, hibernated: impl FnOnce() -> bool) -> Option<&'static str> {
+    let line = info.lines().rfind(|l| l.split(' ').nth(4) == Some(at))?;
+    let mut fs = line.split_once(" - ")?.1.split(' ');
+    let (kind, options) = (fs.next()?, fs.nth(1)?);
+    if !FAT.contains(&kind) && hibernated() {
+        return Some(HIBERNATED);
+    }
+    let rescue = |o: &str| o.strip_prefix("rescue=").is_some_and(|r| r.split(':').any(|r| r == "nologreplay"));
+    let replayed = !options.split(',').any(|o| o == "noload" || o == "norecovery" || rescue(o));
+    (!replayed).then_some("it is mounted without replaying its journal")
 }
 
 /// Back to read-only, what was written on its disk.
@@ -595,6 +627,29 @@ mod tests {
         let dev = |at, info| device_in(info, Path::new(at));
         assert_eq!([dev("/mnt", info), dev("/mnt", other)], [Some("/dev/vda2".into()), Some("/dev/vda2".into())]);
         assert_eq!([dev("/srv", other), dev("/run", info)], [None, None]);
+    }
+
+    /// Mountinfo as Linux shows the options: ext4's noload as norecovery, btrfs' as rescue=.
+    #[test]
+    fn written_only_replayed_and_fat_when_hibernated() {
+        let line = |kind, options| format!("40 1 8:2 / /mnt ro,nodev - {kind} /dev/sda2 {options}\n");
+        let why = |kind, options, hibernated| unwritable_in(&line(kind, options), "/mnt", || hibernated);
+        for kind in ["ext4", "xfs", "btrfs"] {
+            assert_eq!(why(kind, "ro,relatime", false), None);
+            assert_eq!(why(kind, "ro,relatime", true), Some(HIBERNATED));
+        }
+        assert_eq!(why("vfat", "ro,fmask=0022,codepage=437", true), None);
+        let not_replayed = Some("it is mounted without replaying its journal");
+        for options in [
+            "ro,norecovery",
+            "ro,noload",
+            "ro,space_cache=v2,rescue=nologreplay",
+            "ro,rescue=usebackuproot:nologreplay",
+        ] {
+            assert_eq!(why("ext4", options, false), not_replayed, "{options}");
+        }
+        assert_eq!(why("btrfs", "ro,rescue=usebackuproot", false), None);
+        assert_eq!(unwritable_in(&line("ext4", "ro"), "/srv", || true), None);
     }
 
     #[test]
