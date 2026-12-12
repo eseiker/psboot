@@ -85,13 +85,7 @@ impl host::Plugin for Windows {
     fn picked(&self, _place: Place, id: &str) -> Picked {
         let found = self.found();
         let Some(f) = (0..found.len()).find(|&n| self::id(n) == id).map(|n| &found[n]) else { return Picked::Nothing };
-        let file = format!("\\{}", BOOTMGR.replace('/', "\\"));
-        let vars = Vars(VARS);
-        let next = vars.boot_for(&f.part, &file, MINE).and_then(|(n, own)| {
-            vars.set("BootNext", &n.to_le_bytes())?;
-            Ok((n, own))
-        });
-        let e = match next {
+        let e = match boot_next(&Vars(VARS), &f.part) {
             Ok((n, own)) => {
                 // What was there says its name: Windows' own most of the time.
                 let own = own.map_or(String::new(), |desc| format!(" ({desc})"));
@@ -103,6 +97,20 @@ impl host::Plugin for Windows {
         host::tell("Cannot start Windows", &e);
         Picked::Nothing
     }
+}
+
+/// BootNext to the boot option that starts Windows' boot manager on `part`, made where there is none: its number and
+/// description.
+fn boot_next(vars: &Vars, part: &Part) -> Result<(u16, Option<String>), String> {
+    let file = format!("\\{}", BOOTMGR.replace('/', "\\"));
+    let (n, own) = vars.boot_for(part, &file, MINE)?;
+    if let Err(e) = vars.set("BootNext", &n.to_le_bytes()) {
+        if own.is_none() {
+            let _ = vars.remove(MINE);
+        }
+        return Err(e);
+    }
+    Ok((n, own))
 }
 
 /// The FAT partitions with Windows' boot manager.
@@ -273,4 +281,24 @@ fn setup(file: &str) -> Result<Disk, String> {
 
 fn file_size(p: &str) -> u64 {
     rustix::fs::stat(p).map_or(0, |s| s.st_size as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boot_next_undone() {
+        let dir = std::env::temp_dir().join(format!("psboot-windows-next-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("BootNext-8be4df61-93ca-11d2-aa0d-00e098032b8c")).unwrap();
+        let v = Vars(dir.to_str().unwrap());
+        let part = Part::new("0b7e2c7a-5d2f-4b9e-8c1a-6f3e2d1c0b9a", 1, 2048, 204800).unwrap();
+        // BootNext cannot be set: the option made for it goes again.
+        assert!(boot_next(&v, &part).is_err());
+        assert_eq!(v.boots(), []);
+        std::fs::remove_dir(dir.join("BootNext-8be4df61-93ca-11d2-aa0d-00e098032b8c")).unwrap();
+        assert_eq!(boot_next(&v, &part), Ok((0, None)));
+        assert_eq!((v.boots(), v.get("BootNext")), (vec![0], Some(vec![0, 0])));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
