@@ -283,28 +283,12 @@ fn menu(roots: &[Root], dev: Option<&Path>, wants: &[Want], r: Resume, held: Opt
         (false, None) => 0,
         (false, Some(dev)) => {
             let before: usize = own().take_while(|x| x.dev != dev).map(|x| x.entries.len()).sum();
-            match roots.iter().find(|x| x.dev == dev).and_then(|x| spot(&x.entries, wants)) {
-                Some(Spot::Item(Place::Entries, k)) => entries + k,
-                Some(Spot::Entry(n)) => (before + n).min(entries.saturating_sub(1)),
-                _ => before.min(entries.saturating_sub(1)),
-            }
+            start_on(roots, dev, wants, before, entries)
         }
     };
     if advanced {
-        let look = ui::Look::system("advanced", "Advanced", ui::accent::SYSTEM);
-        shown.push(ui::Item {
-            title: "Advanced".into(),
-            root: "Other ways to boot".into(),
-            look,
-            ..Default::default()
-        });
+        shown.push(advanced_item());
     }
-    let tools = || {
-        let look = ui::Look::system("power", "Power", ui::accent::SYSTEM);
-        let power = ui::Item { title: "Restart or shut down".into(), look, ..Default::default() };
-        let off = (!items(Place::Power).is_empty()).then_some(power);
-        items(Place::Corner).into_iter().map(|c| c.item).chain(off).collect()
-    };
     let late = RefCell::new(vec![]);
     // A plugin's own menu that brings Advanced changes the menu too; one under Advanced already does not.
     let news = || came(&late) || (!advanced && plugins().iter().any(|p| p.submenu().is_some()));
@@ -318,7 +302,7 @@ fn menu(roots: &[Root], dev: Option<&Path>, wants: &[Want], r: Resume, held: Opt
             _ => {}
         }
     }
-    match ui::choose(ui::Menu {
+    let choice = ui::choose(ui::Menu {
         title: title(),
         entries: &shown,
         tools: &tools,
@@ -328,10 +312,41 @@ fn menu(roots: &[Root], dev: Option<&Path>, wants: &[Want], r: Resume, held: Opt
         back: false,
         news: &news,
         hot: &hot,
-    }) {
-        ui::Choice::Hot(h, i) => ended(h, Resume { picked: Some(i), secs: None, menu: None }, &at),
+    });
+    in_menu(choice, roots, &at, &more, late.into_inner())
+}
+
+/// The item the menu starts on for root `dev`, whose entries come after `before` others: the first of `wants`
+/// there is, else its first.
+fn start_on(roots: &[Root], dev: &Path, wants: &[Want], before: usize, entries: usize) -> usize {
+    match roots.iter().find(|x| x.dev == dev).and_then(|x| spot(&x.entries, wants)) {
+        Some(Spot::Item(Place::Entries, k)) => entries + k,
+        Some(Spot::Entry(n)) => (before + n).min(entries.saturating_sub(1)),
+        _ => before.min(entries.saturating_sub(1)),
+    }
+}
+
+fn advanced_item() -> ui::Item {
+    let look = ui::Look::system("advanced", "Advanced", ui::accent::SYSTEM);
+    ui::Item { title: "Advanced".into(), root: "Other ways to boot".into(), look, ..Default::default() }
+}
+
+/// The menu's corner: the plugins' icons, then power's.
+fn tools() -> Vec<ui::Item> {
+    let look = ui::Look::system("power", "Power", ui::accent::SYSTEM);
+    let power = ui::Item { title: "Restart or shut down".into(), look, ..Default::default() };
+    let off = (!items(Place::Power).is_empty()).then_some(power);
+    items(Place::Corner).into_iter().map(|c| c.item).chain(off).collect()
+}
+
+/// What `choice` in the boot menu picks: its entries at `at`, then the plugins' items `more`, then Advanced;
+/// `late` the roots that came while it was up.
+fn in_menu(choice: ui::Choice, roots: &[Root], at: &[At], more: &[Found], late: Vec<Root>) -> Pick {
+    let entries = at.len();
+    match choice {
+        ui::Choice::Hot(h, i) => ended(h, Resume { picked: Some(i), secs: None, menu: None }, at),
         ui::Choice::News(i, left) => {
-            Pick::More(late.into_inner(), Resume { picked: (i < entries).then_some(i), secs: left, menu: None })
+            Pick::More(late, Resume { picked: (i < entries).then_some(i), secs: left, menu: None })
         }
         // The icons of a second ago.
         ui::Choice::Tool(k) => match items(Place::Corner).get(k) {
@@ -344,7 +359,7 @@ fn menu(roots: &[Root], dev: Option<&Path>, wants: &[Want], r: Resume, held: Opt
             Some(m) => Pick::Item(m.plugin, Place::Entries, m.n),
             None => {
                 log!("Advanced");
-                self::advanced(roots)
+                advanced(roots)
             }
         },
         ui::Choice::Edit(i) => at.get(i).map_or(Pick::Again, |a| Pick::Edit(a.clone())),
@@ -371,17 +386,7 @@ pub(crate) fn choose(
     args: &[String],
     mut held: Option<ui::Hot>,
 ) -> Option<Chosen> {
-    let mut devs: Vec<PathBuf> = dev.into_iter().map(Path::to_path_buf).collect();
-    devs.extend(roots.iter().map(|r| r.dev.clone()).filter(|d| Some(d.as_path()) != dev));
-    psboot_core::firmware::from(&devs);
-    each(|p| p.start());
-    // Back from the shell, or no root to boot: no countdown.
-    let again = Path::new(scratch::AGAIN).exists();
-    fs::write(scratch::AGAIN, "").ok();
-    // A hidden menu a key brought: its timeout is still systemd-boot's 0, for t and T.
-    keys::start(if o.hidden { 0 } else { o.menu_secs() });
-    let secs = (!again && dev.is_some()).then(|| o.menu_secs()).filter(|&s| s != bli::FOREVER);
-    let mut resume = Resume { secs, ..Default::default() };
+    let mut resume = Resume { secs: start(o, roots, dev), ..Default::default() };
     let mut want = wanted(o);
     while screen.up() {
         roots.extend(plugins().iter().flat_map(|p| p.late()));
@@ -408,20 +413,7 @@ pub(crate) fn choose(
             Pick::Item(p, place, n) => {
                 // Back in a plugin's own menu after an item of it.
                 resume.menu = if let Place::Menu(id) = place { Some(id) } else { None };
-                match p.picked(place, n) {
-                    // One that came again takes the place of the one before.
-                    Picked::Roots(r) => {
-                        roots.retain(|old| !r.iter().any(|new| new.dev == old.dev));
-                        roots.extend(r);
-                    }
-                    Picked::Rescan => {
-                        let others: Vec<_> =
-                            std::mem::take(roots).into_iter().filter(|r| r.kind() == disk::Kind::Dir).collect();
-                        *roots = crate::scan();
-                        roots.extend(others);
-                    }
-                    Picked::Nothing => {}
-                }
+                item_picked(roots, p.picked(place, n));
             }
             Pick::Again => {}
         }
@@ -430,6 +422,37 @@ pub(crate) fn choose(
         want = wanted(o);
     }
     None
+}
+
+/// The firmware told of the roots, the plugins started, and the keys' timeout set: the menu's countdown, if any.
+fn start(o: &Opts, roots: &[Root], dev: Option<&Path>) -> Option<u64> {
+    let mut devs: Vec<PathBuf> = dev.into_iter().map(Path::to_path_buf).collect();
+    devs.extend(roots.iter().map(|r| r.dev.clone()).filter(|d| Some(d.as_path()) != dev));
+    psboot_core::firmware::from(&devs);
+    each(|p| p.start());
+    // Back from the shell, or no root to boot: no countdown.
+    let again = Path::new(scratch::AGAIN).exists();
+    fs::write(scratch::AGAIN, "").ok();
+    // A hidden menu a key brought: its timeout is still systemd-boot's 0, for t and T.
+    keys::start(if o.hidden { 0 } else { o.menu_secs() });
+    (!again && dev.is_some()).then(|| o.menu_secs()).filter(|&s| s != bli::FOREVER)
+}
+
+/// `roots` after a plugin's item gave `what`.
+fn item_picked(roots: &mut Vec<Root>, what: Picked) {
+    match what {
+        // One that came again takes the place of the one before.
+        Picked::Roots(r) => {
+            roots.retain(|old| !r.iter().any(|new| new.dev == old.dev));
+            roots.extend(r);
+        }
+        Picked::Rescan => {
+            let others: Vec<_> = std::mem::take(roots).into_iter().filter(|r| r.kind() == disk::Kind::Dir).collect();
+            *roots = crate::scan();
+            roots.extend(others);
+        }
+        Picked::Nothing => {}
+    }
 }
 
 /// The entry `a` names, on its root now on /mnt; None, and a note, when it is no longer there.
@@ -466,19 +489,7 @@ fn edit(o: &Opts, args: &[String], a: &At) -> Option<Files> {
         return None;
     }
     let dev = &a.dev;
-    let (list, at) = match crate::entry_on(dev, &a.name, &a.id) {
-        Ok(found) => found,
-        Err(e) => {
-            log!("{e}");
-            ui::tell(title(), &format!("Cannot edit {}", a.title), &e);
-            return None;
-        }
-    };
-    let (c, e) = &list[at];
-    let word = if e.linux.is_empty() { "uki" } else { "linux" };
-    let now = crate::arguments(o, args, dev, bls::options(e)).0.join(" ");
-    let files = bls::entry_files(e);
-    let (title, mut lines) = (bls::title(c, e), entry_lines(word, files.first(), &e.initrd, &now));
+    let (title, mut lines) = to_edit(o, args, a)?;
     log!("editing {title}");
     let console = console();
     let mut note = "For this boot only".to_string();
@@ -496,12 +507,7 @@ fn edit(o: &Opts, args: &[String], a: &At) -> Option<Files> {
             // The command line has /mnt for its own root.
             ui::Edited::Shell(l) => {
                 lines = l;
-                disk::umount(psboot_core::MNT_C);
-                if let Some(open) = console {
-                    open();
-                }
-                if let Err(e) = crate::mount(dev) {
-                    log!("cannot mount {}: {e}", dev.display());
+                if !shell_on(dev, console) {
                     return None;
                 }
             }
@@ -513,6 +519,36 @@ fn edit(o: &Opts, args: &[String], a: &At) -> Option<Files> {
         log!("{title} as edited: {}", lines.join("; "));
     }
     files
+}
+
+/// Entry `a`'s title and its lines in the editor, its root on /mnt; None, and a note, when it is not there.
+fn to_edit(o: &Opts, args: &[String], a: &At) -> Option<(String, Vec<String>)> {
+    let (list, at) = match crate::entry_on(&a.dev, &a.name, &a.id) {
+        Ok(found) => found,
+        Err(e) => {
+            log!("{e}");
+            ui::tell(title(), &format!("Cannot edit {}", a.title), &e);
+            return None;
+        }
+    };
+    let (c, e) = &list[at];
+    let word = if e.linux.is_empty() { "uki" } else { "linux" };
+    let now = crate::arguments(o, args, &a.dev, bls::options(e)).0.join(" ");
+    let files = bls::entry_files(e);
+    Some((bls::title(c, e), entry_lines(word, files.first(), &e.initrd, &now)))
+}
+
+/// The editor's shell, with the root on `dev` off /mnt until it ends; false when the root cannot go back.
+fn shell_on(dev: &Path, console: Option<fn()>) -> bool {
+    disk::umount(psboot_core::MNT_C);
+    if let Some(open) = console {
+        open();
+    }
+    if let Err(e) = crate::mount(dev) {
+        log!("cannot mount {}: {e}", dev.display());
+        return false;
+    }
+    true
 }
 
 /// What `l`, `w`, `a` and `s` look for in a menu's items, the first `entries` of them its roots': those are
