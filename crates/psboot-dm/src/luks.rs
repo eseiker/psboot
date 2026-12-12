@@ -16,6 +16,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const MAGIC: &[u8] = b"LUKS\xba\xbe";
+/// A LUKS2 secondary header's, and where cryptsetup looks for one when the first header gives no size.
+const MAGIC2: &[u8] = b"SKUL\xba\xbe";
+const SECONDARY_AT: [u64; 9] = [0x4000, 0x8000, 0x10000, 0x20000, 0x40000, 0x80000, 0x100000, 0x200000, 0x400000];
+/// A LUKS2 header's checksum.
+const CSUM: std::ops::Range<usize> = 448..512;
 /// What LUKS splits a key into; with none, the key would be the same whatever the passphrase.
 const STRIPES: u64 = 4000;
 /// What a real volume keeps to: a key's bytes, PBKDF2's rounds, Argon2's memory (KiB) and memory × passes.
@@ -159,6 +164,34 @@ fn be(b: &[u8], at: usize, n: usize) -> u64 {
     b[at..at + n].iter().fold(0, |a, &x| a << 8 | x as u64)
 }
 
+/// The LUKS2 header cryptsetup would use: of the two whose checksums match, the later one.
+fn luks2(f: &File) -> Option<(Vec<u8>, Json)> {
+    let first = luks2_at(f, 0, MAGIC);
+    let second = match &first {
+        Some((h, _)) => luks2_at(f, be(h, 8, 8), MAGIC2),
+        None => SECONDARY_AT.iter().find_map(|&at| luks2_at(f, at, MAGIC2)),
+    };
+    let mut both: Vec<_> = [first, second].into_iter().flatten().collect();
+    both.sort_by_key(|(h, _)| std::cmp::Reverse(be(h, 16, 8)));
+    both.into_iter().find_map(|(h, j)| Some((h, Json::parse(&j)?)))
+}
+
+/// The LUKS2 header at `at`, its binary part and its JSON, if its checksum matches.
+fn luks2_at(f: &File, at: u64, magic: &[u8]) -> Option<(Vec<u8>, String)> {
+    let mut hdr = vec![0u8; 4096];
+    f.read_exact_at(&mut hdr, at).ok()?;
+    if &hdr[..6] != magic || be(&hdr, 6, 2) != 2 || be(&hdr, 256, 8) != at {
+        return None;
+    }
+    let size = be(&hdr, 8, 8) as usize;
+    let mut j = vec![0u8; size.checked_sub(4096).filter(|&n| n < JSON_MAX)?];
+    f.read_exact_at(&mut j, at + 4096).ok()?;
+    let mut zeroed = hdr.clone();
+    zeroed[CSUM].fill(0);
+    let sum = Hash::named(&text(&hdr[72..104])).ok()?.digest(&[&zeroed, &j]);
+    (hdr[CSUM][..sum.len()] == sum[..]).then(|| (hdr, text(&j)))
+}
+
 impl Volume {
     pub fn read(dev: &Path) -> Option<Volume> {
         let f = File::open(dev).ok()?;
@@ -167,13 +200,12 @@ impl Volume {
         if &hdr[..6] != MAGIC {
             return None;
         }
-        let (json, label) = match be(&hdr, 6, 2) {
-            1 => (None, String::new()),
+        let (hdr, json, label) = match be(&hdr, 6, 2) {
+            1 => (hdr, None, String::new()),
             2 => {
-                let size = be(&hdr, 8, 8) as usize;
-                let mut j = vec![0u8; size.checked_sub(4096).filter(|&n| n < JSON_MAX)?];
-                f.read_exact_at(&mut j, 4096).ok()?;
-                (Some(Json::parse(&text(&j))?), text(&hdr[24..72]))
+                let (hdr, json) = luks2(&f)?;
+                let label = text(&hdr[24..72]);
+                (hdr, Some(json), label)
             }
             _ => return None,
         };
@@ -538,6 +570,49 @@ mod tests {
         };
     }
 
+    /// A LUKS2 header of 512 KiB at `at` in `h`, its checksum as cryptsetup makes it.
+    fn put_luks2(h: &mut [u8], at: usize, magic: &[u8], seqid: u64, json: &str) {
+        let (h, size) = (&mut h[at..], 1usize << 19);
+        h[..6].copy_from_slice(magic);
+        h[6..8].copy_from_slice(&2u16.to_be_bytes());
+        h[8..16].copy_from_slice(&(size as u64).to_be_bytes());
+        h[16..24].copy_from_slice(&seqid.to_be_bytes());
+        h[72..78].copy_from_slice(b"sha256");
+        h[168..171].copy_from_slice(b"a-1");
+        h[256..264].copy_from_slice(&(at as u64).to_be_bytes());
+        h[4096..4096 + json.len()].copy_from_slice(json.as_bytes());
+        let sum = Hash::Sha256.digest(&[&h[..size]]);
+        h[CSUM][..sum.len()].copy_from_slice(&sum);
+    }
+
+    /// As cryptsetup: a header whose checksum does not match is not used, the other is; of two, the later.
+    #[test]
+    fn primary_and_secondary_headers() {
+        let img = std::env::temp_dir().join(format!("psboot-luks-two-{}", std::process::id()));
+        let two = |first: u64, second: u64, json2: &str, spoil: &dyn Fn(&mut Vec<u8>)| {
+            let mut h = vec![0u8; 1 << 20];
+            put_luks2(&mut h, 0, MAGIC, first, "{}");
+            put_luks2(&mut h, 1 << 19, MAGIC2, second, json2);
+            spoil(&mut h);
+            fs::write(&img, h).unwrap();
+            luks2(&File::open(&img).unwrap()).map(|(h, _)| (be(&h, 256, 8), be(&h, 16, 8)))
+        };
+        let none = &|_: &mut Vec<u8>| {};
+        assert_eq!(two(1, 1, "{}", none), Some((0, 1)));
+        assert_eq!(two(1, 2, "{}", none), Some((1 << 19, 2)));
+        assert_eq!(two(2, 1, "{}", none), Some((0, 2)));
+        assert_eq!(two(1, 2, "{", none), Some((0, 1)), "the later one's JSON does not parse");
+        assert_eq!(two(2, 1, "{}", &|h| h[4096] = b' '), Some((1 << 19, 1)), "the first one's JSON changed");
+        assert_eq!(two(2, 1, "{}", &|h| h[8] = 0xff), Some((1 << 19, 1)), "the first one's size changed");
+        assert_eq!(two(1, 2, "{}", &|h| h[(1 << 19) + 16] = 9), Some((0, 1)), "the second one's seqid changed");
+        assert_eq!(two(1, 1, "{}", &|h| h[256] = 1), Some((1 << 19, 1)), "the first one is elsewhere");
+        assert_eq!(
+            two(1, 1, "{}", &|h| [CSUM.start, (1 << 19) + CSUM.start].into_iter().for_each(|i| h[i] ^= 1)),
+            None
+        );
+        fs::remove_file(&img).unwrap();
+    }
+
     /// JSON that cryptsetup would not write: a field missing or of another type, a number that is no u64, keys
     /// that are no numbers, more nesting than there is stack for. An error or no keyslot, and nothing guessed.
     #[test]
@@ -545,10 +620,7 @@ mod tests {
         let img = std::env::temp_dir().join(format!("psboot-luks-json-{}", std::process::id()));
         let read = |json: &str| {
             let mut h = vec![0u8; 1 << 20];
-            h[..8].copy_from_slice(b"LUKS\xba\xbe\0\x02");
-            h[8..16].copy_from_slice(&(1u64 << 19).to_be_bytes());
-            h[168..171].copy_from_slice(b"a-1");
-            h[4096..4096 + json.len()].copy_from_slice(json.as_bytes());
+            put_luks2(&mut h, 0, MAGIC, 1, json);
             fs::write(&img, h).unwrap();
             Volume::read(&img)
         };
