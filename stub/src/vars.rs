@@ -142,6 +142,35 @@ unsafe fn unset(rt: &RuntimeServices, name: &[u16]) {
     }
 }
 
+/// Removes what psboot sets from Linux and systemd-boot for one boot only, when an earlier boot left it
+/// non-volatile: in a boot without psboot it would be stale, and a loader cannot set its volatile one over it.
+/// A volatile one a loader just set stays.
+pub unsafe fn forget_earlier(st: &SystemTable, bs: &BootServices) {
+    unsafe {
+        let rt = &*st.runtime_services;
+        unset_non_volatile(rt, bs, &b"LoaderEntries\0".map(u16::from));
+        unset_non_volatile(rt, bs, &b"LoaderEntrySelected\0".map(u16::from));
+        unset_non_volatile(rt, bs, &b"LoaderBootCountPath\0".map(u16::from));
+    }
+}
+
+/// Removes `name` (with its NUL) when it is non-volatile, as a whole read of it reports.
+unsafe fn unset_non_volatile(rt: &RuntimeServices, bs: &BootServices, name: &[u16]) {
+    unsafe {
+        let (mut n, mut attr) = (0, VariableAttributes::empty());
+        if (rt.get_variable)(name.as_ptr(), &LOADER, &mut attr, &mut n, null_mut()) != Status::BUFFER_TOO_SMALL {
+            return;
+        }
+        let len = n;
+        let Ok(buf) = efi::pages(bs, len) else { return };
+        let read = (rt.get_variable)(name.as_ptr(), &LOADER, &mut attr, &mut n, buf.cast());
+        efi::free_pages(bs, buf, len);
+        if read == Status::SUCCESS && attr.contains(VariableAttributes::NON_VOLATILE) {
+            let _ = (rt.set_variable)(name.as_ptr(), &LOADER, VariableAttributes::empty(), 0, null_mut());
+        }
+    }
+}
+
 /// What LoaderTimeInitUSec was counted by, as the boot loader.
 static mut CLOCK: Option<Clock> = None;
 
