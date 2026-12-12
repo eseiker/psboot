@@ -11,7 +11,7 @@ use rustix::fs::{self as fs, IFlags, Mode, OFlags};
 use rustix::io::Errno;
 
 mod file;
-pub use file::{block, device, extents, find_any_case, fs_type, magic};
+pub use file::{block, device, extents, find_any_case, fs_type, magic, within};
 
 /// The UEFI specification's own variables.
 const GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";

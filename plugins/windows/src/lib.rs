@@ -10,7 +10,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 pub mod bcd;
 
-use psboot_efiboot::{self as efi, Part, Source, VARS, Vars, magic};
+use psboot_efiboot::{self as efi, Part, Source, VARS, Vars, magic, within};
 use psboot_plugin::{self as host, Item, Picked, Place, Root};
 use rustix::fs::Mode;
 
@@ -275,24 +275,6 @@ fn file_size(p: &str) -> u64 {
     rustix::fs::stat(p).map_or(0, |s| s.st_size as u64)
 }
 
-/// The device's pieces of `len` bytes at `off` in a file that is `extents` there.
-fn within(extents: &[(u64, u64)], mut off: u64, mut len: u64) -> Option<Vec<(u64, u64)>> {
-    let mut out = Vec::new();
-    for &(at, n) in extents {
-        if len == 0 {
-            break;
-        }
-        if off >= n {
-            off -= n;
-            continue;
-        }
-        let k = (n - off).min(len);
-        out.push((at + off, k));
-        (off, len) = (0, len - k);
-    }
-    (len == 0).then_some(out)
-}
-
 /// Whether the device has `magic` where `extents` start.
 fn starts(dev: &str, extents: &[(u64, u64)], magic: &[u8]) -> Result<(), String> {
     let fd = rustix::fs::open(dev, rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC, Mode::empty())
@@ -315,13 +297,4 @@ fn read(p: &str) -> Option<Vec<u8>> {
             n => out.extend(&b[..n]),
         }
     }
-}
-
-#[cfg(test)]
-#[test]
-fn pieces() {
-    let iso = [(1000, 4096), (9000, 4096)];
-    assert_eq!(within(&iso, 4000, 200), Some(vec![(5000, 96), (9000, 104)]));
-    assert_eq!(within(&iso, 0, 10), Some(vec![(1000, 10)]));
-    assert_eq!(within(&iso, 8000, 200), None);
 }
