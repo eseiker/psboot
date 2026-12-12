@@ -40,47 +40,75 @@ pub fn wrap(
     // Where a root keeps ubootefi.var, init and maybe its own uboot-shim.
     let rel = psboot_core::config::dir(root);
     let dir = root.join(&rel);
+    let Some(via) = via(&dir, dev) else { return Ok(None) };
+    let (cmdline, more) = with_saver(root, dev, &rel, initrd, cmdline);
+    fs::create_dir_all(tmp)?;
+    let boot = match via {
+        Via::UBoot => Boot { kernel: kernel.into(), initrd: initrd_and(initrd, &more, tmp)?, cmdline, shim: false },
+        Via::Shim(shim) => {
+            Boot { kernel: shim, initrd: esp_with(&dir, dev, kernel, initrd, more, tmp)?, cmdline, shim: true }
+        }
+    };
+    Ok(Some(boot))
+}
+
+/// How the entry gets UEFI.
+enum Via {
+    UBoot,
+    Shim(PathBuf),
+}
+
+/// [`Via`] for the root's `dir`: under U-Boot, its variables put back first. None: no UEFI to give.
+fn via(dir: &Path, dev: &Path) -> Option<Via> {
     let fw = firmware();
     let own = dir.join("uboot-shim");
     // Under U-Boot already, a uboot-shim beside the entries is the one that started psboot (the release's
     // psboot/uboot-shim at an ESP's top): another round through it gives nothing.
-    let shim = if fw == Firmware::UBoot {
+    if fw == Firmware::UBoot {
         restore(&dir.join("ubootefi.var"), &taken());
         set_loader_part(dev);
-        PathBuf::new()
+        Some(Via::UBoot)
     } else if own.is_file() {
-        own
+        Some(Via::Shim(own))
     } else if fw == Firmware::None && Path::new(BUILTIN).is_file() {
-        BUILTIN.into()
+        Some(Via::Shim(BUILTIN.into()))
     } else {
-        return Ok(None);
-    };
-    let path = format!("/{rel}");
-    let (cmdline, more) = if dir.join("init").is_file() {
-        (with_init(cmdline, &path), vec![])
-    } else {
-        // The file system psboot read DIR from, wherever the system has it mounted (an ESP maybe not at all).
-        // In a btrfs subvolume (the default one, which psboot mounts), named for the save to mount the same one.
-        let sub = psboot_core::disk::fs_root(root).filter(|r| r != "/");
-        let seen = match (fs_uuid(dev), sub) {
-            (Some(uuid), Some(sub)) => format!("{rel} {uuid} {sub}"),
-            (Some(uuid), None) => format!("{rel} {uuid}"),
-            (None, _) => path,
-        };
-        let saver = fs::read(EFIVARS).and_then(|s| saver(&s, &seen, fs::metadata(initrd).map_or(0, |m| m.len())));
-        (cmdline.to_string(), saver.unwrap_or_default())
-    };
-    fs::create_dir_all(tmp)?;
-    if shim.as_os_str().is_empty() {
-        let initrd = if more.is_empty() {
-            initrd.to_path_buf()
-        } else {
-            let out = tmp.join("initrd");
-            cpio::append_to(initrd, &more, &out)?;
-            out
-        };
-        return Ok(Some(Boot { kernel: kernel.into(), initrd, cmdline, shim: false }));
+        None
     }
+}
+
+/// The command line, and what follows the initrd, for the booted system to save the variables: the root's own
+/// init (in its directory, `rel` on `root`) as init=, else [`saver`].
+fn with_saver(root: &Path, dev: &Path, rel: &str, initrd: &Path, cmdline: &str) -> (String, Vec<u8>) {
+    let path = format!("/{rel}");
+    if root.join(rel).join("init").is_file() {
+        return (with_init(cmdline, &path), vec![]);
+    }
+    // The file system psboot read DIR from, wherever the system has it mounted (an ESP maybe not at all).
+    // In a btrfs subvolume (the default one, which psboot mounts), named for the save to mount the same one.
+    let sub = psboot_core::disk::fs_root(root).filter(|r| r != "/");
+    let seen = match (fs_uuid(dev), sub) {
+        (Some(uuid), Some(sub)) => format!("{rel} {uuid} {sub}"),
+        (Some(uuid), None) => format!("{rel} {uuid}"),
+        (None, _) => path,
+    };
+    let saver = fs::read(EFIVARS).and_then(|s| saver(&s, &seen, fs::metadata(initrd).map_or(0, |m| m.len())));
+    (cmdline.to_string(), saver.unwrap_or_default())
+}
+
+/// `initrd` with `more` after it, in `tmp` when there is more.
+fn initrd_and(initrd: &Path, more: &[u8], tmp: &Path) -> io::Result<PathBuf> {
+    if more.is_empty() {
+        return Ok(initrd.to_path_buf());
+    }
+    let out = tmp.join("initrd");
+    cpio::append_to(initrd, more, &out)?;
+    Ok(out)
+}
+
+/// The ESP image for a shim, in `tmp`: the entry, `more` after its initrd, and the variables of the root's `dir`
+/// with LoaderDevicePartUUID for `dev`.
+fn esp_with(dir: &Path, dev: &Path, kernel: &Path, initrd: &Path, more: Vec<u8>, tmp: &Path) -> io::Result<PathBuf> {
     let mut files = vec![("vmlinuz", kernel.to_path_buf(), vec![]), ("initrd.img", initrd.to_path_buf(), more)];
     // The U-Boot that the shim starts reads its variables from this ESP.
     let saved = psboot_core::read_file(dir.join("ubootefi.var"), VAR_FILE_MAX).unwrap_or_default();
@@ -89,7 +117,7 @@ pub fn wrap(
     files.push(("ubootefi.var", vars, vec![]));
     let out = tmp.join("esp.img");
     esp(&files, &out)?;
-    Ok(Some(Boot { kernel: shim, initrd: out, cmdline, shim: true }))
+    Ok(out)
 }
 
 /// UUID= of the file system on `dev`.
