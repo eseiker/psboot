@@ -224,7 +224,7 @@ unsafe fn pick_devicetree<I: Iterator<Item = Pe<'static>>>(
 
 /// The kernel's arguments: `given`, else this image's .cmdline, then the addons', for CPUs on a spin table
 /// nr_cpus=1 (psboot keeps to one CPU, and the next kernel starts them), and for a key pressed at the firmware's
-/// console psboot's menu without a countdown; as the boot loader, where it was started from (`psboot.dir=`).
+/// console psboot's menu without a countdown; as the boot loader, the partition it was started from (`psboot.dir=`).
 pub struct Args<'a> {
     pub given: &'static [u16],
     own: &'static [u8],

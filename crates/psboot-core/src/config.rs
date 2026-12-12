@@ -1,6 +1,5 @@
-//! `config` in the first of psboot's directories ([`crate::home`]) that has one: kernel command line words
-//! that come after the kernel's own, so they win. The menu's `set` and `unset` change them for this boot,
-//! `save` writes them.
+//! `config` in psboot's directory ([`crate::home`]): kernel command line words that come after the kernel's own,
+//! so they win. The menu's `set` and `unset` change them for this boot, `save` writes them.
 use crate::disk::{mount_at, umount};
 use crate::text;
 use std::ffi::CStr;
@@ -51,13 +50,12 @@ pub fn key(w: &str) -> &str {
     key_value(w).0
 }
 
-/// psboot's directories are `dirs` on `dev`, which is mounted on `root`: the first config in them, else one
-/// to write in the first, the first time.
-pub fn found(dev: &Path, root: &Path, dirs: &[PathBuf]) {
+/// psboot's directory is `dir` on `dev`, which is mounted on `root`: the config there, or one to write there,
+/// the first time.
+pub fn found(dev: &Path, root: &Path, dir: Option<&Path>) {
     let mut c = CONFIG.lock().unwrap();
-    let files = || dirs.iter().map(|d| d.join("config"));
-    let there = |f: &PathBuf| fs::symlink_metadata(root.join(f)).is_ok_and(|m| m.is_file());
-    if let (None, Some(file)) = (&*c, files().find(there).or_else(|| files().next())) {
+    if let (None, Some(dir)) = (&*c, dir) {
+        let file = dir.join("config");
         let (words, unread) = read(&root.join(&file));
         if let Some(why) = &unread {
             crate::log!("{}: not read: {why}", file.display());
@@ -119,7 +117,9 @@ pub fn save() -> io::Result<(PathBuf, PathBuf)> {
     }
     fs::create_dir_all(text(AT))?;
     mount_at(dev, text(AT), 0)?;
-    let r = replace(&Path::new(text(AT)).join(file), (words.join(" ") + "\n").as_bytes());
+    let path = Path::new(text(AT)).join(file);
+    let data = words.join(" ") + "\n";
+    let r = fs::create_dir_all(path.parent().unwrap()).and_then(|()| replace(&path, data.as_bytes()));
     umount(AT);
     r.map(|()| (file.clone(), dev.clone()))
 }
@@ -158,9 +158,10 @@ mod tests {
         let d = std::env::temp_dir().join(format!("psboot-config-{}", std::process::id()));
         fs::create_dir_all(d.join("psboot")).unwrap();
         fs::write(d.join("psboot/config"), "psboot.menu=3 quiet\n").unwrap();
-        found(Path::new("/dev/none"), &d, &[]);
-        found(Path::new("/dev/esp"), &d, &["EFI/psboot".into(), "psboot".into()]);
-        found(Path::new("/dev/other"), &d, &["".into()]);
+        // Only on its device; there the first time.
+        found(Path::new("/dev/none"), &d, None);
+        found(Path::new("/dev/esp"), &d, Some(Path::new("psboot")));
+        found(Path::new("/dev/other"), &d, Some(Path::new("")));
         fs::remove_dir_all(&d).unwrap();
         assert_eq!(CONFIG.lock().unwrap().as_ref().unwrap().file, Path::new("psboot/config"));
         set("psboot.menu=5").unwrap();

@@ -253,16 +253,11 @@ fn firmware_update_failed(st: &SystemTable) -> bool {
     system.is_some_and(|e| le32(e, ESRT_STATUS) != Some(0))
 }
 
-/// `psboot.dir=` for the partition and directory of the image `li`, as the variables name them, for a Linux that
-/// cannot read those: of printable ASCII without spaces, else none.
+/// `psboot.dir=` for the partition of the image `li`, as the variables name it, for a Linux that cannot read
+/// those: of printable ASCII without spaces, else none.
 pub unsafe fn dir_option(bs: &BootServices, li: &LoadedImageProtocol) -> Option<&'static [u8]> {
     let (part, _) = unsafe { partition(bs, li) }?;
-    let mut image = Path::new();
-    let image = if unsafe { file_path(li.file_path, &mut image) } { image.chars() } else { &[] };
-    let dir = &image[..image.iter().rposition(|&c| c == b'\\' as u16).unwrap_or(0)];
-    let slash = |c: &u16| if *c == b'\\' as u16 { b'/' as u16 } else { *c };
     let chars = b"psboot.dir=PARTUUID=".iter().map(|&b| b as u16).chain(part.chars().iter().copied());
-    let chars = chars.chain([b':' as u16]).chain(dir.iter().map(slash));
     let len = chars.clone().count();
     if !chars.clone().all(|c| (0x21..0x7f).contains(&c)) {
         return None;
