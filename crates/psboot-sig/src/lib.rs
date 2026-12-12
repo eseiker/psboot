@@ -1,7 +1,8 @@
-//! Signed plugins: a `.psb` may end with an RSA (PKCS#1 v1.5, SHA-256) signature of the bytes before it, made with a
-//! Secure Boot key (`psboot-build sign`). Under lockdown psboot trusts the certificates in db and the MOK list, minus
-//! those in dbx and MokListX, which also revoke a plugin by its SHA-256. The kernel checks the signature: psboot
-//! puts the certificates in a keyring of its own, as the kernel's .platform one is not for userspace.
+//! Signed plugins: a `.psb` may end with an RSA (PKCS#1 v1.5, SHA-256) signature, made with a Secure Boot key
+//! (`psboot-build sign`), of the 49 bytes `"psboot plugin v1\0"` followed by the SHA-256 of the bytes before it, so
+//! that no signature the key made for anything else is one. Under lockdown psboot trusts the certificates in db and
+//! the MOK list, minus those in dbx and MokListX, which also revoke a plugin by its SHA-256. The kernel checks the
+//! signature: psboot puts the certificates in a keyring of its own, as the kernel's .platform one is not for userspace.
 pub mod pe;
 pub mod sbat;
 
@@ -14,6 +15,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 const MAGIC: &[u8] = b"~psboot signature appended~\n";
+const CONTEXT: &[u8] = b"psboot plugin v1\0";
 const IMAGE_SECURITY_DATABASE: &str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f";
 const SHIM: &str = "605dab50-e046-4300-abb6-3dd810dd8b23";
 const X509: [u8; 16] = *b"\xa1\x59\xc0\xa5\xe4\x94\xa7\x4a\x87\xb5\xab\x15\x5c\x2b\xf0\x72";
@@ -41,17 +43,30 @@ pub fn append(data: &[u8], sig: &[u8]) -> Vec<u8> {
     [data, sig, &(sig.len() as u32).to_be_bytes(), MAGIC].concat()
 }
 
+/// What a plugin's signature signs for `data`.
+pub fn message(data: &[u8]) -> Vec<u8> {
+    message_of(&Sha256::digest(data).into())
+}
+
+fn message_of(hash: &[u8; 32]) -> Vec<u8> {
+    [CONTEXT, hash].concat()
+}
+
 /// Whether a trusted Secure Boot key signed `data`.
 pub fn verify(data: &[u8], sig: &[u8]) -> io::Result<()> {
+    verify_by(data, sig, trust())
+}
+
+fn verify_by(data: &[u8], sig: &[u8], t: &Trust) -> io::Result<()> {
     let hash: [u8; 32] = Sha256::digest(data).into();
-    let t = trust();
+    let signed: [u8; 32] = Sha256::digest(message_of(&hash)).into();
     if t.no.hashes.contains(&hash) {
         return Err(io::Error::other("dbx revokes it"));
     }
     if t.keys.is_empty() {
         return Err(io::Error::other("no Secure Boot certificate to check its signature with"));
     }
-    if t.keys.iter().any(|&k| pkey_verify(k, &hash, sig)) {
+    if t.keys.iter().any(|&k| pkey_verify(k, &signed, sig)) {
         Ok(())
     } else {
         Err(io::Error::other("no trusted Secure Boot key signed it"))
@@ -253,6 +268,42 @@ mod tests {
         long.extend(9u32.to_be_bytes());
         long.extend(MAGIC);
         assert_eq!(split(&long).1, None);
+    }
+
+    /// What `openssl` given `stdin` writes, run in `dir`.
+    fn openssl(dir: &Path, args: &[&str], stdin: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut c = Command::new("openssl");
+        c.args(args).current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut c = c.spawn().unwrap();
+        c.stdin.take().unwrap().write_all(stdin).unwrap();
+        let o = c.wait_with_output().unwrap();
+        assert!(o.status.success(), "openssl {args:?}");
+        o.stdout
+    }
+
+    #[test]
+    #[ignore = "needs root, for the kernel's keyrings, and openssl"]
+    fn only_a_plugin_signature() {
+        let dir = std::env::temp_dir().join(format!("psboot-sig-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let new = ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=psboot test", "-days", "1"];
+        openssl(&dir, &[&new[..], &["-keyout", "key.pem", "-outform", "DER", "-out", "cert.der"]].concat(), b"");
+        let cert = fs::read(dir.join("cert.der")).unwrap();
+        let t = Trust::new(Lists { certs: vec![cert], ..Default::default() }, Lists::default());
+        let sign = |b: &[u8]| openssl(&dir, &["dgst", "-sha256", "-sign", "key.pem"], b);
+        let data = b"070701 a plugin";
+        let (plugin, raw) = (sign(&message(data)), sign(data));
+        fs::remove_dir_all(&dir).unwrap();
+        if t.keys.is_empty() {
+            eprintln!("skipped: the kernel's keyrings, as root");
+            return;
+        }
+        assert!(verify_by(data, &plugin, &t).is_ok());
+        assert!(verify_by(b"070701 another", &plugin, &t).is_err());
+        // Signed as a plain SHA-256 of the same bytes, as for any other use of the key.
+        assert!(verify_by(data, &raw, &t).is_err());
     }
 
     #[test]

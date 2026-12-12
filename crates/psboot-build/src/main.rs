@@ -614,7 +614,7 @@ fn sign(key: &str, f: &Path) -> Result {
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("openssl: {e}"))?;
-    c.stdin.take().unwrap().write_all(data).map_err(|e| e.to_string())?;
+    c.stdin.take().unwrap().write_all(&psboot_sig::message(data)).map_err(|e| e.to_string())?;
     let o = c.wait_with_output().map_err(|e| e.to_string())?;
     if !o.status.success() || o.stdout.is_empty() {
         return Err(format!("openssl dgst -sign {key}: {}", o.status));
