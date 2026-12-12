@@ -129,28 +129,19 @@ fn config() -> Result<Arc<rustls::ClientConfig>, String> {
     Ok(Arc::new(c))
 }
 
-/// The files in CERTS, 1 MiB each at most.
+/// The .pem files in CERTS; one bigger than 1 MiB is left out.
 fn certs() -> Vec<Vec<u8>> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let Ok(dir) = fs::open(CERTS, flags, Mode::empty()) else { return vec![] };
     let Ok(mut d) = fs::Dir::read_from(&dir) else { return vec![] };
     let mut found = vec![];
     while let Some(Ok(e)) = d.read() {
-        let name = e.file_name().to_bytes();
-        if !name.ends_with(b".pem") {
-            continue;
+        let Ok(name) = e.file_name().to_str() else { continue };
+        if name.ends_with(".pem")
+            && let Ok(b) = host::read_file(&format!("{CERTS}/{name}"), 1 << 20)
+        {
+            found.push(b);
         }
-        let Ok(f) = fs::openat(&dir, e.file_name(), OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()) else { continue };
-        let mut b = vec![0; 1 << 20];
-        let mut n = 0;
-        while n < b.len() {
-            match rustix::io::read(&f, &mut b[n..]) {
-                Ok(0) | Err(_) => break,
-                Ok(k) => n += k,
-            }
-        }
-        b.truncate(n);
-        found.push(b);
     }
     found
 }

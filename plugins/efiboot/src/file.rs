@@ -156,6 +156,18 @@ pub fn within(extents: &[(u64, u64)], mut off: u64, mut len: u64) -> Option<Vec<
     (len == 0).then_some(out)
 }
 
+/// Whether `dev` has `magic` at byte `off` of a file that is `extents` there, as its file system says.
+pub fn check_magic(dev: &str, extents: &[(u64, u64)], off: u64, magic: &[u8]) -> Result<(), String> {
+    let at = within(extents, off, magic.len() as u64).and_then(|p| p.first().map(|p| p.0));
+    let at = at.ok_or("past the image's end")?;
+    let fd = fs::open(dev, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).map_err(|e| format!("{dev}: {e}"))?;
+    let mut b = vec![0; magic.len()];
+    match rustix::io::pread(&fd, &mut b, at) {
+        Ok(n) if n == magic.len() && b == magic => Ok(()),
+        _ => Err(format!("{dev}: the image is not where its file system says ({at})")),
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn pieces() {
@@ -163,4 +175,24 @@ fn pieces() {
     assert_eq!(within(&iso, 4000, 200), Some(vec![(5000, 96), (9000, 104)]));
     assert_eq!(within(&iso, 0, 10), Some(vec![(1000, 10)]));
     assert_eq!(within(&iso, 8000, 200), None);
+}
+
+/// Where windows' and files' copies differed: no extents is past the end, and the message names an image.
+#[cfg(test)]
+#[test]
+fn magic_in_place() {
+    let dev = std::env::temp_dir().join(format!("psboot-efiboot-{}", std::process::id()));
+    let mut b = vec![0u8; 400];
+    b[302..304].copy_from_slice(b"MZ");
+    std::fs::write(&dev, &b).unwrap();
+    let d = dev.to_str().unwrap();
+    let extents = [(100, 10), (300, 10)];
+    assert_eq!(check_magic(d, &extents, 12, b"MZ"), Ok(()));
+    assert_eq!(
+        check_magic(d, &extents, 0, b"MZ"),
+        Err(format!("{d}: the image is not where its file system says (100)"))
+    );
+    assert_eq!(check_magic(d, &[], 0, b"MZ"), Err("past the image's end".into()));
+    std::fs::remove_file(&dev).unwrap();
+    assert!(check_magic(d, &extents, 12, b"MZ").unwrap_err().starts_with(&format!("{d}: ")));
 }

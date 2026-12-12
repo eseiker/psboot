@@ -4,14 +4,13 @@
 extern crate alloc;
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use psboot_chain as chain;
 use rustix::fs::{self as fs, IFlags, Mode, OFlags};
 use rustix::io::Errno;
 
 mod file;
-pub use file::{block, device, extents, find_any_case, fs_type, magic, within};
+pub use file::{block, check_magic, device, extents, find_any_case, fs_type, magic, within};
 
 /// The UEFI specification's own variables.
 const GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
@@ -50,17 +49,7 @@ impl Vars<'_> {
 
     /// Its data, after the attributes.
     pub fn get(&self, name: &str) -> Option<Vec<u8>> {
-        let fd = fs::open(self.path(name), OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).ok()?;
-        let mut b = vec![0; 1 << 16];
-        let mut n = 0;
-        while n < b.len() {
-            match rustix::io::read(&fd, &mut b[n..]) {
-                Ok(0) | Err(_) => break,
-                Ok(k) => n += k,
-            }
-        }
-        b.truncate(n);
-        b.get(4..).map(<[u8]>::to_vec)
+        psboot_plugin::read_file(&self.path(name), 1 << 16).ok()?.get(4..).map(<[u8]>::to_vec)
     }
 
     /// One write, as efivarfs wants it.
@@ -252,20 +241,7 @@ pub fn disk(dev: &str) -> Option<(String, u64, bool)> {
 }
 
 fn read(p: &str) -> Option<String> {
-    let fd = fs::open(p, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).ok()?;
-    let mut b = vec![];
-    loop {
-        let n = b.len();
-        b.resize(n + 4096, 0);
-        match rustix::io::read(&fd, &mut b[n..]).ok()? {
-            0 => {
-                b.truncate(n);
-                break;
-            }
-            k => b.truncate(n + k),
-        }
-    }
-    String::from_utf8(b).ok()
+    String::from_utf8(psboot_plugin::read_file(p, usize::MAX).ok()?).ok()
 }
 
 /// Its entries' names, without . and ..

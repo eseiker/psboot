@@ -1,6 +1,6 @@
 //! An ISO image the firmware starts after a restart, as a CD, through psboot-stub ([`Chain`]); real UEFI only.
 use super::*;
-use psboot_efiboot::{self as efi, Chain, VARS, Vars, block, extents, within};
+use psboot_efiboot::{self as efi, Chain, VARS, Vars, block, extents};
 
 /// The image's EFI boot loader, mounted on `mnt`, in whatever case its names are.
 fn loader(mnt: &str) -> Option<String> {
@@ -40,12 +40,11 @@ pub fn boot(d: &Disk, iso: &str, mnt: &str) -> String {
 
 /// Whether the boot loader starts at `file` in `iso`, and there on `dev` through `extents`.
 fn check(dev: &str, iso: &str, extents: &[(u64, u64)], file: u64) -> Result<(), String> {
-    let mz = |p: &str, at: u64| {
-        let fd = fs::open(p, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).ok()?;
+    let mz = || {
+        let fd = fs::open(iso, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).ok()?;
         let mut b = [0; 2];
-        (rustix::io::pread(&fd, &mut b, at).ok()? == 2 && b == *b"MZ").then_some(())
+        (rustix::io::pread(&fd, &mut b, file).ok()? == 2 && b == *b"MZ").then_some(())
     };
-    mz(iso, file).ok_or(format!("{}: no EFI program at {file}", name(iso)))?;
-    let on = within(extents, file, 2).and_then(|p| p.first().map(|p| p.0)).ok_or("past the image's end")?;
-    mz(dev, on).ok_or(format!("{dev}: the image is not where its file system says ({on})"))
+    mz().ok_or(format!("{}: no EFI program at {file}", name(iso)))?;
+    efi::check_magic(dev, extents, file, b"MZ")
 }

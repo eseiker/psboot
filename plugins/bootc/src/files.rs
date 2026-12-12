@@ -3,7 +3,6 @@ use crate::squashfs::Out;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
-use alloc::vec::Vec;
 use rustix::fd::OwnedFd;
 use rustix::fs::{self, Mode, OFlags};
 use sha2::{Digest, Sha256};
@@ -46,21 +45,8 @@ fn each(p: &str, to: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), 
     }
 }
 
-/// The whole file, `max` bytes at most.
-pub fn read(p: &str, max: usize) -> Result<Vec<u8>, String> {
-    let mut b = vec![];
-    each(p, &mut |c| {
-        if b.len() + c.len() > max {
-            return Err(format!("{p}: too big"));
-        }
-        b.extend_from_slice(c);
-        Ok(())
-    })?;
-    Ok(b)
-}
-
 pub fn text(p: &str) -> Result<String, String> {
-    String::from_utf8(read(p, 4 << 20)?).map_err(|_| format!("{p}: not text"))
+    String::from_utf8(psboot_plugin::read_file(p, 4 << 20)?).map_err(|_| format!("{p}: not text"))
 }
 
 pub fn write(p: &str, b: &[u8]) -> Result<(), String> {
@@ -79,7 +65,7 @@ pub fn digest(p: &str) -> Result<String, String> {
 
 /// What /proc/meminfo says of `key` ("MemAvailable"), in bytes.
 pub fn meminfo(key: &str) -> Option<u64> {
-    let t = String::from_utf8(read("/proc/meminfo", 1 << 16).ok()?).ok()?;
+    let t = String::from_utf8(psboot_plugin::read_file("/proc/meminfo", 1 << 16).ok()?).ok()?;
     let l = t.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))?;
     Some(l.split_whitespace().next()?.parse::<u64>().ok()? << 10)
 }

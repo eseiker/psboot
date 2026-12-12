@@ -251,9 +251,9 @@ fn setup(file: &str) -> Result<Disk, String> {
         within(&iso, off, len).ok_or(format!("{p}: not in the ISO"))
     };
     let (wim, sdi, loader) = (piece(&wim)?, piece(&sdi)?, piece(&loader)?);
-    starts(&dev, &loader, b"MZ")?;
-    starts(&dev, &wim, b"MSWIM")?;
-    let helper = read(HELPER).ok_or("psboot has no installer helper (winpe.exe)")?;
+    efi::check_magic(&dev, &loader, 0, b"MZ")?;
+    efi::check_magic(&dev, &wim, 0, b"MSWIM")?;
+    let helper = host::read_file(HELPER, usize::MAX).map_err(|_| "psboot has no installer helper (winpe.exe)")?;
     let path = file.strip_prefix(&mnt).ok_or("not under its mount point")?.replace('/', "\\");
     if path.encode_utf16().count() > HELPER_PATH {
         return Err("the ISO's path is too long for Windows Setup's helper".into());
@@ -273,28 +273,4 @@ fn setup(file: &str) -> Result<Disk, String> {
 
 fn file_size(p: &str) -> u64 {
     rustix::fs::stat(p).map_or(0, |s| s.st_size as u64)
-}
-
-/// Whether the device has `magic` where `extents` start.
-fn starts(dev: &str, extents: &[(u64, u64)], magic: &[u8]) -> Result<(), String> {
-    let fd = rustix::fs::open(dev, rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC, Mode::empty())
-        .map_err(|e| format!("{dev}: {e}"))?;
-    let mut b = [0u8; 8];
-    let at = extents.first().map_or(0, |e| e.0);
-    match rustix::io::pread(&fd, &mut b[..magic.len()], at) {
-        Ok(n) if n == magic.len() && &b[..n] == magic => Ok(()),
-        _ => Err(format!("{dev}: the ISO is not where its file system says ({at})")),
-    }
-}
-
-fn read(p: &str) -> Option<Vec<u8>> {
-    let fd = rustix::fs::open(p, rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC, Mode::empty()).ok()?;
-    let mut out = Vec::new();
-    let mut b = [0u8; 4096];
-    loop {
-        match rustix::io::read(&fd, &mut b).ok()? {
-            0 => return Some(out),
-            n => out.extend(&b[..n]),
-        }
-    }
 }

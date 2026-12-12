@@ -381,7 +381,7 @@ fn build(
         end += b.len() as u64;
         Ok(())
     };
-    add(&mut out, "init", 0o100755, &files::read(LIVE, 16 << 20)?)?;
+    add(&mut out, "init", 0o100755, &host::read_file(LIVE, 16 << 20)?)?;
     add(&mut out, "lib", 0o40755, &[])?;
     add(&mut out, "lib/modules", 0o40755, &[])?;
     let modules = kept.modules(&kver);
@@ -399,15 +399,9 @@ fn build(
     add(&mut out, "TRAILER!!!", 0, &[])?;
     let kernel = files::tmp("vmlinuz");
     files::write(&kernel, &kept.files[&format!("usr/lib/modules/{kver}/vmlinuz")])?;
-    let own = String::from_utf8(files::read("/proc/cmdline", 1 << 16)?).unwrap_or_default();
-    let consoles = own.split_whitespace().filter(|a| a.starts_with("console="));
     let Some(mode) = login::selinux(&policy) else { return Ok(None) };
-    let options: Vec<String> = kept
-        .kargs()
-        .into_iter()
-        .chain(consoles.map(String::from))
-        .chain((!mode.is_empty()).then(|| mode.to_string()))
-        .collect();
+    let options: Vec<String> =
+        kept.kargs().into_iter().chain(host::consoles()).chain((!mode.is_empty()).then(|| mode.to_string())).collect();
     let Some(options) = host::ask(&format!("Kernel arguments for {r}"), "Esc goes back", &options.join(" ")) else {
         return Ok(None);
     };

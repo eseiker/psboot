@@ -165,7 +165,7 @@ pub fn boot(d: &Disk, top: &str, iso: &str) -> Option<String> {
         }
         let mut options = e.options.clone();
         if !options.split_whitespace().any(|a| a.starts_with("console=")) {
-            options = format!("{options} {}", consoles()).trim().into();
+            options = format!("{options} {}", host::consoles().join(" ")).trim().into();
         }
         let Some(args) = arguments(&e.title, &options) else { continue };
         return Some(host::boot(&e.title, &files[0], &files[1..].join("\n"), &args, &d.dev));
