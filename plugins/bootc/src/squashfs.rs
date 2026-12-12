@@ -252,6 +252,21 @@ impl<O: Out> Writer<O> {
         self.nodes[n].implied
     }
 
+    pub fn is_dir(&self, n: usize) -> bool {
+        matches!(self.nodes[n].kind, Kind::Dir(_))
+    }
+
+    /// Takes `path` out of its directory; what it named is left out of the image unless another path has it.
+    pub fn unlink(&mut self, path: &str) {
+        let (dir, base) = path.rsplit_once('/').unwrap_or(("", path));
+        let Some(d) = self.find(dir) else { return };
+        if let Kind::Dir(children) = &mut self.nodes[d].kind
+            && let Some(n) = children.remove(base)
+        {
+            self.nodes[n].links -= 1;
+        }
+    }
+
     /// Gives the directory `n` `m`.
     pub fn describe(&mut self, n: usize, m: &Meta) {
         let (uid, gid, xattrs) = (self.id(m.uid), self.id(m.gid), self.set(&m.xattrs));
