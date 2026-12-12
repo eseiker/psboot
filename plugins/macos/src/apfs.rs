@@ -110,7 +110,8 @@ fn lookup(node: &[u8], oid: u64) -> Option<u64> {
     let toc = le16(node, 40) as usize + BTREE_NODE;
     let keys = toc + le16(node, 42) as usize;
     let vals = node.len() - if flags & BTREE_ROOT != 0 { BTREE_INFO } else { 0 };
-    (0..le32(node, 36) as usize).find_map(|i| {
+    let count = (le32(node, 36) as usize).min(node.len().saturating_sub(BTREE_NODE) / 4);
+    (0..count).find_map(|i| {
         let e = toc + i * 4;
         let (k, v) = (keys + le16(node, e) as usize, vals.checked_sub(le16(node, e + 2) as usize)?);
         (node.get(k..k + 8)? == oid.to_le_bytes()).then(|| node.get(v + 8..v + 16).map(|p| le64(p, 0)))?
@@ -169,5 +170,8 @@ mod tests {
             n[vals - v + 8..vals - v + 16].copy_from_slice(&block.to_le_bytes());
         }
         assert_eq!((lookup(&n, 5), lookup(&n, 9), lookup(&n, 6)), (Some(77), Some(99), None));
+        // A key count from the disk past what the node holds is not walked.
+        n[36..40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!((lookup(&n, 9), lookup(&n, 6)), (Some(99), None));
     }
 }
