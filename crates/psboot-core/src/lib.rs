@@ -25,8 +25,8 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// Where a root is mounted while it is looked at.
 pub const MNT_C: &CStr = c"/mnt";
@@ -194,11 +194,19 @@ pub fn cmdline() -> String {
     words.join(" ").trim().to_string()
 }
 
-/// The part of [`cmdline`] that whoever started psboot gave it.
+static KERNEL_CMDLINE: Mutex<Option<String>> = Mutex::new(None);
+
+/// The part of [`cmdline`] that whoever started psboot gave it: [`set_kernel_cmdline`]'s, else /proc/cmdline.
 pub fn kernel_cmdline() -> String {
     static PROC: OnceLock<String> = OnceLock::new();
     let proc = || PROC.get_or_init(|| fs::read_to_string("/proc/cmdline").unwrap_or_default()).clone();
-    std::env::var("PSBOOT_CMDLINE").unwrap_or_else(|_| proc()).trim().to_string()
+    let set = KERNEL_CMDLINE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    set.or_else(|| std::env::var("PSBOOT_CMDLINE").ok()).unwrap_or_else(proc).trim().to_string()
+}
+
+/// Has [`kernel_cmdline`] give `line` from now on: for a program that starts psboot with a command line of its own.
+pub fn set_kernel_cmdline(line: &str) {
+    *KERNEL_CMDLINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(line.to_string());
 }
 
 /// A regular file opened to read: a link on a disk may lead to a FIFO or a device, which is an error, not a wait.
@@ -277,6 +285,13 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_kernel_command_line_set_stands_in_for_the_kernel_s() {
+        set_kernel_cmdline(" ro psboot.set-test=1 ");
+        assert_eq!(kernel_cmdline(), "ro psboot.set-test=1");
+        assert_eq!(kernel_option("set-test").as_deref(), Some("1"));
     }
 
     #[test]
