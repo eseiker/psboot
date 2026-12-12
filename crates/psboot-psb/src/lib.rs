@@ -10,6 +10,7 @@ use std::sync::Mutex;
 
 /// A file here names a feature a plugin turns on and lists modules to load that no device asks for.
 const FEATURES: &str = "etc/psboot/features";
+const MODULES: [&str; 2] = ["lib/modules", "usr/lib/modules"];
 // The most bytes taken of each kind of file from psboot's directories.
 const PAD_MAX: u64 = 16 << 10;
 const THEME_NAME_MAX: u64 = 64 << 10;
@@ -115,29 +116,38 @@ fn unpack(f: &Path, root: &Path, kver: &str) -> io::Result<()> {
         return Err(io::Error::other("not a cpio archive"));
     }
     let entries = cpio::read(&b)?;
-    let other = entries.iter().find_map(|e| {
-        let k = e.name.trim_start_matches('/').strip_prefix("lib/modules/")?.split('/').next()?;
-        (!k.is_empty() && k != kver).then_some(k)
-    });
-    if let Some(k) = other {
+    if let Some(k) = other_kernel(&entries, kver) {
         return Err(io::Error::other(format!("its modules are for {k}, this kernel is {kver}")));
     }
     // Under Secure Boot, only what a Secure Boot key signed or the kernel checks.
-    if locked && s.is_none() && !entries.iter().all(data) {
-        return Err(io::Error::other("under Secure Boot an unsigned one has only modules and themes"));
+    if locked && s.is_none() {
+        if !entries.iter().all(data) {
+            return Err(io::Error::other("under Secure Boot an unsigned one has only modules and themes"));
+        }
+        // A link there before, a signed plugin's say, would take its files elsewhere.
+        return cpio::unpack_without_links(&entries, root).map(|_| ());
     }
     cpio::unpack(&entries, root).map(|_| ())
+}
+
+/// The kernel that the first of `entries` with modules for another kernel than `kver` has them for.
+fn other_kernel<'a>(entries: &[cpio::Entry<'a>], kver: &str) -> Option<&'a str> {
+    entries.iter().find_map(|e| {
+        let p = Path::new(e.name.trim_start_matches('/'));
+        let k = MODULES.iter().find_map(|d| p.strip_prefix(d).ok())?.components().next()?;
+        k.as_os_str().to_str().filter(|&k| k != kver)
+    })
 }
 
 /// Directories, and files the kernel checks (modules) or that are no code (not firmware, which runs on the
 /// devices); no keymap: it makes what is typed for a passphrase.
 fn data(e: &cpio::Entry) -> bool {
-    let n = e.name.trim_start_matches('/');
-    let under = ["lib/modules/", "usr/lib/modules/", FEATURES, SHARE];
+    let n = Path::new(e.name.trim_start_matches('/'));
+    let below = |d: &&str| n.strip_prefix(d).is_ok_and(|r| r.components().next().is_some());
     let root = Path::new("/");
-    let keymap = cpio::under(root, n).is_some_and(|p| p.starts_with(root.join(SHARE).join("keymaps")));
+    let keymap = cpio::under(root, e.name).is_some_and(|p| p.starts_with(root.join(SHARE).join("keymaps")));
     e.mode & 0o170000 == cpio::DIR
-        || (e.mode & 0o170000 == cpio::FILE && under.iter().any(|d| n.starts_with(d)) && !keymap)
+        || (e.mode & 0o170000 == cpio::FILE && MODULES.iter().chain(&[FEATURES, SHARE]).any(below) && !keymap)
 }
 
 /// Files and directories, no links, none over 16 MB, `room` bytes in all.
@@ -238,10 +248,26 @@ mod tests {
             ("usr/share/psboot/keymaps/de", false),
             ("/usr/share/psboot//./keymaps/de", false),
             ("usr/lib/psboot/plugins/x.so", false),
+            ("usr/lib/modules/6.1.0/kernel/x.ko", true),
+            ("etc/psboot/features/net", true),
+            ("usr/share/psboot-x/run", false),
+            ("etc/psboot/features.d/x", false),
+            ("lib/modules-x/x.ko", false),
+            ("usr/share/psboot", false),
         ] {
             assert_eq!(data(&f(name)), ok, "{name}");
         }
         assert!(data(&Entry::new("usr/share/psboot/keymaps", D | 0o755, &[])));
+    }
+
+    #[test]
+    fn modules_for_another_kernel() {
+        let f = |name| Entry::new(name, FILE | 0o644, b"");
+        let other = |names: &[&'static str]| other_kernel(&names.iter().map(|&n| f(n)).collect::<Vec<_>>(), "6.1.0");
+        assert_eq!(other(&["lib/modules/6.1.0/x.ko", "usr/lib/modules/6.1.0/y.ko"]), None);
+        assert_eq!(other(&["lib/modules", "usr/lib/modules/", "lib/modules-x/5.0/x.ko"]), None);
+        assert_eq!(other(&["usr/lib/modules/5.0.0/x.ko"]), Some("5.0.0"));
+        assert_eq!(other(&["/lib/modules//./5.0.0/x.ko"]), Some("5.0.0"));
     }
 
     #[test]

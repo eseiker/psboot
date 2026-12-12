@@ -1,6 +1,9 @@
 //! newc cpio, as the kernel unpacks it: written for initrds, read for plugins.
+use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io::{self, Write as _};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 
@@ -157,6 +160,66 @@ pub fn unpack(entries: &[Entry], root: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(done)
 }
 
+/// [`unpack`], but through no link at all, the root's own or the archive's: what is written stays where its
+/// name says.
+pub fn unpack_without_links(entries: &[Entry], root: &Path) -> io::Result<Vec<PathBuf>> {
+    fs::create_dir_all(root)?;
+    let top = fs::File::open(root)?;
+    let mut done = vec![];
+    for e in entries {
+        let Some(p) = under(root, e.name) else { return Err(bad(&format!("{} leaves the root", e.name))) };
+        let names: Vec<&OsStr> = p.strip_prefix(root).unwrap_or(&p).iter().collect();
+        let Some((name, dirs)) = names.split_last() else { continue };
+        let mut dir = top.try_clone()?;
+        for d in dirs {
+            dir = dir_at(&dir, d).map_err(|err| bad(&format!("{}: {err}", e.name)))?;
+        }
+        match e.mode & 0o170000 {
+            DIR => drop(dir_at(&dir, name).map_err(|err| bad(&format!("{}: {err}", e.name)))?),
+            FILE => {
+                let _ = at(&dir, name, |d, n| unsafe { libc::unlinkat(d, n, 0) });
+                let mode = e.mode & 0o7777;
+                let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+                let fd = at(&dir, name, |d, n| unsafe { libc::openat(d, n, flags, mode) })?;
+                let mut f = unsafe { fs::File::from_raw_fd(fd) };
+                f.write_all(e.data)?;
+                f.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
+            LINK => {
+                let _ = at(&dir, name, |d, n| unsafe { libc::unlinkat(d, n, 0) });
+                let to = CString::new(e.data).map_err(|_| bad("link with a NUL"))?;
+                at(&dir, name, |d, n| unsafe { libc::symlinkat(to.as_ptr(), d, n) })?;
+            }
+            _ => continue,
+        }
+        done.push(p);
+    }
+    Ok(done)
+}
+
+/// Directory `name` in `dir`, made when it is not there; an error when it is a link.
+fn dir_at(dir: &fs::File, name: &OsStr) -> io::Result<fs::File> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let open = |d, n| unsafe { libc::openat(d, n, flags) };
+    let fd = match at(dir, name, open) {
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+            match at(dir, name, |d, n| unsafe { libc::mkdirat(d, n, 0o777) }) {
+                Err(e) if e.raw_os_error() != Some(libc::EEXIST) => return Err(e),
+                _ => at(dir, name, open)?,
+            }
+        }
+        r => r?,
+    };
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+/// `call` with `dir`'s descriptor and `name`: its result, or the error a negative one says.
+fn at(dir: &fs::File, name: &OsStr, call: impl Fn(i32, *const libc::c_char) -> i32) -> io::Result<i32> {
+    let name = CString::new(name.as_bytes()).map_err(|_| bad("name with a NUL"))?;
+    let r = call(dir.as_raw_fd(), name.as_ptr());
+    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,6 +277,44 @@ mod tests {
             write([Entry::new("c", LINK | 0o777, b"../out/f"), Entry::new("c", FILE | 0o644, b"1")]).unwrap(),
         ] {
             assert!(unpack(&read(&evil).unwrap(), &root).is_err());
+        }
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nothing_through_any_link() {
+        let dir = std::env::temp_dir().join(format!("psboot-cpio-nolinks-{}", std::process::id()));
+        let (root, out) = (dir.join("root"), dir.join("out"));
+        fs::create_dir_all(root.join("usr/share/x")).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        fs::write(root.join("usr/share/x/old"), b"old").unwrap();
+        let c = write([
+            Entry::new("usr/share/x/old", FILE | 0o600, b"new"),
+            Entry::new("/usr/share/./y//z", FILE | 0o644, b"z"),
+            Entry::new("usr/share/d", DIR | 0o755, &[]),
+            Entry::new("usr/share/l", LINK | 0o777, b"x/old"),
+        ])
+        .unwrap();
+        let done = unpack_without_links(&read(&c).unwrap(), &root).unwrap();
+        assert_eq!(done.len(), 4);
+        assert_eq!(fs::read(root.join("usr/share/x/old")).unwrap(), b"new");
+        assert_eq!(fs::metadata(root.join("usr/share/x/old")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(root.join("usr/share/y/z")).unwrap(), b"z");
+        assert!(root.join("usr/share/d").is_dir());
+        assert_eq!(fs::read_link(root.join("usr/share/l")).unwrap(), Path::new("x/old"));
+        // The root's own links, a plugin's before, and the archive's.
+        symlink(&out, root.join("usr/share/psboot")).unwrap();
+        symlink(&out, root.join("lib")).unwrap();
+        for evil in [
+            write([Entry::new("usr/share/psboot/themes/t", FILE | 0o644, b"1")]).unwrap(),
+            write([Entry::new("lib/modules", DIR | 0o755, &[])]).unwrap(),
+            write([Entry::new("lib", FILE | 0o644, b"1"), Entry::new("lib/f", FILE | 0o644, b"1")]).unwrap(),
+            write([Entry::new("a", LINK | 0o777, out.to_str().unwrap().as_bytes()), Entry::new("a/f", FILE, b"1")])
+                .unwrap(),
+            write([Entry::new("../evil", FILE | 0o644, b"1")]).unwrap(),
+        ] {
+            assert!(unpack_without_links(&read(&evil).unwrap(), &root).is_err());
         }
         assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
         fs::remove_dir_all(dir).unwrap();
