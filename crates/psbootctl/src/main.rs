@@ -28,7 +28,7 @@ fn usage() -> &'static str {
                                          psbootctl; --graceful: no error without an ESP or psboot on it
        psbootctl remove                  EFI/psboot and its boot entries; psboot/ and EFI/BOOT stay
        psbootctl config [set <word>... | unset <key>...]
-                                         psboot's config on the ESP: kernel command line words, psboot.* options
+                                         psboot/config on the ESP: kernel command line words, psboot.* options
        psbootctl once <word>...          options for psboot's next boot only (none: no more)
        psbootctl set-default <id> | set-oneshot <id> | set-timeout <seconds>
                                          as bootctl's, for systems without it; \"\" removes
@@ -311,11 +311,9 @@ fn remove(o: &Opts) -> Result {
     Ok(())
 }
 
-/// psboot's config file: the first there is in the directories of its copies, then psboot/ at the top.
+/// psboot's config file, in its directory at the ESP's top.
 fn config_file(esp: &Path) -> PathBuf {
-    let dirs: Vec<PathBuf> = copies(esp).iter().filter_map(|c| Some(c.parent()?.join("config"))).collect();
-    let top = esp.join("psboot/config");
-    dirs.into_iter().find(|f| f.is_file()).unwrap_or(top)
+    esp.join("psboot/config")
 }
 
 fn words(f: &Path) -> Result<Vec<String>> {

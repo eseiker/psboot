@@ -1,4 +1,4 @@
-//! Plugins in `.psb` files ([`psboot_psb`]) from psboot's directories: drivers and firmware, and shared objects
+//! Plugins in `.psb` files ([`psboot_psb`]) from psboot's directory: drivers and firmware, and shared objects
 //! ([`psboot_plugin`]) loaded into psboot that get its hooks, show what they ask for and hand over what to boot.
 use crate::{Boot, Picked, Place, Root, launch, log, title, ui};
 use crate::{scratch, so};
@@ -138,7 +138,7 @@ impl crate::Plugin for Files {
     }
 
     fn scanning(&self, dev: &Path, root: &Path) {
-        let dirs: Vec<PathBuf> = home::on(dev, root).iter().map(|d| root.join(d)).collect();
+        let dirs: Vec<PathBuf> = home::on(dev, root).map(|d| root.join(d)).into_iter().collect();
         if !psboot_psb::load(&dirs).is_empty() {
             self.new.store(true, Ordering::Relaxed);
         }

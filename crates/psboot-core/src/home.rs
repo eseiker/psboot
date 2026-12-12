@@ -1,10 +1,14 @@
-//! psboot's own directories on the disks: the one its image was started from, as the Boot Loader Interface's
-//! variables or `psboot.dir=<spec>[:<dir>]` on the kernel command line name it, and `psboot` at its top.
+//! psboot's own directory, as GRUB's prefix: `psboot` at the top of the partition its image was started from, as
+//! the Boot Loader Interface's variables name it, or what `psboot.dir=<spec>[:<dir>]` on the kernel command line
+//! names (no `<dir>`: `psboot` at the top of `<spec>`).
 use crate::{disk, efivar, log};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+/// Its directory at the top of its partition.
+const TOP: &str = "psboot";
 
 struct Home {
     /// By [`set`]: not looked for.
@@ -15,6 +19,7 @@ struct Home {
 
 static HOME: Mutex<Home> = Mutex::new(Home { given: false, at: None });
 
+/// `dir` on `dev`, exactly, as a plugin knows it.
 pub fn set(dev: PathBuf, dir: PathBuf) {
     *HOME.lock().unwrap() = Home { given: true, at: Some((dev, clean(&dir))) };
 }
@@ -53,21 +58,19 @@ pub fn find() {
     h.at = at;
 }
 
-/// Its directories on `dev`, which is mounted on `root`, when that is its device: the image's, then
-/// `psboot` at the top, as far as they are there, reached through no link.
-pub fn on(dev: &Path, root: &Path) -> Vec<PathBuf> {
+/// Its directory on `dev`, which is mounted on `root`, when that is its device and no part of the directory
+/// that is there is a link or a file.
+pub fn on(dev: &Path, root: &Path) -> Option<PathBuf> {
     let h = HOME.lock().unwrap();
-    let Some((_, dir)) = h.at.as_ref().filter(|a| a.0 == dev) else { return vec![] };
-    let top = Path::new("psboot");
-    let dirs = [Some(dir.as_path()), (!dir.as_os_str().eq_ignore_ascii_case(top)).then_some(top)];
-    dirs.into_iter().flatten().filter(|d| plain(root, d)).map(PathBuf::from).collect()
+    let (_, dir) = h.at.as_ref().filter(|a| a.0 == dev)?;
+    plain(root, dir).then(|| dir.clone())
 }
 
 fn plain(root: &Path, dir: &Path) -> bool {
     let mut p = root.to_path_buf();
     dir.components().all(|c| {
         p.push(c);
-        fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir())
+        fs::symlink_metadata(&p).map_or(true, |m| m.is_dir())
     })
 }
 
@@ -76,25 +79,21 @@ fn place() -> Option<(String, PathBuf)> {
     place_in(&crate::kernel_cmdline(), Path::new(crate::text(crate::EFIVARS)))
 }
 
-/// Its file system as psboot.root= names one, and the directory: the option on `kernel`, the kernel's own
-/// command line (empty: none), else the variables in `vars`.
+/// Its file system as psboot.root= names one, and the directory on it: the option on `kernel`, the kernel's own
+/// command line (empty: none), else the partition the variables in `vars` name.
 fn place_in(kernel: &str, vars: &Path) -> Option<(String, PathBuf)> {
     if let Some(v) = crate::option_in(kernel, "dir") {
-        let (spec, dir) = v.split_once(':').unwrap_or((&v, ""));
-        return (!spec.is_empty()).then(|| (spec.into(), clean(Path::new(dir))));
+        let (spec, dir) = v.split_once(':').map_or((v.as_str(), Path::new(TOP)), |(s, d)| (s, Path::new(d)));
+        return (!spec.is_empty()).then(|| (spec.into(), clean(dir)));
     }
     // PartMBR is psboot-stub's own: an MBR disk's partition, as Linux's PARTUUID has it.
-    let pairs = [
-        ("StubDevicePartUUID", efivar::LOADER, "Stub"),
-        ("StubDevicePartMBR", efivar::PSBOOT, "Stub"),
-        ("LoaderDevicePartUUID", efivar::LOADER, "Loader"),
+    let parts = [
+        ("StubDevicePartUUID", efivar::LOADER),
+        ("StubDevicePartMBR", efivar::PSBOOT),
+        ("LoaderDevicePartUUID", efivar::LOADER),
     ];
-    pairs.iter().find_map(|(part, guid, who)| {
-        let part = text(vars, &format!("{part}-{guid}"))?;
-        let image =
-            clean(Path::new(&text(vars, &efivar::loader(&format!("{who}ImageIdentifier")))?.replace('\\', "/")));
-        Some((format!("PARTUUID={part}"), image.parent()?.into()))
-    })
+    let part = parts.iter().find_map(|(part, guid)| text(vars, &format!("{part}-{guid}")))?;
+    Some((format!("PARTUUID={part}"), TOP.into()))
 }
 
 /// A path for below a mount point: no `/` first, no `..`.
@@ -123,35 +122,35 @@ mod tests {
     }
 
     #[test]
-    fn the_stub_then_the_loader_unless_the_option() {
+    fn psboot_on_the_stubs_partition_then_the_loaders_unless_the_option() {
         let d = std::env::temp_dir().join(format!("psboot-home-{}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
         let at = |spec: &str, dir: &str| Some((spec.to_string(), PathBuf::from(dir)));
         assert_eq!(place_in("quiet", &d), None);
-        var(&d, "LoaderDevicePartUUID", "6B6F6F74-0000-4000-8000-000000000001");
-        assert_eq!(place_in("quiet", &d), None);
+        // The image's own path does not matter.
         var(&d, "LoaderImageIdentifier", "\\EFI\\systemd\\systemd-bootx64.efi");
-        assert_eq!(place_in("quiet", &d), at("PARTUUID=6B6F6F74-0000-4000-8000-000000000001", "EFI/systemd"));
-        // Half of the stub's: still the loader's.
-        var(&d, "StubImageIdentifier", "\\psboot.efi");
-        assert_eq!(place_in("", &d).unwrap().1, Path::new("EFI/systemd"));
+        assert_eq!(place_in("quiet", &d), None);
+        var(&d, "LoaderDevicePartUUID", "6B6F6F74-0000-4000-8000-000000000001");
+        assert_eq!(place_in("quiet", &d), at("PARTUUID=6B6F6F74-0000-4000-8000-000000000001", "psboot"));
         // Under the loader's GUID it is not psboot-stub's.
         var(&d, "StubDevicePartMBR", "1a2b3c4d-01");
-        assert_eq!(place_in("", &d).unwrap().1, Path::new("EFI/systemd"));
+        assert_eq!(place_in("", &d), at("PARTUUID=6B6F6F74-0000-4000-8000-000000000001", "psboot"));
         var_in(&d, &format!("StubDevicePartMBR-{}", efivar::PSBOOT), "5e6f7a8b-02");
-        assert_eq!(place_in("", &d), at("PARTUUID=5e6f7a8b-02", ""));
+        assert_eq!(place_in("", &d), at("PARTUUID=5e6f7a8b-02", "psboot"));
         var(&d, "StubDevicePartUUID", "6b6f6f74-0000-4000-8000-000000000002");
-        assert_eq!(place_in("", &d), at("PARTUUID=6b6f6f74-0000-4000-8000-000000000002", ""));
-        var(&d, "StubImageIdentifier", "\\EFI\\Linux/..\\psboot.efi");
-        assert_eq!(place_in("", &d).unwrap().1, Path::new("EFI/Linux"));
+        var(&d, "StubImageIdentifier", "\\EFI\\Linux\\psboot.efi");
+        assert_eq!(place_in("", &d), at("PARTUUID=6b6f6f74-0000-4000-8000-000000000002", "psboot"));
+        // The option's directory exactly, else psboot at the top of its file system.
         assert_eq!(place_in("psboot.dir=LABEL=BOOT:/boot/psboot/ quiet", &d), at("LABEL=BOOT", "boot/psboot"));
-        assert_eq!(place_in("psboot.dir=UUID=1 psboot.dir=/dev/sda1", &d), at("/dev/sda1", ""));
+        assert_eq!(place_in("psboot.dir=LABEL=BOOT:EFI/../own", &d), at("LABEL=BOOT", "EFI/own"));
+        assert_eq!(place_in("psboot.dir=LABEL=BOOT:/", &d), at("LABEL=BOOT", ""));
+        assert_eq!(place_in("psboot.dir=UUID=1 psboot.dir=/dev/sda1", &d), at("/dev/sda1", "psboot"));
         assert_eq!(place_in("psboot.dir=", &d), None);
         fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
-    fn the_directory_then_psboot_at_the_top() {
+    fn one_directory_through_no_link() {
         let d = std::env::temp_dir().join(format!("psboot-home-on-{}", std::process::id()));
         fs::create_dir_all(d.join("EFI/psboot")).unwrap();
         fs::create_dir_all(d.join("real")).unwrap();
@@ -160,15 +159,18 @@ mod tests {
             set(dev.into(), dir.into());
             super::on(dev, &d)
         };
-        assert_eq!(on("/EFI/psboot"), [Path::new("EFI/psboot")]);
+        // Not yet there: save makes it.
+        assert_eq!(on("psboot"), Some("psboot".into()));
         fs::create_dir_all(d.join("psboot")).unwrap();
-        assert_eq!(on("EFI/psboot"), [Path::new("EFI/psboot"), Path::new("psboot")]);
-        assert_eq!(on("EFI/none"), [Path::new("psboot")]);
-        assert_eq!(on("psboot"), [Path::new("psboot")]);
-        assert_eq!(on(""), [Path::new(""), Path::new("psboot")]);
+        assert_eq!(on("psboot"), Some("psboot".into()));
+        assert_eq!(on("/EFI/psboot"), Some("EFI/psboot".into()));
+        assert_eq!(on(""), Some("".into()));
         std::os::unix::fs::symlink("real", d.join("link")).unwrap();
-        assert_eq!(on("link"), [Path::new("psboot")]);
-        assert!(super::on(Path::new("/dev/other"), &d).is_empty());
+        assert_eq!(on("link"), None);
+        assert_eq!(on("link/psboot"), None);
+        fs::write(d.join("file"), "").unwrap();
+        assert_eq!(on("file/psboot"), None);
+        assert_eq!(super::on(Path::new("/dev/other"), &d), None);
         *HOME.lock().unwrap() = Home { given: false, at: None };
         fs::remove_dir_all(d).unwrap();
     }

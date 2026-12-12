@@ -501,7 +501,7 @@ pub fn scan(each: &mut dyn FnMut(&Path, &Path)) -> Vec<Root> {
             continue;
         }
         each(&dev, Path::new(MNT));
-        crate::config::found(&dev, Path::new(MNT), &crate::home::on(&dev, Path::new(MNT)));
+        crate::config::found(&dev, Path::new(MNT), crate::home::on(&dev, Path::new(MNT)).as_deref());
         let list: Vec<_> = bls::mounted().entries().into_iter().filter(|(_, e)| !e.missing).collect();
         if !list.is_empty() {
             if list.iter().all(|(_, e)| e.id.is_some()) {

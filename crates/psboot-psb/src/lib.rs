@@ -1,4 +1,4 @@
-//! Plugins: `.psb` cpio archives (zstd or not) in psboot's own directories, unpacked into its root. Under Secure
+//! Plugins: `.psb` cpio archives (zstd or not) in psboot's own directory, unpacked into its root. Under Secure
 //! Boot an unsigned one may only bring modules, features and themes.
 use psboot_core::{SHARE, cpio, kexec, log};
 use psboot_sig as sig;
@@ -11,7 +11,7 @@ use std::sync::Mutex;
 /// A file here names a feature a plugin turns on and lists modules to load that no device asks for.
 const FEATURES: &str = "etc/psboot/features";
 const MODULES: [&str; 2] = ["lib/modules", "usr/lib/modules"];
-// The most bytes taken of each kind of file from psboot's directories.
+// The most bytes taken of each kind of file from psboot's directory.
 const PAD_MAX: u64 = 16 << 10;
 const THEME_NAME_MAX: u64 = 64 << 10;
 const CONNECTIONS_MAX: u64 = 1 << 20;

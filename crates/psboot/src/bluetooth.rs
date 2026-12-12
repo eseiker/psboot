@@ -82,7 +82,7 @@ impl Plugin for Bluetooth {
         let (first, rest) = lines.split_first().map_or(("Bluetooth", &[][..]), |(f, r)| (f.as_str(), r));
         let rest = [
             rest.join("\n"),
-            format!("Pairings come from connection.json next to psboot's image, or {HANDOFF} in memory."),
+            format!("Pairings come from connection.json in psboot's directory, or {HANDOFF} in memory."),
         ];
         ui::tell(title(), first, rest.join("\n").trim_start());
         Picked::Nothing

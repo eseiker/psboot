@@ -370,7 +370,7 @@ if [ -n "${CRYPT:-}" ]; then
     $SUDO losetup -d "$loop"
 fi
 
-# psboot's UKI as the default boot file on an ESP partition, with a plugin next to it; SB=1: signed, and two plugins.
+# psboot's UKI as the default boot file on an ESP partition, a plugin in its psboot/; SB=1: signed, and two plugins.
 uefi_disk() { # <kernel arguments>
     local sign=() esp="$W/boot.img@@1M"
     [ -z "${SB:-}" ] || [ "$SB" = setup ] || sign=(--secureboot-private-key "$W/db.key" --secureboot-certificate "$W/db.crt")
@@ -379,7 +379,7 @@ uefi_disk() { # <kernel arguments>
         { echo "uefi: no version for bootctl in psboot.efi"; exit 1; }
     fat_disk "$W/boot.img" 160 PSBOOT
     mmd -i "$esp" ::/EFI ::/EFI/BOOT ::/psboot ::/psboot/plugins
-    mcopy -i "$esp" "$W/test.psb" ::/EFI/BOOT/boot.psb
+    mcopy -i "$esp" "$W/test.psb" ::/psboot/plugins/boot.psb
     [ -z "${SB:-}" ] || mcopy -i "$esp" "$W/signed.psb" "$W/unsigned.psb" ::/psboot/plugins/
     if [ -n "${STUB:-}" ]; then
         addon "$W/a.addon.efi" signed "${sign[@]}"
@@ -874,15 +874,15 @@ if [ "$ARCH" != aarch64 ] && group uefi && have "uefi, uefi-kms, efi, windows, w
             ! told uefi -E "PSBOOT-QEMU-VAR LoaderEntries=.*auto-efi-default" ||
             { echo "uefi: no entries or entry booted in the variables"; grep -a "PSBOOT-QEMU-VAR\|cannot set" "$OUT/uefi.log"; exit 1; }
     fi
-    # Its own is where the firmware started it from: not the ESP's psboot/, another disk's here.
+    # Its own is psboot/ on the partition the firmware started it from, not another disk's (the ESP's here).
     told uefi "psboot: plugin boot.psb" && ! told uefi -E "psboot: (plugin test\.psb|themes: classic)" ||
-        { echo "uefi: not the plugin next to psboot.efi"; grep -aE "psboot: (plugin|themes|its directory|no )" "$OUT/uefi.log"; exit 1; }
+        { echo "uefi: not the plugin in its psboot/"; grep -aE "psboot: (plugin|themes|its directory|no )" "$OUT/uefi.log"; exit 1; }
     other uefi
     # On an MBR disk only psboot's stub names the partition. With loader.conf's console-mode (80x50, or the mode after
     # it where there is none): OVMF's are all one resolution, so the run shows no more than that the boot goes on.
     CONSOLE_MODE=1 TABLE=dos FW=uefi run uefi-kms "PSBOOT-QEMU-FINAL.*psboot-test=final" "psboot.root=LABEL=kroot psboot.ui=kms"
     [ -z "${STUB:-}" ] || told uefi-kms "psboot: plugin boot.psb" ||
-        { echo "uefi-kms: not the plugin next to psboot.efi"; grep -aE "psboot: (plugin|its directory|no )" "$OUT/uefi-kms.log"; exit 1; }
+        { echo "uefi-kms: not the plugin in its psboot/"; grep -aE "psboot: (plugin|its directory|no )" "$OUT/uefi-kms.log"; exit 1; }
     # A Type #1 entry's `efi` that is no UKI, here the kernel as the EFI program it is: BootNext to a Boot#### psboot
     # makes, the entry's options its load options, then a restart.
     fat_disk "$W/efi.img" 64 EFIPROG
