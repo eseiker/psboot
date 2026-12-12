@@ -101,7 +101,7 @@ it where the firmware's text modes differ in resolution and no graphics driver t
 | `psboot.menu=` | seconds the menu waits; 0 for no menu, whatever is held |
 | `psboot.wait=` | seconds to wait for the root (30) |
 | `psboot.shell` | a shell on the console; not under Secure Boot |
-| `psboot.theme=` | `themes/<name>/theme.toml` in its directory (`themes/` here has two) |
+| `psboot.theme=` | `themes/<name>/theme.toml` in its directory (this repository's `themes/` has two; the release has none) |
 | `psboot.ui=` | `text`, `kms` or `fb` (KMS comes first where fb0 is simpledrm's or another firmware framebuffer's) |
 | `psboot.rotate=` | `0`, `90`, `180` or `270`: the menu turned clockwise |
 | `psboot.keymap=` | keyboard layout: `us` (default); `de`, `fr`, `gb`, `es`, `it`, `dvorak` from the `keymap` plugin |
@@ -180,7 +180,8 @@ screen stays US.
 
 `uefi/build.sh` builds `uboot-shim`, U-Boot behind a Linux kernel's header, which starts its initrd `psboot.efi`
 through UEFI: on a BIOS PC (`psboot-build bios <disk> <uboot-shim>`), a board whose firmware boots a kernel (a
-Raspberry Pi: `kernel=uboot-shim-aa64`, `initramfs psboot.efi followkernel`), or with a machine's own crate (`SHIM=`).
+Raspberry Pi, untested: `kernel=psboot/uboot-shim`, `initramfs psboot.efi followkernel`), or with a machine's own
+crate (`SHIM=`).
 The release's archives have it as `psboot/uboot-shim`.
 Apple Silicon Macs start psboot through m1n1 and Asahi's U-Boot: [psboot-asahi](https://github.com/psboot-dev/psboot-asahi)
 builds both and an installer.
@@ -215,13 +216,13 @@ bin WPA_SUPPLICANT usr/sbin/wpa_supplicant   # a program: the variable naming th
 ## Test
 
 `tests/qemu.sh` boots psboot in QEMU and `web/test.mjs` in unkernel; CI runs the first on every pull request and the
-second on those that change `web/`, `crates/` or CI itself.
+second on those that change `web/`, `crates/`, `Cargo.toml`, `Cargo.lock` or CI itself.
 
 ## License
 
 [Apache-2.0](LICENSE). The menu's font is [Inter](https://rsms.me/inter/) (`crates/psboot-ui/fonts`, OFL-1.1), the log's
 over the boot logo [Terminus Font](https://terminus-font.sourceforge.net/) (`crates/psboot-ui/fonts/terminus`,
-OFL-1.1). The images on ghcr.io also carry Linux (GPL-2.0-only: kernel.org's release in `kernel/version`, unmodified, with
-`kernel/<arch>.config`) and BusyBox (GPL-2.0, Ubuntu's source package). unkernel's SDK is MIT and its kernel
-GPL-2.0. The logo's Tux is Larry Ewing's, drawn in vector by Garrett LeSage
+OFL-1.1). The release's files and the images on ghcr.io also carry Linux (GPL-2.0-only: kernel.org's release in
+`kernel/version`, unmodified, with `kernel/<arch>.config`) and BusyBox (GPL-2.0, Ubuntu's source package).
+unkernel's SDK is MIT and its kernel GPL-2.0. The logo's Tux is Larry Ewing's, drawn in vector by Garrett LeSage
 ([garrett/Tux](https://github.com/garrett/Tux), CC0) and flattened.
