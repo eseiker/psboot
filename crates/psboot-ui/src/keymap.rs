@@ -134,7 +134,7 @@ mod tests {
     use super::*;
 
     fn file(name: &str) -> Keymap {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../psboot-build/sets/keymap/files").join(SHARE);
+        let dir = Path::new(env!("PSBOOT_SETS")).join("keymap/files").join(SHARE);
         parse(&std::fs::read_to_string(dir.join("keymaps").join(name)).unwrap()).unwrap()
     }
 

@@ -2,3 +2,7 @@
 [target.'cfg(target_os = "windows")']
 linker = "rust-lld"
 rustflags = ["-C", "link-arg=/ENTRY:start", "-C", "link-arg=/SUBSYSTEM:WINDOWS", "-C", "link-arg=/NODEFAULTLIB"]
+
+# psboot-build's sets, for tests that read its pads and keymaps.
+[env]
+PSBOOT_SETS = { value = "crates/psboot-build/sets", relative = true }

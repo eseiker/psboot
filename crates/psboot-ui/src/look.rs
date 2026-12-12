@@ -897,10 +897,9 @@ mod tests {
             ..Default::default()
         }))
         .collect();
-        let notes =
-            ["Bluetooth: connected to DualSense Wireless Controller".to_string(), "Network: eth0: 192.168.7.20".into()];
+        let notes = ["Bluetooth: connected to Wireless Controller".to_string(), "Network: eth0: 192.168.7.20".into()];
         let (t, mut cache) = (theme(), Cache::default());
-        let l = frame(&mut c, &mut f, &mut cache, &t, "ps5-bootc", &items, 1, Some(5.0 / 8.0), &notes, false);
+        let l = frame(&mut c, &mut f, &mut cache, &t, "fedora-bootc", &items, 1, Some(5.0 / 8.0), &notes, false);
         // The ring drawn again alone is the frame's own; with less of it left, nothing outside its box changes.
         let (was, ring) = (c.px.clone(), l.ring.as_ref().unwrap());
         let a = self::ring(&mut c, &t, ring, 5.0 / 8.0);
@@ -922,7 +921,7 @@ mod tests {
             &mut f,
             &mut cache,
             &t,
-            "ps5-bootc",
+            "fedora-bootc",
             "Boot Fedora Linux 43?",
             None,
             why,
