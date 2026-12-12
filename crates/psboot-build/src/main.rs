@@ -8,6 +8,8 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
+mod bzimage;
+
 type Result<T = ()> = std::result::Result<T, String>;
 /// Path, mode, bytes.
 type Files = Vec<(String, u32, Vec<u8>)>;
@@ -110,6 +112,7 @@ fn main() -> ExitCode {
         ["kernel", vmlinuz, out] => plain(Path::new(vmlinuz), Path::new(out)),
         ["bios", disk, shim] => bios(disk, shim, ""),
         ["bios", disk, shim, cmdline] => bios(disk, shim, cmdline),
+        ["uboot-shim", setup, shim, end, out] => uboot_shim(setup, shim, end, out),
         ["sign", key, ref files @ ..] if !files.is_empty() => files.iter().try_for_each(|f| sign(key, Path::new(f))),
         [psboot, tree, out] => build(psboot, tree, out, ""),
         [psboot, tree, out, cmdline] => build(psboot, tree, out, cmdline),
@@ -136,6 +139,8 @@ fn usage() -> String {
        psboot-build kernel <vmlinuz> <out>            arm64's plain Image, for U-Boot's booti and QEMU's -kernel
        psboot-build bios <disk> <uboot-shim> [<kernel arguments>]
                                                       makes a BIOS PC's disk start U-Boot, which boots its ESP
+       psboot-build uboot-shim <setup.bin> <shim.bin> <end> <out>
+                                                      uefi/build.sh's bzImage of the shim, whose _end is <end>
 ARCH=x86_64|aarch64     default: this machine's
 KVER=<kver>             the kernel, when the tree has several
 NAME=<name>             the initrd's and UKI's, default psboot-<arch>
@@ -713,6 +718,13 @@ fn bios(disk: &str, shim: &str, cmdline: &str) -> Result {
     let lba = psboot_efi::bios::install(&d, &s, cmdline).map_err(|e| format!("{disk}: {e}"))?;
     println!("{disk}: the shim at LBA {lba}, the MBR starts it");
     Ok(())
+}
+
+fn uboot_shim(setup: &str, shim: &str, end: &str, out: &str) -> Result {
+    let read = |p: &str| fs::read(p).map_err(|e| format!("{p}: {e}"));
+    let end = end.parse().map_err(|e| format!("{end}: {e}"))?;
+    let image = bzimage::image(&read(setup)?, &read(shim)?, end)?;
+    fs::write(out, image).map_err(|e| format!("{out}: {e}"))
 }
 
 #[cfg(test)]
