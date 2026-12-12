@@ -208,7 +208,7 @@ fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
         format!("{} paired, switch the pad on (adapter {a})", paired.join(", "))
     });
     let mut waiting: Vec<(OwnedFd, [u8; 6])> = vec![];
-    let mut kept = vec![];
+    let mut kept: Vec<([u8; 6], OwnedFd, OwnedFd)> = vec![];
     loop {
         let mut fds =
             [&ctrl, &intr, &m.fd].map(|f| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 });
@@ -238,8 +238,9 @@ fn run(keys: &[Key], load: impl Fn() -> Vec<String>) -> io::Result<()> {
                     match add(&c, &i, peer, &name(peer).unwrap_or_default()) {
                         Ok(()) => {
                             connected(peer);
-                            // hidp holds the channels; closing them is the kexec's job.
-                            kept.push((c, i));
+                            // hidp holds the channels; closing them is the kexec's job. A pad's former ones are dead.
+                            kept.retain(|(p, _, _)| *p != peer);
+                            kept.push((peer, c, i));
                         }
                         Err(e) => fail(format!("a pad connected, but: {e}")),
                     }
