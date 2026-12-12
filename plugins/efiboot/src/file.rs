@@ -137,3 +137,30 @@ pub fn find_any_case(dir: &str, path: &str) -> Option<String> {
         Some(format!("{at}/{e}"))
     })
 }
+
+/// The device's pieces of `len` bytes at `off` in a file that is `extents` there.
+pub fn within(extents: &[(u64, u64)], mut off: u64, mut len: u64) -> Option<Vec<(u64, u64)>> {
+    let mut out = Vec::new();
+    for &(at, n) in extents {
+        if len == 0 {
+            break;
+        }
+        if off >= n {
+            off -= n;
+            continue;
+        }
+        let k = (n - off).min(len);
+        out.push((at + off, k));
+        (off, len) = (0, len - k);
+    }
+    (len == 0).then_some(out)
+}
+
+#[cfg(test)]
+#[test]
+fn pieces() {
+    let iso = [(1000, 4096), (9000, 4096)];
+    assert_eq!(within(&iso, 4000, 200), Some(vec![(5000, 96), (9000, 104)]));
+    assert_eq!(within(&iso, 0, 10), Some(vec![(1000, 10)]));
+    assert_eq!(within(&iso, 8000, 200), None);
+}
