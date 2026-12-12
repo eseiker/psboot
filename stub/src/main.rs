@@ -109,9 +109,10 @@ unsafe fn run(image: Handle, st: *const SystemTable, start: u64) -> Result<Statu
     if role == Role::Stub {
         let (image, params) = unsafe { measure::measure(bs, this, profile, tree.machine, &args) };
         unsafe { vars::measured(table, image, params, false) };
+        // As the loader psboot sets them again: removing them first would only be two more writes to NVRAM.
+        unsafe { vars::forget_earlier(table, bs) };
     }
     step(5);
-    unsafe { vars::forget_earlier(table, bs) };
     unsafe { vars::starting(table) };
     unsafe { start_kernel(st, kernel, kli, linux, handover, &tree) }
 }

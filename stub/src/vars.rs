@@ -142,9 +142,9 @@ unsafe fn unset(rt: &RuntimeServices, name: &[u16]) {
     }
 }
 
-/// Removes what psboot sets from Linux and systemd-boot for one boot only, when an earlier boot left it
-/// non-volatile: in a boot without psboot it would be stale, and a loader cannot set its volatile one over it.
-/// A volatile one a loader just set stays.
+/// Removes what psboot sets from Linux and systemd-boot for one boot only, when an earlier boot with psboot as the
+/// loader left it non-volatile: another loader cannot set its volatile one over it. A volatile one it just set
+/// stays.
 pub unsafe fn forget_earlier(st: &SystemTable, bs: &BootServices) {
     unsafe {
         let rt = &*st.runtime_services;
