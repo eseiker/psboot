@@ -164,16 +164,18 @@ fn firmware() -> Firmware {
 /// What psboot sets itself, or took already, of the Boot Loader Interface and its own, as efivarfs names them:
 /// [`restore`] at the boot does not put these back from the file, so the next save has no one-shot one.
 fn taken() -> Vec<String> {
-    let loader = [
-        "LoaderEntryOneShot",
-        "LoaderConfigTimeoutOneShot",
-        "LoaderEntries",
-        "LoaderEntrySelected",
-        "LoaderBootCountPath",
-        "LoaderTimeExecUSec",
-    ];
-    let own = efivar::name(efivar::OPTIONS_ONE_SHOT, efivar::PSBOOT);
-    loader.into_iter().map(efivar::loader).chain([own]).chain(KEPT.lock().unwrap().iter().cloned()).collect()
+    let loader = ["LoaderEntries", "LoaderEntrySelected", "LoaderBootCountPath", "LoaderTimeExecUSec"];
+    let loader = loader.into_iter().map(efivar::loader);
+    one_shots().into_iter().chain(loader).chain(KEPT.lock().unwrap().iter().cloned()).collect()
+}
+
+/// The variables for one boot, as efivarfs names them.
+fn one_shots() -> [String; 3] {
+    [
+        efivar::loader("LoaderEntryOneShot"),
+        efivar::loader("LoaderConfigTimeoutOneShot"),
+        efivar::name(efivar::OPTIONS_ONE_SHOT, efivar::PSBOOT),
+    ]
 }
 
 static KEPT: Mutex<Vec<String>> = Mutex::new(vec![]);
@@ -183,36 +185,79 @@ pub fn keep(name: &str) {
     KEPT.lock().unwrap().push(efivar::loader(name));
 }
 
+/// Where [`restore_from`] mounts the root.
+const AT: &str = "/tmp/psboot-efivars";
+
 /// [`restore`] from the root on `dev` as soon as psboot found it, under U-Boot: before psboot reads what
-/// bootctl and systemctl asked of this boot.
+/// bootctl and systemctl asked of this boot. A one-shot variable put back leaves the file, which only the
+/// booted system's shutdown saves again: a boot that stops before would take it again.
 pub fn restore_from(dev: &Path) {
-    const AT: &str = "/tmp/psboot-efivars";
     if firmware() != Firmware::UBoot || Kind::of(dev) != Kind::Disk || fs::create_dir_all(AT).is_err() {
         return;
     }
-    if psboot_core::disk::peek_at(dev, AT, false).is_ok() {
-        let at = Path::new(AT);
-        restore(&at.join(psboot_core::config::dir(at)).join("ubootefi.var"), &[]);
-        psboot_core::disk::umount(c"/tmp/psboot-efivars");
+    if psboot_core::disk::peek_at(dev, AT, false).is_err() {
+        return;
     }
+    let file = Path::new(&psboot_core::config::dir(Path::new(AT))).join("ubootefi.var");
+    let back = restore(&Path::new(AT).join(&file), &[]);
+    psboot_core::disk::umount(c"/tmp/psboot-efivars");
+    let once: Vec<_> = one_shots().into_iter().filter(|n| back.contains(n)).collect();
+    if !once.is_empty() {
+        forget_on(dev, &file, &once);
+    }
+}
+
+/// Removes `names` from U-Boot's `file` on `dev`, unless its file system is not to be written
+/// ([`psboot_core::disk::unwritable`]).
+fn forget_on(dev: &Path, file: &Path, names: &[String]) {
+    use psboot_core::disk;
+    const AT_C: &std::ffi::CStr = c"/tmp/psboot-efivars";
+    if disk::mount_at(dev, AT, libc::MS_RDONLY).is_err() {
+        return;
+    }
+    if disk::remount_rw_at(AT_C) {
+        let file = Path::new(AT).join(file);
+        match forget(&file, names) {
+            Ok(()) => psboot_core::log!("{} taken from {} for this boot only", names.join(", "), file.display()),
+            Err(e) => psboot_core::log!("cannot take {} from {}: {e}", names.join(", "), file.display()),
+        }
+        unsafe { libc::sync() };
+        disk::remount_ro_at(AT_C);
+    }
+    disk::umount(AT_C);
+}
+
+/// U-Boot's `file` without the variables `names`, as efivarfs names them.
+fn forget(file: &Path, names: &[String]) -> io::Result<()> {
+    let b = psboot_core::read_file(file, VAR_FILE_MAX)?;
+    let kept: Vec<Var> = vars(&b).into_iter().filter(|v| !names.contains(&efivarfs_name(v))).collect();
+    psboot_core::config::replace(file, &var_file(&kept))
+}
+
+fn efivarfs_name(v: &Var) -> String {
+    format!("{}-{}", String::from_utf16_lossy(&v.name), gpt::guid(&v.guid))
 }
 
 /// U-Boot keeps its variables in memory only. Started from an ESP that does
 /// not have the root's ubootefi.var (a loader's), it does not know them: the
 /// non-volatile ones that the runtime can set go back through efivarfs, but
-/// those `skip` names.
-fn restore(file: &Path, skip: &[String]) {
+/// those `skip` names. Those that efivarfs has as the file does now.
+fn restore(file: &Path, skip: &[String]) -> Vec<String> {
     let Ok(b) = psboot_core::read_file(file, VAR_FILE_MAX) else {
-        return;
+        return vec![];
     };
-    let (mut set, mut failed) = (0, 0);
+    let (mut set, mut failed, mut back) = (0, 0, vec![]);
     for (name, value) in saved_vars(&b).into_iter().filter(|(n, _)| !skip.contains(n)) {
         let path = efivar::path(&name);
         if fs::read(&path).is_ok_and(|v| v == value) {
+            back.push(name);
             continue;
         }
         match efivar::set(&path, &value) {
-            Ok(()) => set += 1,
+            Ok(()) => {
+                set += 1;
+                back.push(name);
+            }
             Err(e) => {
                 failed += 1;
                 psboot_core::log!("cannot set EFI variable {name}: {e}");
@@ -222,6 +267,7 @@ fn restore(file: &Path, skip: &[String]) {
     if set + failed > 0 {
         psboot_core::log!("{set} EFI variables from {}{}", file.display(), if failed > 0 { ", some not" } else { "" });
     }
+    back
 }
 
 /// LoaderDevicePartUUID names the ESP the system boots from, for systemd's
@@ -604,6 +650,24 @@ mod tests {
         let b = with_var(&b, "B", g, 7, None);
         assert_eq!(names(&b), [("A".into(), b"\x07\0\0\0three".to_vec())]);
         assert_eq!(with_var(b"not U-Boot's", "A", g, 7, None).len(), 24);
+    }
+
+    #[test]
+    fn a_one_shot_leaves_the_file() {
+        let d = std::env::temp_dir().join(format!("psboot-efi-once-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let file = d.join("ubootefi.var");
+        let mut b = with_var(&[], "BootOrder", efivar::GLOBAL, NV_BS_RT, Some(&[0, 0]));
+        b = with_var(&b, "LoaderEntryOneShot", LOADER, NV_BS_RT, Some(b"o\0"));
+        b = with_var(&b, efivar::OPTIONS_ONE_SHOT, efivar::PSBOOT, NV_BS_RT, Some(b"q\0"));
+        b = with_var(&b, "LoaderEntryDefault", LOADER, NV_BS_RT, Some(b"d\0"));
+        fs::write(&file, &b).unwrap();
+        let once = one_shots();
+        assert_eq!(saved_vars(&b).iter().filter(|(n, _)| once.contains(n)).count(), 2);
+        forget(&file, &once).unwrap();
+        let left: Vec<_> = saved_vars(&fs::read(&file).unwrap()).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(left, [format!("BootOrder-{}", efivar::GLOBAL), efivar::loader("LoaderEntryDefault")]);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
