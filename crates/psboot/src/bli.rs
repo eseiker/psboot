@@ -440,10 +440,10 @@ fn always() -> bool {
 
 /// A boot is counted only when the system can be told, which is known before the entry is renamed: there are
 /// EFI variables (`var`), or psboot.counted= can name the file and reach the kernel (`arg`) and is asked for
-/// (`always`). Else an entry no one marks good would run out of tries.
+/// (`always`). Else an entry no one marks good would run out of tries. psboot.counted= goes only where asked for.
 fn tell(var: bool, arg: bool, always: bool) -> Result<Tell, &'static str> {
     match (var, arg, always) {
-        (true, ..) => Ok(Tell { var, arg }),
+        (true, ..) => Ok(Tell { var, arg: arg && always }),
         (false, true, true) => Ok(Tell { var, arg }),
         (false, _, false) => Err("no EFI variables to tell systemd-bless-boot"),
         (false, false, true) => Err("no psboot.counted= for it (no file system UUID, a space, or a signed UKI)"),
@@ -685,7 +685,8 @@ mod tests {
     #[test]
     fn a_boot_is_counted_only_when_the_system_is_told() {
         // (EFI variables, psboot.counted= possible, psboot.count=always)
-        assert_eq!(tell(true, true, false), Ok(Tell { var: true, arg: true }));
+        assert_eq!(tell(true, true, false), Ok(Tell { var: true, arg: false }));
+        assert_eq!(tell(true, true, true), Ok(Tell { var: true, arg: true }));
         assert_eq!(tell(true, false, false), Ok(Tell { var: true, arg: false }));
         assert_eq!(tell(false, true, true), Ok(Tell { var: false, arg: true }));
         // A signed UKI's own command line takes no argument: without variables no one would mark it good.
