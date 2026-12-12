@@ -64,7 +64,7 @@ impl host::Plugin for Bootc {
 
     fn picked(&self, _place: Place, _id: &str) -> Picked {
         loop {
-            let note = "registry/name:tag, e.g. quay.io/fedora/fedora-bootc:42; http:// for a registry without TLS";
+            let note = "registry/name:tag or registry/name@sha256:digest; http:// for a registry without TLS";
             let Some(r) = host::ask("Container image", note, &last()) else { return Picked::Nothing };
             remember(&r);
             if run(&r) {
