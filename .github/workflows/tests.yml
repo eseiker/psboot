@@ -378,8 +378,8 @@ jobs:
       - id: deploy
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
-  # ghcr.io/<owner>/psboot:latest on main: psboot-<arch>.efi, .linux, .initrd, the minimal ones and the plugins. Not
-  # the release's archives: a pull brings every file.
+  # ghcr.io/<owner>/psboot:latest and :<commit, 12 digits> on main: psboot-<arch>.efi, .linux, .initrd, the minimal
+  # ones and the plugins. Not the release's archives: a pull brings every file.
   push:
     needs: [crates, qemu, qemu-arm]
     if: github.event_name == 'push'
@@ -399,11 +399,13 @@ jobs:
           ACTOR: ${{ github.actor }}
         run: |
           echo "$TOKEN" | sudo podman login ghcr.io -u "$ACTOR" --password-stdin
-          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/psboot:latest"
           rm -f psboot/*.zip
           ls -l psboot
-          sudo podman artifact add "$image" psboot/*
-          sudo podman artifact push "$image"
+          for tag in latest "${GITHUB_SHA::12}"; do
+            image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/psboot:$tag"
+            sudo podman artifact add "$image" psboot/*
+            sudo podman artifact push "$image"
+          done
 
   # The nightly release, its files and tag updated on each push to main (a new release each time would fill feeds).
   nightly:
@@ -425,6 +427,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          (cd psboot && sha256sum -- * > SHA256SUMS)
           ls -l psboot
           kver="$(sed -n 's/^# Linux\/x86_64 \(.*\) Kernel Configuration$/\1/p' psboot/psboot-x86_64.config)"
           cat > notes.md <<EOF
