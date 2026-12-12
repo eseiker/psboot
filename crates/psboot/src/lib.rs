@@ -812,7 +812,7 @@ fn boot_entry(o: &Opts, roots: &[Root], args: &[String], c: menu::Chosen) -> ! {
             let uki = bls::mounted().uki_file(e);
             let (kernel, initrd, own) = match uki.as_ref().filter(|_| policy().locked) {
                 Some(u) => signed(u, e.profile),
-                None => bls::mounted().boot_files(conf, e, Path::new(scratch::TMP)).map(|(k, i)| (k, i, None)),
+                None => bls::mounted().boot_files(conf, e, Path::new(psboot_core::SCRATCH)).map(|(k, i)| (k, i, None)),
             }
             .unwrap_or_else(|e| fail(e));
             let mut stub = Stub::entry(uki.map(|u| (u, e.profile)));
@@ -828,8 +828,6 @@ fn boot_entry(o: &Opts, roots: &[Root], args: &[String], c: menu::Chosen) -> ! {
     launch(Boot { spec, id, title, dev, kernel, initrd, options, extra, file: conf.clone(), trusted, stub })
 }
 
-const DTB_MAX: u64 = 8 << 20;
-
 /// The entry's own DeviceTree for the next kernel, as systemd-boot installs one: its `devicetree`, which must
 /// be there, else its UKI's .dtb. Only arm64 kernels take one, through kexec_load, which lockdown refuses.
 fn devicetree(e: &bls::Entry) -> Result<Option<Vec<u8>>, String> {
@@ -841,7 +839,7 @@ fn devicetree(e: &bls::Entry) -> Result<Option<Vec<u8>>, String> {
         }
         (Some(p), _) => {
             let file = bls::mounted().resolve(p).ok_or_else(|| io::Error::other("not found"));
-            let tree = file.and_then(|f| psboot_core::read_file(f, DTB_MAX));
+            let tree = file.and_then(|f| psboot_core::read_file(f, psboot_core::uki::DTB_MAX));
             Some(tree.map_err(|err| format!("devicetree {p}: {err}"))?)
         }
         (None, Some(u)) if taken => psboot_core::uki::dtb(&u, e.profile, psboot_core::chid::Machine::this())
@@ -862,7 +860,7 @@ fn uki_url(e: bls::Entry) -> Result<bls::Entry, String> {
     let Some(url) = e.uki_url.clone() else { return Ok(e) };
     #[cfg(feature = "net")]
     {
-        let to = Path::new(scratch::TMP).join("uki-url.efi");
+        let to = Path::new(psboot_core::SCRATCH).join("uki-url.efi");
         log!("fetching {url}");
         network::fetch(&url, &to)?;
         Ok(bls::Entry { file: Some(to), ..e })
@@ -880,7 +878,7 @@ fn signed(uki: &Path, profile: u32) -> Result<(PathBuf, PathBuf, Option<Vec<Stri
     psboot_sig::pe::verify(&b).map_err(|e| format!("Secure Boot refused {}: {e}", uki.display()))?;
     let mut f = io::Cursor::new(&b);
     let own = psboot_core::uki::info_at(&mut f, profile).map_err(at)?.cmdline;
-    let (kernel, initrd) = psboot_core::uki::split_at(&mut f, Path::new(scratch::TMP), profile).map_err(at)?;
+    let (kernel, initrd) = psboot_core::uki::split_at(&mut f, Path::new(psboot_core::SCRATCH), profile).map_err(at)?;
     Ok((kernel, initrd, (!own.is_empty()).then(|| own.split_whitespace().map(String::from).collect())))
 }
 
