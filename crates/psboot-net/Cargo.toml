@@ -6,6 +6,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+# Without std, only the HTTP/1 GET (http1) that the https plugin shares.
+[features]
+default = ["std"]
+std = ["dep:libc"]
+
 [dependencies]
-libc.workspace = true
+libc = { workspace = true, optional = true }
 psboot-url.workspace = true

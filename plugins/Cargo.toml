@@ -18,6 +18,7 @@ psboot-bootcfg = { path = "../crates/psboot-bootcfg" }
 psboot-json = { path = "../crates/psboot-json" }
 psboot-selinux = { path = "../crates/psboot-selinux" }
 psboot-url = { path = "../crates/psboot-url" }
+psboot-net = { path = "../crates/psboot-net", default-features = false }
 
 [profile.release]
 opt-level = "s"

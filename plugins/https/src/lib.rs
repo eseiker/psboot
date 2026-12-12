@@ -9,8 +9,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::net::{Ipv4Addr, SocketAddrV4};
 use core::time::Duration;
+use psboot_net::http1::{self, Bad, Error};
 use psboot_plugin::{self as host, GetError, Status};
-use psboot_url::{Head, is_header};
 use rustix::fd::OwnedFd;
 use rustix::fs::{self, Mode, OFlags};
 use rustix::net::{self, AddressFamily, RecvFlags, SendFlags, SocketType, sockopt};
@@ -19,11 +19,8 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::unbuffered::{AppDataRecord, ConnectionState, EncodeError, EncryptError, UnbufferedStatus};
 
-const LINE: usize = 8192;
-const HEADERS: usize = 100;
 const RECORD: usize = 18 << 10;
 const CERTS: &str = "/etc/psboot/certs";
-const REDIRECTS: usize = 3;
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// The whole download's: a server that sends a byte now and then does not hold the boot menu forever.
 const DEADLINE: Duration = Duration::from_secs(1800);
@@ -54,67 +51,52 @@ fn download(url: &str, to: &str, max: u64, headers: &[String]) -> Result<u64, Ge
 
 /// `https://host[:port]/path?query` as host, port and request target.
 fn parse(url: &str) -> Result<(String, u16, String), String> {
-    let rest = url.strip_prefix("https://").ok_or("not https://")?;
     // They would end the request line.
-    if rest.bytes().any(|c| c <= b' ' || c == 0x7f) {
+    if url.bytes().any(|c| c <= b' ' || c == 0x7f) {
         return Err("a URL with spaces or control characters".into());
     }
-    let rest = rest.split('#').next().unwrap_or_default();
-    let (authority, target) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse().map_err(|_| "a bad port")?),
-        None => (authority, 443),
-    };
-    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)) {
-        return Err("a bad host".into());
+    let (host, port, rest) = http1::split(url, "https", 443).map_err(|b| match b {
+        Bad::Scheme => "not https://",
+        Bad::Port => "a bad port",
+        Bad::Host => "a bad host",
+    })?;
+    let target = rest.split('#').next().unwrap_or_default();
+    Ok((host, port, if target.starts_with('/') { target.into() } else { format!("/{target}") }))
+}
+
+/// https:// until `end`, on the monotonic clock.
+struct Tls {
+    end: Duration,
+}
+
+impl http1::Scheme for Tls {
+    type Error = String;
+    type Conn = Conn;
+    const NAME: &str = "https";
+    const PORT: u16 = 443;
+    const VERSION: &str = "HTTP/1.1";
+
+    fn parse(&self, url: &str) -> Result<(String, u16, String), String> {
+        parse(url)
     }
-    Ok((host.to_string(), port, if target.starts_with('/') { target.into() } else { format!("/{target}") }))
+
+    fn connect(&mut self, host: &str, port: u16) -> Result<Conn, String> {
+        Conn::open(host, port, self.end)
+    }
 }
 
 /// The body of `url` into `out`, `max` bytes at most, asked with `headers` (only of the same host and port);
-/// follows REDIRECTS redirects, to https only.
+/// follows redirects, to https only.
 fn fetch(url: &str, out: &OwnedFd, max: u64, headers: &[String]) -> Result<u64, GetError> {
-    if !headers.iter().all(|h| is_header(h)) {
-        return Err("a header that is not one".into());
-    }
-    let end = now() + DEADLINE;
-    let mut url = url.to_string();
-    let (first, first_port, _) = parse(&url)?;
-    for _ in 0..=REDIRECTS {
-        let (host, port, path) = parse(&url)?;
-        let mut c = Conn::open(&host, port, end)?;
-        // RFC 9110, 7.2: the port too when it is not the scheme's.
-        let authority = if port == 443 { host.clone() } else { format!("{host}:{port}") };
-        let mut ask =
-            format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: psboot\r\nConnection: close\r\n");
-        for h in headers.iter().filter(|_| (&host, port) == (&first, first_port)) {
-            ask += &format!("{h}\r\n");
-        }
-        c.send(format!("{ask}\r\n").as_bytes())?;
-        let mut head = Head::new(&c.line()?)?;
-        for n in 0.. {
-            let l = c.line()?;
-            if l.is_empty() {
-                break;
-            }
-            if n == HEADERS {
-                return Err("too many headers".into());
-            }
-            head.header(&l)?;
-        }
-        if let Some(to) = head.redirect(&url) {
-            url = to;
-            if !url.starts_with("https://") {
-                return Err(format!("redirected to {url}").into());
-            }
-            continue;
-        }
-        if head.code != 200 {
-            return Err(GetError::Status(Status { code: head.code, authenticate: head.authenticate }));
-        }
-        return Ok(c.body(out, head.length, head.chunked, max)?);
-    }
-    Err("too many redirects".into())
+    let mut tls = Tls { end: now() + DEADLINE };
+    http1::get(&mut tls, url, headers, max, &mut |b| write_all(out, b)).map_err(|e| match e {
+        Error::Scheme(e) => e.into(),
+        Error::Status { code, authenticate } => GetError::Status(Status { code, authenticate }),
+        Error::TooManyHeaders(_) => "too many headers".into(),
+        Error::TooManyRedirects(_) => "too many redirects".into(),
+        Error::Chunk(_) => "a bad chunk".into(),
+        e => e.to_string().into(),
+    })
 }
 
 #[derive(Debug)]
@@ -214,10 +196,6 @@ impl Conn {
         })
     }
 
-    fn send(&mut self, data: &[u8]) -> Result<(), String> {
-        self.drive(Some(data))
-    }
-
     /// Runs TLS until `data` is sent, or with none until it brings something to read or ends.
     fn drive(&mut self, mut data: Option<&[u8]>) -> Result<(), String> {
         loop {
@@ -297,85 +275,33 @@ impl Conn {
             }
         }
     }
+}
 
-    /// Whether there is something to read.
-    fn fill(&mut self) -> Result<bool, String> {
-        if self.at < self.plain.len() {
-            return Ok(true);
-        }
-        self.at = 0;
-        self.plain.clear();
-        if !self.eof {
-            self.drive(None)?;
-        }
-        Ok(self.at < self.plain.len())
+impl http1::Conn for Conn {
+    type Error = String;
+
+    fn send(&mut self, data: &[u8]) -> Result<(), String> {
+        self.drive(Some(data))
     }
 
-    /// The next line, without its end, LINE bytes at most.
-    fn line(&mut self) -> Result<String, String> {
-        let mut l = vec![];
-        loop {
-            if !self.fill()? {
-                return Err("the answer ends early".into());
-            }
-            let rest = &self.plain[self.at..];
-            let end = rest.iter().position(|&b| b == b'\n');
-            let n = end.map_or(rest.len(), |i| i + 1);
-            l.extend_from_slice(&rest[..n]);
-            self.at += n;
-            if l.len() > LINE {
-                return Err("a line too long".into());
-            }
-            if end.is_some() {
-                break;
+    fn fill(&mut self) -> Result<&[u8], String> {
+        if self.at == self.plain.len() {
+            self.at = 0;
+            self.plain.clear();
+            if !self.eof {
+                self.drive(None)?;
             }
         }
-        while l.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
-            l.pop();
-        }
-        String::from_utf8(l).map_err(|_| "a line not UTF-8".into())
+        Ok(&self.plain[self.at..])
     }
 
-    /// Copies `n` bytes (None: to the end) to `out`; how many it did.
-    fn copy(&mut self, out: &OwnedFd, n: Option<u64>, max: u64, total: &mut u64) -> Result<u64, String> {
-        let mut done = 0;
-        while n.is_none_or(|n| done < n) && self.fill()? {
-            let rest = &self.plain[self.at..];
-            let k = n.map_or(rest.len(), |n| rest.len().min((n - done) as usize));
-            *total += k as u64;
-            if *total > max {
-                return Err("too big".into());
-            }
-            write_all(out, &rest[..k])?;
-            self.at += k;
-            done += k as u64;
-        }
-        Ok(done)
+    fn consume(&mut self, n: usize) {
+        self.at += n;
     }
 
-    fn body(&mut self, out: &OwnedFd, len: Option<u64>, chunked: bool, max: u64) -> Result<u64, String> {
-        let mut total = 0;
-        if !chunked {
-            let n = self.copy(out, len, max, &mut total)?;
-            return match len {
-                Some(l) if n < l => Err("the answer ends early".into()),
-                // Its end is where the server closed: without close_notify, maybe not where it meant to.
-                None if self.cut => Err("the answer ends without TLS close_notify, maybe cut".into()),
-                _ => Ok(total),
-            };
-        }
-        loop {
-            let l = self.line()?;
-            let size = l.split(';').next().unwrap_or_default().trim();
-            let size = u64::from_str_radix(size, 16).map_err(|_| "a bad chunk")?;
-            if size == 0 {
-                return Ok(total);
-            }
-            if self.copy(out, Some(size), max, &mut total)? < size {
-                return Err("the answer ends early".into());
-            }
-            self.line()?;
-        }
+    /// Its end is where the server closed: without close_notify, maybe not where it meant to.
+    fn whole(&self) -> Result<(), String> {
+        if self.cut { Err("the answer ends without TLS close_notify, maybe cut".into()) } else { Ok(()) }
     }
 }
 
@@ -413,6 +339,7 @@ fn write_all(fd: &OwnedFd, mut b: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use psboot_url::Head;
 
     #[test]
     fn urls() {

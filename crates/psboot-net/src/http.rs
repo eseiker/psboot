@@ -1,15 +1,12 @@
 //! HTTP/1.0 GET. Servers should answer it without chunks; some chunk anyway.
 //! A server is not trusted with psboot's memory or time: lines, headers, bodies and the whole answer have bounds.
 
+use crate::http1::{self, Error};
 pub use psboot_url::join;
-use psboot_url::{Head, is_header};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
-
-const LINE: u64 = 8192;
-const HEADERS: usize = 100;
 
 /// The connection until `end`: no read waits past it, or longer than 30 s.
 struct Timed {
@@ -28,15 +25,51 @@ impl Read for Timed {
     }
 }
 
-/// The next line, of LINE bytes at most.
-fn line(r: &mut impl BufRead, to: &mut String) -> io::Result<usize> {
-    to.clear();
-    let n = r.take(LINE).read_line(to)?;
-    if n as u64 == LINE && !to.ends_with('\n') { Err(io::Error::other("a line too long")) } else { Ok(n) }
+impl http1::Conn for BufReader<Timed> {
+    type Error = io::Error;
+
+    fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        self.get_mut().stream.write_all(data)
+    }
+
+    fn fill(&mut self) -> io::Result<&[u8]> {
+        // As std's readers do, a read a signal interrupted is tried again.
+        while let Err(e) = self.fill_buf() {
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+        self.fill_buf()
+    }
+
+    fn consume(&mut self, n: usize) {
+        BufRead::consume(self, n);
+    }
 }
 
-fn too_big() -> io::Error {
-    io::Error::other("too big")
+/// http:// until `end`.
+struct Http {
+    end: Instant,
+}
+
+impl http1::Scheme for Http {
+    type Error = io::Error;
+    type Conn = BufReader<Timed>;
+    const NAME: &str = "http";
+    const PORT: u16 = 80;
+    const VERSION: &str = "HTTP/1.0";
+
+    fn parse(&self, url: &str) -> io::Result<(String, u16, String)> {
+        parse(url)
+    }
+
+    fn connect(&mut self, host: &str, port: u16) -> io::Result<BufReader<Timed>> {
+        let ip = crate::dns::resolve(host)?;
+        let left = self.end.saturating_duration_since(Instant::now());
+        let connect = left.clamp(Duration::from_millis(1), Duration::from_secs(10));
+        let stream = TcpStream::connect_timeout(&(ip, port).into(), connect)?;
+        Ok(BufReader::new(Timed { stream, end: self.end }))
+    }
 }
 
 /// `http://host[:port]/path?query` as host, port and request target.
@@ -65,59 +98,20 @@ fn target(s: &str) -> io::Result<String> {
 /// The body of `url`, `max` bytes at most, written to `out` within `wait`; up to three redirects are followed.
 /// `headers` ("Name: value") go to the first host and port only. An answer other than 200 is the error [`Status`].
 fn get(url: &str, out: &mut dyn Write, max: u64, wait: Duration, headers: &[String]) -> io::Result<u64> {
-    if !headers.iter().all(|h| is_header(h)) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "a header that is not one"));
+    let mut http = Http { end: Instant::now() + wait };
+    http1::get(&mut http, url, headers, max, &mut |b| out.write_all(b)).map_err(error)
+}
+
+fn error(e: Error<io::Error>) -> io::Error {
+    match e {
+        Error::Scheme(e) => e,
+        Error::Status { code, authenticate } => io::Error::other(Status { code, authenticate }),
+        Error::Early => io::ErrorKind::UnexpectedEof.into(),
+        Error::Redirected(url) => io::Error::new(io::ErrorKind::InvalidInput, format!("{url}: only http://")),
+        Error::Header => io::Error::new(io::ErrorKind::InvalidInput, e.to_string()),
+        Error::NotUtf8 => io::Error::new(io::ErrorKind::InvalidData, e.to_string()),
+        e => io::Error::other(e.to_string()),
     }
-    let mut url = url.to_string();
-    let end = Instant::now() + wait;
-    let (first, first_port, _) = parse(url.as_str())?;
-    for _ in 0..4 {
-        let (host, port, path) = parse(&url)?;
-        let ip = crate::dns::resolve(&host)?;
-        let left = end.saturating_duration_since(Instant::now());
-        let connect = left.clamp(Duration::from_millis(1), Duration::from_secs(10));
-        let mut s = TcpStream::connect_timeout(&(ip, port).into(), connect)?;
-        let authority = if port == 80 { host.clone() } else { format!("{host}:{port}") };
-        let mut ask = format!("GET {path} HTTP/1.0\r\nHost: {authority}\r\nUser-Agent: psboot\r\n");
-        for h in headers.iter().filter(|_| (&host, port) == (&first, first_port)) {
-            ask += &format!("{h}\r\n");
-        }
-        s.write_all(format!("{ask}\r\n").as_bytes())?;
-        let mut r = BufReader::new(Timed { stream: s, end });
-        let mut l = String::new();
-        line(&mut r, &mut l)?;
-        let mut head = Head::new(&l).map_err(io::Error::other)?;
-        for n in 0.. {
-            if line(&mut r, &mut l)? == 0 || l.trim().is_empty() {
-                break;
-            }
-            if n == HEADERS {
-                return Err(io::Error::other(format!("{url}: too many headers")));
-            }
-            head.header(&l).map_err(io::Error::other)?;
-        }
-        if let Some(to) = head.redirect(&url) {
-            url = to;
-            continue;
-        }
-        if head.code != 200 {
-            return Err(io::Error::other(Status { code: head.code, authenticate: head.authenticate }));
-        }
-        if head.chunked {
-            return unchunk(&mut r, out, max);
-        }
-        if head.length.is_some_and(|l| l > max) {
-            return Err(too_big());
-        }
-        // Without a length, one byte more than `max` shows that there is more.
-        let n = io::copy(&mut r.take(head.length.unwrap_or(max.saturating_add(1))), out)?;
-        return match head.length {
-            Some(l) if n < l => Err(io::ErrorKind::UnexpectedEof.into()),
-            None if n > max => Err(too_big()),
-            _ => Ok(n),
-        };
-    }
-    Err(io::Error::other(format!("{url}: too many redirects")))
 }
 
 /// A server's answer that is no success, inside the error of [`file`] and [`text`].
@@ -141,29 +135,6 @@ pub fn status(e: &io::Error) -> Option<&Status> {
     e.get_ref()?.downcast_ref()
 }
 
-/// A chunked body of `max` bytes at most: hex sizes, each chunk, a zero size.
-fn unchunk(r: &mut impl BufRead, out: &mut dyn Write, max: u64) -> io::Result<u64> {
-    let mut total = 0;
-    let mut l = String::new();
-    loop {
-        line(r, &mut l)?;
-        let hex = l.split(';').next().unwrap_or("").trim();
-        let n = u64::from_str_radix(hex, 16).map_err(|_| io::Error::other(format!("chunk size {hex:?}")))?;
-        if n == 0 {
-            return Ok(total);
-        }
-        if n > max - total {
-            return Err(too_big());
-        }
-        let got = io::copy(&mut r.take(n), out)?;
-        if got < n {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        total += n;
-        line(r, &mut l)?;
-    }
-}
-
 /// A list of entries or the like: 1 MiB at most, within 30 s.
 pub fn text(url: &str) -> io::Result<String> {
     let mut b = vec![];
@@ -179,6 +150,7 @@ pub fn file(url: &str, to: &Path, max: u64, headers: &[String]) -> io::Result<u6
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http1::{HEADERS, LINE};
     use std::net::TcpListener;
 
     #[test]
@@ -269,7 +241,7 @@ mod tests {
             format!("{ok}Content-Length: 9\r\n\r\nbody"),
             format!("{ok}Content-Length: 5\r\n\r\nbody"),
             format!("{ok}Transfer-Encoding: chunked\r\n\r\n2\r\nbo\r\n2\r\ndy\r\n0\r\n\r\n"),
-            format!("{ok}X: {}\r\n\r\nbody", "x".repeat(LINE as usize)),
+            format!("{ok}X: {}\r\n\r\nbody", "x".repeat(LINE)),
             format!("{ok}{}\r\nbody", "X: y\r\n".repeat(HEADERS + 1)),
             "220 ready\r\n\r\nbody".into(),
             format!("{ok}Content-Length: 4x\r\n\r\nbody"),
