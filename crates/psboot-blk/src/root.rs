@@ -113,13 +113,8 @@ pub fn is_block(p: &Path) -> bool {
 /// Linux: /sys/class/block and /dev, in the order of [`rank`].
 pub struct Sysfs;
 
-/// /sys/class/block, or PSBOOT_SYS for tests: never when the kernel is locked down, or does not say it is not.
 fn sys() -> PathBuf {
-    let open = || fs::read_to_string("/sys/kernel/security/lockdown").is_ok_and(|s| s.contains("[none]"));
-    match std::env::var_os("PSBOOT_SYS") {
-        Some(p) if open() => p.into(),
-        _ => "/sys/class/block".into(),
-    }
+    "/sys/class/block".into()
 }
 
 /// A disk that comes and goes is looked at before one built in: what was plugged in to boot from.
