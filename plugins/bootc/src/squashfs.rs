@@ -17,6 +17,10 @@ const NONE32: u32 = u32::MAX;
 const NONE64: u64 = u64::MAX;
 /// The superblock, then the LZ4 options in a metadata block.
 const DATA: u64 = 96 + 2 + 8;
+/// The superblock counts the uid/gid table in 16 bits.
+const IDS_MAX: usize = u16::MAX as usize;
+/// The owner of directories made only as parents, first in the id table.
+const ROOT: u32 = 0;
 
 pub trait Out {
     fn write_at(&mut self, at: u64, b: &[u8]) -> Result<(), String>;
@@ -132,6 +136,7 @@ pub struct Writer<O: Out> {
     pos: u64,
     nodes: Vec<Node>,
     ids: Vec<u32>,
+    id_of: BTreeMap<u32, u16>,
     sets: Vec<Vec<(String, Vec<u8>)>>,
     set_of: BTreeMap<Vec<(String, Vec<u8>)>, u32>,
     z: Z,
@@ -165,15 +170,15 @@ impl<O: Out> Writer<O> {
             base,
             pos: DATA,
             nodes: vec![],
-            ids: vec![],
+            ids: vec![ROOT],
+            id_of: BTreeMap::from([(ROOT, 0)]),
             sets: vec![],
             set_of: BTreeMap::new(),
             z: Z::default(),
             block: vec![],
             file: None,
         };
-        let root = w.node(Kind::Dir(BTreeMap::new()), &Meta { mode: 0o755, ..Default::default() });
-        w.nodes[root].implied = true;
+        w.implied_dir();
         w
     }
 
@@ -182,14 +187,18 @@ impl<O: Out> Writer<O> {
         self.pos
     }
 
-    fn id(&mut self, id: u32) -> u16 {
-        match self.ids.iter().position(|&i| i == id) {
-            Some(n) => n as u16,
-            None => {
-                self.ids.push(id);
-                self.ids.len() as u16 - 1
-            }
+    /// `id`'s place in the id table.
+    fn id(&mut self, id: u32) -> Result<u16, String> {
+        if let Some(&n) = self.id_of.get(&id) {
+            return Ok(n);
         }
+        if self.ids.len() >= IDS_MAX {
+            return Err(format!("more than {IDS_MAX} owners in the image"));
+        }
+        let n = self.ids.len() as u16;
+        self.ids.push(id);
+        self.id_of.insert(id, n);
+        Ok(n)
     }
 
     fn set(&mut self, x: &[(String, Vec<u8>)]) -> u32 {
@@ -206,10 +215,17 @@ impl<O: Out> Writer<O> {
         n
     }
 
-    fn node(&mut self, kind: Kind, m: &Meta) -> usize {
-        let (uid, gid, xattrs) = (self.id(m.uid), self.id(m.gid), self.set(&m.xattrs));
+    fn node(&mut self, kind: Kind, m: &Meta) -> Result<usize, String> {
+        let (uid, gid, xattrs) = (self.id(m.uid)?, self.id(m.gid)?, self.set(&m.xattrs));
         let mode = (m.mode & 0o7777) as u16;
         self.nodes.push(Node { kind, mode, uid, gid, mtime: m.mtime, xattrs, links: 1, implied: false });
+        Ok(self.nodes.len() - 1)
+    }
+
+    /// A directory made only as a parent, root's and 755 until a layer's entry for it says otherwise.
+    fn implied_dir(&mut self) -> usize {
+        let kind = Kind::Dir(BTreeMap::new());
+        self.nodes.push(Node { kind, mode: 0o755, uid: 0, gid: 0, mtime: 0, xattrs: NONE32, links: 1, implied: true });
         self.nodes.len() - 1
     }
 
@@ -231,8 +247,7 @@ impl<O: Out> Writer<O> {
             at = match d.get(p) {
                 Some(&n) => n,
                 None => {
-                    let n = self.node(Kind::Dir(BTreeMap::new()), &Meta { mode: 0o755, ..Default::default() });
-                    self.nodes[n].implied = true;
+                    let n = self.implied_dir();
                     self.child(at, p, n);
                     n
                 }
@@ -268,11 +283,12 @@ impl<O: Out> Writer<O> {
     }
 
     /// Gives the directory `n` `m`.
-    pub fn describe(&mut self, n: usize, m: &Meta) {
-        let (uid, gid, xattrs) = (self.id(m.uid), self.id(m.gid), self.set(&m.xattrs));
+    pub fn describe(&mut self, n: usize, m: &Meta) -> Result<(), String> {
+        let (uid, gid, xattrs) = (self.id(m.uid)?, self.id(m.gid)?, self.set(&m.xattrs));
         let x = &mut self.nodes[n];
         (x.mode, x.uid, x.gid, x.mtime, x.xattrs, x.implied) =
             ((m.mode & 0o7777) as u16, uid, gid, m.mtime, xattrs, false);
+        Ok(())
     }
 
     /// Adds `kind` as `name` in the directory `dir`; a file's data follows through [`Writer::data`].
@@ -283,7 +299,7 @@ impl<O: Out> Writer<O> {
             Kind::File { .. } => Kind::File { start: self.pos, size: 0, blocks: vec![] },
             k => k,
         };
-        let n = self.node(kind, m);
+        let n = self.node(kind, m)?;
         self.child(dir, name, n);
         if file {
             self.file = Some(n);
@@ -624,6 +640,22 @@ mod tests {
 
     fn m(mode: u32) -> Meta {
         Meta { mode, uid: 1000, gid: 1000, mtime: 1_700_000_000, xattrs: vec![] }
+    }
+
+    /// More owners than the id table holds are an error, not another file's owner.
+    #[test]
+    fn owners() {
+        let mut w = Writer::new(vec![], 0);
+        let owned = |uid| Meta { uid, gid: ROOT, ..m(0o644) };
+        let fifo = |w: &mut Writer<Vec<u8>>, uid: u32| w.add(0, &format!("{uid}"), Kind::Fifo, &owned(uid)).map(|_| ());
+        for uid in 1..IDS_MAX as u32 {
+            fifo(&mut w, uid).unwrap();
+        }
+        assert!(fifo(&mut w, 70_000).is_err());
+        assert!(w.describe(0, &owned(70_000)).is_err());
+        fifo(&mut w, 1).unwrap();
+        let (out, _) = w.finish(0).unwrap();
+        assert_eq!(out[26..28], u16::MAX.to_le_bytes(), "the superblock's id count");
     }
 
     #[test]
