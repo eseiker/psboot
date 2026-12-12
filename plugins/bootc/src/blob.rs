@@ -1,4 +1,4 @@
-//! A downloaded layer read back: checked against its digest as it is read, and decompressed (gzip or zstd).
+//! A downloaded layer read back and decompressed (gzip or zstd).
 use crate::layer::Read;
 use alloc::boxed::Box;
 use alloc::format;
@@ -9,27 +9,24 @@ use miniz_oxide::inflate::stream::InflateState;
 use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 use rustix::fd::OwnedFd;
 use ruzstd::decoding::StreamingDecoder;
-use sha2::{Digest, Sha256};
 
-/// The file, read through a buffer and hashed.
+/// The file, read through a buffer.
 pub struct Blob {
     fd: OwnedFd,
     buf: Vec<u8>,
     at: usize,
     end: usize,
-    hash: Sha256,
 }
 
 impl Blob {
     pub fn new(fd: OwnedFd) -> Self {
-        Blob { fd, buf: vec![0; 256 << 10], at: 0, end: 0, hash: Sha256::new() }
+        Blob { fd, buf: vec![0; 256 << 10], at: 0, end: 0 }
     }
 
     /// What is buffered, read in when there is none; empty at the end.
     fn fill(&mut self) -> Result<&[u8], String> {
         if self.at == self.end {
             let n = rustix::io::read(&self.fd, &mut self.buf).map_err(|e| e.to_string())?;
-            self.hash.update(&self.buf[..n]);
             (self.at, self.end) = (0, n);
         }
         Ok(&self.buf[self.at..self.end])
@@ -49,7 +46,6 @@ impl Blob {
                 if k == 0 {
                     break;
                 }
-                self.hash.update(&self.buf[self.end..self.end + k]);
                 self.end += k;
             }
         }
@@ -66,15 +62,6 @@ impl Blob {
             n -= k;
         }
         Ok(())
-    }
-
-    /// Reads the rest: the digest, "sha256:<hex>".
-    pub fn digest(mut self) -> Result<String, String> {
-        while !self.fill()?.is_empty() {
-            self.at = self.end;
-        }
-        let d = self.hash.finalize();
-        Ok(format!("sha256:{}", d.iter().map(|b| format!("{b:02x}")).collect::<String>()))
     }
 }
 
@@ -114,14 +101,6 @@ impl Tar {
             Ok(Tar::Plain(b))
         } else {
             Err(format!("a {media} layer"))
-        }
-    }
-
-    /// The blob, once the tar is read.
-    pub fn blob(self) -> Blob {
-        match self {
-            Tar::Plain(b) | Tar::Gzip(_, b, _) => b,
-            Tar::Zstd(d, b) => b.unwrap_or_else(|| d.expect("a frame or the blob").into_inner()),
         }
     }
 }
