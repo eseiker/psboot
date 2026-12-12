@@ -8,7 +8,7 @@ use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 /// What a root's `dev` names.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -80,6 +80,7 @@ pub fn gpt_auto_root(dev: &Path) -> Option<String> {
     })
 }
 
+/// On /mnt; read-only, a journal or log is replayed, unless the system [`hibernated`].
 pub fn mount(dev: &Path, flags: libc::c_ulong) -> io::Result<()> {
     mount_as(dev, MNT_C, flags, kind(dev))
 }
@@ -200,7 +201,31 @@ impl FsKind {
 
 fn mount_as(dev: &Path, at: &CStr, flags: libc::c_ulong, kind: Option<&'static str>) -> io::Result<()> {
     let fs = FsKind::of(dev, kind)?;
-    mount_raw(dev, at, flags, fs, fs.subvolume(dev, false).as_deref())
+    let subvolume = fs.subvolume(dev, false);
+    if fs.no_replay.is_some() && flags & libc::MS_RDONLY != 0 && hibernated() {
+        return peek_raw(dev, at, fs, subvolume.as_deref());
+    }
+    mount_raw(dev, at, flags, fs, subvolume.as_deref())
+}
+
+/// systemd's EFI variable naming where it hibernated to, a swap file too, until the system resumes.
+const HIBERNATE_LOCATION: &str = "HibernateLocation-8cf2644b-4b0b-428f-9387-6d876050dc67";
+
+/// Whether the system hibernated: as systemd's HibernateLocation says, or to a swap partition psboot sees. A swap
+/// file without that variable, and swap in LUKS or LVM that is not open, are not seen. Its file systems, which it
+/// resumes to as it left them, are then mounted without replaying a journal and not written but for FAT ones.
+pub fn hibernated() -> bool {
+    static TO: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let to = TO.get_or_init(|| {
+        let var = crate::efivar::path(HIBERNATE_LOCATION);
+        let var = crate::efivar::there().then_some(var).filter(|v| v.exists());
+        let to = var.or_else(|| Sysfs.devices().into_iter().find(|d| psboot_blk::probe::hibernated(d)));
+        if let Some(to) = &to {
+            log!("the system hibernated ({}): its file systems are left as they are, but for FAT", to.display());
+        }
+        to
+    });
+    to.is_some()
 }
 
 /// [`peek_at`] of a device that is probed already: `kind` is its file system.
