@@ -16,6 +16,8 @@ use rustix::ioctl::{Setter, ioctl, opcode};
 /// What m1n1 names the ESP it was installed with: there only on a Mac.
 const ESP: &str = "/proc/device-tree/chosen/asahi,efi-system-partition";
 const DISK: &str = "/dev/nvme0n1";
+/// The volume group iBoot started (the stub's), where m1n1 passes it on (aurora-silicon's, psboot-asahi's).
+const STARTED: &str = "/proc/device-tree/chosen/apfs-preboot-uuid";
 const ALT_BOOT: &[u8] = b"alt-boot-volume";
 
 #[derive(Clone)]
@@ -80,7 +82,7 @@ impl host::Plugin for Macos {
     }
 }
 
-/// The stub of `esp`: an APFS container right next to it on the disk (the Asahi installer puts it before; moved, it
+/// The stub of `esp`, for an m1n1 that does not say which it was: an APFS container right next to it on the disk (the Asahi installer puts it before; moved, it
 /// can be after), of a stub's size (the installer makes 2.5 GB ones), never a macOS.
 fn stub(parts: &[apfs::Part], esp: &apfs::Part, sector: u64) -> Option<usize> {
     const MOST: u64 = 4 << 30;
@@ -104,7 +106,13 @@ fn look() -> Vec<Found> {
         .and_then(|s| String::from_utf8_lossy(&s).trim().parse().ok())
         .unwrap_or(4096);
     let parts = apfs::gpt(&read, sector);
-    let own = parts.iter().find(|p| guid(&p.id, true) == esp).and_then(|e| stub(&parts, e, sector));
+    let started =
+        read_file(STARTED).ok().map(|u| String::from_utf8_lossy(&u).trim_end_matches('\0').trim().to_ascii_uppercase());
+    // Without it, the stub of the ESP m1n1 names.
+    let own = match &started {
+        Some(_) => None,
+        None => parts.iter().find(|p| guid(&p.id, true) == esp).and_then(|e| stub(&parts, e, sector)),
+    };
     if let Some(n) = own {
         host::log(&format!("macos: {DISK}p{n} is the stub psboot came from"));
     }
@@ -113,6 +121,10 @@ fn look() -> Vec<Found> {
         let dev = format!("{DISK}p{}", part.n);
         let Ok(fd) = rustix::fs::open(&dev, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()) else { continue };
         for group in apfs::groups(&|at, b| read_at(&fd, at, b)) {
+            if started.as_deref() == Some(guid(&group.id, false).as_str()) {
+                host::log(&format!("macos: {} on {dev} is the stub psboot came from", group.name));
+                continue;
+            }
             host::log(&format!("macos: {} on {dev}", group.name));
             found.push(Found { part: part.clone(), group });
         }
