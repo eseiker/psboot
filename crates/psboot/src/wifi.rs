@@ -350,7 +350,7 @@ impl Wifi {
                     Some(_) => {
                         let label = format!("Passphrase for {n}");
                         log!("{label}?");
-                        let Some(p) = ui::ask(title, &label, &note) else { break };
+                        let Some(p) = ui::secret(title, &label, &note) else { break };
                         match wpa::key(Some(&p)) {
                             Ok(k) => k,
                             Err(e) => {
@@ -412,7 +412,7 @@ impl Wifi {
 /// A network that does not show its name, typed in: WPA2 or WPA3, as the passphrase is asked for.
 fn hidden(title: &str) -> Option<Seen> {
     log!("Network name?");
-    let ssid = ui::ask_text(title, "Network name", "Of a network that does not show it")?;
+    let ssid = ui::ask(title, "Network name", "Of a network that does not show it")?;
     (!ssid.is_empty() && ssid.len() <= 32).then(|| Seen {
         ssid: ssid.into_bytes(),
         signal: 0,

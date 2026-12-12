@@ -424,8 +424,8 @@ fn answer(m: FromPlugin) -> ToPlugin {
         FromPlugin::Ask { label, note, text, secret } => {
             log!("{label}?");
             let typed = match (secret, text.is_empty()) {
-                (true, _) => ui::ask(title, &label, &note),
-                (false, true) => ui::ask_text(title, &label, &note),
+                (true, _) => ui::secret(title, &label, &note),
+                (false, true) => ui::ask(title, &label, &note),
                 (false, false) => ui::edit(title, &label, &note, &text),
             };
             typed.map_or(ToPlugin::Back, ToPlugin::Typed)

@@ -37,7 +37,7 @@ pub use dialogs::{Busy, busy, confirm, read, show, tell};
 pub use input::{held, key_down, key_held};
 pub use logo::{now as logo_log_now, start as logo_log};
 pub use menu::{Choice, Item, Menu, Typed, again, choose};
-pub use typing::{Console, Edited, ask, ask_text, edit, edit_entry};
+pub use typing::{Console, Edited, ask, edit, edit_entry, secret};
 
 /// The colours of icons that are no entry's.
 pub mod accent {

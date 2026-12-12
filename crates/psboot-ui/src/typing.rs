@@ -101,12 +101,12 @@ impl Keys {
 
 /// A passphrase typed on a keyboard: on the screen when there is one,
 /// else on the console; None for Esc.
-pub fn ask(title: &str, label: &str, note: &str) -> Option<String> {
+pub fn secret(title: &str, label: &str, note: &str) -> Option<String> {
     ask_as(title, label, note, false, "")
 }
 
 /// The same for text that is shown as it is typed, such as a network's name.
-pub fn ask_text(title: &str, label: &str, note: &str) -> Option<String> {
+pub fn ask(title: &str, label: &str, note: &str) -> Option<String> {
     ask_as(title, label, note, true, "")
 }
 
