@@ -43,7 +43,7 @@ pub fn refresh(top: &Path) -> io::Result<Option<bool>> {
     let random = File::options().write(true).open("/dev/urandom")?;
     (&random).write_all(&token)?;
     if let Some(old) = &old {
-        add(&random, old)?;
+        add(&random, old, trusted(&crate::kernel_cmdline()))?;
     }
     // Replaced before the kernel that uses it starts: a boot that fails does not see it again.
     let mut new = [0u8; SIZE];
@@ -60,8 +60,11 @@ fn pool_ready() -> bool {
     unsafe { libc::getrandom(b.as_mut_ptr().cast(), 1, libc::GRND_NONBLOCK) == 1 }
 }
 
-/// Mixes `seed` into the pool, crediting it as the kernel credits a boot loader's.
-fn add(random: &File, seed: &[u8]) -> io::Result<()> {
+/// Mixes `seed` into the pool; when `credit`, credited as the kernel credits a boot loader's.
+fn add(mut random: &File, seed: &[u8], credit: bool) -> io::Result<()> {
+    if !credit {
+        return random.write_all(seed);
+    }
     let mut req = Vec::with_capacity(8 + seed.len());
     let bits = (seed.len() * 8).min(CREDIT) as i32;
     req.extend(bits.to_ne_bytes());
@@ -71,8 +74,22 @@ fn add(random: &File, seed: &[u8]) -> io::Result<()> {
         return Ok(());
     }
     // Without the right to credit it: mixed in all the same.
-    let mut w = random;
-    w.write_all(seed)
+    random.write_all(seed)
+}
+
+/// Whether the kernel credits a boot loader's seed: its command line's last `random.trust_bootloader=` that it
+/// reads (kstrtobool), else its default, yes.
+fn trusted(cmdline: &str) -> bool {
+    let words = cmdline.split_whitespace().take_while(|w| *w != "--");
+    words.filter_map(|w| w.strip_prefix("random.trust_bootloader=")).filter_map(kstrtobool).last().unwrap_or(true)
+}
+
+fn kstrtobool(v: &str) -> Option<bool> {
+    match v.as_bytes() {
+        [b'y' | b'Y' | b't' | b'T' | b'1', ..] | [b'o' | b'O', b'n' | b'N', ..] => Some(true),
+        [b'n' | b'N' | b'f' | b'F' | b'0', ..] | [b'o' | b'O', b'f' | b'F', ..] => Some(false),
+        _ => None,
+    }
 }
 
 pub(crate) fn getrandom(b: &mut [u8]) -> io::Result<()> {
@@ -106,5 +123,15 @@ mod tests {
         assert_eq!(refresh(&d).unwrap(), None);
         assert_eq!(fs::read(&seed).unwrap(), kept);
         fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn credited_unless_the_kernel_is_told_not_to() {
+        assert!(trusted("") && trusted("quiet random.trust_bootloader=on"));
+        assert!(!trusted("random.trust_bootloader=off") && !trusted("random.trust_bootloader=N quiet"));
+        assert!(!trusted("random.trust_bootloader=1 random.trust_bootloader=0"));
+        // A value the kernel cannot read changes nothing; after -- the words are init's.
+        assert!(!trusted("random.trust_bootloader=0 random.trust_bootloader=x random.trust_bootloader"));
+        assert!(trusted("-- random.trust_bootloader=0"));
     }
 }
