@@ -1,12 +1,14 @@
 // A Cloudflare Worker that lets the page read public container images:
 // registries send no CORS headers. GET and HEAD of /<registry>/v2/<name>/
 // (manifests|blobs|tags)/... only, for the registries below; it takes the
-// anonymous token itself, follows blob redirects, and answers only the
-// origins in ORIGINS (plus localhost). Nothing the client sends but Accept
-// and Range reaches the registry.
+// anonymous token itself and follows blob redirects. Nothing the client sends
+// but Accept and Range reaches the registry, and only PASSED of its headers
+// come back. ORIGINS (plus localhost) only keeps other web pages out: any
+// other client can send one of them as its Origin.
 const REGISTRIES = { "ghcr.io": "ghcr.io", "quay.io": "quay.io", "docker.io": "registry-1.docker.io" };
 const PATH = /^\/v2\/[a-z0-9._\/-]+\/(manifests|blobs|tags)\/[A-Za-z0-9._:+-]+$/;
 const LOCAL = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/;
+const PASSED = ["content-type", "content-length", "content-range", "docker-content-digest", "etag"];
 const tokens = new Map();
 
 export default {
@@ -38,9 +40,8 @@ export default {
     } catch (e) {
       return new Response(`${e.message}\n`, { status: 502, headers: cors });
     }
-    const headers = new Headers(res.headers);
-    for (const h of ["set-cookie", "www-authenticate"]) headers.delete(h);
-    for (const [k, v] of Object.entries(cors)) headers.set(k, v);
+    const headers = new Headers(cors);
+    for (const h of PASSED) if (res.headers.has(h)) headers.set(h, res.headers.get(h));
     return new Response(req.method === "HEAD" ? null : res.body, { status: res.status, headers });
   },
 };
