@@ -15,7 +15,6 @@ pub const EFI: &str = "/tmp/psboot-efi";
 pub const PLUGIN: &str = "/tmp/psboot-plugin";
 #[cfg(feature = "plugins")]
 pub const PLUGIN_INITRD: &str = "/tmp/psboot-plugin-initrd";
-/// Where plugins mount disks.
 #[cfg(feature = "plugins")]
 pub const PLUGIN_MOUNTS: &str = "/run/psboot-plugins";
 /// The network's entries, and an address typed in the menu: what it brought, and brings until it is whole.
