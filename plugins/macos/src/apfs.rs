@@ -6,12 +6,15 @@ use alloc::vec::Vec;
 /// The APFS partition type, as the GPT has its bytes.
 pub const APFS: [u8; 16] = [0xef, 0x57, 0x34, 0x7c, 0, 0, 0xaa, 0x11, 0xaa, 0x11, 0, 0x30, 0x65, 0x43, 0xec, 0xac];
 
-/// A partition of a GPT: its number (from 1), type and own GUID as the table has their bytes.
+/// A partition of a GPT: its number (from 1), type and own GUID as the table has their bytes, first and last
+/// sector.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {
     pub n: usize,
     pub kind: [u8; 16],
     pub id: [u8; 16],
+    pub first: u64,
+    pub last: u64,
 }
 
 /// The partitions of a GPT, `read(offset, buf)` reading the disk, `sector` its logical block size.
@@ -33,6 +36,8 @@ pub fn gpt(read: &dyn Fn(u64, &mut [u8]) -> bool, sector: u64) -> Vec<Part> {
         n: i + 1,
         kind: e[..16].try_into().unwrap(),
         id: e[16..32].try_into().unwrap(),
+        first: le64(e, 32),
+        last: le64(e, 40),
     };
     parts.map(part).filter(|p| p.kind != [0; 16]).collect()
 }
@@ -137,12 +142,14 @@ mod tests {
         disk[4096 + 84..4096 + 88].copy_from_slice(&128u32.to_le_bytes());
         disk[8192 + 128..8192 + 144].copy_from_slice(&APFS);
         disk[8192 + 144..8192 + 160].copy_from_slice(&[7; 16]);
+        disk[8192 + 160..8192 + 168].copy_from_slice(&6u64.to_le_bytes());
+        disk[8192 + 168..8192 + 176].copy_from_slice(&9u64.to_le_bytes());
         let read = |at: u64, b: &mut [u8]| {
             let at = at as usize;
             b.copy_from_slice(&disk[at..at + b.len()]);
             true
         };
-        assert_eq!(gpt(&read, 4096), vec![Part { n: 2, kind: APFS, id: [7; 16] }]);
+        assert_eq!(gpt(&read, 4096), vec![Part { n: 2, kind: APFS, id: [7; 16], first: 6, last: 9 }]);
     }
 
     #[test]
