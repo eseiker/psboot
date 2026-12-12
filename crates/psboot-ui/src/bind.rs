@@ -378,7 +378,7 @@ mod tests {
     use crate::pad;
 
     fn pad(name: &str) -> Profile {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../psboot-build/sets/pad/files");
+        let dir = std::path::Path::new(env!("PSBOOT_SETS")).join("pad/files");
         pad::parse(&std::fs::read_to_string(dir.join(psboot_core::SHARE).join("pads").join(name)).unwrap()).unwrap()
     }
 
