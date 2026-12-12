@@ -381,11 +381,11 @@ fn secure_boot_state(name: &str, guid: &str) -> bool {
 }
 
 /// `cmdline` with `seen`/init as its init=, the entry's own init= kept as
-/// psboot.init=.
+/// EFIVARS_INIT=, which the kernel hands to init in its environment.
 fn with_init(cmdline: &str, seen: &str) -> String {
     let mut args: Vec<String> = cmdline
         .split_whitespace()
-        .map(|a| a.strip_prefix("init=").map_or_else(|| a.to_string(), |i| format!("psboot.init={i}")))
+        .map(|a| a.strip_prefix("init=").map_or_else(|| a.to_string(), |i| format!("EFIVARS_INIT={i}")))
         .collect();
     let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
     args.insert(at, format!("init={seen}/init"));
@@ -533,7 +533,7 @@ mod tests {
     fn init_is_the_wrapper() {
         assert_eq!(
             with_init("root=/dev/vda rw init=/lib/sd -- single", "/boot/psboot"),
-            "root=/dev/vda rw psboot.init=/lib/sd init=/boot/psboot/init -- single"
+            "root=/dev/vda rw EFIVARS_INIT=/lib/sd init=/boot/psboot/init -- single"
         );
     }
 
