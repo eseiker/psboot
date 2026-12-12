@@ -460,6 +460,8 @@ mod tests {
         assert!(newer("0.1.0+nightly.20261209000000-gabc", "0.1.0+nightly.20261208235959-gfff"));
         assert!(!newer("0.1.0+nightly.20261208000000-gabc", "0.1.0+nightly.20261208000000-gabc"));
         assert!(!newer("0.1.0", "0.1.0+nightly.20261208000000-gabc"));
+        // A copy without .psbver has its stub's version.
+        assert!(newer("0.1.0+nightly.20261208000000-gabc", "0.1.0"));
         assert!(newer("0.10.0", "0.9.3"));
         assert!(newer("0.1.0", ""));
         assert!(!newer("", "0.1.0"));

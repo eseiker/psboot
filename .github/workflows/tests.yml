@@ -114,6 +114,9 @@ jobs:
           rustup target add x86_64-pc-windows-msvc
           cargo build -q --locked --release --manifest-path winpe/Cargo.toml --target x86_64-pc-windows-msvc
           cargo build -q --locked --release --manifest-path tests/driver/Cargo.toml --target x86_64-unknown-uefi
+          # psboot.efi's version, by which psbootctl update orders them: the commit's time, not the clock's.
+          BUILD="$(TZ=UTC git log -1 --date=format-local:%Y%m%d%H%M%S --format=nightly.%cd-g%h)"
+          export BUILD
           export PSBOOT_FILES=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_files.so PSBOOT_BOOTC=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_bootc.so PSBOOT_LIVE=target/x86_64-unknown-linux-musl/release/psboot-live PSBOOT_HTTPS=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_https.so PSBOOT_WINDOWS=plugins/target/x86_64-unknown-linux-gnu/release/libpsboot_windows.so PSBOOT_WINPE=winpe/target/x86_64-pc-windows-msvc/release/psboot-winpe.exe WPA_SUPPLICANT=work/hostap/wpa_supplicant UBOOT_SHIM=work/uboot-shim STUB=stub/target/x86_64-unknown-uefi/release/psboot-stub.efi \
             PSBOOTCTL=target/x86_64-unknown-linux-musl/release/psbootctl
           # Minimal (the base, and every feature as a plugin), then the default (bt, net, pad and wifi in it).
@@ -293,6 +296,8 @@ jobs:
           rustup target add aarch64-pc-windows-msvc
           cargo build -q --locked --release --manifest-path winpe/Cargo.toml --target aarch64-pc-windows-msvc
           KEPT=work/u-boot sh uefi/build.sh work/uboot-shim aarch64
+          BUILD="$(TZ=UTC git log -1 --date=format-local:%Y%m%d%H%M%S --format=nightly.%cd-g%h)"
+          export BUILD
           NAME=psboot-aarch64-minimal cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-musl/release/psboot work/psboot-kernel work/psboot
           export WITH=bt,keymap,net,pad,wifi
           cargo run -q --locked -p psboot-build -- target/aarch64-unknown-linux-musl/release/psboot work/psboot-kernel work/psboot

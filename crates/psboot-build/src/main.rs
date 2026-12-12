@@ -147,6 +147,7 @@ PLUGINS=<set>,...       the only plugins to make, default every set not in WITH
 SETS=<dir>              more sets, or ones in place of the built-in ones
 STUB=<psboot-stub.efi>  the UKI's stub in place of systemd-stub
 PSBOOTCTL=<psbootctl>  in the UKI on STUB, which a shell then runs
+BUILD=<build>           the UKI's version, <crate version>+<build>, by which psbootctl update orders them
 UKIFY_ARGS=<args>       more ukify arguments; with --secureboot-private-key the plugins are signed too
 A set's programs (each given, or the set makes no plugin):",
     );
@@ -519,6 +520,11 @@ fn kernel(arch: &str, tree: &Path, kdir: &Path, kver: &str, out: &Path) -> Resul
 /// it under Secure Boot.
 const SIGNED: &str = "lockdown=integrity";
 
+/// The UKI's version of a build: in CI `nightly.<commit's UTC time, YYYYMMDDhhmmss>-g<commit>`.
+fn version(build: &str) -> Option<String> {
+    Some(build).filter(|b| !b.is_empty()).map(|b| format!("{}+{b}", env!("CARGO_PKG_VERSION")))
+}
+
 /// The UKI at `to`, of the kernel `pe` and `initrd`: on STUB without ukify, unless UKIFY_ARGS (signing) are given.
 fn uki(efi: &str, kver: &str, pe: &Path, initrd: &Path, cmdline: &str, ukify_args: &str, to: &Path) -> Result {
     let cmdline = match ukify_args.contains("--secureboot-") {
@@ -528,10 +534,14 @@ fn uki(efi: &str, kver: &str, pe: &Path, initrd: &Path, cmdline: &str, ukify_arg
     let cmdline = cmdline.as_str();
     let osrel = format!("ID=psboot\nNAME=psboot\nPRETTY_NAME=\"psboot ({kver})\"\n");
     let stub = env("STUB");
+    let version = version(&env("BUILD"));
     if !stub.is_empty() && ukify_args.is_empty() {
         let read = |p: &Path| fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
         let (linux, initrd) = (read(pe)?, read(initrd)?);
         let mut parts = vec![(".osrel", osrel.as_bytes())];
+        if let Some(v) = &version {
+            parts.push((psboot_core::uki::VERSION, v.as_bytes()));
+        }
         if !cmdline.is_empty() {
             parts.push((".cmdline", cmdline.as_bytes()));
         }
@@ -557,6 +567,9 @@ fn uki(efi: &str, kver: &str, pe: &Path, initrd: &Path, cmdline: &str, ukify_arg
     }
     if !cmdline.is_empty() {
         u.args(["--cmdline", cmdline]);
+    }
+    if let Some(v) = &version {
+        u.arg(format!("--section={}:{v}", psboot_core::uki::VERSION));
     }
     // A kernel signed on its own would start without the UKI's command line, not locked down.
     u.arg("--os-release").arg(osrel).arg("--no-sign-kernel");
@@ -795,6 +808,13 @@ mod tests {
         let at = a.0.clone();
         drop(a);
         assert!(!at.exists());
+    }
+
+    #[test]
+    fn build_version() {
+        assert_eq!(version(""), None);
+        let v = version("nightly.20261209000000-gabc1234").unwrap();
+        assert_eq!(v, format!("{}+nightly.20261209000000-gabc1234", env!("CARGO_PKG_VERSION")));
     }
 
     #[test]
