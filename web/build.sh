@@ -3,7 +3,7 @@
 # unpacks container images (pull.cpio), network entries for unkernel's
 # distros (from its release), and the sample disks in samples.json: Alpine
 # for arm64 with its own kernel (alpine-arm64.sh). Run `npm ci` in web/ first.
-# Usage: web/build.sh <psboot for aarch64, static> <out>
+# Usage: web/build.sh <psboot for aarch64, static, with the cargo feature handoff> <out>
 #   REGISTRY_PROXY=<proxy URL, default registry-proxy/url>, GITHUB_REPOSITORY=<owner/repo> for the Source link
 #   (default Cargo.toml's repository)
 #   (needs sfdisk, mkfs.ext4, curl, node, podman with arm64 emulation)

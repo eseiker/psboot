@@ -29,7 +29,7 @@ jobs:
         run: |
           rustup target add aarch64-unknown-linux-musl
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
-            cargo build --locked --release -p psboot --target aarch64-unknown-linux-musl
+            cargo build --locked --release -p psboot --features handoff --target aarch64-unknown-linux-musl
           cd web && npm ci --no-audit --no-fund
       - name: bootc install, then psboot boots it to a login prompt
         env:
