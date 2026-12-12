@@ -178,20 +178,25 @@ impl Nvram {
         if b.used_by(&SYSTEM) > le32(&b.header, 16) as usize || b.used_by(&COMMON) > le32(&b.header, 20) as usize {
             return Err(full);
         }
-        if b.used() > b.usable {
-            let next = (self.live + 1) % self.banks.len();
-            f.erase(next * BANK, BANK)?;
-            let mut moved = b.clone();
-            moved.vars.retain(|v| v.state == ADDED);
-            moved.header[8..12].copy_from_slice(&(b.generation() + 1).to_le_bytes());
-            moved.usable = moved.size();
-            if moved.used() > moved.size() {
-                return Err(full);
-            }
-            self.banks[next] = Some(moved);
-            self.live = next;
+        if b.used() <= b.usable {
+            return f.write(self.live * BANK, &b.bytes());
         }
-        f.write(self.live * BANK, &self.bank().bytes())
+        let next = (self.live + 1) % self.banks.len();
+        let mut moved = b.clone();
+        moved.vars.retain(|v| v.state == ADDED);
+        moved.header[8..12].copy_from_slice(&(b.generation() + 1).to_le_bytes());
+        moved.usable = moved.size();
+        if moved.used() > moved.size() {
+            return Err(full);
+        }
+        f.erase(next * BANK, BANK)?;
+        // The signature last: a bank cut off before it has none, so the old one stays the live one.
+        let (bytes, sig) = (moved.bytes(), SIGNATURE.len());
+        f.write(next * BANK + sig, &bytes[sig..])?;
+        f.write(next * BANK, &bytes[..sig])?;
+        self.banks[next] = Some(moved);
+        self.live = next;
+        Ok(())
     }
 }
 
@@ -219,10 +224,14 @@ mod tests {
         h
     }
 
-    struct Mem(Vec<u8>, usize);
+    /// The flash, the erases done, the bytes it still takes before the power goes.
+    struct Mem(Vec<u8>, usize, usize);
 
     impl Flash for Mem {
         fn erase(&mut self, at: usize, len: usize) -> Result<(), &'static str> {
+            if self.2 == 0 {
+                return Err("power cut");
+            }
             self.0[at..at + len].fill(0xff);
             self.1 += 1;
             Ok(())
@@ -230,10 +239,12 @@ mod tests {
 
         /// As a NOR flash: bits only clear.
         fn write(&mut self, at: usize, b: &[u8]) -> Result<(), &'static str> {
-            for (d, s) in self.0[at..at + b.len()].iter_mut().zip(b) {
+            let n = b.len().min(self.2);
+            for (d, s) in self.0[at..at + n].iter_mut().zip(b) {
                 *d &= s;
             }
-            Ok(())
+            self.2 -= n;
+            if n < b.len() { Err("power cut") } else { Ok(()) }
         }
     }
 
@@ -246,7 +257,7 @@ mod tests {
     fn in_place() {
         let mut flash = vec![0xffu8; 2 * BANK];
         flash[..STORE_HEADER].copy_from_slice(&header(3));
-        let mut m = Mem(flash, 0);
+        let mut m = Mem(flash, 0, usize::MAX);
         for value in [&b"a:b:c"[..], b"d:e:f"] {
             let mut nv = Nvram::parse(&m.0).unwrap();
             nv.set(&SYSTEM, b"alt-boot-volume", value);
@@ -262,22 +273,41 @@ mod tests {
         assert_eq!(Nvram::parse(&m.0).unwrap().get(&SYSTEM, b"alt-boot-volume"), None);
     }
 
-    #[test]
-    fn next_bank() {
+    /// Bank 0 (generation 3) with one variable, then bytes that are not 0xff: no room to add; bank 1 older.
+    fn full() -> Vec<u8> {
         let mut flash = vec![0u8; 2 * BANK];
         flash[..STORE_HEADER].copy_from_slice(&header(3));
         flash[BANK..BANK + STORE_HEADER].copy_from_slice(&header(2));
-        // Bank 0: one variable, then bytes that are not 0xff: no room to add.
         let mut b = vec![];
         Var { state: ADDED, attrs: 0, guid: COMMON, key: b"k".to_vec(), value: b"v".to_vec() }.put(&mut b);
         flash[STORE_HEADER..STORE_HEADER + b.len()].copy_from_slice(&b);
-        let mut m = Mem(flash, 0);
+        flash
+    }
+
+    #[test]
+    fn next_bank() {
+        let mut m = Mem(full(), 0, usize::MAX);
         let mut nv = Nvram::parse(&m.0).unwrap();
-        assert_eq!(nv.bank().usable, STORE_HEADER + b.len());
+        assert_eq!(nv.bank().usable, nv.bank().used());
         nv.set(&SYSTEM, b"alt-boot-volume", b"x");
         nv.apply(&mut m).unwrap();
         let nv = Nvram::parse(&m.0).unwrap();
         assert_eq!((nv.live, nv.bank().generation(), m.1), (1, 4, 1));
         assert_eq!((nv.get(&COMMON, b"k"), nv.get(&SYSTEM, b"alt-boot-volume")), (Some(&b"v"[..]), Some(&b"x"[..])));
+    }
+
+    #[test]
+    fn cut_while_moving() {
+        let vars = 2 * VAR_HEADER + b"k\0v".len() + b"alt-boot-volume\0x".len();
+        // Before the erase, in the header, in a variable, after the variables, before and in the signature.
+        for cut in [0, 6, STORE_HEADER + 3, STORE_HEADER + vars - 4, BANK - 4, BANK - 3, BANK - 1] {
+            let mut m = Mem(full(), 0, cut);
+            let mut nv = Nvram::parse(&m.0).unwrap();
+            nv.set(&SYSTEM, b"alt-boot-volume", b"x");
+            assert!(nv.apply(&mut m).is_err());
+            let nv = Nvram::parse(&m.0).unwrap();
+            assert_eq!((nv.live, nv.bank().generation()), (0, 3), "cut after {cut} bytes");
+            assert_eq!((nv.get(&COMMON, b"k"), nv.get(&SYSTEM, b"alt-boot-volume")), (Some(&b"v"[..]), None));
+        }
     }
 }
