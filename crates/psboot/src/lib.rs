@@ -36,9 +36,11 @@ pub use psboot_ui as ui;
 use disk::Root;
 use std::fs;
 use std::io;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::exit;
+use std::process::{Command, exit};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use stub::Stub;
@@ -750,6 +752,7 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
         (Some(c), _) => c,
         (None, Err(e)) => fail(e),
         (None, Ok(dev)) => {
+            LATE.store(o.hidden && !never_menu(&o), Ordering::Relaxed);
             if o.shell {
                 mount(&dev).unwrap_or_else(|e| fail(format!("cannot mount {}: {e}", dev.display())));
                 fail("psboot.shell is set; root is mounted on /mnt".to_string());
@@ -762,6 +765,25 @@ pub fn run(title: &'static str, plugins: Vec<&'static dyn Plugin>) -> ! {
         fail("psboot.shell is set; root is mounted on /mnt".to_string());
     }
     boot_entry(&o, &roots, &args, chosen)
+}
+
+/// The hidden menu was not asked for as psboot started: a key held when the entry is about to start still shows it
+/// ([`late_key`]).
+static LATE: AtomicBool = AtomicBool::new(false);
+
+/// A keyboard that came after [`held`] looked (USB ones after a warm reboot, a Mac's seconds late) and a key held on
+/// it: psboot again, with the boot menu.
+fn late_key() {
+    if !LATE.load(Ordering::Relaxed) || !ui::key_down() {
+        return;
+    }
+    log!("a key is held: the boot menu");
+    fs::write(scratch::AGAIN, "").ok();
+    stop();
+    let mut args = std::env::args_os();
+    let name = args.next().unwrap_or_else(|| "psboot".into());
+    let e = Command::new("/proc/self/exe").arg0(name).args(args).exec();
+    fail(format!("cannot start psboot again: {e}"))
 }
 
 /// Boots the entry chosen, on its root on /mnt.
@@ -885,6 +907,7 @@ pub(crate) fn exec_boot(b: &Boot, kernel: &Path, initrd: &Path, cmdline: &str) -
     let measured = || b.stub.loaded(kernel, initrd, cmdline);
     // Not through a shim, whose U-Boot starts the entry's kernel only later.
     let before = || {
+        late_key();
         stop();
         if kernel == b.kernel {
             bli::exec_time();

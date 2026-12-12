@@ -118,11 +118,7 @@ fn holds(code: u16) -> bool {
 pub fn held() -> Option<Option<bind::Hot>> {
     keymap::load();
     let term = serial().then(Term::open).flatten();
-    let devs = fs::read_dir("/dev/input").into_iter().flatten().flatten().map(|e| e.path());
-    let devs: Vec<File> = devs
-        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event")))
-        .filter_map(|p| OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).ok())
-        .collect();
+    let devs = inputs();
     let of = |codes: Vec<u16>| (!codes.is_empty()).then(|| typed_held(&codes).and_then(bind::hot));
     let down = |f: &File| {
         let keys = evdev::down(f);
@@ -158,6 +154,21 @@ pub fn held() -> Option<Option<bind::Hot>> {
 /// Whether [`held`] finds a key.
 pub fn key_held() -> bool {
     held().is_some()
+}
+
+/// Whether a key or a pad's button is down now, without waiting: a keyboard that came after [`held`] looked.
+pub fn key_down() -> bool {
+    inputs().iter().any(|f| {
+        let keys = evdev::down(f);
+        (0..=KEY_MAX as u16).any(|c| holds(c) && evdev::has(&keys, c))
+    })
+}
+
+fn inputs() -> Vec<File> {
+    let devs = fs::read_dir("/dev/input").into_iter().flatten().flatten().map(|e| e.path());
+    devs.filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event")))
+        .filter_map(|p| OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).ok())
+        .collect()
 }
 
 /// The character the keys `codes` held type: the first that is no Shift, with Shift if that is held too.
