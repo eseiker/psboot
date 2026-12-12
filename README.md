@@ -120,9 +120,9 @@ Windows, macOS, the firmware's setup, Restart and Shut down have systemd-boot's 
 | `psboot.logo_log=0` | no log over the firmware's boot logo (by default the logo stays as the background, scaled to the screen, the kernel's log and psboot's drawn over it from the top left, until the menu, a shell or a failure has the screen); kernel command line only |
 | `psboot.count=always` | count boots (`+3`, systemd-boot's boot counting) without EFI variables too |
 
-An entry whose boot psboot counts gets `psboot.counted=<file system UUID>:<path>`: the entry file as renamed, its
-path from the top of the file system (a btrfs one's top level), for the system to rename it once it is up, as
-systemd-bless-boot does with LoaderBootCountPath. Without EFI variables nothing else tells it, so psboot counts
+With `psboot.count=always`, an entry whose boot psboot counts gets `psboot.counted=<file system UUID>:<path>`: the
+entry file as renamed, its path from the top of the file system (a btrfs one's top level), for the system to rename
+it once it is up, as systemd-bless-boot does with LoaderBootCountPath. Without EFI variables nothing else tells it, so psboot counts
 only with `psboot.count=always`, and not a signed UKI whose own command line takes no argument. An entry out of
 tries is shown "(failed)" and sorted last.
 
