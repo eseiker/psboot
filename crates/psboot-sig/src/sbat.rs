@@ -22,10 +22,8 @@ fn check(pe: &[u8], level: Option<&[u8]>) -> io::Result<()> {
     if level.is_empty() {
         return Ok(());
     }
-    // shim refuses a second stage without .sbat once SbatLevel is set, and so does psboot.
-    let Some(sbat) = section(pe).map_err(|e| io::Error::other(format!("its .sbat: {e}")))? else {
-        return no("it has no .sbat, which SbatLevelRT requires".into());
-    };
+    // As shim for what a loader has it verify: an image without .sbat is let through.
+    let Some(sbat) = section(pe).map_err(|e| io::Error::other(format!("its .sbat: {e}")))? else { return Ok(()) };
     let Some(own) = entries(sbat, 6, 6) else { return no("its .sbat cannot be read".into()) };
     match revoked(&own, &level) {
         Some(name) => no(format!("SbatLevelRT revokes its {}", String::from_utf8_lossy(name))),
@@ -257,7 +255,7 @@ mod tests {
         assert!(check(&grub3, Some(b"sbat,1\nbroken\n")).is_err());
         let none = pe(&[], b"");
         assert!(check(&none, None).is_ok());
-        assert!(check(&none, Some(b"sbat,1,2021030218\n")).is_err());
+        assert!(check(&none, Some(level)).is_ok());
         assert!(check(&image(b"sbat,1,SBAT Version\n"), Some(level)).is_err());
     }
 }
