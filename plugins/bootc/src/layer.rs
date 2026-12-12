@@ -421,7 +421,7 @@ fn put<O: Out>(
         let replaced = mine.contains(&n);
         // A directory over a directory gives it its metadata and keeps what is in it.
         if e.kind == b'5' && w.is_dir(n) && (replaced || w.implied(n)) {
-            w.describe(n, &e.m);
+            w.describe(n, &e.m)?;
             return Ok(None);
         }
         if !replaced {
