@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 pub struct Bootc;
 
 /// Kernel arguments of a system that booted this way that are no other entry's to get.
-pub const NOT_PASSED: &[&str] = &["ostree"];
+pub const NOT_PASSED: &[&str] = &["ostree", "composefs", "composefs.digest"];
 
 fn arg<'a>(args: &[&'a str], key: &str) -> Option<&'a str> {
     args.iter().find_map(|a| a.strip_prefix(key))
@@ -25,7 +25,7 @@ impl Layout for Bootc {
         arg(args, "ostree=").map(String::from)
     }
 
-    /// ostree's deployments.
+    /// ostree's deployments. composefs' are EROFS images, and its state/deploy holds only their /etc.
     fn trees(&self, top: &Path) -> Vec<PathBuf> {
         let dirs = |p: PathBuf| fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
         dirs(top.join("ostree/deploy")).into_iter().flat_map(|os| dirs(os.join("deploy"))).collect()
@@ -51,6 +51,16 @@ mod tests {
         assert_eq!(Bootc.id(&d, &["root=/dev/sda2"]), None);
         fs::create_dir_all(d.join("ostree/deploy/fedora/deploy/abc.0")).unwrap();
         assert_eq!(Bootc.trees(&d), [d.join("ostree/deploy/fedora/deploy/abc.0")]);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn composefs() {
+        let d = std::env::temp_dir().join(format!("psboot-bootc-cfs-{}", std::process::id()));
+        fs::create_dir_all(d.join("composefs/images")).unwrap();
+        fs::write(d.join("composefs/images/fed"), "").unwrap();
+        fs::create_dir_all(d.join("state/deploy/fed/etc")).unwrap();
+        assert!(Bootc.trees(&d).is_empty());
         fs::remove_dir_all(d).unwrap();
     }
 }
