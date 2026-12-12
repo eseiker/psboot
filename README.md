@@ -93,7 +93,8 @@ loader.conf as systemd-boot reads it:
 - `preferred`, `default`, `editor`, `auto-entries`, `auto-firmware`, `auto-reboot`, `auto-poweroff`
 - `beep`: a PC's speaker; not under Secure Boot
 - `log-level`: below `info`, psboot's lines are in the kernel's log only; `debug` shows what it passed over
-- `reboot-on-error`: without it `no`, back to the menu
+- `reboot-on-error`: without it `auto`, as in systemd-boot (a restart while a counted entry had tries left); `no`
+  goes back to the menu
 - `console-mode` (and `LoaderConfigConsoleMode` before it): set by psboot's stub, when the firmware started it,
   before the kernel takes the screen over; the menu shows it where the firmware's text modes differ in resolution
   and no graphics driver takes the screen
