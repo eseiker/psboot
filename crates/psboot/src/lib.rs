@@ -950,7 +950,8 @@ fn failed_boot(why: String) -> ! {
     fail(power(Power::Restart))
 }
 
-/// Read-only, its journal replayed; without that on a read-only device (LVM, LUKS), which cannot.
+/// Read-only, its journal replayed; without that on a read-only device (LVM, LUKS), which cannot, and when the
+/// system hibernated ([`disk::hibernated`]).
 pub(crate) fn mount(dev: &Path) -> io::Result<()> {
     disk::mount(dev, libc::MS_RDONLY).or_else(|_| disk::peek(dev))
 }
